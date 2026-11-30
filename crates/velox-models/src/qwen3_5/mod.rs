@@ -72,6 +72,15 @@ fn ffn_at(d: &DenseFfn, t: usize) -> &DenseFfn {
     }
 }
 
+/// The GDN output projection that serves `t` tokens: `gdn/output@prefill` above
+/// `FUSE_MAX_TOKENS` when the artifact has one (same rule as [`ffn_at`]), else `out`.
+fn gdn_out_at<'a>(out: &'a WDesc, prefill: &'a Option<WDesc>, t: usize) -> &'a WDesc {
+    match prefill {
+        Some(p) if t > FUSE_MAX_TOKENS => p,
+        _ => out,
+    }
+}
+
 /// The views of a projection's runs, at their columns of the concatenated output.
 fn run_parts<'w, Buf>(
     view: &impl Fn(&WDesc) -> WeightView<'w, Buf>,
@@ -1580,11 +1589,13 @@ impl<B: Backend> Qwen35Text<B> {
                     qkvz,
                     ab,
                     out,
+                    out_prefill,
                     conv,
                     a_log,
                     dt_bias,
                     norm,
                 } => {
+                    let out = gdn_out_at(out, out_prefill, t);
                     // While a verify window is recorded, its qkv and a/b rows land directly in the
                     // spec buffers commit replays from, and the recurrent state advances into the
                     // shared scratch state, so the session keeps the state to roll back to.
@@ -3132,11 +3143,14 @@ impl<B: Backend> Qwen35Text<B> {
                     qkvz,
                     ab,
                     out,
+                    out_prefill,
                     conv,
                     a_log,
                     dt_bias,
                     norm,
                 } => {
+                    // Prefill and windows share one GEMM: like the FFN, the batch width decides.
+                    let out = gdn_out_at(out, out_prefill, t);
                     let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
                     // The window rows' set in `bw` (scoring buffers hold one for every layer).
                     let rg = if bw.scoring { 0 } else { gi };
