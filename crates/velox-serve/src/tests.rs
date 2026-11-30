@@ -236,6 +236,7 @@ impl ChatEngine for Scoring {
                     prompt_tokens: 50,
                     cached_tokens: 40,
                     queue_ms: 0.0,
+                    layers: 0,
                 }
             })
             .collect())
