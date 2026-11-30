@@ -91,6 +91,9 @@ pub struct Request {
     /// `None`: the loaded model.
     pub model: Option<String>,
     pub questions: Vec<Question>,
+    /// Decoder layers to score after (extension; the engine checks the range). `None`: the server's
+    /// default (`VELOX_SYSTEMONE_LAYERS`, else every layer).
+    pub layers: Option<usize>,
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -479,6 +482,14 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             ));
         }
     }
+    let layers = match body.get("layers") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| bad_request("layers must be a positive integer"))? as usize,
+        ),
+    };
     let state = render_state(body)?;
     let system = optional_text(body, "system", "system")?.unwrap_or_else(|| DEFAULT_SYSTEM.into());
     let questions = match body.get("questions") {
@@ -542,6 +553,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
     Ok(Request {
         model,
         questions: out,
+        layers,
     })
 }
 
@@ -703,6 +715,20 @@ mod tests {
             Value::String(s) => s.clone(),
             Value::Array(parts) => parts.last().unwrap()["text"].as_str().unwrap().into(),
             _ => panic!("user content"),
+        }
+    }
+
+    #[test]
+    fn layers_is_an_optional_positive_integer() {
+        let mut body = rank_body(json!({"a": "x", "b": "y"}));
+        assert_eq!(parse(&body).unwrap().layers, None);
+        body["layers"] = json!(56);
+        assert_eq!(parse(&body).unwrap().layers, Some(56));
+        body["layers"] = Value::Null;
+        assert_eq!(parse(&body).unwrap().layers, None);
+        for bad in [json!(0), json!(-4), json!(5.5), json!("56")] {
+            body["layers"] = bad;
+            assert!(parse(&body).is_err());
         }
     }
 

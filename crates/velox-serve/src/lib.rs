@@ -153,6 +153,8 @@ pub struct ScoreOutcome {
     pub cached_tokens: u64,
     /// Engine-side wait from hand-off until the request's prefill began.
     pub queue_ms: f64,
+    /// Decoder layers the answer was read after (System One early exit); 0: not reported.
+    pub layers: usize,
 }
 
 /// One scoring prompt of [`ChatEngine::score`]: a chat request whose prompt ends inside its final
@@ -167,6 +169,8 @@ pub struct ScoreQuery<'a> {
     pub branches: &'a [String],
     /// The request's `slot_token` (see [`ChatEngine::slot_reserve`]).
     pub slot_token: Option<&'a str>,
+    /// System One `layers` (the same for every query of a request); `None`: the engine's default.
+    pub layers: Option<usize>,
 }
 
 pub trait ChatEngine: Send + Sync {
@@ -878,6 +882,7 @@ impl Server {
         let _lane = self.lane_permit(slot_token);
         let t0 = Instant::now();
         let mut answers = Map::new();
+        let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
         let queries: Vec<ScoreQuery<'_>> = req
             .questions
@@ -887,6 +892,7 @@ impl Server {
                 candidates: &q.candidates,
                 branches: &q.branches,
                 slot_token,
+                layers: req.layers,
             })
             .collect();
         let outcomes = match self.engine.score(&queries) {
@@ -902,6 +908,7 @@ impl Server {
             cached += o.cached_tokens.min(o.prompt_tokens);
             output += systemone::output_tokens(q);
             queue_ms += o.queue_ms;
+            layers = layers.max(o.layers);
         }
         self.prompt_tokens.fetch_add(input, Ordering::Relaxed);
         self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
@@ -911,20 +918,21 @@ impl Server {
                 .observe((t0 - t_lane).as_secs_f64() + queue_ms / 1e3);
             l.duration.observe(t_req.elapsed().as_secs_f64());
         }
-        respond_json(
-            w,
-            200,
-            &json!({
-                "model": model,
-                "answers": answers,
-                // cached_input_tokens is the part of input_tokens served from the prefix cache.
-                "usage": {
-                    "input_tokens": input,
-                    "cached_input_tokens": cached,
-                    "output_tokens": output,
-                },
-            }),
-        )
+        let mut body = json!({
+            "model": model,
+            "answers": answers,
+            // cached_input_tokens is the part of input_tokens served from the prefix cache.
+            "usage": {
+                "input_tokens": input,
+                "cached_input_tokens": cached,
+                "output_tokens": output,
+            },
+        });
+        // Decoder layers the answers were read after, when the engine reports them (early exit).
+        if layers > 0 {
+            body["usage"]["layers"] = layers.into();
+        }
+        respond_json(w, 200, &body)
     }
 
     fn chat(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
