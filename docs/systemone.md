@@ -9,7 +9,7 @@ answers), `systemone_http.cpp` (HTTP) and `ProgramImpl::score_branches` (rank).
 
 ```
 { "model"?: "...", "state": "<text>" | {...} | [...], "images": ["<base64>" | "data:image/<type>;base64,<base64>", ...],
-  "system": "...", "keep_alive": ..., "questions": { "<name>": {"type": ..., "instructions": ..., ...} } }
+  "system": "...", "keep_alive": ..., "layers"?: 52..64, "questions": { "<name>": {"type": ..., "instructions": ..., ...} } }
 ```
 
 `model` is optional (llama.cpp's form): without it the loaded model answers; another name is a
@@ -31,8 +31,8 @@ ninfer's `qwen3_8.jinja` (`--chat-template`): the artifact's embedded template d
 think block in this case and the model ends the turn instead of answering. A request's questions
 go to the engine together (`ChatEngine::score`), which feeds their shared prefix (system, state,
 images) once; see below. Response: `{"model", "answers": {name: {"type", ...}}, "usage": {"input_tokens",
-"cached_input_tokens", "output_tokens"}}` (`output_tokens`: 1 per question, the candidate count for
-`rank`). Errors are `{"error": "<message>"}`. An empty body answers 400, which is how the daemon's
+"cached_input_tokens", "output_tokens", "layers"}}` (`output_tokens`: 1 per question, the candidate count for
+`rank`; `layers`: decoder layers the answers were read after, see Early exit). Errors are `{"error": "<message>"}`. An empty body answers 400, which is how the daemon's
 probe tells a build with the endpoint from one without (404).
 
 ## Engine path
@@ -174,3 +174,47 @@ confidence 0.85) question first and 22-24/50 (0.53) question last; with filler w
 44/50 (0.70). Single and batched answers were identical, so the prompt order, not the window path,
 caused it, and repeating the answer format after the question did not help (24/50). The question
 stays before its criteria (ninfer's order); measure a lookup-heavy set before reordering again.
+
+## Early exit (2026-11-30)
+
+System One reads a few candidate log-probabilities, so it does not need every decoder layer. A
+scoring request may run only the first N layers: the final norm and the head read the residual
+stream after layer N - 1, and the prompt's prefill and windows skip layers N.. entirely. Chat
+always runs every layer.
+
+- Server default: `VELOX_SYSTEMONE_LAYERS=N` (unset, 0 or the model's depth: every layer, exactly
+  as before). The startup log says `System One scores after N of 64 decoder layers`.
+- Per request: top-level `"layers": N`, every question of the request. Accepted range 52..=depth
+  (`MIN_SYSTEMONE_LAYERS`); anything else is a 400. `usage.layers` reports the depth used.
+- Lanes: `Lane::full_upto` is how far the lane's state ran every layer, `part_depth` how many layers
+  the state past it ran. A chat prompt, or a scoring prompt deeper than `part_depth`, resumes at
+  most at `full_upto`; a shallower one may reuse it all (the first N layers of a deeper state are
+  the same). Early-exit KV chunks are not published to other lanes, the score cache keys include
+  the depth, an early-exit prompt is not batched with decode windows (it is fed alone between
+  rounds), and early-exit chunks run eagerly (recorded graphs run every layer).
+
+Quality, Qwen3.8-27B IQ2_S+NVFP4 hybrid v1 on the RTX 5090 Laptop 24 GB, against the same request at
+64 layers (no labels: drift from the full model). Rank: the two `bench`-style work-order bodies
+(50 candidates each, 1.5K / 2.7K tokens). choice / noul / score: a 150-line numbered fact log (20
+lookups with known answers, 12 true/false, 1 count), a work-order thread and a support call.
+
+| layers | rank AUC (64-layer sim >= 0.5) | rank F1@0.5 | choice same as 64 | noul mean / max \|dP\| | score max \|d\| level | p50 vs 64 |
+|---|---|---|---|---|---|---|
+| 60 | 1.000 / 1.000 | 0.97 / 0.97 | 26/27 | 0.03 / 0.12 | 0.16 | -7% |
+| 56 | 0.998 / 0.997 | 0.97 / 0.95 | 26/27 | 0.03 / 0.12 | 0.22 | -12% |
+| 52 | 0.998 / 0.997 | 0.97 / 0.95 | 27/27 | 0.04 / 0.11 | 0.30 | -19% |
+| 48 | 0.66 / 0.68 | 0 / 0 | 22/27 | 0.22 / 0.55 | 1.12 | -26% |
+
+48 layers and below turn the answers around (every rank similarity drops 0.3-0.45, so nothing
+clears 0.5), hence the floor of 52; 52 sits one 4-layer step from that cliff, 56 is the suggested
+default. Fact lookups: 64 layers 19/20, 56 20/20, 52 19/20, 48 18/20. Time scales with the layers
+run: rank 1.5K tokens 859 -> 752 (56) -> 697 ms (52), 2.7K 1445 -> 1258 -> 1168 ms, 33 questions
+over 5.2K tokens 2769 -> 2415 -> 2252 ms.
+
+Checks on the same build: with `VELOX_SYSTEMONE_LAYERS` unset every chat output and System One
+answer is byte-identical to the base build; with 56, chat right after System One on the same state
+equals the same chat on a fresh server, a chat decoding while System One requests arrive equals it
+alone, and request B after request A on one state (A 52 -> B 64, 52 -> 56, 64 -> 52, 56 -> 52) is
+bit-identical to B on a fresh server (the shallower B reuses the deeper prefix). The cliff was
+measured on one quantization only: sweep `VELOX_SYSTEMONE_LAYERS` on another model or artifact
+before setting a default there.
