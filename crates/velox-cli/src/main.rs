@@ -76,7 +76,8 @@ COMMANDS:
       --artifact <path> [--component <id>] (prints its config) [--bindings <prefix>] [--uses true]
   convert                 Convert between .ninfer v3 and .vi v1 (lossless)
   compose                 A weight file plus another's bindings as `<name>@<suffix>` alternate
-                          encodings -> .vi (Qwen3.5 `@prefill` MLP: used above 16 tokens)
+                          encodings -> .vi (Qwen3.5 `@prefill` MLP and `gdn/output`: used
+                          above 16 tokens)
       --base <path> --alt <path> --match <glob,...> --output <.vi> [--suffix prefill]
       [--replace <glob,...>]  matched bindings that replace the base's (no alternate)
       [--drop <glob,...>] [--drop-components <id,...>]  leave out (e.g. mtp/* and mtp); the
