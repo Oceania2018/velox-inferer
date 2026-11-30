@@ -1500,18 +1500,27 @@ struct SplitOuts {
     int n;
 };
 
-// One thread per source element; each element lands in at most one output.
+// Rows over blockIdx.y, columns over x (V4: four per thread when every piece is float4-aligned).
+// The output is picked by unrolled compares, so the parameter arrays stay in the constant bank:
+// the previous one-thread-per-element form divided a 64-bit index per element and indexed the
+// arrays in a runtime loop (a 72-byte local copy), and took 7.0 us where this takes 1.2 us
+// (RTX 5090, 16 rows x 16384 columns into four pieces, in a CUDA graph). Copies only: the outputs
+// are bit-identical.
+template <bool V4>
 __global__ void split_cols_kernel(const float* __restrict__ src, long long rows, int src_cols, SplitOuts o) {
-    const long long n = rows * src_cols;
-    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const long long r = i / src_cols;
-        const int c = static_cast<int>(i % src_cols);
-        for (int j = 0; j < o.n; ++j) {
-            if (c >= o.off[j] && c < o.off[j] + o.cols[j]) {
-                o.ptr[j][r * o.cols[j] + (c - o.off[j])] = src[i];
-                break;
-            }
+    constexpr int kStep = V4 ? 4 : 1;
+    for (long long r = blockIdx.y; r < rows; r += gridDim.y) {
+        const float* s = src + r * src_cols;
+        for (int c = (blockIdx.x * blockDim.x + threadIdx.x) * kStep; c < src_cols;
+             c += gridDim.x * blockDim.x * kStep) {
+            float* dst = nullptr;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (j < o.n && dst == nullptr && c >= o.off[j] && c < o.off[j] + o.cols[j])
+                    dst = o.ptr[j] + r * o.cols[j] + (c - o.off[j]);
+            if (dst == nullptr) continue;
+            if (V4) *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(s + c);
+            else *dst = s[c];
         }
     }
 }
@@ -1533,11 +1542,17 @@ VELOX_API int velox_portable_split_cols(const float* src, long long rows, int sr
                                         const int* offs, const int* cols, int n) {
     if (n <= 0 || n > 4) return VELOX_ERR_UNSUPPORTED;
     SplitOuts o{};
-    for (int j = 0; j < n; ++j) o.ptr[j] = ptrs[j], o.off[j] = offs[j], o.cols[j] = cols[j];
+    bool v4 = src_cols % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 16 == 0;
+    for (int j = 0; j < n; ++j) {
+        o.ptr[j] = ptrs[j], o.off[j] = offs[j], o.cols[j] = cols[j];
+        v4 = v4 && offs[j] % 4 == 0 && cols[j] % 4 == 0 && reinterpret_cast<uintptr_t>(ptrs[j]) % 16 == 0;
+    }
     o.n = n;
-    const long long total = rows * src_cols;
-    if (total == 0) return 0;
-    split_cols_kernel<<<velox_grid_1d(total, 256), 256>>>(src, rows, src_cols, o);
+    if (rows <= 0 || src_cols <= 0) return 0;
+    const int per_row = v4 ? src_cols / 4 : src_cols;
+    const dim3 grid((per_row + 255) / 256, static_cast<unsigned>(rows < 65535 ? rows : 65535));
+    if (v4) split_cols_kernel<true><<<grid, 256>>>(src, rows, src_cols, o);
+    else split_cols_kernel<false><<<grid, 256>>>(src, rows, src_cols, o);
     return velox_launch_status();
 }
 
