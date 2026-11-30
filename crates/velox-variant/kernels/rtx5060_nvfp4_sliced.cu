@@ -12,6 +12,8 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+#include <stdlib.h>
+
 #include <mutex>
 #include <unordered_map>
 
@@ -20,6 +22,9 @@
 namespace {
 
 constexpr int kW = 8, kRows = 16, kTileK = 64, kBlockK = kW * kTileK, kStages = 2, kThreads = kW * 32;
+// Tokens per call: two 16-row verify windows. A 64-token tile needs ~140 KB of shared memory, past
+// the 99 KB a block may have on sm_120; the variant runs wider batches in 32-token calls.
+constexpr int kSlicedMaxM = 32;
 
 template <int T>
 union Smem {
@@ -96,7 +101,9 @@ __global__ void __launch_bounds__(kThreads, 2)
 nvfp4_sliced_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, long long parent_rows,
                     int k_rt, long long view_begin, int rows, int m, float alpha, float* __restrict__ y) {
     constexpr int NT = T / 8;
-    __shared__ Smem<T> sm;
+    // Dynamic: the 32-token tile (batched verify, 73 KB) outgrows the 48 KB static limit.
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    Smem<T>& sm = *reinterpret_cast<Smem<T>*>(smem_raw);
     const int k = KS ? KS : k_rt;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
     const int r0 = blockIdx.x * kRows;
@@ -338,7 +345,13 @@ template <int T, int KS>
 int launch_sliced(const __nv_bfloat16* xb, const uint8_t* w, long long parent_rows, int k, long long row_begin,
                   int rows, int m, float alpha, float* y) {
     const unsigned grid = static_cast<unsigned>((rows + kRows - 1) / kRows);
-    nvfp4_sliced_kernel<T, KS><<<grid, kThreads>>>(xb, w, parent_rows, k, row_begin, rows, m, alpha, y);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(nvfp4_sliced_kernel<T, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(sizeof(Smem<T>)));
+        configured = true;
+    }
+    nvfp4_sliced_kernel<T, KS><<<grid, kThreads, sizeof(Smem<T>)>>>(xb, w, parent_rows, k, row_begin, rows, m, alpha, y);
     return velox_launch_status();
 }
 
@@ -350,6 +363,33 @@ int launch_sliced_k(const __nv_bfloat16* xb, const uint8_t* w, long long parent_
     if (k == 6144) return launch_sliced<T, 6144>(xb, w, parent_rows, k, row_begin, rows, m, alpha, y);
     if (k == 17408) return launch_sliced<T, 17408>(xb, w, parent_rows, k, row_begin, rows, m, alpha, y);
     return launch_sliced<T, 0>(xb, w, parent_rows, k, row_begin, rows, m, alpha, y);
+}
+
+// The token tile for m. Batched verify (two lanes of 16 per call) takes the 32-token tile: every
+// weight block is dequantized once for all lanes (decode widths are bound by that issue, not by
+// DRAM). A token's sums are the same MMAs in the same K and warp order in every tile, so its row is
+// bit-identical to a 16-token call. VELOX_SLICED_MAX_M=16 restores 16-token calls (A/B).
+int sliced_max_m() {
+    static const int v = [] {
+        const char* e = getenv("VELOX_SLICED_MAX_M");
+        return e != nullptr && atoi(e) == 16 ? 16 : kSlicedMaxM;
+    }();
+    return v;
+}
+
+int launch_sliced_m(const __nv_bfloat16* xb, const uint8_t* w, long long parent_rows, int ki, long long row_begin,
+                    int rows, int m, float alpha, float* y) {
+    if (m > 16 && sliced_max_m() == 16) {
+        // A/B: the 16-token calls the variant made before (each dequantizes the weight again).
+        for (int t0 = 0; t0 < m; t0 += 16)
+            if (const int e = launch_sliced_k<16>(xb + static_cast<long long>(t0) * ki, w, parent_rows, ki, row_begin,
+                                                  rows, min(16, m - t0), alpha, y + static_cast<long long>(t0) * rows))
+                return e;
+        return 0;
+    }
+    if (m <= 8) return launch_sliced_k<8>(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
+    if (m <= 16) return launch_sliced_k<16>(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
+    return launch_sliced_k<32>(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
 }
 
 template <int WR>
@@ -403,7 +443,7 @@ VELOX_API int velox_5060_linear_nvfp4_mma_bf16(const void* xb, int m, const uint
 // 1 <= m <= 16, k % 512 == 0. Returns VELOX_ERR_UNSUPPORTED for anything else.
 VELOX_API int velox_5060_linear_nvfp4_sliced(const float* x, int m, const uint8_t* w, long long parent_rows,
                                              long long k, long long row_begin, int rows, float* y) {
-    if (m < 1 || m > 16 || rows <= 0 || k % kBlockK != 0 || k > (1ll << 30) ||
+    if (m < 1 || m > kSlicedMaxM || rows <= 0 || k % kBlockK != 0 || k > (1ll << 30) ||
         reinterpret_cast<uintptr_t>(w) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
     float divisor;
@@ -413,14 +453,13 @@ VELOX_API int velox_5060_linear_nvfp4_sliced(const float* x, int m, const uint8_
     to_bf16<<<velox_grid_1d(static_cast<long long>(m) * k, 256), 256>>>(x, static_cast<long long>(m) * k, xb);
     const int ki = static_cast<int>(k);
     const float alpha = 1.0f / divisor;
-    if (m <= 8) return launch_sliced_k<8>(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
-    return launch_sliced_k<16>(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
+    return launch_sliced_m(xb, w, parent_rows, ki, row_begin, rows, m, alpha, y);
 }
 
 // velox_5060_linear_nvfp4_sliced on a bf16 twin xb [m, k] (no conversion launch).
 VELOX_API int velox_5060_linear_nvfp4_sliced_bf16(const void* xb, int m, const uint8_t* w, long long parent_rows,
                                                   long long k, long long row_begin, int rows, float* y) {
-    if (m < 1 || m > 16 || rows <= 0 || k % kBlockK != 0 || k > (1ll << 30) ||
+    if (m < 1 || m > kSlicedMaxM || rows <= 0 || k % kBlockK != 0 || k > (1ll << 30) ||
         reinterpret_cast<uintptr_t>(w) % 16 != 0 || reinterpret_cast<uintptr_t>(xb) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
     float divisor;
@@ -428,6 +467,5 @@ VELOX_API int velox_5060_linear_nvfp4_sliced_bf16(const void* xb, int m, const u
     const auto* x16 = static_cast<const __nv_bfloat16*>(xb);
     const int ki = static_cast<int>(k);
     const float alpha = 1.0f / divisor;
-    if (m <= 8) return launch_sliced_k<8>(x16, w, parent_rows, ki, row_begin, rows, m, alpha, y);
-    return launch_sliced_k<16>(x16, w, parent_rows, ki, row_begin, rows, m, alpha, y);
+    return launch_sliced_m(x16, w, parent_rows, ki, row_begin, rows, m, alpha, y);
 }
