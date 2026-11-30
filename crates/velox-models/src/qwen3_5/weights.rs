@@ -60,7 +60,9 @@ pub enum Mixer {
         ab: Runs,
         out: WDesc,
         /// `gdn/output@prefill`: the output projection in another encoding for prefill widths
-        /// (e.g. FP8 for prefill next to NVFP4 for decode). Used above `FUSE_MAX_TOKENS` tokens.
+        /// (e.g. FP8 for prefill next to NVFP4 for decode). Used by a chunk above
+        /// `FUSE_MAX_TOKENS` tokens, a batch carrying a prefill chunk and System One scoring;
+        /// verify windows keep `out` at any batch width.
         out_prefill: Option<WDesc>,
         conv: usize,
         a_log: usize,
