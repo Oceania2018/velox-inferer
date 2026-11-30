@@ -17,6 +17,14 @@ accept either. R2T2 behind the stable-prefix streaming sidecar, 140 LibriSpeech 
 utterances through a phone channel: outputs with a stray `<` 13 -> 0. No change for the base model,
 which ends with `<|im_end|>` (test-clean 1.61% / test-other 3.37% WER with this build).
 
+## 2026-11-29 · #61 · perf: split_cols without a 64-bit divide per element
+Decode and verify split the fused projection's output (`t <= 16`) with `split_cols`. It had one
+thread per element, a 64-bit division per element and a 72-byte local frame. It now copies a row per
+`blockIdx.y` with float4 columns and no stack. Copies only: outputs are bit-identical. RTX 5090,
+16 rows x 16384 columns: 7.0 -> 1.2 us per call. Qwen3.8-27B verify round (16 rows): 1K context
+14.1 -> 13.6 ms, 4K 14.4 -> 13.8 ms, 24K 15.0-15.2 -> 14.7 ms. Greedy speculative outputs are
+unchanged. Prefill and System One do not call it.
+
 ## 2026-11-25 · #43 · perf: System One scoring windows ride the prompt's last chunk
 A request with windows (rank branches, multi-question rests) ran two forward passes: the prompt,
 then the windows alone, re-reading every weight for a few hundred rows. The prompt's last chunk
