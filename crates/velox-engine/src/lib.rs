@@ -4658,7 +4658,7 @@ where
         }
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             eprintln!(
-                "[systemone] answered in {:.1} ms",
+                "[systemone] answered in {:.1} ms ({layers}/{full} layers)",
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
