@@ -57,6 +57,10 @@ pub struct Session<B: Backend> {
     id: u64,
     /// Virtual-memory backing of the caches (see `paging`); `None`: allocated whole.
     paging: Option<paging::KvPaging<B>>,
+    /// Decoder layers a forward pass of this session runs; `None`: all. System One scoring stops early
+    /// (`VELOX_SYSTEMONE_LAYERS`): the final norm and the head read the residual stream after layer
+    /// `n - 1`, and the caches of layers `n..` are left as they were.
+    pub layers: Option<usize>,
 }
 
 /// Up to this many tokens (decode, verify) adjacent projections run as one fused linear; larger
@@ -1164,6 +1168,7 @@ impl<B: Backend> Qwen35Text<B> {
             ssm,
             spec: None,
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            layers: None,
             paging: paged.then(|| {
                 let chunk = b.vm_chunk_len();
                 paging::KvPaging::new(chunk, kv_len.div_ceil(chunk))
@@ -1459,6 +1464,8 @@ impl<B: Backend> Qwen35Text<B> {
             && positions.is_none()
             && inserts.is_empty()
             && snaps.is_empty()
+            // Recorded steps run every layer; an early-exit session runs eagerly.
+            && s.layers.is_none()
         {
             // Decode and verify steps repeat with the same structure: one recorded graph per shape.
             let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
@@ -1538,8 +1545,12 @@ impl<B: Backend> Qwen35Text<B> {
             None => usize::try_from(pos0 as i64 + s.rope_delta)
                 .map_err(|_| Error::Shape("negative rotary position".into()))?,
         };
+        let depth = s.layers.unwrap_or(usize::MAX);
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
+            if li >= depth {
+                break;
+            }
             if GRAPH_SEGMENT_STARTS.contains(&li) {
                 // Recorded steps launch in segments, so the GPU starts while the rest is submitted.
                 b.graph_break()?;
@@ -3066,6 +3077,19 @@ impl<B: Backend> Qwen35Text<B> {
         let t = ids.len();
         let tp = pre.as_ref().map_or(0, |p| p.t);
         let v = t - tp;
+        // Every session of one pass runs the same layers (System One early exit is scheduled alone).
+        let mut depths = pre
+            .as_ref()
+            .map(|p| p.s.layers)
+            .into_iter()
+            .chain(sessions.iter().map(|s| s.layers));
+        let first = depths.next().flatten();
+        if depths.any(|d| d != first) {
+            return Err(Error::Shape(
+                "sessions of one forward pass run different layer counts".into(),
+            ));
+        }
+        let depth = first.unwrap_or(usize::MAX);
         let hd = c.hidden;
         b.embed(ids, &w.view(&w.embed), &mut ws.x)?;
         for ins in inserts {
@@ -3099,6 +3123,9 @@ impl<B: Backend> Qwen35Text<B> {
         };
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
+            if li >= depth {
+                break;
+            }
             if GRAPH_SEGMENT_STARTS.contains(&li) {
                 b.graph_break()?;
             }
