@@ -153,6 +153,20 @@ fn score_ride() -> bool {
     *ON.get_or_init(|| std::env::var("VELOX_SCORE_RIDE").map_or(true, |v| v != "0"))
 }
 
+/// Decoder layers System One scoring runs (`VELOX_SYSTEMONE_LAYERS`, early exit): the answer is read
+/// off the residual stream after that many layers. Unset, 0 or the model's depth: every layer. Chat
+/// requests always run every layer.
+/// Fewest decoder layers a System One request may ask for (`layers`): on Qwen3.8-27B 48 layers
+/// already turns answers around (2026-11-30 sweep), 52 stays close to all 64.
+const MIN_SYSTEMONE_LAYERS: usize = 52;
+
+fn systemone_layers() -> Option<usize> {
+    std::env::var("VELOX_SYSTEMONE_LAYERS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n: &usize| n > 0)
+}
+
 /// Tokens of one scoring window, at most: the prompt's last token, then a rank branch
 /// (`"<id>] "`, at most five tokens).
 const SCORE_WINDOW: usize = 1 + velox_serve::systemone::MAX_BRANCH_TOKENS;
@@ -180,6 +194,11 @@ struct Lane<B: Backend> {
     /// The lane's latest request was a scoring request: its state is not worth keeping for
     /// later (see `pick_lane`, `evict_heads`).
     scored: bool,
+    /// The lane's state ran every layer for its first `full_upto` keys; past them it ran only the
+    /// System One layers (`usize::MAX`: everything is full depth). A chat prompt resumes at most here.
+    full_upto: usize,
+    /// Decoder layers the state past `full_upto` ran (when there is any).
+    part_depth: usize,
 }
 
 /// What the worker owns: the lanes and the activation workspaces they share.
@@ -329,6 +348,8 @@ struct Core<B: Backend> {
     special: SpecialTokens,
     /// Rows of one scoring pass: the longest window `score_plan` hands `score_windows`.
     score_cap: usize,
+    /// Decoder layers of a System One scoring pass (see [`systemone_layers`]); `None`: all.
+    score_layers: Option<usize>,
     /// What `GET /metrics` reports of memory and the cache tiers, published by the worker.
     gauges: Gauges,
     /// The worker's reservations and load as the HTTP threads read them.
@@ -776,6 +797,8 @@ struct Scoring {
     /// Where the prompts of the request's later questions part from this one: the lane keeps a
     /// checkpoint there, so they resume after the shared state and images.
     fork: Option<usize>,
+    /// System One early exit: decoder layers the prompt and windows run (`None`: all).
+    layers: Option<usize>,
 }
 
 /// What the worker sends a request's HTTP thread: committed tokens while it runs (streaming
@@ -1018,6 +1041,8 @@ where
                 drafter,
                 last_used: 0,
                 scored: false,
+                full_upto: usize::MAX,
+                part_depth: 0,
             });
         }
         let dw = match &dflash {
@@ -1050,6 +1075,11 @@ where
         let sw = model.score_workspace(&b, pass_rows / SCORE_WINDOW, SCORE_WINDOW)?;
         // What `Qwen35Text::score_windows` takes per pass, so per window.
         let score_cap = (sw.max_seqs() * SCORE_WINDOW).min(ws.max_tokens());
+        let model_layers = model.cfg.layers.len();
+        let score_layers = systemone_layers().filter(|&n| n < model_layers);
+        if let Some(n) = score_layers {
+            eprintln!("System One scores after {n} of {model_layers} decoder layers (VELOX_SYSTEMONE_LAYERS)");
+        }
         let special = SpecialTokens {
             im_start: single_token(&fe, "<|im_start|>"),
             vision_start: single_token(&fe, "<|vision_start|>"),
@@ -1150,6 +1180,7 @@ where
             cfg,
             special,
             score_cap,
+            score_layers,
             gauges: Gauges::default(),
             slots,
         });
@@ -2342,6 +2373,19 @@ impl<B: Backend> Core<B> {
             eprintln!("disk context: {e}");
         }
         mark("persist");
+        // System One scoring may stop early (any prefix serves it, full depth or not); a chat prompt
+        // only resumes from state that ran every layer.
+        let depth = job.score.as_ref().and_then(|s| s.layers);
+        // State past `full_upto` ran `part_depth` layers: it serves a prompt that runs no more.
+        if lane.full_upto < lane.keys.len() && depth.map_or(true, |d| d > lane.part_depth) {
+            let upto = lane.full_upto;
+            lane.keys.truncate(upto);
+            let (keep, stale): (Vec<_>, Vec<_>) =
+                lane.checkpoints.drain(..).partition(|c| c.pos <= upto);
+            lane.checkpoints = keep;
+            lane.spare.extend(stale);
+        }
+        lane.session.layers = depth;
         let shared = common_prefix(&lane.keys, &p.keys);
         let r = (|| -> Result<Prefill<B>, CoreError> {
             if store.enabled() {
@@ -2353,6 +2397,14 @@ impl<B: Backend> Core<B> {
             // Windows follow a prompt that is complete as a state: it may come whole from one.
             let whole = job.score.as_ref().is_some_and(|s| !s.windows.is_empty());
             let (start, adopted) = self.reuse(lane, store, share, &p.keys, whole)?;
+            lane.full_upto = match depth {
+                Some(_) => lane.full_upto.min(start),
+                None => usize::MAX,
+            };
+            if let Some(d) = depth {
+                // Past `full_upto` the state ran at least `d` layers before and exactly `d` from here.
+                lane.part_depth = d;
+            }
             mark("reuse");
             lane.chain = store.resumed(&p.keys, start, adopted);
             if scoring {
@@ -2486,7 +2538,8 @@ impl<B: Backend> Core<B> {
         lane.spare.append(pool);
         lane.keys.extend_from_slice(&p.keys[pre.start..]);
         // The prompt's full chunks become mappable by other lanes on the same prefix.
-        lane.session.publish_kv(share, &p.keys);
+        lane.session
+            .publish_kv(share, &p.keys[..p.keys.len().min(lane.full_upto)]);
         lane.checkpoints.extend(pre.snaps);
         let placed = if self.cfg.host_checkpoints {
             self.place_checkpoints(lane, store, &pre.anchors, p.keys.len() - 1, pre.start)
@@ -2794,7 +2847,13 @@ impl<B: Backend> Core<B> {
                     })
             });
         if let Some(pi) = next {
-            if !dflash.is_empty() && st.bw.is_some() {
+            // An early-exit scoring prompt runs fewer layers than the decode windows, so it is fed alone.
+            let early = active[pi]
+                .job
+                .score
+                .as_ref()
+                .is_some_and(|s| s.layers.is_some());
+            if !dflash.is_empty() && st.bw.is_some() && !early {
                 // The next prompt chunk rides with every decoding request's window.
                 return self.batch_round(st, active, &dflash, Some(pi));
             }
@@ -4102,6 +4161,16 @@ impl ScoreCache {
         Some(out)
     }
 
+    /// [`Self::key`] for scores read after `layers` decoder layers (they differ per depth).
+    fn key_at(d: &Draft, layers: usize) -> (u64, Vec<u32>) {
+        use std::hash::{Hash, Hasher};
+        let (_, mut k) = Self::key(d);
+        k.push(layers as u32);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish(), k)
+    }
+
     fn put(&self, key: (u64, Vec<u32>), scores: Vec<f32>, prompt_tokens: u64) {
         let Ok(mut e) = self.entries.lock() else {
             return;
@@ -4158,6 +4227,7 @@ fn score_job(
             candidates,
             windows,
             fork: None,
+            layers: None,
         }),
         preamble: None,
         slot: None,
@@ -4470,6 +4540,18 @@ where
 
     fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
         let t0 = Instant::now();
+        // Early exit: the request's `layers`, else the server default, else every layer.
+        let full = self.core.model.cfg.layers.len();
+        let layers = match queries.first().and_then(|q| q.layers) {
+            Some(n) if !(MIN_SYSTEMONE_LAYERS..=full).contains(&n) => {
+                return Err(ApiError::invalid(format!(
+                    "layers must be between {MIN_SYSTEMONE_LAYERS} and {full}"
+                )))
+            }
+            Some(n) => n,
+            None => self.core.score_layers.unwrap_or(full),
+        };
+        let depth = (layers < full).then_some(layers);
         let (mut drafts, texts): (Vec<Draft>, Vec<String>) = queries
             .iter()
             .map(|q| self.core.prepare_score(q.request, q.candidates, q.branches))
@@ -4483,7 +4565,10 @@ where
         {
             d.ids = ids;
         }
-        let keys: Vec<_> = drafts.iter().map(ScoreCache::key).collect();
+        let keys: Vec<_> = drafts
+            .iter()
+            .map(|d| ScoreCache::key_at(d, layers))
+            .collect();
         let mut out: Vec<Option<ScoreOutcome>> = keys
             .iter()
             .map(|k| {
@@ -4494,6 +4579,7 @@ where
                         prompt_tokens,
                         cached_tokens: prompt_tokens,
                         queue_ms: 0.0,
+                        layers,
                     })
             })
             .collect();
@@ -4514,6 +4600,9 @@ where
             }
             let slot = queries.iter().find_map(|q| q.slot_token).map(str::to_owned);
             for (mut job, answers) in self.core.score_plan(&qs) {
+                if let Some(s) = job.score.as_mut() {
+                    s.layers = depth;
+                }
                 let width = job.score.as_ref().map_or(0, |s| s.candidates.len());
                 // Several questions in one job share its prompt, prefilled once.
                 let shared = job.p.ids.len() as u64;
@@ -4562,6 +4651,7 @@ where
                         prompt_tokens,
                         cached_tokens,
                         queue_ms: done.queue_ms,
+                        layers,
                     });
                 }
             }
