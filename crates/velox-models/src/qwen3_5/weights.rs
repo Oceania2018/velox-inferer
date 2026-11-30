@@ -59,11 +59,6 @@ pub enum Mixer {
         /// a | b projection rows.
         ab: Runs,
         out: WDesc,
-        /// `gdn/output@prefill`: the output projection in another encoding for prefill widths
-        /// (e.g. FP8 for prefill next to NVFP4 for decode). Used by a chunk above
-        /// `FUSE_MAX_TOKENS` tokens, a batch carrying a prefill chunk and System One scoring;
-        /// verify windows keep `out` at any batch width.
-        out_prefill: Option<WDesc>,
         conv: usize,
         a_log: usize,
         dt_bias: usize,
@@ -220,18 +215,6 @@ impl<B: Backend> TextWeights<B> {
                     let ab = l.runs_of(&[&p("gdn/a_projection"), &p("gdn/b_projection")])?;
                     let z = l.matrix(&p("gdn/z"))?;
                     let out = l.matrix(&p("gdn/output"))?;
-                    let out_prefill = if has_binding(l.art, &p("gdn/output@prefill")) {
-                        let o = l.matrix(&p("gdn/output@prefill"))?;
-                        if (o.rows, o.k) != (out.rows, out.k) {
-                            return Err(Error::Config(format!(
-                                "{}: @prefill encoding has another shape",
-                                p("gdn/output")
-                            )));
-                        }
-                        Some(o)
-                    } else {
-                        None
-                    };
                     expect(&p("gdn qkv"), qkv.rows(), cfg.gdn_qkv())?;
                     expect(&p("gdn ab"), ab.rows(), 2 * cfg.gdn_v_heads)?;
                     expect(&p("gdn z"), z.rows, cfg.gdn_v())?;
@@ -242,7 +225,6 @@ impl<B: Backend> TextWeights<B> {
                         qkvz,
                         ab,
                         out,
-                        out_prefill,
                         conv: l.param(&p("gdn/convolution"), cfg.conv_width * cfg.gdn_qkv())?,
                         a_log: l.param(&p("gdn/a_log"), cfg.gdn_v_heads)?,
                         dt_bias: l.param(&p("gdn/dt_bias"), cfg.gdn_v_heads)?,
