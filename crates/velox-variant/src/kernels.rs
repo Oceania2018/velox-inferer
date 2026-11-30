@@ -557,6 +557,9 @@ const ROWSPLIT_MIN_M: usize = 64;
 /// Up to this many tokens, A16Only NVFP4 and q4/q8 weights (draft model, proposal head) use the
 /// weight-streaming bf16 tensor-core kernel.
 const SKINNY16_MAX_M: usize = 16;
+/// Tokens per call of the NVFP4 sliced-K kernel (velox_5060_linear_nvfp4_sliced): two 16-row
+/// verify windows (a 64-token tile does not fit the shared memory of a block on sm_120).
+const NVFP4_SLICED_MAX_M: usize = 32;
 
 /// q8_g32 on the skinny kernel takes up to this many rows in one pass over the weights (Qwen3-ASR
 /// decodes batches of up to 32 sequences; in 16-row blocks a batch of 17 read the weights twice).
@@ -2490,9 +2493,16 @@ impl CudaKernels for Rtx5090Kernels {
                     return Ok(());
                 }
                 if let Some(f) = skinny16_format(w, m) {
-                    // The kernels take up to 16 rows (q8: 64); larger m runs in blocks (activations
-                    // [m, k], outputs [m, rows]).
-                    let block = if f == 8 { SKINNY_RS_Q8_MAX_M } else { SKINNY16_MAX_M };
+                    // The kernels take up to 16 rows (q8: 64; the NVFP4 sliced-K kernel: 32, so two
+                    // lanes of a batched verify share each weight block's dequantization);
+                    // larger m runs in blocks (activations [m, k], outputs [m, rows]).
+                    let block = if f == 8 {
+                        SKINNY_RS_Q8_MAX_M
+                    } else if f == 0 && w.k % 512 == 0 {
+                        NVFP4_SLICED_MAX_M
+                    } else {
+                        SKINNY16_MAX_M
+                    };
                     for r0 in (0..m).step_by(block) {
                         let mb = to_i32("m", (m - r0).min(block))?;
                         // SAFETY: rows r0.. of x and y lie inside the buffers check::linear validated.

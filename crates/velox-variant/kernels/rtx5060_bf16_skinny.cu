@@ -9,6 +9,7 @@
 // registers. Warps split K and reduce in a fixed order, so results are deterministic.
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
@@ -17,6 +18,16 @@ namespace {
 constexpr int kW = 8;         // warps per block, splitting K (prefill)
 constexpr int kWSmall = 32;   // the same up to one token tile, where a dozen blocks cover all rows
 constexpr int kTokens = 16;   // tokens per block (one MMA tile)
+constexpr int kSmallTiles = 4;  // token tiles the small form serves (batched verify, 4 lanes)
+
+// VELOX_BF16_SKINNY_BATCH=0: only one token tile takes the small form (the previous dispatch, A/B).
+bool small_one_tile_only() {
+    static const bool on = [] {
+        const char* e = getenv("VELOX_BF16_SKINNY_BATCH");
+        return e != nullptr && e[0] == '0';
+    }();
+    return on;
+}
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                          uint32_t b0, uint32_t b1) {
@@ -134,9 +145,13 @@ VELOX_API int velox_5060_linear_bf16_skinny(const float* x, int m, const uint8_t
     // dozen rows still spread over a dozen SMs, and 32 warps per block to keep enough loads in
     // flight on those few SMs (bench-linear at 8 tokens: GDN a|b [96, 5120] 18.9 -> 10.6 us,
     // [256, 5120] 15.3 -> 9.6 us).
-    if (m <= kTokens) {
-        bf16_skinny_kernel<1, kWSmall><<<dim3((rows + 7) / 8, 1), kWSmall * 32>>>(x, wb, m, static_cast<int>(k), rows, y,
-                                                                                ldy);
+    // Batched verify (up to kSmallTiles token tiles: 4 lanes x 16 rows) keeps the small form, one
+    // token tile per blockIdx.y. Each tile computes exactly what a lone 16-token call computes, so a
+    // lane's rows do not depend on what it is batched with. The prefill form here gave GDN a|b
+    // [96, 5120] two blocks at m = 32 (38.6 us vs 9.3 at m = 16, ncu, RTX 5090).
+    if (m <= (small_one_tile_only() ? 1 : kSmallTiles) * kTokens) {
+        const dim3 grid((rows + 7) / 8, (m + kTokens - 1) / kTokens);
+        bf16_skinny_kernel<1, kWSmall><<<grid, kWSmall * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
     } else {
         const dim3 grid((rows + 127) / 128, (m + kTokens - 1) / kTokens);
         bf16_skinny_kernel<16, kW><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
