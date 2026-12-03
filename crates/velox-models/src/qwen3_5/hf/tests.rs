@@ -863,6 +863,53 @@ fn score_windows_with_images_match_each_window_fed_alone() {
             }
             assert_eq!(s.pos, prompt.len());
         }
+
+        // The same windows riding the prompt's only chunk (`advance_score`): one pass for both.
+        let mut wide = model.workspace(&b, 64).unwrap();
+        let mut sw = model.score_workspace(&b, 4, 10).unwrap();
+        let mut s = model.session_with(&b, 64, fmt).unwrap();
+        let refs: Vec<&[u32]> = vec![&w1, &w2, &text];
+        let media = vec![
+            Some(WindowMedia {
+                embeds: &b1,
+                row_offset: 0,
+                start: 1,
+                rows: r1,
+                positions: &p1,
+            }),
+            Some(WindowMedia {
+                embeds: &b2,
+                row_offset: 0,
+                start: 1,
+                rows: r2,
+                positions: &p2,
+            }),
+            None,
+        ];
+        assert!(model.rides_score(&b, &s, &wide, &sw, prompt.len(), &refs));
+        let got = model
+            .advance_score(
+                &b,
+                &mut s,
+                &mut wide,
+                &mut sw,
+                &prompt,
+                None,
+                &[],
+                &mut [],
+                &refs,
+                &media,
+                &targets,
+                V as usize,
+            )
+            .unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                "{fmt}, riding: {g} vs {w}"
+            );
+        }
+        assert_eq!(s.pos, prompt.len());
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -951,7 +998,7 @@ fn advance_score_matches_prefill_then_score_windows() {
                     None,
                     &[],
                     &mut snaps,
-                    &refs,
+                    &refs, &[],
                     &targets,
                     V as usize,
                 )
