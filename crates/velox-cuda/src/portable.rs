@@ -1260,6 +1260,40 @@ pub fn attention_full(
     )
 }
 
+/// [`attention_full`] over `seqs` equal-length sequences back to back: one launch per sequence
+/// over its own rows.
+pub fn attention_full_seqs(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    check::attention_full_seqs(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+    let n = s.tokens / seqs;
+    let stride = n * s.heads * s.head_dim;
+    for i in 0..seqs {
+        let off = i * stride;
+        // SAFETY: buffer extents validated above; sequence i's rows lie inside them.
+        status(
+            unsafe {
+                velox_portable_attention_full(
+                    q.as_ptr().add(off),
+                    k.as_ptr().add(off),
+                    v.as_ptr().add(off),
+                    out.as_mut_ptr().add(off),
+                    to_i32("tokens", n)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                )
+            },
+            "portable attention_full",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm(
     x: &CudaBuffer,

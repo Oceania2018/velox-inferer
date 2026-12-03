@@ -1065,6 +1065,19 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_full(q, k, v, out, s)
     }
 
+    /// [`Backend::attention_full_seqs`]; the default launches the portable kernel per sequence.
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::attention_full_seqs(q, k, v, out, s, seqs)
+    }
+
     /// The operand precision of `attention_full`; see [`Backend::attention_full_precision`].
     fn attention_full_precision(&self, _s: FullAttnShape) -> AttnPrecision {
         AttnPrecision::Exact
@@ -3405,6 +3418,21 @@ impl Backend for CudaBackend {
 
     fn attention_full_precision(&self, s: FullAttnShape) -> AttnPrecision {
         self.kernels.attention_full_precision(s)
+    }
+
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_full_seqs(q.len, k.len, v.len, out.len, &s, seqs)?;
+        self.timed("attention_full", || {
+            self.kernels.attention_full_seqs(q, k, v, out, s, seqs)
+        })
     }
 
     fn layer_norm(

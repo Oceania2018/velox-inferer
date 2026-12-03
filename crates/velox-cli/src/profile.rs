@@ -505,6 +505,19 @@ impl<B: Backend> Backend for Profiled<B> {
     fn attention_full_precision(&self, s: FullAttnShape) -> velox_core::AttnPrecision {
         self.inner.attention_full_precision(s)
     }
+    fn attention_full_seqs(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("attention_full", || {
+            self.inner.attention_full_seqs(q, k, v, out, s, seqs)
+        })
+    }
     fn conv1d_silu(
         &self,
         x: &B::Buffer,

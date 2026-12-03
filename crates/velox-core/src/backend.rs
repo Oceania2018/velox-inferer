@@ -1682,6 +1682,26 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: FullAttnShape,
     ) -> Result<()>;
+    /// [`Self::attention_full`] over `seqs` equal-length sequences stored back to back
+    /// (`shape.tokens` rows in all): each attends only to its own rows, so several images go
+    /// through the vision tower in one call. Backends that cannot address part of a buffer keep
+    /// this default, which takes one sequence.
+    fn attention_full_seqs(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        if seqs == 1 {
+            return self.attention_full(q, k, v, out, shape);
+        }
+        Err(crate::Error::Unsupported(format!(
+            "attention_full over {seqs} sequences"
+        )))
+    }
     /// `y = (x - mean) / sqrt(var + eps) * w + b` per row (population variance).
     #[allow(clippy::too_many_arguments)]
     fn layer_norm(

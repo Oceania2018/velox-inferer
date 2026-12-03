@@ -99,11 +99,12 @@ pub struct Qwen35Vision<B: Backend> {
 }
 
 struct VisionWs<B: Backend> {
-    grid: (usize, usize),
+    /// The grid and image count `pos` holds position embeddings for.
+    grid: (usize, usize, usize),
     /// Patches the buffers hold: the largest grid seen (the engine's warm-up encodes the largest
     /// its pixel budget allows), so smaller images reuse them and nothing is reallocated.
     cap: usize,
-    /// Interpolated position embeddings of the grid.
+    /// Interpolated position embeddings of the grid, once per image of the call.
     pos: B::Buffer,
     x: B::Buffer,
     h: B::Buffer,
@@ -308,7 +309,33 @@ impl<B: Backend> Qwen35Vision<B> {
     /// Encodes one image: `patches` is `[gh * gw, patch_features]` in merge-group order. Returns
     /// `[gh * gw / 4, out_hidden]` embeddings, one per merged image token.
     pub fn encode(&self, b: &B, patches: &[f32], gh: usize, gw: usize) -> Result<B::Buffer> {
-        self.encode_in(b, patches, gh, gw, &[])
+        self.encode_in(b, patches, gh, gw, 1, &[])
+    }
+
+    /// Encodes `count` images of one grid in one call: `patches` is their [`Self::encode`] inputs
+    /// back to back, and the result their embeddings back to back (`gh * gw / 4` rows each).
+    /// Every projection and MLP runs once over all their patches and attention stays within each
+    /// image, so a batch costs about one image's kernel launches (a 256x256 image is ~1 ms of
+    /// compute but ~8 ms of launches on its own).
+    pub fn encode_many(
+        &self,
+        b: &B,
+        patches: &[f32],
+        gh: usize,
+        gw: usize,
+        count: usize,
+    ) -> Result<B::Buffer> {
+        self.encode_in(b, patches, gh, gw, count, &[])
+    }
+
+    /// Patches the tower's buffers already hold (0 before the first encode): a batch up to this
+    /// size allocates nothing.
+    pub fn capacity(&self) -> usize {
+        self.ws
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(|w| w.cap))
+            .unwrap_or(0)
     }
 
     /// [`Self::encode`], with activation buffers allocated now mapped over `shared` (the text
@@ -321,23 +348,26 @@ impl<B: Backend> Qwen35Vision<B> {
         patches: &[f32],
         gh: usize,
         gw: usize,
+        count: usize,
         shared: &[B::Chunk],
     ) -> Result<B::Buffer> {
         let c = &self.cfg;
-        let n = gh * gw;
-        if gh % 2 != 0 || gw % 2 != 0 || patches.len() != n * c.patch_features() {
+        // Patches of all `count` images; each image's are contiguous.
+        let n = gh * gw * count;
+        if gh % 2 != 0 || gw % 2 != 0 || count == 0 || patches.len() != n * c.patch_features() {
             return Err(Error::Shape(format!(
-                "vision input: grid {gh}x{gw}, {} features",
+                "vision input: {count} image(s) of grid {gh}x{gw}, {} features",
                 patches.len()
             )));
         }
         let (h, d) = (c.hidden, c.head_dim());
         let coords = Self::patch_coords(gh, gw);
-        let positions: Vec<u32> = coords
-            .iter()
-            .map(|p| p.0 as u32)
-            .chain(coords.iter().map(|p| p.1 as u32))
+        // 2D RoPE positions, axis-major: every image's rows, then every image's columns.
+        let positions: Vec<u32> = std::iter::repeat_n(coords.iter().map(|p| p.0 as u32), count)
+            .flatten()
+            .chain(std::iter::repeat_n(coords.iter().map(|p| p.1 as u32), count).flatten())
             .collect();
+        let pos_rows = || self.position_embeddings(&coords, gh, gw).repeat(count);
         let rope = RopePosShape {
             tokens: n,
             heads: c.heads,
@@ -357,13 +387,13 @@ impl<B: Backend> Qwen35Vision<B> {
         let t_lock = t_all.elapsed().as_secs_f64() * 1e3;
         if guard
             .as_ref()
-            .is_some_and(|w| w.grid != (gh, gw) && w.cap >= n)
+            .is_some_and(|w| w.grid != (gh, gw, count) && w.cap >= n)
         {
             // Same buffers, this grid's position embeddings (the old ones freed first).
             let ws = guard.as_mut().expect("checked");
-            ws.grid = (gh, gw);
+            ws.grid = (gh, gw, count);
             ws.pos = b.alloc(1)?;
-            ws.pos = b.upload(&self.position_embeddings(&coords, gh, gw))?;
+            ws.pos = b.upload(&pos_rows())?;
         }
         if guard.as_ref().is_none_or(|w| w.cap < n) {
             *guard = None; // free the smaller buffers first
@@ -375,9 +405,9 @@ impl<B: Backend> Qwen35Vision<B> {
             let [x, hb, attn, q, k, v, o, f, m]: [B::Buffer; 9] =
                 bufs.try_into().ok().expect("nine buffers");
             *guard = Some(VisionWs {
-                grid: (gh, gw),
+                grid: (gh, gw, count),
                 cap: n,
-                pos: b.upload(&self.position_embeddings(&coords, gh, gw))?,
+                pos: b.upload(&pos_rows())?,
                 x,
                 h: hb,
                 attn,
@@ -434,7 +464,7 @@ impl<B: Backend> Qwen35Vision<B> {
             b.add_bias_rope(q, Some(&self.params[l.q.1]), &positions, &table, rope)?;
             b.add_bias_rope(k, Some(&self.params[l.k.1]), &positions, &table, rope)?;
             b.add_bias(v, &self.params[l.v.1], n, l.v.0.rows)?;
-            b.attention_full(
+            b.attention_full_seqs(
                 q,
                 k,
                 v,
@@ -444,6 +474,8 @@ impl<B: Backend> Qwen35Vision<B> {
                     heads: c.heads,
                     head_dim: d,
                 },
+                // Each image attends to its own patches only.
+                count,
             )?;
             b.linear(attn, &self.view(&l.out.0), o, n)?;
             b.add_bias_add_layer_norm(

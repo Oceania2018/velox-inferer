@@ -331,11 +331,13 @@ pub struct BatchWorkspace<B: Backend> {
 }
 
 /// An image inside a scoring window ([`Qwen35Text::score_windows`]): its vision embeddings
-/// (`[rows, hidden]`) replace the window's tokens `start .. start + rows` (the image
+/// (`embeds` rows `row_offset .. row_offset + rows`, `[*, hidden]`; several images encoded in
+/// one call share a buffer) replace the window's tokens `start .. start + rows` (the image
 /// placeholders), and every token of the window takes its rotary position from `positions`
 /// (MRoPE `[t, h, w]`, absolute, one triple per window token), as the whole prompt would.
 pub struct WindowMedia<'a, Buf> {
     pub embeds: &'a Buf,
+    pub row_offset: usize,
     pub start: usize,
     pub rows: usize,
     pub positions: &'a [[u32; 3]],
@@ -2799,7 +2801,7 @@ impl<B: Backend> Qwen35Text<B> {
                                 token: i * longest + m.start,
                                 rows: m.rows,
                                 buf: m.embeds,
-                                row_offset: 0,
+                                row_offset: m.row_offset,
                             });
                             tri.extend_from_slice(m.positions);
                         }

@@ -145,6 +145,10 @@ pub struct EngineConfig {
     pub score_pass_rows: usize,
 }
 
+/// Patches the vision tower encodes in one call for scoring windows, at most (16 images of
+/// 256x256, 4 of 512x512); also within what its buffers already hold (`Qwen35Vision::capacity`).
+const VISION_BATCH_PATCHES: usize = 4096;
+
 /// Whether a scoring prompt's last chunk carries its windows in the same forward pass
 /// (`Qwen35Text::advance_score`); `VELOX_SCORE_RIDE=0` scores them in a pass of their own, as
 /// before (for comparing the two).
@@ -1704,7 +1708,7 @@ impl<B: Backend> Core<B> {
                 if gh % MERGE == 0 && gw % MERGE == 0 {
                     let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
                     // The largest image: its buffers are the ones every later image reuses.
-                    v.encode_in(b, &patches, gh, gw, ws.scratch_chunks())?;
+                    v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
                 }
             }
         }
@@ -2589,29 +2593,52 @@ impl<B: Backend> Core<B> {
             if !s.windows.is_empty() && a.scores.is_empty() {
                 let t0 = Instant::now();
                 let refs: Vec<&[u32]> = s.windows.iter().map(|w| &w[..]).collect();
-                // Windows that carry an image (System One `each_image`): its vision embeddings,
-                // encoded now, go in at the window's placeholders.
-                let mut embeds: Vec<Option<B::Buffer>> = Vec::with_capacity(s.media.len());
-                for m in &s.media {
-                    embeds.push(match m {
-                        Some(m) => {
-                            let vision = self
-                                .vision
-                                .as_ref()
-                                .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
+                // Windows that carry an image (System One `each_image`): their vision embeddings,
+                // encoded now, go in at the window's placeholders. Images of one grid are encoded
+                // together (`encode_many`), within the patches the tower's buffers already hold,
+                // so a batch takes about one image's launches and no new memory.
+                let mut bufs: Vec<B::Buffer> = Vec::new();
+                let mut at: Vec<Option<(usize, usize)>> = vec![None; s.media.len()];
+                let mut calls = 0usize;
+                if s.media.iter().any(Option::is_some) {
+                    let vision = self
+                        .vision
+                        .as_ref()
+                        .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
+                    let limit = vision.capacity().min(VISION_BATCH_PATCHES);
+                    let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+                        std::collections::BTreeMap::new();
+                    for (wi, m) in s.media.iter().enumerate() {
+                        if let Some(m) = m {
                             let img = &a.job.images[m.image];
-                            Some(vision.encode(&self.b, &img.data, img.grid_h, img.grid_w)?)
+                            groups.entry((img.grid_h, img.grid_w)).or_default().push(wi);
                         }
-                        None => None,
-                    });
+                    }
+                    for ((gh, gw), wins) in groups {
+                        let per = (limit / (gh * gw)).max(1);
+                        for chunk in wins.chunks(per) {
+                            let mut patches = Vec::new();
+                            for &wi in chunk {
+                                let m = s.media[wi].as_ref().expect("grouped above");
+                                patches.extend_from_slice(&a.job.images[m.image].data);
+                            }
+                            let rows_each = gh * gw / 4;
+                            for (k, &wi) in chunk.iter().enumerate() {
+                                at[wi] = Some((bufs.len(), k * rows_each));
+                            }
+                            bufs.push(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                            calls += 1;
+                        }
+                    }
                 }
                 let media: Vec<Option<WindowMedia<'_, B::Buffer>>> = s
                     .media
                     .iter()
-                    .zip(&embeds)
-                    .map(|(m, e)| match (m, e) {
-                        (Some(m), Some(e)) => Some(WindowMedia {
-                            embeds: e,
+                    .zip(&at)
+                    .map(|(m, at)| match (m, at) {
+                        (Some(m), Some((bi, off))) => Some(WindowMedia {
+                            embeds: &bufs[*bi],
+                            row_offset: *off,
                             start: m.start,
                             rows: m.len,
                             positions: &m.positions,
@@ -2619,11 +2646,12 @@ impl<B: Backend> Core<B> {
                         _ => None,
                     })
                     .collect();
-                if debug && !embeds.is_empty() {
+                if debug && calls > 0 {
+                    let _ = self.b.synchronize();
                     eprintln!(
-                        "[score] lane {} encoded {} window image(s) in {:.1} ms",
+                        "[score] lane {} encoded {} window image(s) in {calls} call(s), {:.1} ms",
                         a.lane,
-                        embeds.iter().filter(|e| e.is_some()).count(),
+                        at.iter().filter(|e| e.is_some()).count(),
                         t0.elapsed().as_secs_f64() * 1e3
                     );
                 }

@@ -837,12 +837,14 @@ fn score_windows_with_images_match_each_window_fed_alone() {
             let media = vec![
                 Some(WindowMedia {
                     embeds: &b1,
+                    row_offset: 0,
                     start: 1,
                     rows: r1,
                     positions: &p1,
                 }),
                 Some(WindowMedia {
                     embeds: &b2,
+                    row_offset: 0,
                     start: 1,
                     rows: r2,
                     positions: &p2,

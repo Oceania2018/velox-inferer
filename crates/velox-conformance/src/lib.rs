@@ -2961,6 +2961,46 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_full_seqs`: `seqs` sequences of `s.tokens / seqs` rows, each attending to its
+    /// own rows. The precision is the one a single sequence gets.
+    fn attention_full_seqs(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
+        let len = s.tokens * s.heads * s.head_dim;
+        let (q, k, v) = (
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 1.0),
+        );
+        let precision = self.b.attention_full_precision(FullAttnShape {
+            tokens: s.tokens / seqs,
+            ..s
+        });
+        let (mut qr, mut kr, mut vr) = (q.clone(), k.clone(), v.clone());
+        round_full_attention_inputs(&mut qr, &mut kr, &mut vr, precision);
+        let mut want = vec![0.0; len];
+        CpuBackend.attention_full_seqs(&qr, &kr, &vr, &mut want, s, seqs)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(len)?;
+        self.b.attention_full_seqs(&qd, &kd, &vd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, len)?;
+        self.record(
+            format!(
+                "attention_full_seqs t={} h={} d={} seqs={seqs}",
+                s.tokens, s.heads, s.head_dim
+            ),
+            Some(Op::AttentionFull),
+            &got,
+            &want,
+            match precision {
+                AttnPrecision::Exact => 2e-4,
+                // f16 softmax weights are not emulated.
+                AttnPrecision::F16 => 2e-3,
+                // No FP8 contract exists for attention_full.
+                AttnPrecision::Fp8QkF16Pv | AttnPrecision::Fp8QkFp8Pv => -1.0,
+            },
+        );
+        Ok(())
+    }
+
     fn vision_elementwise(&mut self, rows: usize, dim: usize) -> Result<()> {
         let len = rows * dim;
         let (x, w, b) = (
@@ -3784,6 +3824,15 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         heads: 2,
         head_dim: 64,
     })?;
+    // Several images in one call: three sequences, each ragged in 64-query tiles.
+    s.attention_full_seqs(
+        FullAttnShape {
+            tokens: 3 * 100,
+            heads: 4,
+            head_dim: 72,
+        },
+        3,
+    )?;
     s.vision_elementwise(5, 1152)?;
     s.vision_elementwise(3, 4304)?;
     // Text MRoPE (3 interleaved axes, 64 of 256 dims, theta 1e7) and vision 2D RoPE (2 blocked

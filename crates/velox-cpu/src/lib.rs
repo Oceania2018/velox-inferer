@@ -581,15 +581,29 @@ impl Backend for CpuBackend {
         out: &mut Vec<f32>,
         s: FullAttnShape,
     ) -> Result<()> {
-        check::attention_full(q.len(), k.len(), v.len(), out.len(), &s)?;
-        let (n, h, d) = (s.tokens, s.heads, s.head_dim);
+        self.attention_full_seqs(q, k, v, out, s, 1)
+    }
+
+    fn attention_full_seqs(
+        &self,
+        q: &Vec<f32>,
+        k: &Vec<f32>,
+        v: &Vec<f32>,
+        out: &mut Vec<f32>,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_full_seqs(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+        let (n, h, d) = (s.tokens / seqs, s.heads, s.head_dim);
         let scale = 1.0 / (d as f64).sqrt();
         let mut scores = vec![0f64; n];
-        for t in 0..n {
+        for t in 0..s.tokens {
+            // The sequence this row belongs to: keys and values come from its rows only.
+            let j0 = t / n * n;
             for hh in 0..h {
                 let qv = &q[(t * h + hh) * d..][..d];
                 for (j, sc) in scores.iter_mut().enumerate() {
-                    *sc = dot(qv, &k[(j * h + hh) * d..][..d]) * scale;
+                    *sc = dot(qv, &k[((j0 + j) * h + hh) * d..][..d]) * scale;
                 }
                 let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let denom: f64 = scores
@@ -601,7 +615,7 @@ impl Backend for CpuBackend {
                     .sum();
                 for c in 0..d {
                     let acc: f64 = (0..n)
-                        .map(|j| scores[j] * f64::from(v[(j * h + hh) * d + c]))
+                        .map(|j| scores[j] * f64::from(v[((j0 + j) * h + hh) * d + c]))
                         .sum();
                     out[(t * h + hh) * d + c] = (acc / denom) as f32;
                 }

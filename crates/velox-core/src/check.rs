@@ -10,6 +10,24 @@ use crate::backend::{
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
 
+/// [`attention_full`] over `seqs` equal-length sequences making up `s.tokens`.
+pub fn attention_full_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    s: &FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    if seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "attention_full: {} tokens are not {seqs} equal sequences",
+            s.tokens
+        )));
+    }
+    attention_full(q, k, v, out, s)
+}
+
 pub fn attention_full(q: usize, k: usize, v: usize, out: usize, s: &FullAttnShape) -> Result<()> {
     if s.tokens == 0 || s.heads == 0 || s.head_dim == 0 {
         return Err(Error::Shape(format!(
