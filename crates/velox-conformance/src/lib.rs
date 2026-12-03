@@ -3824,7 +3824,9 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         heads: 2,
         head_dim: 64,
     })?;
-    // Several images in one call: three sequences, each ragged in 64-query tiles.
+    // Several images in one call: three sequences, each ragged in 64-query tiles. On its own
+    // seed, so the cases after it keep their data.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x5e95));
     s.attention_full_seqs(
         FullAttnShape {
             tokens: 3 * 100,
@@ -3833,6 +3835,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         },
         3,
     )?;
+    s.rng = rng;
     s.vision_elementwise(5, 1152)?;
     s.vision_elementwise(3, 4304)?;
     // Text MRoPE (3 interleaved axes, 64 of 256 dims, theta 1e7) and vision 2D RoPE (2 blocked
