@@ -147,7 +147,17 @@ pub struct EngineConfig {
 
 /// Patches the vision tower encodes in one call for scoring windows, at most (16 images of
 /// 256x256, 4 of 512x512); also within what its buffers already hold (`Qwen35Vision::capacity`).
-const VISION_BATCH_PATCHES: usize = 4096;
+/// `VELOX_WINDOW_VISION_PATCHES` overrides it (1: every image on its own, as before batching).
+fn window_vision_patches() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_WINDOW_VISION_PATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(4096)
+    })
+}
 
 /// Whether a scoring prompt's last chunk carries its windows in the same forward pass
 /// (`Qwen35Text::advance_score`); `VELOX_SCORE_RIDE=0` scores them in a pass of their own, as
@@ -2605,7 +2615,7 @@ impl<B: Backend> Core<B> {
                         .vision
                         .as_ref()
                         .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
-                    let limit = vision.capacity().min(VISION_BATCH_PATCHES);
+                    let limit = vision.capacity().min(window_vision_patches());
                     let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
                         std::collections::BTreeMap::new();
                     for (wi, m) in s.media.iter().enumerate() {
