@@ -401,6 +401,8 @@ fn unix_now() -> u64 {
 struct Request {
     method: String,
     path: String,
+    /// The `Content-Type` header ("" when absent).
+    content_type: String,
     body: Vec<u8>,
 }
 
@@ -418,6 +420,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
     );
     let path = target.split('?').next().unwrap_or("").to_string();
     let (mut length, mut chunked) = (0usize, false);
+    let mut content_type = String::new();
     loop {
         let mut h = String::new();
         r.read_line(&mut h)?;
@@ -429,6 +432,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => length = v.trim().parse().unwrap_or(0),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+                "content-type" => content_type = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -458,7 +462,12 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
         body.resize(length, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request {
+        method,
+        path,
+        content_type,
+        body,
+    }))
 }
 
 fn respond(w: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
@@ -577,7 +586,7 @@ impl Server {
                 r
             }
             ("POST", "/v1/systemone") if self.engine.scores() => {
-                let r = self.systemone(w, &req.body);
+                let r = self.systemone(w, &req.content_type, &req.body);
                 let _ = w.flush();
                 let _ = w.shutdown(std::net::Shutdown::Write);
                 self.engine.idle();
@@ -850,16 +859,24 @@ impl Server {
     /// independent engine requests (a shared state and system prompt hit the prefix cache after
     /// the first). Any failure fails the request; errors are `{"error": "<message>"}` as the spec
     /// has them.
-    fn systemone(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    fn systemone(&self, w: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
         let t_req = Instant::now();
         self.requests.fetch_add(1, Ordering::Relaxed);
         let fail = |w: &mut TcpStream, e: ApiError| {
             self.count_error(&e, t_req);
             respond_json(w, e.status, &json!({"error": e.message}))
         };
-        let raw = match serde_json::from_slice::<Value>(body) {
-            Ok(v) => v,
-            Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
+        // multipart/form-data: the JSON body as the `request` part and the images as binary
+        // `image` parts (in order), so they travel without base64's third more bytes.
+        let raw = match systemone::multipart_boundary(content_type) {
+            Some(boundary) => match systemone::from_multipart(body, &boundary) {
+                Ok(v) => v,
+                Err(e) => return fail(w, e),
+            },
+            None => match serde_json::from_slice::<Value>(body) {
+                Ok(v) => v,
+                Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
+            },
         };
         let req = match systemone::parse(&raw) {
             Ok(r) => r,

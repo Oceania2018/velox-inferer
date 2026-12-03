@@ -472,6 +472,112 @@ fn parse_rank(
     Ok(())
 }
 
+/// The boundary of a `multipart/form-data` content type, if it is one.
+pub fn multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    if !parts
+        .next()?
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return None;
+    }
+    parts.find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| v.trim().trim_matches('"').to_string())
+            .filter(|b| !b.is_empty())
+    })
+}
+
+/// A `multipart/form-data` System One request as the JSON body it stands for: the `request` part
+/// is that body (without images) and every `image` part, in order, one of its `images`
+/// (binary; base64-encoded here for the request's usual path).
+pub fn from_multipart(body: &[u8], boundary: &str) -> Result<Value, ApiError> {
+    let mut request: Option<Value> = None;
+    let mut images = Vec::new();
+    for (name, data) in multipart_parts(body, boundary)? {
+        match name.as_str() {
+            "request" => {
+                request = Some(serde_json::from_slice(data).map_err(|e| {
+                    bad_request(format!("the request part is not JSON: {e}"))
+                })?)
+            }
+            "image" | "images" => images.push(Value::String(base64_encode(data))),
+            _ => {}
+        }
+    }
+    let mut v = request.ok_or_else(|| bad_request("multipart body has no request part"))?;
+    if !v.is_object() {
+        return Err(bad_request("the request part must be a JSON object"));
+    }
+    if !images.is_empty() {
+        if v.get("images").is_some_and(|i| !i.is_null()) {
+            return Err(bad_request(
+                "send images either as image parts or in the request's images, not both",
+            ));
+        }
+        v["images"] = Value::Array(images);
+    }
+    Ok(v)
+}
+
+/// `(name, content)` of each part of a `multipart/form-data` body.
+fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String, &'a [u8])>, ApiError> {
+    let bad = || bad_request("malformed multipart body");
+    let delim = format!("--{boundary}").into_bytes();
+    let find = |hay: &[u8], needle: &[u8], from: usize| -> Option<usize> {
+        hay.get(from..)?
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|i| i + from)
+    };
+    let mut at = find(body, &delim, 0).ok_or_else(bad)? + delim.len();
+    let mut out = Vec::new();
+    loop {
+        // After a delimiter: "--" ends the body, else CRLF then the part's headers.
+        if body.get(at..at + 2) == Some(b"--") {
+            return Ok(out);
+        }
+        at += if body.get(at..at + 2) == Some(b"\r\n") { 2 } else { 0 };
+        let head_end = find(body, b"\r\n\r\n", at).ok_or_else(bad)?;
+        let head = String::from_utf8_lossy(&body[at..head_end]);
+        let name = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-disposition"))
+            .and_then(|l| {
+                l.split(';').find_map(|p| {
+                    let (k, v) = p.split_once('=')?;
+                    (k.trim() == "name").then(|| v.trim().trim_matches('"').to_string())
+                })
+            })
+            .unwrap_or_default();
+        let start = head_end + 4;
+        let mut close = delim.clone();
+        close.splice(0..0, *b"\r\n");
+        let end = find(body, &close, start).ok_or_else(bad)?;
+        out.push((name, &body[start..end]));
+        at = end + close.len();
+    }
+}
+
+/// Standard base64 with padding.
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
 /// Parses a `/v1/systemone` body into one scoring request per question, in request order.
 pub fn parse(body: &Value) -> Result<Request, ApiError> {
     if !body.is_object() {
@@ -864,6 +970,41 @@ mod tests {
             bad["questions"]["similar"][field] = value;
             assert!(!rejection(&bad).is_empty(), "{field}");
         }
+    }
+
+    #[test]
+    fn multipart_carries_the_request_and_binary_images_in_order() {
+        assert_eq!(
+            multipart_boundary("multipart/form-data; boundary=\"abc123\""),
+            Some("abc123".into())
+        );
+        assert_eq!(multipart_boundary("application/json"), None);
+        let png = b"\x89PNG\r\n\x1a\nrest--abc"; // binary, with a CRLF and a near-delimiter inside
+        let jpg = b"\xff\xd8\xff\xe0jpeg";
+        let mut body = Vec::new();
+        for (name, ty, data) in [
+            ("request", "application/json", &br#"{"state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}}"#[..]),
+            ("image", "image/png", &png[..]),
+            ("image", "image/jpeg", &jpg[..]),
+        ] {
+            body.extend_from_slice(format!(
+                "--abc123\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\nContent-Type: {ty}\r\n\r\n"
+            ).as_bytes());
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--abc123--\r\n");
+        let v = from_multipart(&body, "abc123").unwrap();
+        assert_eq!(v["state"], "s");
+        assert_eq!(v["images"][0], base64_encode(png));
+        assert_eq!(v["images"][1], base64_encode(jpg));
+        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64_encode(b"\x00\x01\x02\xff"), "AAEC/w==");
+        // And it parses as an ordinary request with those images.
+        assert_eq!(parse(&v).unwrap().questions.len(), 1);
+        // No request part.
+        let only_image = b"--b\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nxx\r\n--b--\r\n";
+        assert_eq!(from_multipart(only_image, "b").unwrap_err().status, 400);
     }
 
     #[test]
