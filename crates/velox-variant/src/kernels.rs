@@ -450,6 +450,16 @@ extern "C" {
         heads: i32,
         head_dim: i32,
     ) -> i32;
+    fn velox_5090_attention_full_seqs(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        seqs: i32,
+    ) -> i32;
     fn velox_5090_attention_prefill(
         q: *const f32,
         k: *const f32,
@@ -1534,6 +1544,41 @@ impl CudaKernels for Rtx5090Kernels {
                 )
             },
             "rtx5060 attention_full",
+        )
+    }
+
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        // A sequence's precision decides the path, as for one image on its own.
+        let one = FullAttnShape {
+            tokens: s.tokens / seqs.max(1),
+            ..s
+        };
+        if seqs == 0 || self.attention_full_precision(one) == AttnPrecision::Exact {
+            return portable::attention_full_seqs(q, k, v, out, s, seqs);
+        }
+        // SAFETY: extents validated by CudaBackend (check::attention_full_seqs).
+        status(
+            unsafe {
+                velox_5090_attention_full_seqs(
+                    q.as_ptr(),
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    out.as_mut_ptr(),
+                    to_i32("tokens", one.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    to_i32("seqs", seqs)?,
+                )
+            },
+            "rtx5090 attention_full_seqs",
         )
     }
 
