@@ -38,8 +38,8 @@ use velox_frontend::image::{
 use velox_frontend::{parse_output, Frontend};
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
-    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, Workspace,
-    DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
+    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
+    Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
     ApiError, ChatEngine, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
@@ -799,6 +799,19 @@ struct Scoring {
     fork: Option<usize>,
     /// System One early exit: decoder layers the prompt and windows run (`None`: all).
     layers: Option<usize>,
+    /// Per window (empty: none has one), the image it carries: a question asked once per image
+    /// (System One `each_image`) shares everything before the image as the prompt, and each
+    /// window is that image and the question's tail.
+    media: Vec<Option<WindowImage>>,
+}
+
+/// The image of a scoring window: `images[image]` of the job, its placeholders at window tokens
+/// `start .. start + len`, and the MRoPE positions of every window token (absolute).
+struct WindowImage {
+    image: usize,
+    start: usize,
+    len: usize,
+    positions: Vec<[u32; 3]>,
 }
 
 /// What the worker sends a request's HTTP thread: committed tokens while it runs (streaming
@@ -1590,6 +1603,7 @@ impl<B: Backend> Core<B> {
                 ws,
                 sw,
                 &vec![&window[..]; n],
+                &[],
                 &[0],
                 limit,
             )?;
@@ -2575,12 +2589,51 @@ impl<B: Backend> Core<B> {
             if !s.windows.is_empty() && a.scores.is_empty() {
                 let t0 = Instant::now();
                 let refs: Vec<&[u32]> = s.windows.iter().map(|w| &w[..]).collect();
+                // Windows that carry an image (System One `each_image`): its vision embeddings,
+                // encoded now, go in at the window's placeholders.
+                let mut embeds: Vec<Option<B::Buffer>> = Vec::with_capacity(s.media.len());
+                for m in &s.media {
+                    embeds.push(match m {
+                        Some(m) => {
+                            let vision = self
+                                .vision
+                                .as_ref()
+                                .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
+                            let img = &a.job.images[m.image];
+                            Some(vision.encode(&self.b, &img.data, img.grid_h, img.grid_w)?)
+                        }
+                        None => None,
+                    });
+                }
+                let media: Vec<Option<WindowMedia<'_, B::Buffer>>> = s
+                    .media
+                    .iter()
+                    .zip(&embeds)
+                    .map(|(m, e)| match (m, e) {
+                        (Some(m), Some(e)) => Some(WindowMedia {
+                            embeds: e,
+                            start: m.start,
+                            rows: m.len,
+                            positions: &m.positions,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                if debug && !embeds.is_empty() {
+                    eprintln!(
+                        "[score] lane {} encoded {} window image(s) in {:.1} ms",
+                        a.lane,
+                        embeds.iter().filter(|e| e.is_some()).count(),
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 a.scores = self.model.score_windows(
                     &self.b,
                     &mut lane.session,
                     ws,
                     sw,
                     &refs,
+                    &media,
                     &s.candidates,
                     self.fe.public_vocab,
                 )?;
@@ -2667,6 +2720,9 @@ impl<B: Backend> Core<B> {
                         .score
                         .as_ref()
                         .filter(|_| from + n == p.ids.len() && score_ride())
+                        // Windows with images go through `score_windows` (riding a chunk has no
+                        // inserts for window rows).
+                        .filter(|s| s.media.is_empty())
                         .map(|s| s.windows.iter().map(|w| &w[..]).collect())
                         .unwrap_or_default();
                     match a.job.score.as_ref().filter(|_| {
@@ -4028,10 +4084,21 @@ impl<B: Backend> Core<B> {
             let text = plain
                 .iter()
                 .all(|&i| qs[i].p.runs.iter().all(|r| r.start + r.len <= fork));
+            // Or the question is asked once per image (System One `each_image`): every prompt is
+            // the shared text, then its own image, then the same tail, so each rest holds exactly
+            // one image and the prefix none. The windows then carry their image (embeddings and
+            // MRoPE positions, see `score_windows`).
+            let one_image = |i: usize| match &qs[i].p.runs[..] {
+                [r] if r.start >= fork => Some(r),
+                _ => None,
+            };
+            let imaged = !text
+                && self.vision.is_some()
+                && plain.iter().all(|&i| one_image(i).is_some());
             // `score_windows` splits the windows into passes of its rows, so only each window has
             // to fit in one pass: however many there are, they take far fewer weight reads than
             // prefilling every question whole.
-            if fork > 0 && text && longest <= self.score_cap {
+            if fork > 0 && (text || imaged) && longest <= self.score_cap {
                 let mut candidates: Vec<u32> = Vec::new();
                 let mut answers = Vec::new();
                 for &i in &plain {
@@ -4053,14 +4120,48 @@ impl<B: Backend> Core<B> {
                     .map(|&i| qs[i].p.ids[fork..].to_vec())
                     .collect();
                 let q = &qs[plain[0]];
-                let p = Prompt {
-                    ids: q.p.ids[..fork].to_vec(),
-                    keys: q.p.keys[..fork].to_vec(),
-                    positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
-                    rope_delta: q.p.rope_delta,
-                    runs: q.p.runs.clone(),
-                };
-                plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                if imaged {
+                    // The prefix is text (positions equal indices); the job's images are the
+                    // windows', one each, in window order.
+                    let p = Prompt {
+                        ids: q.p.ids[..fork].to_vec(),
+                        keys: q.p.keys[..fork].to_vec(),
+                        positions: None,
+                        rope_delta: 0,
+                        runs: Vec::new(),
+                    };
+                    let mut images = Vec::with_capacity(plain.len());
+                    let mut media = Vec::with_capacity(plain.len());
+                    for &i in &plain {
+                        let run = one_image(i).expect("checked above");
+                        let all = qs[i]
+                            .p
+                            .positions
+                            .as_ref()
+                            .expect("a prompt with an image has MRoPE positions");
+                        media.push(Some(WindowImage {
+                            image: images.len(),
+                            start: run.start - fork,
+                            len: run.len,
+                            positions: all[fork..].to_vec(),
+                        }));
+                        images.push(qs[i].images[run.image].clone());
+                    }
+                    let mut job = score_job(p, images, candidates, windows);
+                    if let Some(s) = job.score.as_mut() {
+                        s.media = media;
+                    }
+                    plan.push((job, answers));
+                } else {
+                    let p = Prompt {
+                        ids: q.p.ids[..fork].to_vec(),
+                        keys: q.p.keys[..fork].to_vec(),
+                        positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
+                        rope_delta: q.p.rope_delta,
+                        runs: q.p.runs.clone(),
+                    };
+                    plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                }
                 batched = true;
             }
         }
@@ -4228,6 +4329,7 @@ fn score_job(
             windows,
             fork: None,
             layers: None,
+            media: Vec::new(),
         }),
         preamble: None,
         slot: None,

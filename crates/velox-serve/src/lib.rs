@@ -901,7 +901,18 @@ impl Server {
         };
         for (q, o) in req.questions.iter().zip(&outcomes) {
             match systemone::answer(q, &o.logprobs) {
-                Ok(a) => answers.insert(q.name.clone(), a),
+                // `each_image`: one answer per image, in image order (the prompts come in order).
+                Ok(a) if q.image.is_some() => {
+                    let entry = answers.entry(q.name.clone()).or_insert_with(|| {
+                        json!({"type": q.kind.name(), "each_image": true, "images": []})
+                    });
+                    if let Some(list) = entry["images"].as_array_mut() {
+                        list.push(a);
+                    }
+                }
+                Ok(a) => {
+                    answers.insert(q.name.clone(), a);
+                }
                 Err(e) => return fail(w, e),
             };
             input += o.prompt_tokens;

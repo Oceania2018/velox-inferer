@@ -324,6 +324,21 @@ pub struct BatchWorkspace<B: Backend> {
     /// Scoring buffers: window rows that can follow a prefill chunk in its forward pass
     /// ([`Qwen35Text::advance_score`]); `q`, `k`, `v`, `attn` and `o` hold this many rows.
     ride_rows: usize,
+    /// Rotary positions of the scoring pass in flight, axis-major `[3, rows]`, when one of its
+    /// windows carries an image ([`Qwen35Text::score_windows`] with [`WindowMedia`]); `None`:
+    /// every window is text at the positions after the prompt.
+    win_positions: Option<Vec<u32>>,
+}
+
+/// An image inside a scoring window ([`Qwen35Text::score_windows`]): its vision embeddings
+/// (`[rows, hidden]`) replace the window's tokens `start .. start + rows` (the image
+/// placeholders), and every token of the window takes its rotary position from `positions`
+/// (MRoPE `[t, h, w]`, absolute, one triple per window token), as the whole prompt would.
+pub struct WindowMedia<'a, Buf> {
+    pub embeds: &'a Buf,
+    pub start: usize,
+    pub rows: usize,
+    pub positions: &'a [[u32; 3]],
 }
 
 /// Window rows a scoring pass can carry after a prompt chunk ([`Qwen35Text::advance_score`]): a
@@ -2454,6 +2469,7 @@ impl<B: Backend> Qwen35Text<B> {
             logits: b.alloc(rows * c.vocab)?,
             o: b.alloc(rows * c.gdn_v())?,
             ride_rows: 0,
+            win_positions: None,
         })
     }
 
@@ -2666,6 +2682,7 @@ impl<B: Backend> Qwen35Text<B> {
             logits: b.alloc(1)?,
             o: b.alloc(ride * c.gdn_v())?,
             ride_rows: ride,
+            win_positions: None,
         })
     }
 
@@ -2678,6 +2695,11 @@ impl<B: Backend> Qwen35Text<B> {
     /// state and write scratch; the `i`th window of a pass `len` wide writes its keys and values
     /// to the cache rows from `s.pos + i * len` (rows past the prompt hold nothing afterwards, as
     /// after a rejected verify). `ws`'s rows are overwritten.
+    ///
+    /// `media[i]` (empty: none) puts an image into window `i`: its vision embeddings replace the
+    /// window's placeholder tokens and the window takes its MRoPE positions, so a question asked
+    /// once per image shares everything before the image as the prompt and pays only for the
+    /// image and the question's tail per window.
     #[allow(clippy::too_many_arguments)]
     pub fn score_windows(
         &self,
@@ -2686,9 +2708,24 @@ impl<B: Backend> Qwen35Text<B> {
         ws: &mut Workspace<B>,
         sw: &mut BatchWorkspace<B>,
         windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
         targets: &[u32],
         limit: usize,
     ) -> Result<Vec<f32>> {
+        if !media.is_empty() && media.len() != windows.len() {
+            return Err(Error::Shape(
+                "score_windows takes no media or one entry per window".into(),
+            ));
+        }
+        for (m, win) in media.iter().zip(windows) {
+            if let Some(m) = m {
+                if m.positions.len() != win.len() || m.start + m.rows > win.len() || m.rows == 0 {
+                    return Err(Error::Shape(
+                        "a window's image must lie inside it, with one position per token".into(),
+                    ));
+                }
+            }
+        }
         if !sw.scoring {
             return Err(Error::Config(
                 "score_windows needs score_workspace buffers".into(),
@@ -2746,9 +2783,39 @@ impl<B: Backend> Qwen35Text<B> {
                 ids.resize(ids.len() + longest - win.len(), win[win.len() - 1]);
             }
             let rows: Vec<(usize, usize)> = (0..n).map(|i| (i * longest, longest)).collect();
+            // Images: their embeddings go in at their window's rows, and the pass takes explicit
+            // positions (a text window of the same pass at the positions after the prompt).
+            let mut inserts = Vec::new();
+            sw.win_positions = None;
+            if group.iter().any(|&wi| media.get(wi).is_some_and(Option::is_some)) {
+                let base = u32::try_from(s.pos as i64 + s.rope_delta)
+                    .map_err(|_| Error::Shape("rotary position out of range".into()))?;
+                let mut tri: Vec<[u32; 3]> = Vec::with_capacity(n * longest);
+                for (i, &wi) in group.iter().enumerate() {
+                    let win = windows[wi];
+                    match media.get(wi).and_then(Option::as_ref) {
+                        Some(m) => {
+                            inserts.push(EmbedInsert {
+                                token: i * longest + m.start,
+                                rows: m.rows,
+                                buf: m.embeds,
+                                row_offset: 0,
+                            });
+                            tri.extend_from_slice(m.positions);
+                        }
+                        None => tri.extend((0..win.len() as u32).map(|j| [base + j; 3])),
+                    }
+                    // Padding rows only follow the window (they change none of its rows).
+                    let end = *tri.last().expect("windows are not empty");
+                    tri.extend((1..=(longest - win.len()) as u32).map(|k| end.map(|p| p + k)));
+                }
+                sw.win_positions = Some((0..3).flat_map(|a| tri.iter().map(move |p| p[a])).collect());
+            }
             self.expert_tick(b, ids.len())?;
             // Eager: a pass is a few launches per layer (the windows batched in each op).
-            self.chunk_batch(b, None, &[], &mut [&mut *s], ws, sw, &ids, &rows)?;
+            let ran = self.chunk_batch(b, None, &inserts, &mut [&mut *s], ws, sw, &ids, &rows);
+            sw.win_positions = None;
+            ran?;
             self.window_scores(b, ws, &last, group, targets, limit, &mut out)?;
         }
         Ok(out)
@@ -3092,8 +3159,11 @@ impl<B: Backend> Qwen35Text<B> {
         let depth = first.unwrap_or(usize::MAX);
         let hd = c.hidden;
         b.embed(ids, &w.view(&w.embed), &mut ws.x)?;
+        // A prefill chunk's inserts are relative to it and clipped to its rows; without one
+        // (scoring windows with images, see `score_windows`) they address the windows' rows.
+        let insert_rows = if tp > 0 { tp } else { t };
         for ins in inserts {
-            let (lo, hi) = (ins.token, (ins.token + ins.rows).min(tp));
+            let (lo, hi) = (ins.token, (ins.token + ins.rows).min(insert_rows));
             if lo < hi {
                 b.copy(
                     ins.buf,
@@ -3611,11 +3681,22 @@ impl<B: Backend> Qwen35Text<B> {
             b.copy(&ws.v, tp * kd, &mut bw.v, 0, t * kd)?;
         }
         let pos0 = s.pos + tp;
-        let rope_pos0 = u32::try_from(pos0 as i64 + s.rope_delta)
-            .map_err(|_| Error::Shape("rotary position out of range".into()))?;
-        // Row j of every window sits at position pos0 + j: the same on every axis (text).
-        let row_pos: Vec<u32> = (0..t).map(|r| rope_pos0 + (r % len) as u32).collect();
-        let positions = row_pos.repeat(3);
+        let positions = match bw.win_positions.as_ref() {
+            // Windows with images: the positions `score_windows` worked out for this pass.
+            Some(p) if p.len() == 3 * t => p.clone(),
+            Some(_) => {
+                return Err(Error::Shape(
+                    "window positions do not cover the pass's rows".into(),
+                ))
+            }
+            None => {
+                let rope_pos0 = u32::try_from(pos0 as i64 + s.rope_delta)
+                    .map_err(|_| Error::Shape("rotary position out of range".into()))?;
+                // Row j of every window sits at position pos0 + j: the same on every axis (text).
+                let row_pos: Vec<u32> = (0..t).map(|r| rope_pos0 + (r % len) as u32).collect();
+                row_pos.repeat(3)
+            }
+        };
         let rope = |heads| RopePosShape {
             tokens: t,
             heads,

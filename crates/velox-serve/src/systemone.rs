@@ -26,6 +26,8 @@ const MAX_SCORE_LEVELS: usize = 10;
 pub const MAX_RANK_CANDIDATES: usize = 256;
 /// Tokens of one rank branch, at most.
 pub const MAX_BRANCH_TOKENS: usize = 5;
+/// Prompts a request's `each_image` questions expand to (questions x images), at most.
+pub const MAX_EACH_IMAGE_PROMPTS: usize = 256;
 
 /// Default rank scale, lowest first; callers replace it with `scale`. Level 3 separates problems
 /// on the same item that may share the cause or the remedy (including vague complaints) from
@@ -53,7 +55,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Choice => "choice",
             Kind::Noul => "noul",
@@ -84,6 +86,10 @@ pub struct Question {
     pub candidates: Vec<String>,
     /// rank: one continuation per candidate, appended to the prompt on its own.
     pub branches: Vec<String>,
+    /// `each_image` (extension): the question is asked once per image and this prompt is the
+    /// one for `images[i]` (the question's text, then that image, then the answer format), so
+    /// every image is judged on its own. Its answer goes to `images[i]` of the question's.
+    pub image: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -501,6 +507,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         }
     };
     let mut out = Vec::with_capacity(questions.len());
+    let mut expanded = 0usize;
     for (name, item) in questions {
         let param = format!("questions.{name}");
         if !item.is_object() {
@@ -526,6 +533,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             request: Value::Null,
             candidates: Vec::new(),
             branches: Vec::new(),
+            image: None,
         };
         let (kind, build): (Kind, BuildFn) = match kind.as_str() {
             "choice" => (Kind::Choice, parse_choice),
@@ -538,8 +546,51 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
                 )))
             }
         };
+        let each_image = match item.get("each_image") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(bad_request(format!(
+                    "{param}.each_image must be a boolean"
+                )))
+            }
+        };
+        if each_image && kind == Kind::Rank {
+            return Err(bad_request(format!(
+                "{param}.each_image applies to choice, noul and score questions"
+            )));
+        }
+        if each_image && images.is_empty() {
+            return Err(bad_request(format!("{param}.each_image needs images")));
+        }
         q.kind = kind;
         build(item, &param, &state, &instructions, &system, &mut q)?;
+        if each_image {
+            expanded += images.len();
+            if expanded > MAX_EACH_IMAGE_PROMPTS {
+                return Err(bad_request(format!(
+                    "each_image questions times images must be at most {MAX_EACH_IMAGE_PROMPTS}"
+                )));
+            }
+            // One prompt per image: the state and the question first (the same for every image,
+            // so the engine feeds it once), then the image, then the answer format.
+            let text = q.request["messages"][1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let (head, tail) = text.rsplit_once("\n\n").unwrap_or((&text, ""));
+            for (i, image) in images.iter().enumerate() {
+                let mut one = q.clone();
+                let mut parts = vec![json!({"type": "text", "text": format!("{head}\n\n")}), image.clone()];
+                if !tail.is_empty() {
+                    parts.push(json!({"type": "text", "text": format!("\n{tail}")}));
+                }
+                one.request["messages"][1]["content"] = Value::Array(parts);
+                one.image = Some(i);
+                out.push(one);
+            }
+            continue;
+        }
         // Images come before the text in the user turn, as in an ordinary vision prompt.
         if !images.is_empty() {
             let user = &mut q.request["messages"][1];
@@ -813,6 +864,63 @@ mod tests {
             bad["questions"]["similar"][field] = value;
             assert!(!rejection(&bad).is_empty(), "{field}");
         }
+    }
+
+    #[test]
+    fn each_image_asks_once_per_image_with_the_question_first() {
+        let body = json!({
+            "state": "A red car",
+            "images": ["iVBORw0KGgoAAAA=", "/9j/4AAQ", "UklGRgAA"],
+            "questions": {
+                "relevant": {"type": "noul", "instructions": "Does the image match?", "each_image": true},
+                "plain": {"type": "noul", "instructions": "Any car?"}
+            }
+        });
+        let qs = parse(&body).unwrap().questions;
+        let each: Vec<&Question> = qs.iter().filter(|q| q.name == "relevant").collect();
+        assert_eq!(each.len(), 3);
+        let payloads = ["iVBORw0KGgoAAAA=", "/9j/4AAQ", "UklGRgAA"];
+        for (i, q) in each.iter().enumerate() {
+            assert_eq!(q.image, Some(i));
+            let parts = q.request["messages"][1]["content"].as_array().unwrap();
+            // The question's text (the same in every image's prompt), that one image, the format.
+            assert_eq!(parts.len(), 3);
+            let head = parts[0]["text"].as_str().unwrap();
+            assert!(head.starts_with("A red car") && head.contains("Does the image match?"));
+            assert!(!head.contains("Answer true or false."));
+            assert!(parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with(payloads[i]));
+            assert_eq!(parts[2]["text"], "\nAnswer true or false.");
+            assert_eq!(
+                parts[0]["text"],
+                each[0].request["messages"][1]["content"][0]["text"]
+            );
+        }
+        // A question without the flag keeps every image, before its text.
+        let plain = qs.iter().find(|q| q.name == "plain").unwrap();
+        assert_eq!(plain.image, None);
+        let parts = plain.request["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+
+        for (item, why) in [
+            (
+                json!({"type": "rank", "instructions": "x", "candidates": {"a": "b"}, "each_image": true}),
+                "rank",
+            ),
+            (
+                json!({"type": "noul", "instructions": "x", "each_image": "yes"}),
+                "not a boolean",
+            ),
+        ] {
+            let mut b = body.clone();
+            b["questions"] = json!({ "q": item });
+            assert_eq!(parse(&b).unwrap_err().status, 400, "{why}");
+        }
+        let mut no_images = body.clone();
+        no_images["images"] = json!([]);
+        assert_eq!(parse(&no_images).unwrap_err().status, 400);
     }
 
     #[test]
