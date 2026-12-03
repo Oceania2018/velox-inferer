@@ -345,7 +345,18 @@ pub struct WindowMedia<'a, Buf> {
 
 /// Window rows a scoring pass can carry after a prompt chunk ([`Qwen35Text::advance_score`]): a
 /// rank request of 100 candidates is 400. The staging buffers cost about 80 KB a row.
-const SCORE_RIDE_ROWS: usize = 512;
+/// `VELOX_SCORE_RIDE_ROWS` overrides it: System One each_image takes ~82 rows per image window
+/// (16 windows of 256x256 images: 1312).
+fn score_ride_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_SCORE_RIDE_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(512)
+    })
+}
 
 /// The prefill part of a [`Qwen35Text::mixed_step`]: one chunk of a prompt, fed to `session`
 /// from its current position.
@@ -2667,7 +2678,7 @@ impl<B: Backend> Qwen35Text<B> {
         // Windows riding a prompt chunk sit after its rows, so they are staged at row 0 of
         // these for the window kernels (a pass of windows alone attends from the workspace's
         // rows; see `attend_windows`).
-        let ride = rows.min(SCORE_RIDE_ROWS);
+        let ride = rows.min(score_ride_rows());
         Ok(BatchWorkspace {
             max_seqs: max_seqs.max(1),
             window,
