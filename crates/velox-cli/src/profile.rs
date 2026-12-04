@@ -836,7 +836,7 @@ impl<B: Backend> Backend for Profiled<B> {
         v: &B::Buffer,
         out: &mut B::Buffer,
         starts: &[u32],
-        s: velox_core::SeqsAttnShape,
+        s: velox_core::backend::SeqsAttnShape,
     ) -> Result<()> {
         self.time("attention_causal_seqs", || {
             self.inner.attention_causal_seqs(q, k, v, out, starts, s)

@@ -1749,7 +1749,7 @@ impl<B: Backend> Suite<'_, B> {
             starts.push(starts[starts.len() - 1] + l);
         }
         let tokens = starts[starts.len() - 1] as usize;
-        let shape = velox_core::SeqsAttnShape {
+        let shape = velox_core::backend::SeqsAttnShape {
             tokens,
             heads,
             kv_heads,
