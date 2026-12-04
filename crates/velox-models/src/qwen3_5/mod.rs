@@ -2025,7 +2025,12 @@ impl<B: Backend> Qwen35Text<B> {
             pos0,
             kv: kv_format,
         };
-        if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS {
+        if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS && b.attention_cached_direct(shape) {
+            // The backend reads the cache straight into its attention operands: no f32 rows
+            // (2 x 4 bytes per cached value: 512 MB at 64K positions x 4 kv heads x 256).
+            let (mut kf, mut vf) = (b.alloc(0)?, b.alloc(0)?);
+            b.attention_cached(&ws.qn, kc, vc, &mut kf, &mut vf, &mut ws.attn, shape)?;
+        } else if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS {
             // Long chunk over a quantized cache: decode the visible rows once per layer (a few
             // ms at 16k positions) and run the f32 prefill kernels on them.
             let rows = (pos0 + t) * c.kv_dim();

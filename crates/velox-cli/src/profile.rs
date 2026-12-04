@@ -506,6 +506,9 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("kv_load", || self.inner.kv_load(kc, vc, k, v, s))
     }
+    fn attention_cached_direct(&self, s: AttnShape) -> bool {
+        self.inner.attention_cached_direct(s)
+    }
     #[allow(clippy::too_many_arguments)]
     fn attention_cached(
         &self,
