@@ -317,25 +317,42 @@ __host__ __device__ __forceinline__ int kperm(int s) {
 }
 
 // amax per (kv_head, dim) over every key, as float bits (non-negative, so integer max works).
-__global__ void v_channel_amax(const float* __restrict__ v, long long kv_len, int kv_heads,
-                               unsigned* __restrict__ amax_bits) {
-    const long long n4 = kv_len * kv_heads * (kD / 4);
-    __shared__ unsigned local[8 * kD];  // up to 8 kv heads
-    for (int i = threadIdx.x; i < kv_heads * kD; i += blockDim.x) local[i] = 0u;
-    __syncthreads();
-    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
-         i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const float4 t = reinterpret_cast<const float4*>(v)[i];
-        const int c = static_cast<int>(i % (kv_heads * (kD / 4))) * 4;  // kv_head * kD + dim
-        atomicMax(&local[c + 0], __float_as_uint(fabsf(t.x)));
-        atomicMax(&local[c + 1], __float_as_uint(fabsf(t.y)));
-        atomicMax(&local[c + 2], __float_as_uint(fabsf(t.z)));
-        atomicMax(&local[c + 3], __float_as_uint(fabsf(t.w)));
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < kv_heads * kD; i += blockDim.x)
-        if (local[i]) atomicMax(&amax_bits[i], local[i]);
+// A key row is kv_heads * kD floats; thread t of a block owns the float4 columns t and t + 256 (up
+// to 8 kv heads: 512 columns) and keeps their maxima (as bits, the same integer max) in registers
+// over the block's keys (blockIdx.x, + gridDim.x, ...), then one atomicMax per channel per block.
+// Launched on a bounded grid (v_amax_blocks): one thread per float4 issued ~1K global atomics per
+// block of 256 (RTX 5090, 4 kv heads, 17.9K keys: 207 us). The maximum is the same in any order.
+constexpr int kAmaxThreads = 256;
+__device__ __forceinline__ void amax4(uint4& m, float4 t) {
+    m.x = max(m.x, __float_as_uint(fabsf(t.x)));
+    m.y = max(m.y, __float_as_uint(fabsf(t.y)));
+    m.z = max(m.z, __float_as_uint(fabsf(t.z)));
+    m.w = max(m.w, __float_as_uint(fabsf(t.w)));
 }
+__global__ void __launch_bounds__(kAmaxThreads) v_channel_amax(const float* __restrict__ v, long long kv_len,
+                                                               int kv_heads, unsigned* __restrict__ amax_bits) {
+    const int cols4 = kv_heads * (kD / 4);  // <= 512
+    const int c0 = threadIdx.x, c1 = threadIdx.x + kAmaxThreads;
+    uint4 m0 = make_uint4(0u, 0u, 0u, 0u), m1 = m0;
+    const float4* rows = reinterpret_cast<const float4*>(v);
+    for (long long key = blockIdx.x; key < kv_len; key += gridDim.x) {
+        const float4* r = rows + key * cols4;
+        if (c0 < cols4) amax4(m0, r[c0]);
+        if (c1 < cols4) amax4(m1, r[c1]);
+    }
+    const auto put = [&](int c, uint4 m) {
+        if (c >= cols4) return;
+        const unsigned b[4] = {m.x, m.y, m.z, m.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (b[i]) atomicMax(&amax_bits[c * 4 + i], b[i]);
+    };
+    put(c0, m0);
+    put(c1, m1);
+}
+
+// Blocks for v_channel_amax: two per SM, at most one per key.
+inline unsigned v_amax_blocks(long long kv_len) { return static_cast<unsigned>(kv_len < 340 ? kv_len : 340); }
 
 // vt[hk][tile][d][s] = e4m3(v[tile * 32 + kperm(s)][hk][d] / s_d); keys past kv_len are 0.
 // sv[hk * kD + d] = s_d. One block per (tile, kv_head).
@@ -607,7 +624,7 @@ VELOX_API int velox_5090_attention_prefill(const float* q, const float* k, const
         rows_to_fp8<<<static_cast<unsigned>((q_rows + 7) / 8), 256>>>(q, q_rows, scale * kLog2e, qc8, qs8);
         rows_to_fp8<<<static_cast<unsigned>((k_rows + 7) / 8), 256>>>(k, k_rows, 1.0f, kc8, ks8);
         if (cudaError_t e = cudaMemsetAsync(amax, 0, kv_heads * kD * 4, 0)) return static_cast<int>(e);
-        v_channel_amax<<<velox_grid_1d(k_rows * kD / 4, 256), 256>>>(v, kv_len, kv_heads, amax);
+        v_channel_amax<<<v_amax_blocks(kv_len), kAmaxThreads>>>(v, kv_len, kv_heads, amax);
         v_to_fp8_t<<<dim3(static_cast<unsigned>(tiles), kv_heads), 256>>>(v, kv_len, kv_heads, amax, vt, sv);
         if (const int e = velox_launch_status()) return e;
         static bool configured8 = false;
