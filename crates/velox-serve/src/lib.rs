@@ -181,6 +181,9 @@ pub struct ScoreQuery<'a> {
     pub slot_token: Option<&'a str>,
     /// System One `layers` (the same for every query of a request); `None`: the engine's default.
     pub layers: Option<usize>,
+    /// Binary images the request's `velox-bytes:` URLs refer to (see
+    /// [`systemone::attachment_ref`]); the same for every query of a request.
+    pub attachments: &'a [&'a [u8]],
 }
 
 pub trait ChatEngine: Send + Sync {
@@ -914,17 +917,17 @@ impl Server {
         };
         // multipart/form-data: the JSON body as the `request` part and the images as binary
         // `image` parts (in order), so they travel without base64's third more bytes.
-        let raw = match systemone::multipart_boundary(content_type) {
+        let (raw, attachments) = match systemone::multipart_boundary(content_type) {
             Some(boundary) => match systemone::from_multipart(body, &boundary) {
                 Ok(v) => v,
                 Err(e) => return fail(w, e),
             },
             None => match serde_json::from_slice::<Value>(body) {
-                Ok(v) => v,
+                Ok(v) => (v, Vec::new()),
                 Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
             },
         };
-        match self.systemone_value(&raw, t_req) {
+        match self.systemone_value(&raw, t_req, &attachments) {
             Ok(body) => respond_json(w, 200, &body),
             Err(e) => fail(w, e),
         }
@@ -933,7 +936,12 @@ impl Server {
     /// A System One request (`raw`, as `/v1/systemone` takes it, images as base64) answered: the
     /// response body. Counts the request's tokens and latency (not the request itself or its
     /// errors; the caller does).
-    fn systemone_value(&self, raw: &Value, t_req: Instant) -> Result<Value, ApiError> {
+    fn systemone_value(
+        &self,
+        raw: &Value,
+        t_req: Instant,
+        attachments: &[&[u8]],
+    ) -> Result<Value, ApiError> {
         let req = systemone::parse(raw)?;
         let slot_token = raw.get("slot_token").and_then(Value::as_str);
         let model = req.model.as_deref().unwrap_or(&self.cfg.model_id);
@@ -960,6 +968,7 @@ impl Server {
                 branches: &q.branches,
                 slot_token,
                 layers: req.layers,
+                attachments,
             })
             .collect();
         let outcomes = self.engine.score(&queries)?;
@@ -1041,13 +1050,15 @@ impl Server {
         let mut usage = json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0});
         if !picked.is_empty() {
             let mut raw = relevance::fine_request(&r.query, &self.cfg.model_id);
+            // The candidates' bytes go to the engine as they came (no base64).
+            let bytes: Vec<&[u8]> = picked.iter().map(|&i| r.images[i]).collect();
             raw["images"] = Value::Array(
-                picked
+                bytes
                     .iter()
-                    .map(|&i| Value::String(systemone::base64_encode(r.images[i])))
+                    .map(|b| Value::String(systemone::attachment_ref(b)))
                     .collect(),
             );
-            let v = self.systemone_value(&raw, t_req)?;
+            let v = self.systemone_value(&raw, t_req, &bytes)?;
             let ps = v["answers"]["relevant"]["images"]
                 .as_array()
                 .ok_or_else(|| ApiError::internal("System One gave no per-image answers"))?;

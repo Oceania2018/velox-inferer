@@ -198,6 +198,10 @@ fn parse_images(body: &Value) -> Result<Vec<Value>, ApiError> {
         .map(|(i, image)| {
             let param = format!("images[{i}]");
             let data = require_text(image, &param)?;
+            // Binary images sent alongside the request (see `attachment_ref`).
+            if data.starts_with(ATTACHMENT_SCHEME) {
+                return Ok(json!({"type": "image_url", "image_url": {"url": data}}));
+            }
             if data.starts_with("http://") || data.starts_with("https://") {
                 return Err(bad_request(format!(
                     "{param} must be base64-encoded image data or a base64 data URL; remote URLs are not supported"
@@ -491,12 +495,27 @@ pub fn multipart_boundary(content_type: &str) -> Option<String> {
     })
 }
 
-/// A `multipart/form-data` System One request as the JSON body it stands for: the `request` part
-/// is that body (without images) and every `image` part, in order, one of its `images`
-/// (binary; base64-encoded here for the request's usual path).
-pub fn from_multipart(body: &[u8], boundary: &str) -> Result<Value, ApiError> {
+/// URL scheme of an image sent as bytes next to the request: `velox-bytes:<hash>:<len>` (see
+/// [`attachment_ref`]); the engine reads it from the query's attachments.
+pub const ATTACHMENT_SCHEME: &str = "velox-bytes:";
+
+/// The reference a request's `images` carry for binary image `data` (passed to the engine as an
+/// attachment): content-addressed, so equal bytes give equal references and caches keyed by the
+/// URL stay exact.
+pub fn attachment_ref(data: &[u8]) -> String {
+    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    format!("{ATTACHMENT_SCHEME}{hash:016x}:{}", data.len())
+}
+
+/// A `multipart/form-data` System One request as the JSON body it stands for, and its images:
+/// the `request` part is that body (without images) and every `image` part, in order, one of its
+/// `images`, as an [`attachment_ref`] to the returned bytes (no base64).
+pub fn from_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<(Value, Vec<&'a [u8]>), ApiError> {
     let mut request: Option<Value> = None;
     let mut images = Vec::new();
+    let mut bytes = Vec::new();
     for (name, data) in multipart_parts(body, boundary)? {
         match name.as_str() {
             "request" => {
@@ -504,7 +523,10 @@ pub fn from_multipart(body: &[u8], boundary: &str) -> Result<Value, ApiError> {
                     bad_request(format!("the request part is not JSON: {e}"))
                 })?)
             }
-            "image" | "images" => images.push(Value::String(base64_encode(data))),
+            "image" | "images" => {
+                images.push(Value::String(attachment_ref(data)));
+                bytes.push(data);
+            }
             _ => {}
         }
     }
@@ -520,7 +542,7 @@ pub fn from_multipart(body: &[u8], boundary: &str) -> Result<Value, ApiError> {
         }
         v["images"] = Value::Array(images);
     }
-    Ok(v)
+    Ok((v, bytes))
 }
 
 /// `(name, content)` of each part of a `multipart/form-data` body.
@@ -994,10 +1016,12 @@ mod tests {
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"--abc123--\r\n");
-        let v = from_multipart(&body, "abc123").unwrap();
+        let (v, bytes) = from_multipart(&body, "abc123").unwrap();
         assert_eq!(v["state"], "s");
-        assert_eq!(v["images"][0], base64_encode(png));
-        assert_eq!(v["images"][1], base64_encode(jpg));
+        assert_eq!(v["images"][0], attachment_ref(png));
+        assert_eq!(v["images"][1], attachment_ref(jpg));
+        assert_eq!(bytes, vec![&png[..], &jpg[..]]);
+        assert_ne!(attachment_ref(png), attachment_ref(jpg));
         assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
         assert_eq!(base64_encode(b"\x00\x01\x02\xff"), "AAEC/w==");
         // And it parses as an ordinary request with those images.
