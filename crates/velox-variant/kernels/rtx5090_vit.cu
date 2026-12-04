@@ -177,7 +177,18 @@ __global__ void quant_bf16_kernel(const __nv_bfloat16* __restrict__ x, int rows,
 // GEMM: y[t, n] = (sum_k a[t, k] w[row_begin + n, k]) * a_scale[t] * w_scale[row_begin + n] + bias[n],
 // then the epilogue. 128 x 128 tiles, 8 warps of 64 x 32, BK = 64 bytes per stage, 4 stages.
 
-constexpr int BM = 128, BN = 128, BK = 64, ST = 4, WM = 2, WN = 4, MT = 4, NT = 4, KS = BK / 32;
+#ifndef VIT_MINB
+#define VIT_MINB 2
+#endif
+#ifndef VIT_ST
+#define VIT_ST 4
+#endif
+#ifndef VIT_BK
+#define VIT_BK 64
+#endif
+constexpr int BM = 128, BN = 128, BK = VIT_BK, ST = VIT_ST, WM = 2, WN = 4, MT = 4, NT = 4, KS = BK / 32;
+// The GEMM kernel takes its rows per warp tile (MTT x 16) as a parameter: 64-row tiles (MTT 2)
+// for narrow, short-K products whose 128-row grid leaves the last wave mostly empty.
 constexpr int GEMM_THREADS = WM * WN * 32;
 
 enum Epi { kQkv = 0, kRes = 1, kGelu = 2 };
@@ -198,21 +209,27 @@ struct GemmArgs {
     void* y;                 // QKV: f16 [m, n]; RES: f32 [m, n] (+=); GELU: bf16 [m, n]
 };
 
+template <int MTT>
 struct GemmSmem {
-    uint8_t a[ST][BM * BK];
+    static constexpr int TBM = WM * MTT * 16;
+    uint8_t a[ST][TBM * BK];
     uint8_t b[ST][BN * BK];
 };
 
-// 16-byte chunk c of row r lives at chunk c ^ ((r >> 1) & 3) (64-byte rows; see rtx5090_gemm.cu).
+// 16-byte chunk c of row r lives at chunk c ^ ((r >> 1) & 3) for 64-byte rows and c ^ (r & 7)
+// for 128-byte rows (see rtx5090_gemm.cu): ldmatrix over 8 rows is conflict-free either way.
 __device__ __forceinline__ int swz64(int row, int byte) {
-    return row * BK + ((((byte >> 4) ^ ((row >> 1) & 3)) & 3) << 4) + (byte & 15);
+    constexpr int chunks = BK / 16;
+    const int x = BK == 64 ? (row >> 1) & 3 : row & 7;
+    return row * BK + ((((byte >> 4) ^ x) & (chunks - 1)) << 4) + (byte & 15);
 }
 
-__device__ __forceinline__ void gemm_load(GemmSmem& s, const GemmArgs& p, int stage, int kt, int m0, int n0) {
+template <int MTT>
+__device__ __forceinline__ void gemm_load(GemmSmem<MTT>& s, const GemmArgs& p, int stage, int kt, int m0, int n0) {
     constexpr int CH = BK / 16;
     const int kbyte = kt * BK;
 #pragma unroll
-    for (int idx = threadIdx.x; idx < BM * CH; idx += GEMM_THREADS) {
+    for (int idx = threadIdx.x; idx < GemmSmem<MTT>::TBM * CH; idx += GEMM_THREADS) {
         const int row = idx / CH, c = idx % CH;
         const bool ok = m0 + row < p.m;
         cp_async16(s.a[stage] + swz64(row, c * 16), p.a + static_cast<long long>(ok ? m0 + row : 0) * p.k + kbyte + c * 16,
@@ -227,11 +244,12 @@ __device__ __forceinline__ void gemm_load(GemmSmem& s, const GemmArgs& p, int st
     }
 }
 
-template <int EPI>
-__global__ void __launch_bounds__(GEMM_THREADS, 1) vit_gemm_kernel(GemmArgs p) {
+template <int EPI, int MTT>
+__global__ void __launch_bounds__(GEMM_THREADS, VIT_MINB) vit_gemm_kernel(GemmArgs p) {
+    constexpr int MT = MTT;
     extern __shared__ __align__(128) uint8_t smem_raw[];
-    GemmSmem& s = *reinterpret_cast<GemmSmem*>(smem_raw);
-    const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
+    GemmSmem<MTT>& s = *reinterpret_cast<GemmSmem<MTT>*>(smem_raw);
+    const int n0 = blockIdx.x * BN, m0 = blockIdx.y * GemmSmem<MTT>::TBM;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int wm = warp / WN, wn = warp % WN;
     const int kt_count = p.k / BK;
@@ -482,16 +500,30 @@ __global__ void __launch_bounds__(A_THREADS) vit_attn_kernel(AttnArgs p) {
 
 // ---------------------------------------------------------------------------------------------
 
-template <int EPI>
-int launch_gemm(const GemmArgs& a) {
+template <int EPI, int MTT>
+int launch_gemm_t(const GemmArgs& a) {
     static bool configured = false;
     if (!configured) {
-        cudaFuncSetAttribute(vit_gemm_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(GemmSmem));
+        cudaFuncSetAttribute(vit_gemm_kernel<EPI, MTT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             sizeof(GemmSmem<MTT>));
         configured = true;
     }
-    const dim3 grid((a.n + BN - 1) / BN, (a.m + BM - 1) / BM);
-    vit_gemm_kernel<EPI><<<grid, GEMM_THREADS, sizeof(GemmSmem)>>>(a);
+    constexpr int TBM = GemmSmem<MTT>::TBM;
+    const dim3 grid((a.n + BN - 1) / BN, (a.m + TBM - 1) / TBM);
+    vit_gemm_kernel<EPI, MTT><<<grid, GEMM_THREADS, sizeof(GemmSmem<MTT>)>>>(a);
     return velox_launch_status();
+}
+
+// 64-row tiles for short-K products, opt-in (VELOX_VIT_TILE64=1): measured slower for the 768 x 768
+// output projection at 16k rows (0.163 vs 0.130 ms), so 128 rows stay the default.
+template <int EPI>
+int launch_gemm(const GemmArgs& a) {
+    static const bool small = [] {
+        const char* v = getenv("VELOX_VIT_TILE64");
+        return v && v[0] == '1';
+    }();
+    if (small && a.k <= 1024 && a.n <= 1024) return launch_gemm_t<EPI, 2>(a);
+    return launch_gemm_t<EPI, 4>(a);
 }
 
 template <class F>
