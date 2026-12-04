@@ -781,6 +781,72 @@ impl<B: Backend> Suite<'_, B> {
         self.linear_swiglu_with(fmt, k, width, begin, m, swap, split, ActPolicy::A16Only)
     }
 
+    /// `linears` of several projections of one input, each a whole destination (`[m, rows]`) of
+    /// its own parent in `fmt` under `policy` with its own activation divisor when A4, against
+    /// `linear` of each on the same backend, bit for bit (backends may quantize the input once
+    /// for all of them).
+    fn linears_whole(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        rows: &[usize],
+        m: usize,
+        policy: ActPolicy,
+    ) -> Result<()> {
+        let x = self.rng.vec(m * k, 1.0);
+        let xd = self.b.upload(&x)?;
+        let mut parents = Vec::new();
+        for &r in rows {
+            let n = r.div_ceil(128) * 128;
+            parents.push((self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?, n));
+        }
+        let views: Vec<_> = parents
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .map(|(i, ((buf, n), &r))| {
+                let p = match policy {
+                    ActPolicy::AllowA4 { divisor } => ActPolicy::AllowA4 { divisor: divisor * (1.0 + 0.25 * i as f32) },
+                    p => p,
+                };
+                WeightView::full(buf, fmt, *n, k).rows(0, r).with_act(p)
+            })
+            .collect();
+        let mut want = Vec::new();
+        for (v, &r) in views.iter().zip(rows) {
+            let mut y = self.b.alloc(m * r)?;
+            self.b.linear(&xd, v, &mut y, m)?;
+            want.extend(fetch(self.b, &y, m * r)?);
+        }
+        let mut ys = Vec::new();
+        for &r in rows {
+            ys.push(self.b.alloc(m * r)?);
+        }
+        let parts: Vec<[LinearPart<'_, _>; 1]> = views.iter().map(|v| [LinearPart { w: *v, col: 0 }]).collect();
+        {
+            let mut dsts: Vec<LinearDst<'_, '_, '_, _>> = ys
+                .iter_mut()
+                .zip(&parts)
+                .zip(rows)
+                .map(|((y, p), &r)| LinearDst { y, ld: r, parts: p })
+                .collect();
+            let widest = rows.iter().copied().max().unwrap_or(1);
+            let mut scratch = self.b.alloc(m * widest)?;
+            self.b.linears(&xd, None, None, &mut dsts, &mut scratch, m)?;
+        }
+        let mut got = Vec::new();
+        for (y, &r) in ys.iter().zip(rows) {
+            got.extend(fetch(self.b, y, m * r)?);
+        }
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linears whole {} {rows:?} k={k} m={m} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
     /// `swiglu_down` against `linear_swiglu` then `linear` of `down` on the same backend, which it
     /// must equal bit for bit (fused or not): gate | up adjacent rows of one `[2 * width, k]`
     /// parent from row `begin`, down a `[hidden, width]` view, all in `fmt` under `policy` (down
@@ -4352,6 +4418,13 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.swiglu_down(WeightFormat::Nvfp4, 512, 1024, 128, 640, 1030, a4)?;
     s.swiglu_down(WeightFormat::Nvfp4, 256, 4096, 0, 5120, 1536, a4)?;
     s.swiglu_down(WeightFormat::Nvfp4, 256, 2048, 0, 1024, 2050, a4)?;
+    s.rng = rng;
+    // Projections of one input under A4, each its own destination and divisor (one shared
+    // quantization on backends that do that): Big and Wide tiles, ragged tokens. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x11a4));
+    s.linears_whole(WeightFormat::Nvfp4, 512, &[640, 256], 1030, a4)?;
+    s.linears_whole(WeightFormat::Nvfp4, 256, &[1024, 128, 128, 512], 1536, a4)?;
+    s.linears_whole(WeightFormat::Nvfp4, 512, &[4096, 768], 2050, a4)?;
     s.rng = rng;
     // ... and FP8 rows under A8 (the Qwen3.8 NVFP4 artifact's FP8 MLP layers): separate parents,
     // ragged columns, a view not starting on a tile, and a wide grid.
