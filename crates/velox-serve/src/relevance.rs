@@ -6,10 +6,15 @@
 //! `P(true)` decides relevance. Same request and response as the PyTorch service it replaces
 //! (qwen-llm-inferencer's image-relevance/server.py), so its clients and evaluation work as is.
 //!
-//! Request: `multipart/form-data` with `query` (text), `image` parts (binary, repeated; results
-//! index them in order) and optional `coarse_top_k` (default 32), `coarse_min_score` (sigmoid
+//! Request: `multipart/form-data` with `query` (text; repeat it for several descriptions, up to
+//! `VELOX_IR_MAX_QUERIES`), `image` parts (binary, repeated; results index them in order) and
+//! optional `coarse_top_k` (default 32), `coarse_min_score` (sigmoid
 //! floor for the fine stage), `fine` (default true), `threshold` (default 0.5) and
 //! `max_num_patches` (16x16 patches per image, default 1024).
+//!
+//! One `query`: the PyTorch service's response. Several: the images are encoded once, each
+//! description gets its own coarse ranking and fine stage (run side by side), and the response is
+//! `{"queries": [<per description: query, results, relevant_indices, ...>], "timings_ms": ...}`.
 
 use serde_json::{json, Value};
 
@@ -28,10 +33,16 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Most descriptions one request takes (`VELOX_IR_MAX_QUERIES`, default 8).
+pub fn max_queries() -> usize {
+    env_usize("VELOX_IR_MAX_QUERIES", 8).max(1)
+}
+
 const MAX_IMAGE_BYTES: usize = 8 << 20;
 
 pub struct Request<'a> {
-    pub query: String,
+    /// The descriptions, in request order (at least one).
+    pub queries: Vec<String>,
     pub images: Vec<&'a [u8]>,
     pub coarse_top_k: usize,
     pub coarse_min_score: Option<f32>,
@@ -49,7 +60,7 @@ pub fn parse<'a>(content_type: &str, body: &'a [u8]) -> Result<Request<'a>, ApiE
     let boundary = multipart_boundary(content_type)
         .ok_or_else(|| bad("send multipart/form-data with query and image parts"))?;
     let mut r = Request {
-        query: String::new(),
+        queries: Vec::new(),
         images: Vec::new(),
         coarse_top_k: 32,
         coarse_min_score: None,
@@ -68,7 +79,7 @@ pub fn parse<'a>(content_type: &str, body: &'a [u8]) -> Result<Request<'a>, ApiE
     };
     for (name, data) in multipart_parts(body, &boundary)? {
         match name.as_str() {
-            "query" => r.query = text("query", data)?,
+            "query" | "queries" => r.queries.push(text("query", data)?),
             "image" | "images" => {
                 if data.len() > MAX_IMAGE_BYTES {
                     return Err(ApiError {
@@ -117,9 +128,17 @@ pub fn parse<'a>(content_type: &str, body: &'a [u8]) -> Result<Request<'a>, ApiE
             _ => {}
         }
     }
-    let q = r.query.trim();
-    if q.is_empty() || r.query.chars().count() > 2000 {
-        return Err(bad("query must have 1 to 2000 characters"));
+    if r.queries.is_empty() {
+        return Err(bad("send at least one query part"));
+    }
+    if r.queries.len() > max_queries() {
+        return Err(bad(format!("at most {} queries, got {}", max_queries(), r.queries.len())));
+    }
+    for (i, q) in r.queries.iter().enumerate() {
+        if q.trim().is_empty() || q.chars().count() > 2000 {
+            let which = if r.queries.len() > 1 { format!("query[{i}]") } else { "query".into() };
+            return Err(bad(format!("{which} must have 1 to 2000 characters")));
+        }
     }
     if r.images.is_empty() {
         return Err(bad("send at least one image part"));
@@ -228,6 +247,30 @@ pub fn results(
 mod tests {
     use super::*;
 
+    fn body(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (name, v) in parts {
+            b.extend(format!("--xx\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{v}\r\n").bytes());
+        }
+        b.extend(b"--xx--\r\n");
+        b
+    }
+
+    #[test]
+    fn repeated_query_parts_are_several_descriptions() {
+        let ct = "multipart/form-data; boundary=xx";
+        let b = body(&[("query", "a cat"), ("image", "x"), ("query", "a dog")]);
+        let r = parse(ct, &b).unwrap();
+        assert_eq!(r.queries, vec!["a cat", "a dog"]);
+        assert_eq!(r.images.len(), 1);
+        assert!(parse(ct, &body(&[("image", "x")])).is_err());
+        assert!(parse(ct, &body(&[("query", "a"), ("query", " "), ("image", "x")])).is_err());
+        let many: Vec<(&str, &str)> = std::iter::repeat_n(("query", "q"), max_queries() + 1)
+            .chain([("image", "x")])
+            .collect();
+        assert!(parse(ct, &body(&many)).is_err());
+    }
+
     #[test]
     fn candidates_take_the_top_logits_above_the_floor() {
         let logits = [0.0, 3.0, -2.0, 1.0];
@@ -265,7 +308,7 @@ mod tests {
         }
         body.extend_from_slice(b"--bb--\r\n");
         let r = parse("multipart/form-data; boundary=bb", &body).unwrap();
-        assert_eq!(r.query, "a red car");
+        assert_eq!(r.queries, vec!["a red car"]);
         assert_eq!((r.coarse_top_k, r.max_num_patches, r.images.len()), (8, 256, 2));
         assert_eq!(r.images[1], b"\xff\xd8");
         assert!(parse("application/json", &body).is_err());

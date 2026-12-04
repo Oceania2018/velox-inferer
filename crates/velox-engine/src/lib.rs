@@ -363,9 +363,11 @@ pub struct Clip<B: Backend> {
 /// Text and images for the worker to embed with [`Clip`]; the answer is the text embedding and
 /// the image embeddings in order.
 struct ClipCall {
-    ids: Vec<u32>,
+    /// Token ids per query.
+    ids: Vec<Vec<u32>>,
     images: Vec<ClipPatches>,
-    reply: mpsc::Sender<Result<(Vec<f32>, Vec<Vec<f32>>), CoreError>>,
+    /// Text embeddings per query, image embeddings.
+    reply: mpsc::Sender<Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), CoreError>>,
 }
 
 /// The model and request handling shared by the HTTP threads and the worker.
@@ -1627,10 +1629,15 @@ impl<B: Backend> Core<B> {
     fn run_clip(&self, c: ClipCall) {
         let r = match &self.clip {
             None => Err(CoreError::Unsupported("no image-text model loaded".into())),
-            Some(clip) => clip.model.encode_text(&self.b, &c.ids).and_then(|t| {
-                let refs: Vec<&ClipPatches> = c.images.iter().collect();
-                Ok((t, clip.model.encode_images(&self.b, &refs)?))
-            }),
+            Some(clip) => c
+                .ids
+                .iter()
+                .map(|ids| clip.model.encode_text(&self.b, ids))
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|t| {
+                    let refs: Vec<&ClipPatches> = c.images.iter().collect();
+                    Ok((t, clip.model.encode_images(&self.b, &refs)?))
+                }),
         };
         let _ = c.reply.send(r);
     }
@@ -4712,7 +4719,7 @@ where
 
     fn relevance_coarse(
         &self,
-        query: &str,
+        queries: &[&str],
         images: &[&[u8]],
         max_patches: usize,
     ) -> Result<CoarseOutcome, ApiError> {
@@ -4722,10 +4729,14 @@ where
             .as_ref()
             .ok_or_else(|| ApiError::not_implemented("no image-text model loaded"))?;
         let t0 = Instant::now();
-        let (ids, used, truncated) = clip
-            .tokenizer
-            .encode(query, clip.model.cfg.text_len)
-            .map_err(core)?;
+        let mut ids = Vec::with_capacity(queries.len());
+        let (mut used, mut truncated) = (Vec::new(), Vec::new());
+        for q in queries {
+            let (i, u, t) = clip.tokenizer.encode(q, clip.model.cfg.text_len).map_err(core)?;
+            ids.push(i);
+            used.push(u);
+            truncated.push(t);
+        }
         // Decode and preprocess on several threads (a 256x256 JPEG is ~1 ms).
         let patch = clip.model.cfg.patch;
         let threads = std::thread::available_parallelism()
@@ -4772,12 +4783,15 @@ where
                 reply: tx,
             }));
         self.queue.cv.notify_one();
-        let (text, feats) = rx
+        let (texts, feats) = rx
             .recv()
             .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
             .map_err(core)?;
         Ok(CoarseOutcome {
-            logits: feats.iter().map(|f| clip.model.logit(f, &text)).collect(),
+            logits: texts
+                .iter()
+                .map(|text| feats.iter().map(|f| clip.model.logit(f, text)).collect())
+                .collect(),
             query_tokens: used,
             query_truncated: truncated,
             decode_ms,
