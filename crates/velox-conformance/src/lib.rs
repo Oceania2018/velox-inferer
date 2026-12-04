@@ -781,6 +781,53 @@ impl<B: Backend> Suite<'_, B> {
         self.linear_swiglu_with(fmt, k, width, begin, m, swap, split, ActPolicy::A16Only)
     }
 
+    /// `swiglu_down` against `linear_swiglu` then `linear` of `down` on the same backend, which it
+    /// must equal bit for bit (fused or not): gate | up adjacent rows of one `[2 * width, k]`
+    /// parent from row `begin`, down a `[hidden, width]` view, all in `fmt` under `policy` (down
+    /// with its own activation divisor when A4).
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        width: usize,
+        begin: usize,
+        hidden: usize,
+        m: usize,
+        policy: ActPolicy,
+    ) -> Result<()> {
+        let n = (begin + 2 * width).div_ceil(128) * 128;
+        let nd = hidden.div_ceil(128) * 128;
+        let bytes = random_weight(&mut self.rng, fmt, n, k);
+        let bytes_d = random_weight(&mut self.rng, fmt, nd, width);
+        let x = self.rng.vec(m * k, 1.0);
+        let (wd, wdd) = (self.b.upload_bytes(&bytes)?, self.b.upload_bytes(&bytes_d)?);
+        let gate = WeightView::full(&wd, fmt, n, k).rows(begin, width).with_act(policy);
+        let up = WeightView::full(&wd, fmt, n, k).rows(begin + width, width).with_act(policy);
+        let down_policy = match policy {
+            ActPolicy::AllowA4 { divisor } => ActPolicy::AllowA4 { divisor: divisor * 0.75 },
+            p => p,
+        };
+        let down = WeightView::full(&wdd, fmt, nd, width).rows(0, hidden).with_act(down_policy);
+        let xd = self.b.upload(&x)?;
+        let (mut mid, mut scratch) = (self.b.alloc(m * width)?, self.b.alloc(2 * m * width)?);
+        let mut want = self.b.alloc(m * hidden)?;
+        self.b.linear_swiglu(&xd, &gate, &up, &mut mid, m, &mut scratch)?;
+        self.b.linear(&mid, &down, &mut want, m)?;
+        let want = fetch(self.b, &want, m * hidden)?;
+        let mut got = self.b.alloc(m * hidden)?;
+        self.b.swiglu_down(&xd, &gate, &up, &down, &mut mid, &mut got, m, &mut scratch)?;
+        let got = fetch(self.b, &got, m * hidden)?;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mismatches = bits(&got).iter().zip(bits(&want)).filter(|(a, b)| **a != *b).count();
+        let name = format!(
+            "swiglu_down {} [{width}x2,{k}] from {begin} -> [{hidden},{width}] m={m} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
     /// [`Self::linear_swiglu`] with both views under an activation policy.
     #[allow(clippy::too_many_arguments)]
     fn linear_swiglu_with(
@@ -4236,6 +4283,15 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 128, 128, 300, true, false, a4)?;
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 256, 0, 70, false, true, a4)?;
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 4096, 0, 1030, false, false, a4)?;
+    // The whole FFN (fused on backends that write the down projection's input in the SwiGLU
+    // epilogue): equal to the two calls bit for bit. Ragged tokens, a view one scale tile into its
+    // parent, narrow (Big tiles) and wide (Wide tiles, TMA) down projections. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x5d0f));
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 512, 0, 256, 100, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 512, 1024, 128, 640, 1030, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 4096, 0, 5120, 1536, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 2048, 0, 1024, 2050, a4)?;
+    s.rng = rng;
     // ... and FP8 rows under A8 (the Qwen3.8 NVFP4 artifact's FP8 MLP layers): separate parents,
     // ragged columns, a view not starting on a tile, and a wide grid.
     s.linear_swiglu_with(WeightFormat::Fp8RowBf16, 256, 192, 0, 130, false, true, a8)?;
