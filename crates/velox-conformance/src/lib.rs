@@ -3133,7 +3133,28 @@ impl<B: Backend> Suite<'_, B> {
             .iter()
             .map(|&l| vec![0.0; l])
             .collect();
-        CpuBackend.vit_layers(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, &mut cs)?;
+        // Rotary positions (rope cases): a row and a column per token, an 8-wide grid per sequence.
+        let per = s.tokens / s.seqs;
+        let positions: Vec<u32> = (0..s.tokens)
+            .map(|t| ((t % per) / 8) as u32)
+            .chain((0..s.tokens).map(|t| ((t % per) % 8) as u32))
+            .collect();
+        let rshape = RopePosShape {
+            tokens: s.tokens,
+            heads: s.heads,
+            head_dim: s.head_dim(),
+            rotary_dim: s.head_dim(),
+            theta: 10_000.0,
+            axes: 2,
+            layout: RopeLayout::Blocked,
+        };
+        let cpu_table = CpuBackend.rope_table(&positions, rshape)?;
+        if s.rope {
+            let r = velox_core::VitRope { table: &cpu_table, positions: &positions, shape: rshape };
+            CpuBackend.vit_layers_rope(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, r, &mut cs)?;
+        } else {
+            CpuBackend.vit_layers(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, &mut cs)?;
+        }
         let dev = up(self.b, &host)?;
         let dl = views::<B>(&dev, s, fmt, a8);
         let mut xd = self.b.upload(&x)?;
@@ -3143,19 +3164,27 @@ impl<B: Backend> Suite<'_, B> {
             .iter()
             .map(|&l| self.b.alloc(l.max(1)))
             .collect::<Result<Vec<_>>>()?;
-        self.b.vit_layers(&mut xd, &dl, s, &mut ds)?;
+        let op = if s.rope { Op::VitLayersRope } else { Op::VitLayers };
+        if s.rope {
+            let table = self.b.rope_table(&positions, rshape)?;
+            let r = velox_core::VitRope { table: &table, positions: &positions, shape: rshape };
+            self.b.vit_layers_rope(&mut xd, &dl, s, r, &mut ds)?;
+        } else {
+            self.b.vit_layers(&mut xd, &dl, s, &mut ds)?;
+        }
         let got = fetch(self.b, &xd, s.tokens * h)?;
         let exact = matches!(self.b.linear_act(&dl[0].fc1, s.tokens), ActQuant::Exact)
-            && self.b.native_ops().iter().all(|o| *o != Op::VitLayers);
+            && self.b.native_ops().iter().all(|o| *o != op);
         self.record(
             format!(
-                "vit_layers t={} seqs={} h={h} heads={} inter={inter} layers={layers}{}",
+                "{} t={} seqs={} h={h} heads={} inter={inter} layers={layers}{}",
+                op.name(),
                 s.tokens,
                 s.seqs,
                 s.heads,
                 if exact { "" } else { " a8" }
             ),
-            Some(Op::VitLayers),
+            Some(op),
             &got,
             &want,
             // FP8 rows through two random layers: the RTX 5090 composition (Fp8Row linears, f16
@@ -4062,8 +4091,26 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             intermediate: 1024,
             eps: 1e-6,
             gelu: GeluKind::Tanh,
+            rope: false,
         },
         2,
+    )?;
+    s.rng = rng;
+    // The Qwen3.5 vision tower's layer: 2D RoPE, head_dim 72, an FFN width (4304) no tile
+    // divides, two images of 40 patches. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x7172));
+    s.vit_layers(
+        VitShape {
+            tokens: 2 * 40,
+            seqs: 2,
+            hidden: 1152,
+            heads: 16,
+            intermediate: 4304,
+            eps: 1e-6,
+            gelu: GeluKind::Tanh,
+            rope: true,
+        },
+        1,
     )?;
     s.rng = rng;
     // The pooling head as probe_pool: heads not a multiple of the kernel's 4, a token count

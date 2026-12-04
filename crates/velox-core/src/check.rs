@@ -71,6 +71,30 @@ pub fn lookup_u8(src: usize, lut: usize, dst: usize, len: usize) -> Result<()> {
 
 /// [`crate::Backend::vit_layers`]: the residual stream `x` and the geometry.
 pub fn vit_layers(x: usize, s: VitShape) -> Result<()> {
+    if s.rope {
+        return Err(Error::Shape("vit_layers: a shape with rope runs through vit_layers_rope".into()));
+    }
+    vit_geometry(x, s)
+}
+
+/// [`crate::Backend::vit_layers_rope`]: as [`vit_layers`], and a rotary shape over the same tokens
+/// and heads with `positions` for each of its axes.
+pub fn vit_layers_rope(x: usize, s: VitShape, r: &crate::backend::RopePosShape, positions: usize) -> Result<()> {
+    if !s.rope
+        || r.tokens != s.tokens
+        || r.heads != s.heads
+        || r.head_dim != s.hidden / s.heads.max(1)
+        || r.rotary_dim == 0
+        || r.rotary_dim % 2 != 0
+        || r.rotary_dim > r.head_dim
+        || positions != r.tokens * r.axes
+    {
+        return Err(Error::Shape(format!("vit_layers_rope: {s:?} with {r:?} and {positions} positions")));
+    }
+    vit_geometry(x, s)
+}
+
+fn vit_geometry(x: usize, s: VitShape) -> Result<()> {
     if s.tokens == 0
         || s.seqs == 0
         || s.tokens % s.seqs != 0

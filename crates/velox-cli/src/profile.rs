@@ -543,6 +543,16 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("vit_layers", || self.inner.vit_layers(x, layers, s, scratch))
     }
+    fn vit_layers_rope(
+        &self,
+        x: &mut B::Buffer,
+        layers: &[velox_core::VitLayer<'_, B::Buffer>],
+        s: velox_core::VitShape,
+        rope: velox_core::VitRope<'_, B::Buffer>,
+        scratch: &mut [B::Buffer],
+    ) -> Result<()> {
+        self.time("vit_layers_rope", || self.inner.vit_layers_rope(x, layers, s, rope, scratch))
+    }
     fn attention_full_seqs(
         &self,
         q: &B::Buffer,

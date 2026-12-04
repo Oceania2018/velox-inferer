@@ -1127,6 +1127,20 @@ pub trait CudaKernels: Send + Sync {
         Err(Error::Unsupported("vit_layers kernels".into()))
     }
 
+    /// [`Backend::vit_layers_rope`] in this kernel set's own kernels, for shapes (with `rope`)
+    /// [`Self::vit_scratch`] accepted. `table` is the [`Backend::rope_table`] of the positions.
+    fn vit_layers_rope(
+        &self,
+        _x: &mut CudaBuffer,
+        _layers: &[VitLayer<'_, CudaBuffer>],
+        _shape: VitShape,
+        _table: &CudaBuffer,
+        _rope: RopePosShape,
+        _scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        Err(Error::Unsupported("vit_layers_rope kernels".into()))
+    }
+
     /// The operand precision of `attention_full`; see [`Backend::attention_full_precision`].
     fn attention_full_precision(&self, _s: FullAttnShape) -> AttnPrecision {
         AttnPrecision::Exact
@@ -3521,6 +3535,23 @@ impl Backend for CudaBackend {
             });
         }
         velox_core::backend::vit_layers_composed(self, x, layers, shape, scratch)
+    }
+
+    fn vit_layers_rope(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        shape: VitShape,
+        rope: velox_core::backend::VitRope<'_, CudaBuffer>,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        check::vit_layers_rope(x.len, shape, &rope.shape, rope.positions.len())?;
+        if self.kernels.vit_scratch(shape).is_some() {
+            return self.timed("vit_layers_rope", || {
+                self.kernels.vit_layers_rope(x, layers, shape, rope.table, rope.shape, scratch)
+            });
+        }
+        velox_core::backend::vit_layers_rope_composed(self, x, layers, shape, rope, scratch)
     }
 
     fn attention_full_seqs(

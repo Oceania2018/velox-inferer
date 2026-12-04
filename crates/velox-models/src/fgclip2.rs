@@ -536,6 +536,7 @@ impl<B: Backend> FgClip2<B> {
             intermediate: self.cfg.intermediate,
             eps,
             gelu: GeluKind::Tanh,
+            rope: false,
         }
     }
 
