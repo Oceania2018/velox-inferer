@@ -35,6 +35,36 @@ images) once; see below. Response: `{"model", "answers": {name: {"type", ...}}, 
 `rank`; `layers`: decoder layers the answers were read after, see Early exit). Errors are `{"error": "<message>"}`. An empty body answers 400, which is how the daemon's
 probe tells a build with the endpoint from one without (404).
 
+## Prefilter (extension)
+
+`"prefilter": {...}` on a question ranks its items with a small model first and lets the chat model
+judge only the best. Lossy by design, so callers opt in; the coarse model runs on the engine
+worker between chat forward calls, before the request takes a lane.
+
+- `each_image` questions (`--clip-artifact`, FG-CLIP 2): `{query?, top_k, min_score?,
+  max_num_patches?}`. Images below the cut answer `{"skipped": "prefilter"}`; every image's answer
+  has `coarse: {score, rank}` (score: sigmoid of the image-text logit).
+- `rank` questions (`--embed-artifact`, Qwen3-Embedding): `{query?, top_k (1..256), min_score?,
+  instruction?}`. The query (default: the state) is embedded as `Instruct: {instruction}
+Query:
+  {query}`, every candidate text as it is, each cut to 512 tokens; candidates are ordered by cosine
+  and the `top_k` best whose cosine is at least `min_score` (in [-1, 1]) are listed in the prompt
+  (with fresh ids) and graded. The answer keeps the usual fields over the graded candidates and
+  adds:
+  - `similarities`: the skipped candidates as `null` (not graded), after the graded ones;
+    they are never in `ranking`;
+  - `coarse`: every candidate, `{"score": cosine, "rank": r}` (0 = most similar);
+  - `prefilter`: `{"judged", "candidates", "query_tokens", "query_truncated"}`.
+
+  A question that keeps no candidate is not scored (`similarities` all `null`, empty `ranking`).
+  `usage.output_tokens` counts graded candidates. `instruction` defaults to a generic "Given a
+  description, retrieve past records about the same subject with the same kind of issue"; a
+  short task statement for the domain ranks better than the question's full instructions (work
+  orders: "Given a new maintenance work order, retrieve past work orders about the same item or
+  system with the same kind of fault or symptom").
+
+Without the model the question is judged whole and its answer says `"prefilter": "unavailable"`.
+
 ## Engine path
 
 `ChatEngine::score` takes a request's questions: each a chat request, its candidate texts (one

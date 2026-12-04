@@ -280,7 +280,7 @@ pub(crate) struct Loader<'a, B: Backend> {
     experts: Vec<ExpertRecords<B>>,
     bytes: u64,
     /// Matrices placed in system RAM (by binding name); `bytes` counts device bytes only.
-    host: Vec<String>,
+    pub(crate) host: Vec<String>,
     pub(crate) host_bytes: u64,
 }
 

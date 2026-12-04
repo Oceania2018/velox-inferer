@@ -271,8 +271,33 @@ where
         }
         None => None,
     };
-    Ok(Box::new(QwenEngine::with_clip(
-        b, model, vision, dflash, clip, fe, engine_cfg,
+    // --embed-artifact: Qwen3-Embedding (velox import-qwen3-embedding) for /v1/embeddings and
+    // System One rank prefilter. "none" or empty: no embedding model.
+    let embed = match a.get("embed-artifact").filter(|p| !p.is_empty() && *p != "none") {
+        Some(p) => {
+            let t4 = Instant::now();
+            let ea = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let model = velox_models::qwen3_embed::Qwen3Embed::load(&b, &ea)?;
+            let tokenizer = velox_frontend::embed::EmbedTokenizer::from_artifact(&ea)?;
+            let id = a
+                .get("embed-model-id")
+                .map(String::from)
+                .or_else(|| ea.name().map(String::from))
+                .unwrap_or_else(|| "embedding".into());
+            eprintln!(
+                "{id} loaded ({:.2} GB on the device, {:.2} GB in system RAM) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                model.host_bytes as f64 / 1e9,
+                t4.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(velox_engine::Embedder { model, tokenizer, id })
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, embed };
+    Ok(Box::new(QwenEngine::with_side_models(
+        b, model, vision, dflash, side, fe, engine_cfg,
     )?))
 }
 
@@ -326,7 +351,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = ["draft-artifact", "clip-artifact"]
+    let draft = ["draft-artifact", "clip-artifact", "embed-artifact"]
         .iter()
         .filter_map(|k| a.get(k))
         .filter(|p| !p.is_empty() && *p != "none")
