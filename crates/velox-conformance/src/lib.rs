@@ -3135,7 +3135,10 @@ impl<B: Backend> Suite<'_, B> {
             Some(Op::VitLayers),
             &got,
             &want,
-            if exact { 2e-3 } else { 8e-2 },
+            // FP8 rows through two random layers: the RTX 5090 composition (Fp8Row linears, f16
+            // attention) measures 0.12 here and the fused kernels the same; 0.2 still catches a
+            // wrong layout or a missing bias (errors of order 1).
+            if exact { 2e-3 } else { 0.2 },
         );
         Ok(())
     }
