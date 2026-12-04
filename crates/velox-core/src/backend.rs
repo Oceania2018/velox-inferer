@@ -557,6 +557,116 @@ pub struct FullAttnShape {
     pub head_dim: usize,
 }
 
+/// A stack of pre-norm transformer encoder layers over `seqs` equal-length sequences of
+/// `tokens / seqs` rows (SigLIP / FG-CLIP towers): per layer
+/// `x += out(attn(ln1(x)))`, then `x += fc2(gelu(fc1(ln2(x))))`, non-causal attention within each
+/// sequence, no position rotation. See [`Backend::vit_layers`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VitShape {
+    /// Rows of all sequences together.
+    pub tokens: usize,
+    pub seqs: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub intermediate: usize,
+    /// Layer-norm epsilon.
+    pub eps: f32,
+    pub gelu: GeluKind,
+}
+
+impl VitShape {
+    pub fn head_dim(&self) -> usize {
+        self.hidden / self.heads
+    }
+}
+
+/// One layer's parameters for [`Backend::vit_layers`]: layer norms as (weight, bias), each
+/// projection as a weight view (`[out, in]`) and an f32 bias. `q`, `k` and `v` are usually
+/// adjacent rows of one parent, which a backend may run as one GEMM.
+pub struct VitLayer<'a, Buf> {
+    pub norm1: (&'a Buf, &'a Buf),
+    pub q: WeightView<'a, Buf>,
+    pub k: WeightView<'a, Buf>,
+    pub v: WeightView<'a, Buf>,
+    pub q_bias: &'a Buf,
+    pub k_bias: &'a Buf,
+    pub v_bias: &'a Buf,
+    pub out: WeightView<'a, Buf>,
+    pub out_bias: &'a Buf,
+    pub norm2: (&'a Buf, &'a Buf),
+    pub fc1: WeightView<'a, Buf>,
+    pub fc1_bias: &'a Buf,
+    pub fc2: WeightView<'a, Buf>,
+    pub fc2_bias: &'a Buf,
+}
+
+/// Scratch [`vit_layers_composed`] needs: f32 lengths of `h`, `q`, `k`, `v`, `attn`, `o`
+/// (`[tokens, hidden]` each) and `f` (`[tokens, intermediate]`).
+pub fn vit_scratch_composed(s: VitShape) -> Vec<usize> {
+    let hn = s.tokens * s.hidden;
+    vec![hn, hn, hn, hn, hn, hn, s.tokens * s.intermediate]
+}
+
+/// [`Backend::vit_layers`] from the backend's other ops (the default, and the reference a fused
+/// implementation is checked against).
+pub fn vit_layers_composed<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
+    let [h, q, k, v, attn, o, f] = scratch else {
+        return Err(crate::Error::Shape(format!(
+            "vit_layers: {} scratch buffers, the composition needs 7",
+            scratch.len()
+        )));
+    };
+    crate::check::vit_layers(b.len(x), s)?;
+    let (n, hd) = (s.tokens, s.hidden);
+    let attn_shape = FullAttnShape {
+        tokens: n,
+        heads: s.heads,
+        head_dim: s.head_dim(),
+    };
+    for (i, l) in layers.iter().enumerate() {
+        if i == 0 {
+            b.layer_norm(x, l.norm1.0, l.norm1.1, h, n, hd, s.eps)?;
+        }
+        b.linear(h, &l.q, q, n)?;
+        b.linear(h, &l.k, k, n)?;
+        b.linear(h, &l.v, v, n)?;
+        b.add_bias(q, l.q_bias, n, hd)?;
+        b.add_bias(k, l.k_bias, n, hd)?;
+        b.add_bias(v, l.v_bias, n, hd)?;
+        b.attention_full_seqs(q, k, v, attn, attn_shape, s.seqs)?;
+        b.linear(attn, &l.out, o, n)?;
+        b.add_bias_add_layer_norm(x, o, l.out_bias, l.norm2.0, l.norm2.1, h, n, hd, s.eps)?;
+        b.linear(h, &l.fc1, f, n)?;
+        b.add_bias_gelu(f, l.fc1_bias, n, s.intermediate, s.gelu)?;
+        b.linear(f, &l.fc2, o, n)?;
+        match layers.get(i + 1) {
+            // The residual add with the next layer's first norm.
+            Some(next) => b.add_bias_add_layer_norm(
+                x,
+                o,
+                l.fc2_bias,
+                next.norm1.0,
+                next.norm1.1,
+                h,
+                n,
+                hd,
+                s.eps,
+            )?,
+            None => {
+                b.add_bias(o, l.fc2_bias, n, hd)?;
+                b.add(x, o, n * hd)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeluKind {
     /// `0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3)))`
@@ -1701,6 +1811,39 @@ pub trait Backend {
         Err(crate::Error::Unsupported(format!(
             "attention_full over {seqs} sequences"
         )))
+    }
+    /// Attention pooling: one query vector `q` (`[heads, head_dim]`, shared by every sequence)
+    /// attends to each of `seqs` equal-length sequences of `k` / `v` (`[shape.tokens, heads,
+    /// head_dim]` all together); `out` is `[seqs, heads, head_dim]`. Softmax scale
+    /// `1 / sqrt(head_dim)`. The SigLIP pooling head's attention.
+    fn attention_pool(
+        &self,
+        _q: &Self::Buffer,
+        _k: &Self::Buffer,
+        _v: &Self::Buffer,
+        _out: &mut Self::Buffer,
+        _shape: FullAttnShape,
+        _seqs: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("attention_pool".into()))
+    }
+    /// f32 lengths of the scratch buffers [`Self::vit_layers`] needs for `shape` (callers may
+    /// allocate them for the largest shape they run and reuse them for smaller ones).
+    fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {
+        vit_scratch_composed(shape)
+    }
+    /// Runs `layers` (see [`VitShape`]) over `x` (`[shape.tokens, shape.hidden]`, the embeddings
+    /// in, the last layer's output out) in place, with `scratch` as [`Self::vit_scratch`] sized
+    /// it. The default composes the backend's other ops ([`vit_layers_composed`]); a backend may
+    /// run the whole stack in its own fused kernels and formats.
+    fn vit_layers(
+        &self,
+        x: &mut Self::Buffer,
+        layers: &[VitLayer<'_, Self::Buffer>],
+        shape: VitShape,
+        scratch: &mut [Self::Buffer],
+    ) -> Result<()> {
+        vit_layers_composed(self, x, layers, shape, scratch)
     }
     /// `y = (x - mean) / sqrt(var + eps) * w + b` per row (population variance).
     #[allow(clippy::too_many_arguments)]

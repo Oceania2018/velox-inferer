@@ -505,6 +505,31 @@ impl<B: Backend> Backend for Profiled<B> {
     fn attention_full_precision(&self, s: FullAttnShape) -> velox_core::AttnPrecision {
         self.inner.attention_full_precision(s)
     }
+    fn attention_pool(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("attention_pool", || {
+            self.inner.attention_pool(q, k, v, out, s, seqs)
+        })
+    }
+    fn vit_scratch(&self, s: velox_core::VitShape) -> Vec<usize> {
+        self.inner.vit_scratch(s)
+    }
+    fn vit_layers(
+        &self,
+        x: &mut B::Buffer,
+        layers: &[velox_core::VitLayer<'_, B::Buffer>],
+        s: velox_core::VitShape,
+        scratch: &mut [B::Buffer],
+    ) -> Result<()> {
+        self.time("vit_layers", || self.inner.vit_layers(x, layers, s, scratch))
+    }
     fn attention_full_seqs(
         &self,
         q: &B::Buffer,

@@ -624,6 +624,44 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn attention_pool(
+        &self,
+        q: &Vec<f32>,
+        k: &Vec<f32>,
+        v: &Vec<f32>,
+        out: &mut Vec<f32>,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_pool(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+        let (n, h, d) = (s.tokens / seqs, s.heads, s.head_dim);
+        let scale = 1.0 / (d as f64).sqrt();
+        let mut scores = vec![0f64; n];
+        for i in 0..seqs {
+            for hh in 0..h {
+                let qv = &q[hh * d..][..d];
+                for (j, sc) in scores.iter_mut().enumerate() {
+                    *sc = dot(qv, &k[((i * n + j) * h + hh) * d..][..d]) * scale;
+                }
+                let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let denom: f64 = scores
+                    .iter_mut()
+                    .map(|sc| {
+                        *sc = (*sc - max).exp();
+                        *sc
+                    })
+                    .sum();
+                for c in 0..d {
+                    let acc: f64 = (0..n)
+                        .map(|j| scores[j] * f64::from(v[((i * n + j) * h + hh) * d + c]))
+                        .sum();
+                    out[(i * h + hh) * d + c] = (acc / denom) as f32;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn layer_norm(
         &self,
         x: &Vec<f32>,

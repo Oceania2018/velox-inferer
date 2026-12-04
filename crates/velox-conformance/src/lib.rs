@@ -10,7 +10,7 @@ use velox_core::backend::{
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
     MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopeLayout, RopePosShape, RopeShape, RowGateShape, WeightView,
+    RopeLayout, RopePosShape, RopeShape, RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
@@ -2961,6 +2961,172 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_pool`: one query vector over each of `seqs` sequences.
+    fn attention_pool(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
+        let width = s.heads * s.head_dim;
+        let len = s.tokens * width;
+        let (q, k, v) = (
+            self.rng.vec(width, 2.0),
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 1.0),
+        );
+        let mut want = vec![0.0; seqs * width];
+        CpuBackend.attention_pool(&q, &k, &v, &mut want, s, seqs)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(seqs * width)?;
+        self.b.attention_pool(&qd, &kd, &vd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, seqs * width)?;
+        self.record(
+            format!(
+                "attention_pool t={} h={} d={} seqs={seqs}",
+                s.tokens, s.heads, s.head_dim
+            ),
+            Some(Op::AttentionPool),
+            &got,
+            &want,
+            2e-4,
+        );
+        Ok(())
+    }
+
+    /// `vit_layers`: `layers` pre-norm encoder layers with FP8 row-scaled weights (`AllowA8`, as
+    /// `velox import-fgclip2` writes them) over `seqs` sequences, against the CPU composition.
+    /// A backend rounding activations (or running the stack fused, in its own formats) is held
+    /// to a looser bound than an exact one.
+    fn vit_layers(&mut self, s: VitShape, layers: usize) -> Result<()> {
+        let (h, inter) = (s.hidden, s.intermediate);
+        // Weights of order 1 / sqrt(k), so the residual stream stays of order 1.
+        let fp8 = |rng: &mut Rng, n: usize, k: usize| -> Vec<u8> {
+            let x = rng.vec(n * k, 1.5 / (k as f32).sqrt());
+            let codes = align256(n * k);
+            let mut out = vec![0u8; codes + 2 * n];
+            for r in 0..n {
+                let row = &x[r * k..(r + 1) * k];
+                let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let bits = f32_to_bf16(amax / 448.0);
+                let scale = f32::from_bits(u32::from(bits) << 16);
+                for (c, &v) in row.iter().enumerate() {
+                    out[r * k + c] = velox_core::quant::f32_to_e4m3fn(v / scale);
+                }
+                out[codes + 2 * r..codes + 2 * r + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+        struct Host {
+            qkv: Vec<u8>,
+            out: Vec<u8>,
+            fc1: Vec<u8>,
+            fc2: Vec<u8>,
+            vecs: Vec<Vec<f32>>,
+        }
+        let mut host = Vec::new();
+        for _ in 0..layers {
+            let (qkv, out, fc1, fc2) = (
+                fp8(&mut self.rng, 3 * h, h),
+                fp8(&mut self.rng, h, h),
+                fp8(&mut self.rng, inter, h),
+                fp8(&mut self.rng, h, inter),
+            );
+            // norm1 w, b, q / k / v / out biases, norm2 w, b, fc1 bias, fc2 bias.
+            let mut vecs = Vec::new();
+            for (len, scale, offset) in [
+                (h, 0.2, 1.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 1.0),
+                (h, 0.2, 0.0),
+                (inter, 0.2, 0.0),
+                (h, 0.2, 0.0),
+            ] {
+                vecs.push(self.rng.vec(len, scale).iter().map(|v| v + offset).collect());
+            }
+            host.push(Host { qkv, out, fc1, fc2, vecs });
+        }
+        let x = self.rng.vec(s.tokens * h, 1.0);
+        let a8 = ActPolicy::AllowA8;
+        let fmt = WeightFormat::Fp8RowBf16;
+        // One backend's parameters, as views.
+        fn up<B: Backend>(b: &B, host: &[Host]) -> Result<Vec<(Vec<B::Buffer>, Vec<B::Buffer>)>> {
+            host.iter()
+                .map(|l| {
+                    let mats = [&l.qkv, &l.out, &l.fc1, &l.fc2]
+                        .iter()
+                        .map(|m| b.upload_bytes(m))
+                        .collect::<Result<Vec<_>>>()?;
+                    let vecs = l.vecs.iter().map(|v| b.upload(v)).collect::<Result<Vec<_>>>()?;
+                    Ok((mats, vecs))
+                })
+                .collect()
+        }
+        fn views<'b, B: Backend>(
+            p: &'b [(Vec<B::Buffer>, Vec<B::Buffer>)],
+            s: VitShape,
+            fmt: WeightFormat,
+            act: ActPolicy,
+        ) -> Vec<VitLayer<'b, B::Buffer>> {
+            let (h, inter) = (s.hidden, s.intermediate);
+            p.iter()
+                .map(|(m, v)| {
+                    let qkv = WeightView::full(&m[0], fmt, 3 * h, h).with_act(act);
+                    VitLayer {
+                        norm1: (&v[0], &v[1]),
+                        q: qkv.rows(0, h),
+                        k: qkv.rows(h, h),
+                        v: qkv.rows(2 * h, h),
+                        q_bias: &v[2],
+                        k_bias: &v[3],
+                        v_bias: &v[4],
+                        out: WeightView::full(&m[1], fmt, h, h).with_act(act),
+                        out_bias: &v[5],
+                        norm2: (&v[6], &v[7]),
+                        fc1: WeightView::full(&m[2], fmt, inter, h).with_act(act),
+                        fc1_bias: &v[8],
+                        fc2: WeightView::full(&m[3], fmt, h, inter).with_act(act),
+                        fc2_bias: &v[9],
+                    }
+                })
+                .collect()
+        }
+        let cpu = up(&CpuBackend, &host)?;
+        let mut want = x.clone();
+        let mut cs: Vec<Vec<f32>> = CpuBackend
+            .vit_scratch(s)
+            .iter()
+            .map(|&l| vec![0.0; l])
+            .collect();
+        CpuBackend.vit_layers(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, &mut cs)?;
+        let dev = up(self.b, &host)?;
+        let dl = views::<B>(&dev, s, fmt, a8);
+        let mut xd = self.b.upload(&x)?;
+        let mut ds = self
+            .b
+            .vit_scratch(s)
+            .iter()
+            .map(|&l| self.b.alloc(l.max(1)))
+            .collect::<Result<Vec<_>>>()?;
+        self.b.vit_layers(&mut xd, &dl, s, &mut ds)?;
+        let got = fetch(self.b, &xd, s.tokens * h)?;
+        let exact = matches!(self.b.linear_act(&dl[0].fc1, s.tokens), ActQuant::Exact)
+            && self.b.native_ops().iter().all(|o| *o != Op::VitLayers);
+        self.record(
+            format!(
+                "vit_layers t={} seqs={} h={h} heads={} inter={inter} layers={layers}{}",
+                s.tokens,
+                s.seqs,
+                s.heads,
+                if exact { "" } else { " a8" }
+            ),
+            Some(Op::VitLayers),
+            &got,
+            &want,
+            if exact { 2e-3 } else { 8e-2 },
+        );
+        Ok(())
+    }
+
     /// `attention_full_seqs`: `seqs` sequences of `s.tokens / seqs` rows, each attending to its
     /// own rows. The precision is the one a single sequence gets.
     fn attention_full_seqs(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
@@ -3834,6 +4000,30 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             head_dim: 72,
         },
         3,
+    )?;
+    s.rng = rng;
+    // FG-CLIP 2 (velox_models::fgclip2): the pooling head's attention and an encoder stack of
+    // FP8 layers over three ragged sequences. Their own seed, as above.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0xc11b));
+    s.attention_pool(
+        FullAttnShape {
+            tokens: 3 * 70,
+            heads: 3,
+            head_dim: 64,
+        },
+        3,
+    )?;
+    s.vit_layers(
+        VitShape {
+            tokens: 3 * 70,
+            seqs: 3,
+            hidden: 256,
+            heads: 4,
+            intermediate: 1024,
+            eps: 1e-6,
+            gelu: GeluKind::Tanh,
+        },
+        2,
     )?;
     s.rng = rng;
     s.vision_elementwise(5, 1152)?;

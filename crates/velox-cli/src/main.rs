@@ -4,6 +4,7 @@ mod args;
 mod asr;
 mod bench;
 mod bench_verify;
+mod clip;
 mod drafter;
 mod generate;
 mod profile;
@@ -90,6 +91,11 @@ COMMANDS:
   import-dspine           DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
+  import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
+                          fgclip2 component (serve --clip-artifact, POST /v1/image-relevance)
+      --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
+  clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
+      --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
       --input <path> --output <path> [--to vi|ninfer] [--part-limit <bytes>]
   asr                     Qwen3-ASR on golden clips: stage timings and reference checks
       --gguf <Qwen3-ASR text .gguf> --mmproj <its mmproj .gguf> --golden <dir>
@@ -134,6 +140,8 @@ COMMANDS:
       --dflash-short <n>    short block requests start with (7); = --dflash-drafts: no adaptation
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
+      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): serves POST /v1/image-relevance, coarse stage
+                                on the engine worker, fine stage System One each_image
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -206,6 +214,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-gguf") => weights::import_gguf(a),
         Some("import-hf") => weights::import_hf(a),
         Some("import-dspine") => weights::import_dspine(a),
+        Some("import-fgclip2") => weights::import_fgclip2(a),
+        Some("clip-check") => clip::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
         Some("serve-asr") => serve_asr::run(a),

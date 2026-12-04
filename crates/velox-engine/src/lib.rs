@@ -35,14 +35,16 @@ use velox_core::{Backend, Error as CoreError, KvFormat, StateFormat};
 use velox_frontend::image::{
     decode_data_url, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
 };
+use velox_frontend::clip::{decode_image, ClipTokenizer};
 use velox_frontend::{parse_output, Frontend};
+use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
     EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
     Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    ApiError, ChatEngine, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
+    ApiError, ChatEngine, CoarseOutcome, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
     SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -350,6 +352,22 @@ pub struct QwenEngine<B: Backend> {
     results: ScoreCache,
 }
 
+/// An image-text model served next to the chat model (`POST /v1/image-relevance`'s coarse
+/// stage): FG-CLIP 2 and its tokenizer. It runs on the engine worker between forward calls, in
+/// the chat model's workspace memory.
+pub struct Clip<B: Backend> {
+    pub model: FgClip2<B>,
+    pub tokenizer: ClipTokenizer,
+}
+
+/// Text and images for the worker to embed with [`Clip`]; the answer is the text embedding and
+/// the image embeddings in order.
+struct ClipCall {
+    ids: Vec<u32>,
+    images: Vec<ClipPatches>,
+    reply: mpsc::Sender<Result<(Vec<f32>, Vec<Vec<f32>>), CoreError>>,
+}
+
 /// The model and request handling shared by the HTTP threads and the worker.
 struct Core<B: Backend> {
     b: B,
@@ -357,6 +375,7 @@ struct Core<B: Backend> {
     vision: Option<Qwen35Vision<B>>,
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
+    clip: Option<Clip<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -652,6 +671,7 @@ enum SlotCall {
 enum Msg {
     Job(Job),
     Slot(SlotCall),
+    Clip(ClipCall),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -1048,6 +1068,19 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
+        Self::with_clip(b, model, vision, dflash, None, fe, cfg)
+    }
+
+    /// [`Self::new`] with an image-text model for `POST /v1/image-relevance`.
+    pub fn with_clip(
+        b: B,
+        model: Qwen35Text<B>,
+        vision: Option<Qwen35Vision<B>>,
+        dflash: Option<DFlashModel<B>>,
+        clip: Option<Clip<B>>,
+        fe: Frontend,
+        cfg: EngineConfig,
+    ) -> Result<Self, CoreError> {
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
         let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
@@ -1225,6 +1258,7 @@ where
             model,
             vision,
             dflash,
+            clip,
             fe,
             cfg,
             special,
@@ -1589,6 +1623,18 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
+    /// Embeds a [`ClipCall`]'s text and images and answers it.
+    fn run_clip(&self, c: ClipCall) {
+        let r = match &self.clip {
+            None => Err(CoreError::Unsupported("no image-text model loaded".into())),
+            Some(clip) => clip.model.encode_text(&self.b, &c.ids).and_then(|t| {
+                let refs: Vec<&ClipPatches> = c.images.iter().collect();
+                Ok((t, clip.model.encode_images(&self.b, &refs)?))
+            }),
+        };
+        let _ = c.reply.send(r);
+    }
+
     fn warm_up(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
@@ -1743,6 +1789,24 @@ impl<B: Backend> Core<B> {
                     v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
                 }
             }
+        }
+        if let Some(c) = &self.clip {
+            let t = Instant::now();
+            c.model.reserve(b, ws.scratch_chunks())?;
+            let side = c.model.cfg.pos_side;
+            let p = ClipPatches {
+                data: vec![0.0; side * side * c.model.cfg.patch_features()],
+                gh: side,
+                gw: side,
+            };
+            c.model.encode_images(b, &[&p, &p])?;
+            let (ids, _, _) = c.tokenizer.encode("warm-up", c.model.cfg.text_len)?;
+            c.model.encode_text(b, &ids)?;
+            eprintln!(
+                "warm-up: fgclip2 ({:.0} MB of weights) in {:.1} ms",
+                c.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
         }
         b.synchronize()?;
         for lane in lanes.iter_mut() {
@@ -1992,6 +2056,7 @@ impl<B: Backend> Core<B> {
         }
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
+        let mut clip_calls: Vec<ClipCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -2033,7 +2098,14 @@ impl<B: Backend> Core<B> {
                         match m {
                             Msg::Job(j) => waiting.push_back(j),
                             Msg::Slot(c) => calls.push(c),
+                            Msg::Clip(c) => clip_calls.push(c),
                         }
+                    }
+                    drop(q);
+                    // Between forward calls, with the queue released: a coarse stage is a few
+                    // tens of milliseconds and its caller is waiting on it.
+                    for c in clip_calls.drain(..) {
+                        self.run_clip(c);
                     }
                     break;
                 }
@@ -4613,6 +4685,85 @@ where
             s.holds
                 .iter()
                 .any(|h| h.token == token && h.expires_at_ms > now)
+        })
+    }
+
+    fn relevance(&self) -> bool {
+        self.core.clip.is_some()
+    }
+
+    fn relevance_coarse(
+        &self,
+        query: &str,
+        images: &[&[u8]],
+        max_patches: usize,
+    ) -> Result<CoarseOutcome, ApiError> {
+        let clip = self
+            .core
+            .clip
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no image-text model loaded"))?;
+        let t0 = Instant::now();
+        let (ids, used, truncated) = clip
+            .tokenizer
+            .encode(query, clip.model.cfg.text_len)
+            .map_err(core)?;
+        // Decode and preprocess on several threads (a 256x256 JPEG is ~1 ms).
+        let patch = clip.model.cfg.patch;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16)
+            .min(images.len().max(1));
+        let per = images.len().div_ceil(threads).max(1);
+        let patches: Vec<ClipPatches> = std::thread::scope(|sc| {
+            let handles: Vec<_> = images
+                .chunks(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    sc.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, bytes)| {
+                                let i = c * per + j;
+                                let (rgb, w, h) = decode_image(bytes)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
+                                clip_preprocess(&rgb, w, h, patch, max_patches)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
+                            })
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("image decoding panicked"))))
+                .collect::<Result<Vec<Vec<_>>, _>>()
+                .map(|v| v.into_iter().flatten().collect())
+        })?;
+        let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        self.queue
+            .jobs
+            .lock()
+            .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+            .push_back(Msg::Clip(ClipCall {
+                ids,
+                images: patches,
+                reply: tx,
+            }));
+        self.queue.cv.notify_one();
+        let (text, feats) = rx
+            .recv()
+            .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+            .map_err(core)?;
+        Ok(CoarseOutcome {
+            logits: feats.iter().map(|f| clip.model.logit(f, &text)).collect(),
+            query_tokens: used,
+            query_truncated: truncated,
+            decode_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
         })
     }
 

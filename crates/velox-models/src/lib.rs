@@ -2,6 +2,7 @@
 //! code runs on the CPU oracle, portable CUDA kernels and every hardware branch's tuned kernels.
 
 pub mod experts;
+pub mod fgclip2;
 pub mod qwen3_5;
 pub mod qwen3_asr;
 pub mod qwen4_exp;
