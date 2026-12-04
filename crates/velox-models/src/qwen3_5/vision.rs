@@ -298,6 +298,21 @@ impl<B: Backend> Qwen35Vision<B> {
         }
     }
 
+    /// Whether `n` patches run on the fused stack: it has FP8 layers and the batch has at least
+    /// `VELOX_VISION_FP8_MIN_ROWS` patches (default 3072). Below that its GEMMs have too few row
+    /// tiles to fill the GPU and the stored per-op weights are faster (RTX 5090, one 256x256
+    /// image: 7 vs 23 ms; one 768x768: 29 vs 41 ms; 16 x 256x256 = 3840 rows: 38 vs 18 ms).
+    fn fused_for(&self, n: usize) -> bool {
+        static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let min = *MIN_ROWS.get_or_init(|| {
+            std::env::var("VELOX_VISION_FP8_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3072)
+        });
+        !self.fused.is_empty() && n >= min
+    }
+
     /// The fused stack's geometry for `n` patches of `count` images.
     fn vit_shape(&self, n: usize, count: usize) -> VitShape {
         VitShape {
@@ -466,6 +481,19 @@ impl<B: Backend> Qwen35Vision<B> {
         };
 
         let dbg_t = std::env::var_os("VELOX_DEBUG_PREFIX").is_some();
+        // VELOX_VISION_SYNC_PROF=1: synchronize at each stage and print the device time of each
+        // (slows every encode; for diagnosis only).
+        let sync_prof = std::env::var_os("VELOX_VISION_SYNC_PROF").is_some();
+        let mut marks: Vec<(&'static str, f64)> = Vec::new();
+        let t_sp = std::time::Instant::now();
+        let mut mark = |name: &'static str| -> Result<()> {
+            if sync_prof {
+                b.synchronize()?;
+                marks.push((name, t_sp.elapsed().as_secs_f64() * 1e3));
+            }
+            Ok(())
+        };
+        mark("enter")?;
         let t_all = std::time::Instant::now();
         let mut guard = self
             .ws
@@ -537,6 +565,7 @@ impl<B: Backend> Qwen35Vision<B> {
             ..
         } = ws;
         let t_ws = t_all.elapsed().as_secs_f64() * 1e3;
+        mark("workspace")?;
         match staging.as_mut() {
             Some(st) => {
                 // The device may still be copying the previous call's patches out of it.
@@ -564,8 +593,10 @@ impl<B: Backend> Qwen35Vision<B> {
             None => b.write_at(inp, 0, patches)?,
         }
         let t_up = t_all.elapsed().as_secs_f64() * 1e3;
+        mark("upload")?;
         self.linear_bias(b, inp, &self.patch, x, n)?;
         b.add(x, pos, n * h)?;
+        mark("patch_embed")?;
 
         // Elementwise steps run fused with their neighbours: a projection's bias with the RoPE,
         // GELU or residual add after it, and each residual add with the next layer norm (the
@@ -573,7 +604,8 @@ impl<B: Backend> Qwen35Vision<B> {
         let eps = 1e-6;
         let table = b.rope_table(&positions, rope)?;
         let t_rope = t_all.elapsed().as_secs_f64() * 1e3;
-        if !self.fused.is_empty() {
+        mark("rope_table")?;
+        if self.fused_for(n) {
             // The whole stack in one call (fused kernels where the backend has them), then the
             // merger's layer norm the per-op path fuses into the last residual add.
             let layers = self.vit_layers();
@@ -663,15 +695,27 @@ impl<B: Backend> Qwen35Vision<B> {
                 eps,
             )?;
         }
+        mark("layers")?;
         // Merger (hbuf holds its layer norm): patches are merge-group ordered, so [n, h] is
         // already [n/4, 4h].
         let tokens = n / 4;
         self.linear_bias(b, hbuf, &self.merger_fc1, m, tokens)?;
         b.gelu(m, tokens * self.merger_fc1.0.rows, GeluKind::Erf)?;
+        mark("merger_fc1")?;
         let t_layers = t_all.elapsed().as_secs_f64() * 1e3;
         let mut out = b.alloc(tokens * self.merger_fc2.0.rows)?;
+        mark("out_alloc")?;
         let t_out = t_all.elapsed().as_secs_f64() * 1e3;
         self.linear_bias(b, m, &self.merger_fc2, &mut out, tokens)?;
+        mark("merger_fc2")?;
+        drop(mark);
+        if sync_prof {
+            let mut line = format!("[vision-sync] n {n} x{count}:");
+            for w in marks.windows(2) {
+                line.push_str(&format!(" {} {:.1}", w[1].0, w[1].1 - w[0].1));
+            }
+            eprintln!("{line} ms");
+        }
         if dbg_t {
             eprintln!(
                 "[vision-steps] n {n}: lock {t_lock:.1} ws {t_ws:.1} upload {t_up:.1} rope {t_rope:.1} layers {t_layers:.1} out_alloc {t_out:.1} total {:.1} ms (cumulative)",
