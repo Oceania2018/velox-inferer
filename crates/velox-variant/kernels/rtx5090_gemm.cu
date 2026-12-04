@@ -1004,7 +1004,134 @@ int launch_tma(GemmArgs p) {
     return velox_launch_status();
 }
 
+// Several NVFP4 quantizations of one x (velox_5090_linears_a4): per projection its own divisor,
+// row padding and scale layout, as quantize_a4 writes for it.
+constexpr int kMaxA4Parts = 8;
+struct MultiA4 {
+    uint8_t* codes[kMaxA4Parts];
+    uint8_t* scales[kMaxA4Parts];
+    float divisor[kMaxA4Parts];
+    int m_pad[kMaxA4Parts];
+    int kmajor[kMaxA4Parts];
+    int n;
+    int m_pad_max;
+};
+
+// quant_nvfp4_kernel for every part at once: a 16-value group of x is read and its amax taken
+// once, then each part's scale and codes follow quant_nvfp4_kernel's arithmetic with its divisor
+// (rows in [m, m_pad) of a part are zeros, as there), so every part's codes and scales equal
+// quantize_a4's for it bit for bit.
+__global__ void quant_nvfp4_multi_kernel(const float* __restrict__ x, int m, int k, MultiA4 q) {
+    const int groups = k / 16;
+    const long long g = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= static_cast<long long>(q.m_pad_max) * groups) return;
+    const int row = static_cast<int>(g / groups), grp = static_cast<int>(g % groups);
+    float v[16];
+    float amax = 0.0f;
+    if (row < m) {
+        const float4* src = reinterpret_cast<const float4*>(x + static_cast<long long>(row) * k + grp * 16);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 t = src[i];
+            v[4 * i] = t.x, v[4 * i + 1] = t.y, v[4 * i + 2] = t.z, v[4 * i + 3] = t.w;
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    }
+    for (int p = 0; p < q.n; ++p) {
+        if (row >= q.m_pad[p]) continue;
+        uint2 packed = make_uint2(0, 0);
+        uint8_t s = 0;
+        if (row < m) {
+            const float divisor = q.divisor[p];
+            s = to_e4m3(__fdiv_rn(__fmul_rn(divisor, amax), 6.0f));
+            if (s != 0) {
+                const float ds = from_e4m3(s);
+                uint32_t w[2] = {0, 0};
+#pragma unroll
+                for (int i = 0; i < 16; i += 2) {
+                    const float a = __fdiv_rn(__fmul_rn(v[i], divisor), ds);
+                    const float b = __fdiv_rn(__fmul_rn(v[i + 1], divisor), ds);
+                    w[i / 8] |= e2m1x2(a, b) << (8 * ((i / 2) % 4));
+                }
+                packed = make_uint2(w[0], w[1]);
+            }
+        }
+        const long long gp = static_cast<long long>(row) * groups + grp;  // this part's group index
+        *reinterpret_cast<uint2*>(q.codes[p] + gp * 8) = packed;
+        if (q.kmajor[p])
+            q.scales[p][(static_cast<long long>(grp / 4) * q.m_pad[p] + row) * 4 + grp % 4] = s;
+        else
+            q.scales[p][gp] = s;
+    }
+}
+
+Scratch g_multi;  // velox_5090_linears_a4's per-part codes
+
 }  // namespace
+
+// One NVFP4 projection of velox_5090_linears_a4 (layout shared with the Rust side).
+struct VeloxA4Part {
+    const uint8_t* w;
+    long long parent_rows;
+    long long row_begin;
+    int rows;
+    float input_divisor;
+    float* y;  // [m, rows]
+};
+
+// velox_5090_linear_a4 for each of `n` NVFP4 views of the same x (several projections of one
+// input, each with its own activation divisor): x is read and each group's amax taken once for
+// all of them (quant_nvfp4_multi_kernel), then each GEMM as velox_5090_linear_a4 runs it. Every
+// output equals velox_5090_linear_a4's bit for bit. Same requirements per part; n <= 8.
+VELOX_API int velox_5090_linears_a4(const float* x, int m, long long k, int n, const VeloxA4Part* parts) {
+    if (n < 1 || n > kMaxA4Parts || k % 128 != 0 || m <= 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    MultiA4 q{};
+    q.n = n;
+    size_t off[kMaxA4Parts], total = 0;
+    int mt[kMaxA4Parts];
+    float wd[kMaxA4Parts];
+    for (int i = 0; i < n; ++i) {
+        if (parts[i].row_begin % 128 != 0) return VELOX_ERR_UNSUPPORTED;
+        mt[i] = m_tile(m, parts[i].rows);
+        q.m_pad[i] = (m + mt[i] - 1) / mt[i] * mt[i];
+        q.m_pad_max = q.m_pad[i] > q.m_pad_max ? q.m_pad[i] : q.m_pad_max;
+        q.kmajor[i] = tma_enabled() && mt[i] == Wide::BM ? 1 : 0;
+        q.divisor[i] = parts[i].input_divisor;
+        if (const int e = weight_divisor(parts[i].w, parts[i].parent_rows, k, wd[i])) return e;
+        off[i] = total;
+        total += (static_cast<size_t>(q.m_pad[i]) * k / 2 + static_cast<size_t>(q.m_pad[i]) * k / 16 + 255) / 256 * 256;
+    }
+    uint8_t* buf = g_multi.get(total);
+    if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
+    for (int i = 0; i < n; ++i) {
+        q.codes[i] = buf + off[i];
+        q.scales[i] = buf + off[i] + static_cast<size_t>(q.m_pad[i]) * k / 2;
+    }
+    const long long groups = static_cast<long long>(q.m_pad_max) * (k / 16);
+    quant_nvfp4_multi_kernel<<<velox_grid_1d(groups, 256), 256>>>(x, m, static_cast<int>(k), q);
+    if (const int e = velox_launch_status()) return e;
+    for (int i = 0; i < n; ++i) {
+        const VeloxA4Part& pt = parts[i];
+        GemmArgs p{q.codes[i], q.scales[i], nullptr, pt.w, pt.parent_rows, pt.row_begin, pt.rows, m,
+                   static_cast<int>(k), static_cast<int>(k / 2), 1.0f / (pt.input_divisor * wd[i]), 0, pt.y};
+        p.m_pad = q.m_pad[i];
+        if (q.kmajor[i]) {
+            if (const int e = launch_tma<Wide, kFp4, false>(p); e != VELOX_ERR_UNSUPPORTED) {
+                if (e) return e;
+                continue;
+            }
+            // As velox_5090_linear_a4: row-major scales for the cp.async kernel.
+            uint8_t* codes = quantize_a4(x, m, mt[i], k, pt.input_divisor);
+            if (!codes) return static_cast<int>(cudaErrorMemoryAllocation);
+            p.a = codes;
+            p.a_scales = codes + static_cast<size_t>(q.m_pad[i]) * k / 2;
+        }
+        if (const int e = launch_gemm<kFp4>(p)) return e;
+    }
+    return 0;
+}
 
 // y[m, rows] = nvfp4(x) . W[row_begin.., :]^T for an NVFP4 weight. Requires k % 128 == 0,
 // row_begin % 128 == 0 and 16-byte aligned x rows; returns VELOX_ERR_UNSUPPORTED otherwise.

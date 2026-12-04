@@ -428,6 +428,7 @@ extern "C" {
         input_divisor: f32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_linears_a4(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxA4Part) -> i32;
     fn velox_5090_swiglu_down_a4(
         x: *const f32,
         m: i32,
@@ -647,6 +648,24 @@ fn stream_format(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<i32> {
 /// Measured (bench-linear, A4): [12288,5120] m=8 32.1 vs 36.4 us, m=128 41.6 vs 41.3; [17408,5120]
 /// m=2048 427 vs 327 us.
 const A4_5060_MAX_M: usize = 128;
+
+/// One NVFP4 projection of `velox_5090_linears_a4` (C layout `VeloxA4Part`).
+#[repr(C)]
+struct VeloxA4Part {
+    w: *const u8,
+    parent_rows: i64,
+    row_begin: i64,
+    rows: i32,
+    input_divisor: f32,
+    y: *mut f32,
+}
+
+/// VELOX_LINEARS_A4=0: every NVFP4 projection of a `linears` call quantizes x itself (A/B; one
+/// shared pass is bit-identical).
+fn linears_a4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_LINEARS_A4").map_or(true, |v| v != "0"))
+}
 
 /// Fused NVFP4 / FP8 SwiGLU from here (rtx5090_gemm.cu's prefill tiles start above 64 rows).
 const SWIGLU_MIN_M: usize = 65;
@@ -1647,6 +1666,21 @@ impl CudaKernels for Rtx5090Kernels {
         )
     }
 
+    /// Only where kv_load + attention would take the FP8 value product over f32 rows (and the
+    /// launcher's own limits hold): the direct kernels make exactly those operands from the
+    /// NVFP4 rows.
+    fn attention_cached_direct(&self, s: AttnShape) -> bool {
+        let f32_shape = AttnShape {
+            kv: KvFormat::F32,
+            ..s
+        };
+        s.kv == KvFormat::Nvfp4
+            && s.head_dim == 256
+            && (1..=8).contains(&s.kv_heads)
+            && s.heads % s.kv_heads == 0
+            && self.attention_precision(f32_shape) == AttnPrecision::Fp8QkFp8Pv
+    }
+
     fn attention_cached(
         &self,
         q: &CudaBuffer,
@@ -1655,13 +1689,7 @@ impl CudaKernels for Rtx5090Kernels {
         out: &mut CudaBuffer,
         s: AttnShape,
     ) -> Result<()> {
-        // Only where kv_load + attention would take the FP8 value product over f32 rows: the
-        // direct kernels make exactly those operands from the NVFP4 rows.
-        let f32_shape = AttnShape {
-            kv: KvFormat::F32,
-            ..s
-        };
-        if s.kv != KvFormat::Nvfp4 || self.attention_precision(f32_shape) != AttnPrecision::Fp8QkFp8Pv {
+        if !self.attention_cached_direct(s) {
             return Err(Error::Unsupported("direct cached attention shape".into()));
         }
         // SAFETY: CudaBackend checked the buffers against the shape (check::attention).
@@ -2058,13 +2086,60 @@ impl CudaKernels for Rtx5090Kernels {
                     .run(&p.w, ty, m, y, ld, 0)?;
             }
         }
-        for d in dsts.iter_mut() {
+        // Whole-destination NVFP4 parts at prefill widths (the projections of one input, each with
+        // its own activation divisor): one pass over x quantizes it for all of them.
+        let mut a4: Vec<VeloxA4Part> = Vec::new();
+        let mut a4_done: Vec<(usize, usize)> = Vec::new();
+        let mut a4_k: Option<usize> = None;
+        if linears_a4() && m > A4_5060_MAX_M {
+            for (di, d) in dsts.iter_mut().enumerate() {
+                let ld = d.ld;
+                for (pi, p) in d.parts.iter().enumerate() {
+                    let w = &p.w;
+                    if q8_format(w, m).is_some()
+                        || rs_shared(w, m).is_some()
+                        || ggml_mmvq(w, m).is_some()
+                        || bf16_skinny(w, m)
+                        || p.col != 0
+                        || w.rows != ld
+                    {
+                        continue;
+                    }
+                    if let ActQuant::Nvfp4 { divisor } = self.linear_act(w, m) {
+                        if *a4_k.get_or_insert(w.k) == w.k {
+                            a4.push(VeloxA4Part {
+                                w: w.buf.as_ptr().cast::<u8>(),
+                                parent_rows: w.parent_rows as i64,
+                                row_begin: w.row_begin as i64,
+                                rows: to_i32("rows", w.rows)?,
+                                input_divisor: divisor,
+                                y: d.y.as_mut_ptr(),
+                            });
+                            a4_done.push((di, pi));
+                        }
+                    }
+                }
+            }
+        }
+        if (2..=8).contains(&a4.len()) {
+            let k = a4_k.expect("set with the first part");
+            // SAFETY: every part's view and destination were checked by CudaBackend::linears
+            // (x holds m rows of the parts' common K).
+            status(
+                unsafe { velox_5090_linears_a4(x.as_ptr(), mi, k as i64, a4.len() as i32, a4.as_ptr()) },
+                "rtx5090 linears a4",
+            )?;
+        } else {
+            a4_done.clear();
+        }
+        for (di, d) in dsts.iter_mut().enumerate() {
             let ld = d.ld;
-            for p in d.parts {
+            for (pi, p) in d.parts.iter().enumerate() {
                 let w = &p.w;
                 if q8_format(w, m).is_some()
                     || rs_shared(w, m).is_some()
                     || ggml_mmvq(w, m).is_some()
+                    || a4_done.contains(&(di, pi))
                 {
                     continue;
                 }
