@@ -2034,17 +2034,8 @@ impl<B: Backend> Qwen35Text<B> {
                 ws.kv_f32 = Some((b.alloc(cap)?, b.alloc(cap)?));
             }
             let (kf, vf) = ws.kv_f32.as_mut().expect("allocated above");
-            let all = KvStoreShape {
-                tokens: pos0 + t,
-                pos0: 0,
-                ..store
-            };
-            b.kv_load(kc, vc, kf, vf, all)?;
-            let f32_shape = AttnShape {
-                kv: KvFormat::F32,
-                ..shape
-            };
-            b.attention(&ws.qn, kf, vf, &mut ws.attn, f32_shape)?;
+            // kv_load + attention over the f32 rows, or the backend's direct path (bit-equal).
+            b.attention_cached(&ws.qn, kc, vc, kf, vf, &mut ws.attn, shape)?;
         } else {
             b.attention(&ws.qn, kc, vc, &mut ws.attn, shape)?;
         }

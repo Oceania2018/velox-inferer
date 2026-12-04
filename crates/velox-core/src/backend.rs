@@ -1845,6 +1845,42 @@ pub trait Backend {
         v: &mut Self::Buffer,
         shape: KvStoreShape,
     ) -> Result<()>;
+    /// Causal attention of a prefill chunk over a quantized cache (`shape.kv` not `F32`): the
+    /// default decodes every visible row (`kv_load` of `0 .. pos0 + tokens` into `kf` / `vf`, each
+    /// holding at least that many `kv_heads * head_dim` rows) and runs [`Self::attention`] over
+    /// them as an f32 cache. Backends may instead turn the cache rows straight into the operands
+    /// their attention kernel reads; the output must equal the default's bit for bit (`kf` / `vf`
+    /// are then left with unspecified contents).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        q: &Self::Buffer,
+        k_cache: &Self::Buffer,
+        v_cache: &Self::Buffer,
+        kf: &mut Self::Buffer,
+        vf: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        let all = KvStoreShape {
+            tokens: shape.pos0 + shape.tokens,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pos0: 0,
+            format: shape.kv,
+        };
+        self.kv_load(k_cache, v_cache, kf, vf, all)?;
+        self.attention(
+            q,
+            kf,
+            vf,
+            out,
+            AttnShape {
+                kv: KvFormat::F32,
+                ..shape
+            },
+        )
+    }
     /// Encodes `n` values of the f32 recurrent state `src` into `dst` in `fmt`'s packed layout
     /// (see [`crate::StateFormat`]; bit-exact with `velox_core::state::pack`). `dst` may be
     /// storage from [`Self::alloc_host`]: a checkpoint is written straight to system RAM.

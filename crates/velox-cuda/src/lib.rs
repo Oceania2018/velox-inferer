@@ -795,6 +795,21 @@ pub trait CudaKernels: Send + Sync {
         None
     }
 
+    /// [`Backend::attention_cached`] reading the quantized cache directly (no f32 rows), equal bit
+    /// for bit to `kv_load` then `attention` over f32 rows. `Unsupported` (the default) when this
+    /// shape is not served so; the backend then runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        _q: &CudaBuffer,
+        _k_cache: &CudaBuffer,
+        _v_cache: &CudaBuffer,
+        _out: &mut CudaBuffer,
+        _shape: AttnShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("direct cached attention".into()))
+    }
+
     /// A fused [`Backend::swiglu_down`] (no intermediate), equal bit for bit to `linear_swiglu`
     /// then `linear` of `down`. `Unsupported` (the default) when these views or rows do not fit;
     /// the backend then runs the two. A kernel that has to give up after writing `y` reports
@@ -3348,6 +3363,38 @@ impl Backend for CudaBackend {
         self.timed("kv_load", || {
             self.kernels.kv_load(k_cache, v_cache, k, v, s)
         })
+    }
+
+    fn attention_cached(
+        &self,
+        q: &CudaBuffer,
+        k_cache: &CudaBuffer,
+        v_cache: &CudaBuffer,
+        kf: &mut CudaBuffer,
+        vf: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        // VELOX_KV_DIRECT=0: always kv_load + attention (A/B; the direct path is bit-identical).
+        static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let direct = *DIRECT.get_or_init(|| std::env::var("VELOX_KV_DIRECT").map_or(true, |v| v != "0"));
+        if direct {
+            check::attention(q.len, k_cache.len, v_cache.len, out.len, &shape)?;
+            let op = format!("attention_cached {:?} t={}", shape.kv, shape.tokens);
+            match self.timed(&op, || self.kernels.attention_cached(q, k_cache, v_cache, out, shape)) {
+                Err(Error::Unsupported(_)) => {}
+                r => return r,
+            }
+        }
+        let all = KvStoreShape {
+            tokens: shape.pos0 + shape.tokens,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pos0: 0,
+            format: shape.kv,
+        };
+        self.kv_load(k_cache, v_cache, kf, vf, all)?;
+        self.attention(q, kf, vf, out, AttnShape { kv: KvFormat::F32, ..shape })
     }
 
     fn state_pack(
