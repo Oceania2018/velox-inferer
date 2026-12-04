@@ -3,7 +3,7 @@
 //! and the time of each.
 //!
 //!   velox vision-check --artifact <model .vi> --images <dir of .jpg/.png> [--count 16]
-//!       [--min-pixels 65536] [--max-pixels 65536] [--reps 3] [--gap-ms 0]
+//!       [--min-pixels 65536] [--max-pixels 65536] [--reps 3] [--gap-ms 0] [--order fused-first]
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -101,15 +101,26 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let (gh, gw) = (imgs[0].grid_h, imgs[0].grid_w);
     println!("{} images, grid {gh}x{gw} ({} merged tokens each)", imgs.len(), gh * gw / 4);
 
-    std::env::remove_var("VELOX_VISION_FP8");
-    let base = Qwen35Vision::load(b, &art, text_hidden)?;
-    let (want, t_base) = encode(b, &base, &imgs, reps, gap_ms)?;
-    drop(base);
-    std::env::set_var("VELOX_VISION_FP8", "1");
-    let fused = Qwen35Vision::load(b, &art, text_hidden)?;
-    let (got, t_fused) = encode(b, &fused, &imgs, reps, gap_ms)?;
+    // --order fused-first: the FP8 tower is loaded and timed first (the second one loaded in a
+    // process can time differently: a check that the comparison is not an artifact of order).
+    let run = |fp8: bool| -> Result<(Vec<f32>, f64, usize)> {
+        if fp8 {
+            std::env::set_var("VELOX_VISION_FP8", "1");
+        } else {
+            std::env::remove_var("VELOX_VISION_FP8");
+        }
+        let v = Qwen35Vision::load(b, &art, text_hidden)?;
+        let (out, t) = encode(b, &v, &imgs, reps, gap_ms)?;
+        Ok((out, t, v.cfg.out_hidden))
+    };
+    let ((want, t_base, _), (got, t_fused, w)) = if a.get("order") == Some("fused-first") {
+        let f = run(true)?;
+        (run(false)?, f)
+    } else {
+        let base = run(false)?;
+        (base, run(true)?)
+    };
 
-    let w = fused.cfg.out_hidden;
     let tokens = gh * gw / 4;
     let mut per_image = Vec::new();
     let mut worst_token = 1.0f64;

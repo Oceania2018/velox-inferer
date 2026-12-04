@@ -184,10 +184,16 @@ VELOX_API int velox_vmm_free(void* va, size_t bytes) {
     return vmm_status(vmm().address_free(reinterpret_cast<CUdeviceptr>(va), bytes));
 }
 
+// Defined with the stream-ordered pool below.
+static bool velox_pool_give_back();
+
 VELOX_API int velox_vmm_create(unsigned long long* handle, size_t bytes) {
     const CUmemAllocationProp p = vmm_prop();
     CUmemGenericAllocationHandle h = 0;
-    const int e = vmm_status(vmm().create(&h, bytes, &p, 0));
+    CUresult r = vmm().create(&h, bytes, &p, 0);
+    // Out of memory: the stream-ordered pool may be holding freed blocks (see velox_pool_trim).
+    if (r == CUDA_ERROR_OUT_OF_MEMORY && velox_pool_give_back()) r = vmm().create(&h, bytes, &p, 0);
+    const int e = vmm_status(r);
     *handle = h;
     return e;
 }
@@ -214,6 +220,10 @@ VELOX_API int velox_vmm_unmap(void* va, size_t bytes) {
 
 VELOX_API int velox_cuda_malloc_zeroed(void** ptr, size_t bytes) {
     cudaError_t e = cudaMalloc(ptr, bytes);
+    if (e == cudaErrorMemoryAllocation && velox_pool_give_back()) {
+        cudaGetLastError();
+        e = cudaMalloc(ptr, bytes);
+    }
     if (e != cudaSuccess) return static_cast<int>(e);
     return static_cast<int>(cudaMemset(*ptr, 0, bytes));
 }
@@ -227,23 +237,66 @@ VELOX_API int velox_cuda_free(void* ptr) { return static_cast<int>(cudaFree(ptr)
 // the default stream, so a block freed with cudaFreeAsync is only reused by work queued after its
 // last user. VELOX_POOL_ALLOC_MAX_MIB (default 256; 0 = off) caps the size served from the pool,
 // VELOX_POOL_KEEP_MIB (default 1024) how much freed memory the pool keeps instead of returning it.
-static size_t velox_pool_max_bytes() {
-    static const size_t max_bytes = [] {
+//
+// "Freed" is the point: CUDA's release threshold counts every reserved byte, live ones included,
+// so with more than the threshold in use each synchronize handed the blocks just freed back to the
+// driver and the next allocation of that size mapped them again (WDDM: 0.4-0.5 s for a 98 MB
+// vision output, every call). The threshold is therefore unlimited and a free trims the pool to
+// its live bytes plus the keep; an allocation that runs out of memory elsewhere first takes back
+// all of the pool's unused memory (`velox_pool_give_back`), so it never starves the rest.
+struct VeloxPool {
+    cudaMemPool_t pool = nullptr;
+    size_t max_bytes = 0;
+    unsigned long long keep = 0;
+};
+static const VeloxPool& velox_pool() {
+    static const VeloxPool p = [] {
+        VeloxPool p;
         const char* e = std::getenv("VELOX_POOL_ALLOC_MAX_MIB");
         long mib = e ? std::atol(e) : 256;
-        if (mib <= 0) return size_t(0);
+        if (mib <= 0) return p;
         int dev = 0;
         cudaMemPool_t pool;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetDefaultMemPool(&pool, dev) != cudaSuccess) {
             cudaGetLastError();
-            return size_t(0);
+            return p;
         }
         const char* k = std::getenv("VELOX_POOL_KEEP_MIB");
-        unsigned long long keep = static_cast<unsigned long long>(k ? std::atol(k) : 1024) << 20;
-        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep);
-        return static_cast<size_t>(mib) << 20;
+        p.keep = static_cast<unsigned long long>(k ? std::atol(k) : 1024) << 20;
+        unsigned long long unlimited = ~0ULL;
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &unlimited);
+        p.pool = pool;
+        p.max_bytes = static_cast<size_t>(mib) << 20;
+        return p;
     }();
-    return max_bytes;
+    return p;
+}
+static size_t velox_pool_max_bytes() { return velox_pool().max_bytes; }
+
+// The pool's unused memory back to the driver (all of it, or all but `keep` bytes). Returns
+// whether anything could be released.
+static bool velox_pool_trim(unsigned long long keep) {
+    const VeloxPool& p = velox_pool();
+    if (!p.pool) return false;
+    unsigned long long reserved = 0, used = 0;
+    if (cudaMemPoolGetAttribute(p.pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess ||
+        cudaMemPoolGetAttribute(p.pool, cudaMemPoolAttrUsedMemCurrent, &used) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (reserved <= used + keep) return false;
+    cudaMemPoolTrimTo(p.pool, used + keep);
+    cudaGetLastError();
+    return true;
+}
+
+// Before retrying an allocation that ran out of memory: wait for pending frees, then release
+// every unused pool byte. Returns whether a retry can help.
+static bool velox_pool_give_back() {
+    if (!velox_pool().pool) return false;
+    cudaDeviceSynchronize();
+    cudaGetLastError();
+    return velox_pool_trim(0);
 }
 
 // Zeroed device memory, from the stream-ordered pool when small enough (`*from_pool` = 1), else
@@ -261,7 +314,11 @@ VELOX_API int velox_cuda_malloc_pooled(void** ptr, size_t bytes, int* from_pool)
     return velox_cuda_malloc_zeroed(ptr, bytes);
 }
 
-VELOX_API int velox_cuda_free_pooled(void* ptr) { return static_cast<int>(cudaFreeAsync(ptr, 0)); }
+VELOX_API int velox_cuda_free_pooled(void* ptr) {
+    const cudaError_t e = cudaFreeAsync(ptr, 0);
+    velox_pool_trim(velox_pool().keep);
+    return static_cast<int>(e);
+}
 
 VELOX_API int velox_cuda_htod(void* dst, const void* src, size_t bytes) {
     return static_cast<int>(cudaMemcpy(dst, src, bytes, cudaMemcpyDefault));
