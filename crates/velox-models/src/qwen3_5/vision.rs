@@ -4,7 +4,9 @@
 use std::sync::Mutex;
 
 use serde_json::Value;
-use velox_core::backend::{Backend, FullAttnShape, GeluKind, RopeLayout, RopePosShape, WeightView};
+use velox_core::backend::{
+    Backend, Fence, FullAttnShape, GeluKind, RopeLayout, RopePosShape, VitLayer, VitRope, VitShape, WeightView,
+};
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
 
@@ -70,6 +72,22 @@ impl VisionConfig {
     }
 }
 
+/// A layer's matrices re-encoded to FP8 rows for the fused stack (`VELOX_VISION_FP8=1`).
+struct FusedLayer {
+    q: WDesc,
+    k: WDesc,
+    v: WDesc,
+    out: WDesc,
+    fc1: WDesc,
+    fc2: WDesc,
+}
+
+/// Whether the tower runs its layers as one `vit_layers_rope` stack on FP8 weights (activations
+/// rounded to FP8 too): `VELOX_VISION_FP8=1`. Off by default.
+fn vision_fp8() -> bool {
+    std::env::var("VELOX_VISION_FP8").is_ok_and(|v| v == "1")
+}
+
 struct VLayer {
     norm1: (usize, usize),
     norm2: (usize, usize),
@@ -89,6 +107,8 @@ pub struct Qwen35Vision<B: Backend> {
     pos_table: Vec<f32>,
     patch: (WDesc, usize),
     layers: Vec<VLayer>,
+    /// The layers' FP8 matrices when the stack runs fused (empty: per-op, as stored).
+    fused: Vec<FusedLayer>,
     merger_norm: (usize, usize),
     merger_fc1: (WDesc, usize),
     merger_fc2: (WDesc, usize),
@@ -115,6 +135,16 @@ struct VisionWs<B: Backend> {
     o: B::Buffer,
     f: B::Buffer,
     m: B::Buffer,
+    /// `vit_layers_rope` scratch (fused stacks only).
+    vit: Vec<B::Buffer>,
+    /// The patches on the device (`[cap, patch_features]`), written from `staging`.
+    inp: B::Buffer,
+    /// Pinned system memory the patches are copied into first (`None`: the backend has none; they
+    /// go through `write_at`). A pageable upload of 100 MB took 12-530 ms under WSL2.
+    staging: Option<B::Buffer>,
+    /// The point after the device's last copy out of `staging`: the next call waits for it before
+    /// overwriting (`Some(None)`: no fences, synchronize).
+    copied: Option<Option<Fence>>,
     /// Physical memory of the buffers above beyond the text workspace's (see
     /// [`Qwen35Vision::encode_in`]). Declared last, so the buffers mapping it drop first.
     _own: Vec<B::Chunk>,
@@ -205,6 +235,23 @@ impl<B: Backend> Qwen35Vision<B> {
                 fc2: lin(&mut l, &p("mlp/fc2"), &p("mlp/fc2_bias"), h)?,
             });
         }
+        let fused = if vision_fp8() {
+            (0..cfg.depth)
+                .map(|n| {
+                    let p = |s: &str| format!("vision/layers/{n}/{s}");
+                    Ok(FusedLayer {
+                        q: l.matrix_fp8(&p("attention/query"))?,
+                        k: l.matrix_fp8(&p("attention/key"))?,
+                        v: l.matrix_fp8(&p("attention/value"))?,
+                        out: l.matrix_fp8(&p("attention/output"))?,
+                        fc1: l.matrix_fp8(&p("mlp/fc1"))?,
+                        fc2: l.matrix_fp8(&p("mlp/fc2"))?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let merged = h * cfg.merge * cfg.merge;
         let merger_norm = (
             l.param("vision/merger/norm_weight", h)?,
@@ -230,6 +277,7 @@ impl<B: Backend> Qwen35Vision<B> {
             pos_table,
             patch,
             layers,
+            fused,
             merger_norm,
             merger_fc1,
             merger_fc2,
@@ -248,6 +296,45 @@ impl<B: Backend> Qwen35Vision<B> {
             rows: d.rows,
             act: d.act,
         }
+    }
+
+    /// The fused stack's geometry for `n` patches of `count` images.
+    fn vit_shape(&self, n: usize, count: usize) -> VitShape {
+        VitShape {
+            tokens: n,
+            seqs: count,
+            hidden: self.cfg.hidden,
+            heads: self.cfg.heads,
+            intermediate: self.cfg.intermediate,
+            eps: 1e-6,
+            gelu: GeluKind::Tanh,
+            rope: true,
+        }
+    }
+
+    /// The fused stack's layers: FP8 matrices, the stored norms and biases.
+    fn vit_layers(&self) -> Vec<VitLayer<'_, B::Buffer>> {
+        let p = |i: usize| &self.params[i];
+        self.layers
+            .iter()
+            .zip(&self.fused)
+            .map(|(l, f)| VitLayer {
+                norm1: (p(l.norm1.0), p(l.norm1.1)),
+                q: self.view(&f.q),
+                k: self.view(&f.k),
+                v: self.view(&f.v),
+                q_bias: p(l.q.1),
+                k_bias: p(l.k.1),
+                v_bias: p(l.v.1),
+                out: self.view(&f.out),
+                out_bias: p(l.out.1),
+                norm2: (p(l.norm2.0), p(l.norm2.1)),
+                fc1: self.view(&f.fc1),
+                fc1_bias: p(l.fc1.1),
+                fc2: self.view(&f.fc2),
+                fc2_bias: p(l.fc2.1),
+            })
+            .collect()
     }
 
     /// `y = x . W^T + bias` for `m` rows.
@@ -400,8 +487,15 @@ impl<B: Backend> Qwen35Vision<B> {
             let inter = c.intermediate.max(self.merger_fc1.0.rows);
             // `pos` persists across calls with the grid, so it is not in shared memory.
             let (hn, fn_) = (n * h, n * inter);
-            let lens = [hn, hn, hn, hn, hn, hn, hn, fn_, fn_];
-            let (bufs, own) = alloc_over(b, &lens, shared)?;
+            let feat = c.patch_features();
+            let mut lens = vec![hn, hn, hn, hn, hn, hn, hn, fn_, fn_, n * feat];
+            if !self.fused.is_empty() {
+                lens.extend(b.vit_scratch(self.vit_shape(n, count)));
+            }
+            let (mut bufs, own) = alloc_over(b, &lens, shared)?;
+            let vit = bufs.split_off(10);
+            let inp = bufs.pop().expect("ten buffers");
+            let staging = b.alloc_host(n * feat).ok().filter(|s| b.host_bytes(s).is_some());
             let [x, hb, attn, q, k, v, o, f, m]: [B::Buffer; 9] =
                 bufs.try_into().ok().expect("nine buffers");
             *guard = Some(VisionWs {
@@ -417,6 +511,10 @@ impl<B: Backend> Qwen35Vision<B> {
                 o,
                 f,
                 m,
+                vit,
+                inp,
+                staging,
+                copied: None,
                 _own: own,
             });
         }
@@ -432,12 +530,41 @@ impl<B: Backend> Qwen35Vision<B> {
             o,
             f,
             m,
+            vit,
+            inp,
+            staging,
+            copied,
             ..
         } = ws;
         let t_ws = t_all.elapsed().as_secs_f64() * 1e3;
-        let input = b.upload(patches)?;
+        match staging.as_mut() {
+            Some(st) => {
+                // The device may still be copying the previous call's patches out of it.
+                match copied.take() {
+                    Some(Some(f)) => f.wait()?,
+                    Some(None) => b.synchronize()?,
+                    None => {}
+                }
+                let dst = b.host_bytes_mut(st).expect("pinned staging");
+                // SAFETY: f32 has no invalid bit patterns; the slice covers exactly `patches`.
+                let src = unsafe {
+                    std::slice::from_raw_parts(patches.as_ptr().cast::<u8>(), std::mem::size_of_val(patches))
+                };
+                // Several threads: one copies ~6 GB/s, a batch of 512x512 images is 100 MB.
+                let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
+                let per = src.len().div_ceil(threads).div_ceil(64) * 64;
+                std::thread::scope(|sc| {
+                    for (d, s) in dst[..src.len()].chunks_mut(per).zip(src.chunks(per)) {
+                        sc.spawn(move || d.copy_from_slice(s));
+                    }
+                });
+                b.copy(st, 0, inp, 0, patches.len())?;
+                *copied = Some(b.fence()?);
+            }
+            None => b.write_at(inp, 0, patches)?,
+        }
         let t_up = t_all.elapsed().as_secs_f64() * 1e3;
-        self.linear_bias(b, &input, &self.patch, x, n)?;
+        self.linear_bias(b, inp, &self.patch, x, n)?;
         b.add(x, pos, n * h)?;
 
         // Elementwise steps run fused with their neighbours: a projection's bias with the RoPE,
@@ -446,6 +573,22 @@ impl<B: Backend> Qwen35Vision<B> {
         let eps = 1e-6;
         let table = b.rope_table(&positions, rope)?;
         let t_rope = t_all.elapsed().as_secs_f64() * 1e3;
+        if !self.fused.is_empty() {
+            // The whole stack in one call (fused kernels where the backend has them), then the
+            // merger's layer norm the per-op path fuses into the last residual add.
+            let layers = self.vit_layers();
+            let r = VitRope { table: &table, positions: &positions, shape: rope };
+            b.vit_layers_rope(x, &layers, self.vit_shape(n, count), r, vit)?;
+            b.layer_norm(
+                x,
+                &self.params[self.merger_norm.0],
+                &self.params[self.merger_norm.1],
+                hbuf,
+                n,
+                h,
+                eps,
+            )?;
+        } else {
         if let Some(first) = self.layers.first() {
             b.layer_norm(
                 x,
@@ -507,6 +650,7 @@ impl<B: Backend> Qwen35Vision<B> {
                 h,
                 eps,
             )?;
+        }
         }
         if self.layers.is_empty() {
             b.layer_norm(

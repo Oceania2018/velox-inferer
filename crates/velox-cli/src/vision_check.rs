@@ -1,0 +1,127 @@
+//! `velox vision-check`: the Qwen3.5 vision tower per op on its stored weights against the fused
+//! FP8 stack (`VELOX_VISION_FP8=1`) on the same images: cosine of every merged token's embedding,
+//! and the time of each.
+//!
+//!   velox vision-check --artifact <model .vi> --images <dir of .jpg/.png> [--count 16]
+//!       [--min-pixels 65536] [--max-pixels 65536] [--reps 3]
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use velox_core::{Backend, Error, Result};
+use velox_frontend::clip::decode_image;
+use velox_frontend::image::{preprocess, ImagePatches};
+use velox_models::qwen3_5::Qwen35Vision;
+use velox_weights::Artifact;
+
+use crate::args::Args;
+use crate::select::Selected;
+use crate::weights::required;
+
+pub fn run(a: &Args) -> Result<ExitCode> {
+    match crate::select::backend(a)? {
+        Selected::Cpu(b) => check(&b, a),
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => check(&b, a),
+    }
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+    let na: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    dot / (na * nb).max(1e-30)
+}
+
+/// Every image of the batch at once (one grid), the embeddings downloaded; and the median time
+/// of `reps` more encodes.
+fn encode<B: Backend>(b: &B, v: &Qwen35Vision<B>, imgs: &[ImagePatches], reps: usize) -> Result<(Vec<f32>, f64)> {
+    let (gh, gw) = (imgs[0].grid_h, imgs[0].grid_w);
+    let patches: Vec<f32> = imgs.iter().flat_map(|i| i.data.iter().copied()).collect();
+    let out = v.encode_many(b, &patches, gh, gw, imgs.len())?;
+    let rows = imgs.len() * gh * gw / 4 * v.cfg.out_hidden;
+    let mut host = vec![0f32; rows];
+    b.download(&out, &mut host)?;
+    let mut times = Vec::new();
+    for _ in 0..reps {
+        b.synchronize()?;
+        let t = Instant::now();
+        let o = v.encode_many(b, &patches, gh, gw, imgs.len())?;
+        b.synchronize()?;
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+        drop(o);
+    }
+    times.sort_by(f64::total_cmp);
+    Ok((host, times.get(times.len() / 2).copied().unwrap_or(0.0)))
+}
+
+fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
+    let art = Artifact::open(Path::new(required(a, "artifact")?)).map_err(|e| Error::Config(e.to_string()))?;
+    let text_hidden = art.components()["text"]["config"]["hidden_size"]
+        .as_u64()
+        .ok_or_else(|| Error::Config("artifact text config has no hidden_size".into()))? as usize;
+    let count: usize = a.parse("count", 16)?;
+    let reps: usize = a.parse("reps", 3)?;
+    let min_px: u64 = a.parse("min-pixels", 65536)?;
+    let max_px: u64 = a.parse("max-pixels", 65536)?;
+    let dir = Path::new(required(a, "images")?);
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| Error::Config(format!("{}: {e}", dir.display())))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jpg" || x == "png"))
+        .collect();
+    files.sort();
+    let mut imgs = Vec::new();
+    for f in files {
+        let bytes = std::fs::read(&f).map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;
+        let (rgb, w, h) = decode_image(&bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let p = preprocess(&rgb, w, h, min_px, max_px).map_err(|e| Error::Config(e.to_string()))?;
+        // One grid per batch: the first image's.
+        if imgs.first().is_none_or(|f: &ImagePatches| (f.grid_h, f.grid_w) == (p.grid_h, p.grid_w)) {
+            imgs.push(p);
+        }
+        if imgs.len() == count {
+            break;
+        }
+    }
+    if imgs.is_empty() {
+        return Err(Error::Config("no images".into()));
+    }
+    let (gh, gw) = (imgs[0].grid_h, imgs[0].grid_w);
+    println!("{} images, grid {gh}x{gw} ({} merged tokens each)", imgs.len(), gh * gw / 4);
+
+    std::env::remove_var("VELOX_VISION_FP8");
+    let base = Qwen35Vision::load(b, &art, text_hidden)?;
+    let (want, t_base) = encode(b, &base, &imgs, reps)?;
+    drop(base);
+    std::env::set_var("VELOX_VISION_FP8", "1");
+    let fused = Qwen35Vision::load(b, &art, text_hidden)?;
+    let (got, t_fused) = encode(b, &fused, &imgs, reps)?;
+
+    let w = fused.cfg.out_hidden;
+    let tokens = gh * gw / 4;
+    let mut per_image = Vec::new();
+    let mut worst_token = 1.0f64;
+    for i in 0..imgs.len() {
+        let mut sum = 0.0;
+        for t in 0..tokens {
+            let r = (i * tokens + t) * w;
+            let c = cos(&want[r..r + w], &got[r..r + w]);
+            worst_token = worst_token.min(c);
+            sum += c;
+        }
+        per_image.push(sum / tokens as f64);
+    }
+    let mean = per_image.iter().sum::<f64>() / per_image.len() as f64;
+    let min = per_image.iter().copied().fold(1.0, f64::min);
+    println!("token cosine, fused FP8 vs per-op: mean {mean:.5}, worst image {min:.5}, worst token {worst_token:.5}");
+    println!(
+        "encode {} images: per-op {t_base:.1} ms ({:.2} ms/image), fused FP8 {t_fused:.1} ms ({:.2} ms/image), {:.2}x",
+        imgs.len(),
+        t_base / imgs.len() as f64,
+        t_fused / imgs.len() as f64,
+        t_base / t_fused.max(1e-9)
+    );
+    Ok(ExitCode::SUCCESS)
+}
