@@ -244,6 +244,10 @@ struct ClipWs<B: Backend> {
     rows: usize,
     /// A batch's pixels, `[rows, patch_features]` bytes, and as model input (f32).
     pixels: B::Buffer,
+    /// Pinned system memory the pixels are packed into and copied from (`None`: the backend has
+    /// none; they go through `write_at`). Reused per batch: the batch's download waits for its
+    /// copy before the next batch packs.
+    staging: Option<B::Buffer>,
     input: B::Buffer,
     x: B::Buffer,
     scratch: Vec<B::Buffer>,
@@ -491,9 +495,14 @@ impl<B: Backend> FgClip2<B> {
         let scratch = bufs.split_off(11);
         let [pixels, input, x, hn, k, v, pooled, po, pn, pf, p2]: [B::Buffer; 11] =
             bufs.try_into().ok().expect("eleven buffers");
+        let staging = b
+            .alloc_host((rows * feat).div_ceil(4))
+            .ok()
+            .filter(|s| b.host_bytes(s).is_some());
         *guard = Some(ClipWs {
             rows,
             pixels,
+            staging,
             input,
             x,
             scratch,
@@ -587,18 +596,28 @@ impl<B: Backend> FgClip2<B> {
             for chunk in idx.chunks(per) {
                 let (count, n) = (chunk.len(), chunk.len() * len);
                 let mut t = std::time::Instant::now();
-                // The pixels as bytes packed into words, into the persistent buffer.
-                let mut words = vec![0f32; (n * feat).div_ceil(4)];
-                {
-                    // SAFETY: `words` holds at least n * feat bytes; any bit pattern is an f32.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4)
-                    };
+                // The pixels as bytes, packed straight into pinned memory and copied from there
+                // (or packed into words and written, without it).
+                let words = (n * feat).div_ceil(4);
+                let pack = |bytes: &mut [u8]| {
                     for (j, &i) in chunk.iter().enumerate() {
                         bytes[j * len * feat..(j + 1) * len * feat].copy_from_slice(&images[i].data);
                     }
+                };
+                match ws.staging.as_mut() {
+                    Some(st) => {
+                        pack(b.host_bytes_mut(st).expect("pinned staging"));
+                        b.copy(st, 0, &mut ws.pixels, 0, words)?;
+                    }
+                    None => {
+                        let mut w = vec![0f32; words];
+                        // SAFETY: `w` holds at least n * feat bytes; any bit pattern is an f32.
+                        pack(unsafe {
+                            std::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), words * 4)
+                        });
+                        b.write_at(&mut ws.pixels, 0, &w)?;
+                    }
                 }
-                b.write_at(&mut ws.pixels, 0, &words)?;
                 lap(b, 0, &mut t)?;
                 b.lookup_u8(&ws.pixels, &self.pixel_lut, &mut ws.input, n * feat)?;
                 self.linear_bias(b, &ws.input, &self.patch, &mut ws.x, n)?;
