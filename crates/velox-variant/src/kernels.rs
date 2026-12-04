@@ -971,6 +971,8 @@ extern "C" {
         eps: f32,
         scratch: *mut std::ffi::c_void,
         scratch_bytes: i64,
+        rope_table: *const f32,
+        rotary: i32,
     ) -> i32;
 }
 
@@ -978,6 +980,91 @@ extern "C" {
 /// comparisons with the composed path).
 fn vit_fused() -> bool {
     std::env::var("VELOX_VIT_FUSED").map_or(true, |v| v != "0")
+}
+
+impl Rtx5090Kernels {
+    /// The fused encoder layers: vit_layers, or vit_layers_rope with `rope` (its table and
+    /// rotary dims).
+    fn vit_run(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        rope: Option<(&CudaBuffer, usize)>,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        let [buf] = scratch else {
+            return Err(Error::Shape(format!(
+                "fused vit_layers: {} scratch buffers, expected 1",
+                scratch.len()
+            )));
+        };
+        let (h, inter) = (s.hidden, s.intermediate);
+        for l in layers {
+            let (q, k, v) = (
+                fp8_view(&l.q, h, h, "q")?,
+                fp8_view(&l.k, h, h, "k")?,
+                fp8_view(&l.v, h, h, "v")?,
+            );
+            // q, k and v run as one GEMM over adjacent rows of one parent.
+            if q.0 != k.0 || k.0 != v.0 || k.2 != q.2 + h as i64 || v.2 != k.2 + h as i64 {
+                return Err(Error::Unsupported(
+                    "fused vit_layers: q, k, v are not adjacent rows of one parent".into(),
+                ));
+            }
+            let (out, fc1, fc2) = (
+                fp8_view(&l.out, h, h, "out")?,
+                fp8_view(&l.fc1, inter, h, "fc1")?,
+                fp8_view(&l.fc2, h, inter, "fc2")?,
+            );
+            let c = VeloxVitLayer {
+                ln1_w: l.norm1.0.as_ptr(),
+                ln1_b: l.norm1.1.as_ptr(),
+                qkv_w: q.0,
+                qkv_parent_rows: q.1,
+                qkv_row_begin: q.2,
+                q_b: l.q_bias.as_ptr(),
+                k_b: l.k_bias.as_ptr(),
+                v_b: l.v_bias.as_ptr(),
+                out_w: out.0,
+                out_parent_rows: out.1,
+                out_row_begin: out.2,
+                out_b: l.out_bias.as_ptr(),
+                ln2_w: l.norm2.0.as_ptr(),
+                ln2_b: l.norm2.1.as_ptr(),
+                fc1_w: fc1.0,
+                fc1_parent_rows: fc1.1,
+                fc1_row_begin: fc1.2,
+                fc1_b: l.fc1_bias.as_ptr(),
+                fc2_w: fc2.0,
+                fc2_parent_rows: fc2.1,
+                fc2_row_begin: fc2.2,
+                fc2_b: l.fc2_bias.as_ptr(),
+            };
+            // SAFETY: CudaBackend validated x against the shape; the scratch is the size
+            // vit_scratch asked for (the kernel checks it again); the views were checked above.
+            status(
+                unsafe {
+                    velox_5090_vit_layer(
+                        x.as_mut_ptr(),
+                        &c,
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("seqs", s.seqs)?,
+                        to_i32("hidden", h)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("intermediate", inter)?,
+                        s.eps,
+                        buf.as_mut_ptr().cast(),
+                        (buf.len() * 4) as i64,
+                        rope.map_or(std::ptr::null(), |(t, _)| t.as_ptr()),
+                        rope.map_or(0, |(_, r)| r as i32),
+                    )
+                },
+                "rtx5090 vit_layer",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// An FP8 row-scaled view's (parent payload, parent rows, first row), checked for `rows` x `k`.
@@ -1251,6 +1338,7 @@ impl CudaKernels for Rtx5090Kernels {
             Op::LinearSwiglu,
             Op::MoeExperts,
             Op::VitLayers,
+            Op::VitLayersRope,
         ]
     }
 
@@ -1634,75 +1722,27 @@ impl CudaKernels for Rtx5090Kernels {
         s: VitShape,
         scratch: &mut [CudaBuffer],
     ) -> Result<()> {
-        let [buf] = scratch else {
-            return Err(Error::Shape(format!(
-                "fused vit_layers: {} scratch buffers, expected 1",
-                scratch.len()
+        self.vit_run(x, layers, s, None, scratch)
+    }
+
+    fn vit_layers_rope(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        table: &CudaBuffer,
+        rope: velox_core::backend::RopePosShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        // One rotary block over each whole head (the rope_table's rotate-half layout).
+        if rope.rotary_dim != s.head_dim() {
+            return Err(Error::Unsupported(format!(
+                "fused vit_layers_rope: rotary_dim {} of head_dim {}",
+                rope.rotary_dim,
+                s.head_dim()
             )));
-        };
-        let (h, inter) = (s.hidden, s.intermediate);
-        for l in layers {
-            let (q, k, v) = (
-                fp8_view(&l.q, h, h, "q")?,
-                fp8_view(&l.k, h, h, "k")?,
-                fp8_view(&l.v, h, h, "v")?,
-            );
-            // q, k and v run as one GEMM over adjacent rows of one parent.
-            if q.0 != k.0 || k.0 != v.0 || k.2 != q.2 + h as i64 || v.2 != k.2 + h as i64 {
-                return Err(Error::Unsupported(
-                    "fused vit_layers: q, k, v are not adjacent rows of one parent".into(),
-                ));
-            }
-            let (out, fc1, fc2) = (
-                fp8_view(&l.out, h, h, "out")?,
-                fp8_view(&l.fc1, inter, h, "fc1")?,
-                fp8_view(&l.fc2, h, inter, "fc2")?,
-            );
-            let c = VeloxVitLayer {
-                ln1_w: l.norm1.0.as_ptr(),
-                ln1_b: l.norm1.1.as_ptr(),
-                qkv_w: q.0,
-                qkv_parent_rows: q.1,
-                qkv_row_begin: q.2,
-                q_b: l.q_bias.as_ptr(),
-                k_b: l.k_bias.as_ptr(),
-                v_b: l.v_bias.as_ptr(),
-                out_w: out.0,
-                out_parent_rows: out.1,
-                out_row_begin: out.2,
-                out_b: l.out_bias.as_ptr(),
-                ln2_w: l.norm2.0.as_ptr(),
-                ln2_b: l.norm2.1.as_ptr(),
-                fc1_w: fc1.0,
-                fc1_parent_rows: fc1.1,
-                fc1_row_begin: fc1.2,
-                fc1_b: l.fc1_bias.as_ptr(),
-                fc2_w: fc2.0,
-                fc2_parent_rows: fc2.1,
-                fc2_row_begin: fc2.2,
-                fc2_b: l.fc2_bias.as_ptr(),
-            };
-            // SAFETY: CudaBackend validated x against the shape; the scratch is the size
-            // vit_scratch asked for (the kernel checks it again); the views were checked above.
-            status(
-                unsafe {
-                    velox_5090_vit_layer(
-                        x.as_mut_ptr(),
-                        &c,
-                        to_i32("tokens", s.tokens)?,
-                        to_i32("seqs", s.seqs)?,
-                        to_i32("hidden", h)?,
-                        to_i32("heads", s.heads)?,
-                        to_i32("intermediate", inter)?,
-                        s.eps,
-                        buf.as_mut_ptr().cast(),
-                        (buf.len() * 4) as i64,
-                    )
-                },
-                "rtx5090 vit_layer",
-            )?;
         }
-        Ok(())
+        self.vit_run(x, layers, s, Some((table, rope.rotary_dim)), scratch)
     }
 
     fn attention_full_seqs(
