@@ -428,6 +428,25 @@ extern "C" {
         input_divisor: f32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_swiglu_down_a4(
+        x: *const f32,
+        m: i32,
+        wg: *const u8,
+        parent_rows_g: i64,
+        row_begin_g: i64,
+        wu: *const u8,
+        parent_rows_u: i64,
+        row_begin_u: i64,
+        k: i64,
+        rows: i32,
+        input_divisor: f32,
+        wd: *const u8,
+        parent_rows_d: i64,
+        row_begin_d: i64,
+        rows_d: i32,
+        input_divisor_d: f32,
+        y: *mut f32,
+    ) -> i32;
     fn velox_5090_linear_swiglu_a8(
         x: *const f32,
         m: i32,
@@ -2358,6 +2377,51 @@ impl CudaKernels for Rtx5090Kernels {
             },
             "rtx5060 gdn step",
         )
+    }
+
+    fn swiglu_down(
+        &self,
+        x: &CudaBuffer,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+    ) -> Result<()> {
+        // All NVFP4 at widths the 5090 A4 GEMMs serve (linear_swiglu's and linear's own choices):
+        // the SwiGLU epilogue writes the down projection's NVFP4 input directly.
+        let (Some(ActQuant::Nvfp4 { divisor }), ActQuant::Nvfp4 { divisor: dd }) =
+            (self.linear_swiglu_act(gate, up, m), self.linear_act(down, m))
+        else {
+            return Err(Error::Unsupported("swiglu_down formats".into()));
+        };
+        if m <= A4_5060_MAX_M || gate.format != WeightFormat::Nvfp4 || down.k != gate.rows {
+            return Err(Error::Unsupported("swiglu_down shape".into()));
+        }
+        // SAFETY: CudaBackend checked x, the views and y (check::linear for both GEMMs).
+        let r = unsafe {
+            velox_5090_swiglu_down_a4(
+                x.as_ptr(),
+                to_i32("m", m)?,
+                gate.buf.as_ptr().cast(),
+                gate.parent_rows as i64,
+                gate.row_begin as i64,
+                up.buf.as_ptr().cast(),
+                up.parent_rows as i64,
+                up.row_begin as i64,
+                gate.k as i64,
+                to_i32("rows", gate.rows)?,
+                divisor,
+                down.buf.as_ptr().cast(),
+                down.parent_rows as i64,
+                down.row_begin as i64,
+                to_i32("rows", down.rows)?,
+                dd,
+                y.as_mut_ptr(),
+            )
+        };
+        // VELOX_ERR_UNSUPPORTED becomes Error::Unsupported: the backend runs the two calls.
+        status(r, "rtx5090 swiglu_down a4")
     }
 
     fn linear_swiglu_act(

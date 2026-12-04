@@ -253,6 +253,15 @@ struct GemmArgs {
     float alpha2;
     int m_pad;                // TMA path: activation rows as quantized (its scales are k64-major)
     int m_major;              // block order (block_order); 0: weight tiles fastest
+    // SwiGLU only (velox_5090_swiglu_down_a4): when q_codes is set the epilogue writes, instead of
+    // the f32 output, that output as the next projection's NVFP4 input: exactly the codes and
+    // scales quantize_a4 writes from the f32 values (divisor q_div, scales k64-major when
+    // q_kmajor, rows padded to q_m_pad; padding rows are left unwritten, their products unused).
+    uint8_t* q_codes;
+    uint8_t* q_scales;
+    float q_div;
+    int q_m_pad;
+    int q_kmajor;
 };
 
 __device__ __forceinline__ const uint8_t* fp4_scale_plane(const uint8_t* w, long long parent_rows, int kb) {
@@ -318,6 +327,85 @@ __device__ __forceinline__ void load_stage(Smem<C, SW>& s, const GemmArgs& p, in
     }
 }
 
+// The SwiGLU epilogue writing the next projection's NVFP4 input (GemmArgs::q_codes). A warp's
+// output columns come in 16-wide groups (n8 tiles 2j and 2j + 1 of its NT / 2): one NVFP4 block of
+// the next projection's K. A lane holds 4 of its 16 values per row (columns 2q, 2q + 1, 8 + 2q,
+// 9 + 2q), the block's amax is the quad's, and every value goes through quant_nvfp4_kernel's
+// arithmetic (the f32 values are the ones the plain SwiGLU epilogue stores), so codes and scales
+// match quantize_a4 of that output bit for bit.
+template <class C, int KIND>
+__device__ __forceinline__ void swiglu_store_a4(const float (&acc)[C::MT][C::NT][4], const GemmArgs& p, int m0,
+                                                int n0, int wm, int wn, int lane) {
+    static_assert(C::NT % 4 == 0, "SwiGLU NVFP4 epilogue: a warp's columns must be whole 16-column groups");
+    constexpr int WROWS = C::MT * 16;
+    const int g = lane >> 2, q = lane & 3;
+    const int kq = p.rows;  // the next projection's K
+    const uint16_t* gs = reinterpret_cast<const uint16_t*>(p.w + (p.parent_rows * p.kb + 255) / 256 * 256);
+    const uint16_t* us = reinterpret_cast<const uint16_t*>(p.w2 + (p.parent_rows2 * p.kb + 255) / 256 * 256);
+#pragma unroll
+    for (int j = 0; j < C::NT / 4; ++j) {
+        const int col0 = n0 + wn * (C::NT * 4) + j * 16;  // the group's first column
+        float fg[2][2], fu[2][2];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int n = col0 + s * 8 + 2 * q;
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                fg[s][e] = p.alpha, fu[s][e] = p.alpha2;
+                if (KIND == kFp8) {
+                    const bool in = n + e < p.rows;
+                    fg[s][e] = in ? __uint_as_float(static_cast<uint32_t>(gs[p.row_begin + n + e]) << 16) : 0.0f;
+                    fu[s][e] = in ? __uint_as_float(static_cast<uint32_t>(us[p.row_begin2 + n + e]) << 16) : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                // Every lane computes (the quad's shuffles need all 32); only real rows store.
+                const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
+                const float xs = KIND == kFp8 && t < p.m ? p.a_row[t] : 1.0f;
+                float v[2][2];
+                float amax = 0.0f;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float gv = acc[mt][2 * j + s][2 * h + e] * fg[s][e] * xs;
+                        const float uv = acc[mt][2 * j + s + C::NT / 2][2 * h + e] * fu[s][e] * xs;
+                        v[s][e] = gv / (1.0f + expf(-gv)) * uv;
+                        amax = fmaxf(amax, fabsf(v[s][e]));
+                    }
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                const uint8_t sc = to_e4m3(__fdiv_rn(__fmul_rn(p.q_div, amax), 6.0f));
+                uint32_t lo = 0, hi = 0;
+                if (sc != 0) {
+                    const float ds = from_e4m3(sc);
+                    const auto f = [&](float x) { return __fdiv_rn(__fmul_rn(x, p.q_div), ds); };
+                    lo = e2m1x2(f(v[0][0]), f(v[0][1])) << (8 * q);
+                    hi = e2m1x2(f(v[1][0]), f(v[1][1])) << (8 * q);
+                }
+                lo |= __shfl_xor_sync(0xffffffffu, lo, 1);
+                lo |= __shfl_xor_sync(0xffffffffu, lo, 2);
+                hi |= __shfl_xor_sync(0xffffffffu, hi, 1);
+                hi |= __shfl_xor_sync(0xffffffffu, hi, 2);
+                if (q == 0 && t < p.m && col0 < kq) {
+                    *reinterpret_cast<uint2*>(p.q_codes + static_cast<long long>(t) * (kq / 2) + col0 / 2) =
+                        make_uint2(lo, hi);
+                    const int grp = col0 / 16;
+                    if (p.q_kmajor)
+                        p.q_scales[(static_cast<long long>(grp / 4) * p.q_m_pad + t) * 4 + grp % 4] = sc;
+                    else
+                        p.q_scales[static_cast<long long>(t) * (kq / 16) + grp] = sc;
+                }
+            }
+        }
+    }
+}
+
 // Writes a block's tile from its warps' accumulators.
 // Epilogue: c0,c1 at (row g, cols 2q, 2q+1); c2,c3 at row g+8. Scales are linear in the
 // accumulator, so split-K partials can be scaled before they are summed.
@@ -326,6 +414,12 @@ __device__ __forceinline__ void store_tile(const float (&acc)[C::MT][C::NT][4], 
                                            int n0, int wm, int wn, int lane) {
     constexpr int WROWS = C::MT * 16;
     const int g = lane >> 2, q = lane & 3;
+    if constexpr (SW && C::NT % 4 == 0) {
+        if (p.q_codes) {
+            swiglu_store_a4<C, KIND>(acc, p, m0, n0, wm, wn, lane);
+            return;
+        }
+    }
     if (SW) {
         // out = silu(gate) * up, as the portable swiglu kernel computes it from the sums scaled as
         // the plain epilogue below scales them (FP4: alpha; FP8: weight row scale, then token's).
@@ -693,6 +787,7 @@ struct Scratch {
 };
 Scratch g_scratch;  // quantized activations
 Scratch g_part;     // split-K partial sums
+Scratch g_next;     // the down projection's codes a SwiGLU epilogue writes (velox_5090_swiglu_down_a4)
 
 constexpr int kSms = 170;
 
@@ -969,6 +1064,66 @@ VELOX_API int velox_5090_linear_swiglu_a4(const float* x, int m, const uint8_t* 
         quantize_a4(x, m, mt, k, input_divisor);
     }
     return wide ? launch_cfg<Wide, kFp4, true>(p) : launch_cfg<Big, kFp4, true>(p);
+}
+
+// A SwiGLU FFN at prefill widths, all NVFP4: y[m, rows_d] = nvfp4(silu(nvfp4(x) . G^T) *
+// (nvfp4(x) . U^T)) . D^T. velox_5090_linear_swiglu_a4 whose epilogue writes its output as the
+// down projection's NVFP4 input (the codes and scales velox_5090_linear_a4 would quantize from it:
+// divisor input_divisor_d, that call's tile padding and scale layout), then that call's GEMM from
+// them: bit for bit linear_swiglu_a4 + linear_a4, without the [m, rows] f32 intermediate and its
+// quantization pass. VELOX_ERR_UNSUPPORTED (nothing usable written to y) when a shape or tile does
+// not fit; the caller then runs the two calls.
+VELOX_API int velox_5090_swiglu_down_a4(const float* x, int m, const uint8_t* wg, long long parent_rows_g,
+                                        long long row_begin_g, const uint8_t* wu, long long parent_rows_u,
+                                        long long row_begin_u, long long k, int rows, float input_divisor,
+                                        const uint8_t* wd, long long parent_rows_d, long long row_begin_d, int rows_d,
+                                        float input_divisor_d, float* y) {
+    if (k % 128 != 0 || row_begin_g % 128 != 0 || row_begin_u % 128 != 0 || m <= kSmallMaxM ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || rows % 128 != 0 || row_begin_d % 128 != 0 || rows_d <= 0)
+        return VELOX_ERR_UNSUPPORTED;
+    // The down projection's input as velox_5090_linear_a4 would quantize it: K = rows.
+    const int mt_d = m_tile(m, rows_d);
+    const int m_pad_d = (m + mt_d - 1) / mt_d * mt_d;
+    const bool tma_d = tma_enabled() && mt_d == Wide::BM;
+    float wdd;
+    if (const int e = weight_divisor(wd, parent_rows_d, rows, wdd)) return e;
+    const size_t code_bytes_d = static_cast<size_t>(m_pad_d) * rows / 2;
+    uint8_t* next = g_next.get(code_bytes_d + static_cast<size_t>(m_pad_d) * rows / 16);
+    if (!next) return static_cast<int>(cudaErrorMemoryAllocation);
+
+    // Gate | up exactly as velox_5090_linear_swiglu_a4.
+    const bool wide = use_wide(m, 2 * rows);
+    const int mt = wide ? Wide::BM : Big::BM;
+    const int m_pad = (m + mt - 1) / mt * mt;
+    const bool tma = tma_enabled();
+    uint8_t* codes = quantize_a4(x, m, mt, k, input_divisor, tma);
+    if (!codes) return static_cast<int>(cudaErrorMemoryAllocation);
+    float dg, du;
+    if (const int e = weight_divisor(wg, parent_rows_g, k, dg)) return e;
+    if (const int e = weight_divisor(wu, parent_rows_u, k, du)) return e;
+    GemmArgs p{codes, codes + static_cast<size_t>(m_pad) * k / 2, nullptr, wg, parent_rows_g, row_begin_g, rows, m,
+               static_cast<int>(k), static_cast<int>(k / 2), 1.0f / (input_divisor * dg), 0, nullptr,
+               wu, parent_rows_u, row_begin_u, 1.0f / (input_divisor * du), m_pad};
+    p.q_codes = next;
+    p.q_scales = next + code_bytes_d;
+    p.q_div = input_divisor_d;
+    p.q_m_pad = m_pad_d;
+    p.q_kmajor = tma_d ? 1 : 0;
+    if (const int e = velox_launch_status()) return e;
+    int st = VELOX_ERR_UNSUPPORTED;
+    if (tma) {
+        st = wide ? launch_tma<Wide, kFp4, true>(p) : launch_tma<Big, kFp4, true>(p);
+        if (st == VELOX_ERR_UNSUPPORTED) quantize_a4(x, m, mt, k, input_divisor);
+    }
+    if (st == VELOX_ERR_UNSUPPORTED) st = wide ? launch_cfg<Wide, kFp4, true>(p) : launch_cfg<Big, kFp4, true>(p);
+    if (st) return st;
+
+    // Down from the codes the epilogue wrote, as velox_5090_linear_a4 runs it.
+    GemmArgs pd{next, next + code_bytes_d, nullptr, wd, parent_rows_d, row_begin_d, rows_d, m, rows, rows / 2,
+                1.0f / (input_divisor_d * wdd), 0, y};
+    pd.m_pad = m_pad_d;
+    if (tma_d) return launch_tma<Wide, kFp4, false>(pd);  // codes are k64-major: no cp.async fallback
+    return launch_gemm<kFp4>(pd);
 }
 
 // y[m, rows] = e4m3(x) . W^T for an FP8 row-scaled weight. Requires k % 64 == 0.
