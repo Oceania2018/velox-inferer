@@ -492,6 +492,19 @@ extern "C" {
         scale: f32,
         fp8_pv: i32,
     ) -> i32;
+    fn velox_5090_attention_prefill_kvnvfp4(
+        q: *const f32,
+        k_cache: *const u8,
+        v_cache: *const u8,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i32,
+        scale: f32,
+        norm: f32,
+    ) -> i32;
     fn velox_5090_attention_windows(
         q: *const f32,
         k: *const f32,
@@ -1631,6 +1644,44 @@ impl CudaKernels for Rtx5090Kernels {
                 )
             },
             "rtx5060 attention prefill",
+        )
+    }
+
+    fn attention_cached(
+        &self,
+        q: &CudaBuffer,
+        k_cache: &CudaBuffer,
+        v_cache: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        // Only where kv_load + attention would take the FP8 value product over f32 rows: the
+        // direct kernels make exactly those operands from the NVFP4 rows.
+        let f32_shape = AttnShape {
+            kv: KvFormat::F32,
+            ..s
+        };
+        if s.kv != KvFormat::Nvfp4 || self.attention_precision(f32_shape) != AttnPrecision::Fp8QkFp8Pv {
+            return Err(Error::Unsupported("direct cached attention shape".into()));
+        }
+        // SAFETY: CudaBackend checked the buffers against the shape (check::attention).
+        status(
+            unsafe {
+                velox_5090_attention_prefill_kvnvfp4(
+                    q.as_ptr(),
+                    k_cache.as_ptr().cast(),
+                    v_cache.as_ptr().cast(),
+                    out.as_mut_ptr(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("kv_heads", s.kv_heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    to_i32("pos0", s.pos0)?,
+                    s.scale(),
+                    velox_core::kv::hadamard_norm(s.head_dim),
+                )
+            },
+            "rtx5090 attention prefill (nvfp4 cache)",
         )
     }
 

@@ -17,6 +17,7 @@
 #include <mutex>
 
 #include "velox_common.cuh"
+#include "velox_kv.cuh"
 
 namespace {
 
@@ -384,6 +385,106 @@ __global__ void v_to_fp8_t(const float* __restrict__ v, long long kv_len, int kv
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The FP8 operands straight from an NVFP4 cache (velox_5090_attention_prefill_kvnvfp4). Each row
+// is decoded as kv_load_kernel<NVFP4, 8> decodes it (kv_load_lane, then the inverse rotation:
+// element lane + 32p in register p), and the values then take rows_to_fp8 / v_channel_amax /
+// v_to_fp8_t's arithmetic: the operands equal those made from kv_load's f32 rows bit for bit.
+
+// K: one warp per (key, kv head) cache row r, as rows_to_fp8(k_f32, mul 1) makes row r.
+__global__ void __launch_bounds__(256) kc_nvfp4_to_fp8(const unsigned char* __restrict__ kc, long long rows,
+                                                       float norm, uint8_t* __restrict__ codes,
+                                                       float* __restrict__ scale) {
+    const long long row = static_cast<long long>(blockIdx.x) * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;  // warp-uniform
+    const size_t rb = static_cast<size_t>(kv_row_bytes(VELOX_KV_NVFP4, kD));
+    float x[8];
+    kv_load_lane<VELOX_KV_NVFP4, 8>(kc + row * rb, kD, lane, x);
+    kv_hadamard<8>(x, lane, norm);
+    float amax = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) amax = fmaxf(amax, fabsf(x[p]));
+    amax = velox_warp_max(amax);
+    const float s = __fdiv_rn(amax, 448.0f);
+    const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
+    uint8_t* out = codes + row * kD;
+#pragma unroll
+    for (int p = 0; p < 8; ++p)
+        out[lane + 32 * p] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(__fmul_rn(x[p], inv), __NV_SATFINITE, __NV_E4M3));
+    if (lane == 0) scale[row] = s * 1.0f;
+}
+
+// V's channel maxima (v_channel_amax's bits) from the cache: global warp w takes kv head
+// w % kv_heads and every (gw / kv_heads)-th key of it, keeping the bit maxima of its lane's 8
+// channels in registers; then one atomicMax per channel per warp.
+__global__ void __launch_bounds__(256) vc_nvfp4_amax(const unsigned char* __restrict__ vc, long long kv_len,
+                                                     int kv_heads, float norm, unsigned* __restrict__ amax_bits) {
+    const long long gw = static_cast<long long>(blockIdx.x) * 8 + threadIdx.x / 32;
+    const long long per_head = static_cast<long long>(gridDim.x) * 8 / kv_heads;
+    const int lane = threadIdx.x & 31, hk = static_cast<int>(gw % kv_heads);
+    const long long first = gw / kv_heads;
+    if (first >= per_head) return;  // warp-uniform: the grid's last warps when kv_heads does not divide it
+    const size_t rb = static_cast<size_t>(kv_row_bytes(VELOX_KV_NVFP4, kD));
+    unsigned m[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (long long key = first; key < kv_len; key += per_head) {
+        float x[8];
+        kv_load_lane<VELOX_KV_NVFP4, 8>(vc + (key * kv_heads + hk) * rb, kD, lane, x);
+        kv_hadamard<8>(x, lane, norm);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) m[p] = max(m[p], __float_as_uint(fabsf(x[p])));
+    }
+#pragma unroll
+    for (int p = 0; p < 8; ++p)
+        if (m[p]) atomicMax(&amax_bits[hk * kD + lane + 32 * p], m[p]);
+}
+
+// V transposed to E4M3 tiles (v_to_fp8_t) from the cache: block (tile, kv head) decodes the
+// tile's 32 key rows into shared memory (8 warps, 4 rows each), then writes as v_to_fp8_t.
+__global__ void __launch_bounds__(256) vc_nvfp4_to_fp8_t(const unsigned char* __restrict__ vc, long long kv_len,
+                                                         int kv_heads, float norm,
+                                                         const unsigned* __restrict__ amax_bits,
+                                                         uint8_t* __restrict__ vt, float* __restrict__ sv) {
+    const long long tile = blockIdx.x;
+    const int hk = blockIdx.y;
+    __shared__ float inv[kD];
+    __shared__ float rows[32][kD];  // the tile's keys in key order (zero past kv_len)
+    for (int d = threadIdx.x; d < kD; d += blockDim.x) {
+        const float sd = __fdiv_rn(__uint_as_float(amax_bits[hk * kD + d]), 448.0f);
+        inv[d] = sd > 0.0f ? __fdiv_rn(1.0f, sd) : 0.0f;
+        if (tile == 0) sv[hk * kD + d] = sd;
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    const size_t rb = static_cast<size_t>(kv_row_bytes(VELOX_KV_NVFP4, kD));
+    for (int r = warp; r < 32; r += 8) {
+        const long long key = tile * 32 + r;
+        float x[8];
+        if (key < kv_len) {  // warp-uniform
+            kv_load_lane<VELOX_KV_NVFP4, 8>(vc + (key * kv_heads + hk) * rb, kD, lane, x);
+            kv_hadamard<8>(x, lane, norm);
+        } else {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) x[p] = 0.0f;
+        }
+#pragma unroll
+        for (int p = 0; p < 8; ++p) rows[r][lane + 32 * p] = x[p];
+    }
+    __syncthreads();
+    uint8_t* dst = vt + (static_cast<long long>(hk) * gridDim.x + tile) * (kD * 32);
+    for (int w = threadIdx.x; w < kD * 8; w += blockDim.x) {
+        const int d = w & (kD - 1), s0 = (w >> 8) * 4;
+        uint32_t word = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = kperm(s0 + i);
+            const long long key = tile * 32 + r;
+            const float x = key < kv_len ? rows[r][d] * inv[d] : 0.0f;
+            word |= static_cast<uint32_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3)) << (8 * i);
+        }
+        *reinterpret_cast<uint32_t*>(dst + d * 32 + s0) = word;
+    }
+}
+
 struct Smem8 {
     uint8_t k[2][kBN * kD];   // E4M3, 256 B per key
     uint8_t vt[2][kD * kBN];  // E4M3, V transposed: 32 B per dim (keys in kperm order)
@@ -651,6 +752,51 @@ VELOX_API int velox_5090_attention_prefill(const float* q, const float* k, const
     AttnArgs p{qc, qs, kc, ks, vh, out, tokens, heads, kv_heads, pos0, static_cast<int>(kv_len)};
     const dim3 grid((tokens + kBM - 1) / kBM, heads);
     flash_prefill_kernel<<<grid, kThreads, sizeof(Smem)>>>(p);
+    return velox_launch_status();
+}
+
+// velox_5090_attention_prefill with the FP8 value product, over an NVFP4 cache (kv_store's rows:
+// `pos0 + tokens` positions x kv_heads, K and V Hadamard-rotated, `norm` the rotation's scale)
+// instead of kv_load's f32 rows. The K operand, V's channel maxima and its transposed E4M3 tiles
+// come from each row decoded as kv_load decodes it, so the output equals kv_load +
+// velox_5090_attention_prefill(fp8_pv = 1) bit for bit, without writing the f32 rows (8 bytes per
+// cached value) and reading them three times.
+VELOX_API int velox_5090_attention_prefill_kvnvfp4(const float* q, const unsigned char* kcache,
+                                                   const unsigned char* vcache, float* out, int tokens, int heads,
+                                                   int kv_heads, int head_dim, int pos0, float scale, float norm) {
+    if (head_dim != kD || tokens <= 0 || kv_heads <= 0 || kv_heads > 8 || heads % kv_heads != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const long long kv_len = static_cast<long long>(pos0) + tokens;
+    const long long q_rows = static_cast<long long>(tokens) * heads, k_rows = kv_len * kv_heads;
+    const long long tiles = (kv_len + kBN - 1) / kBN;
+    const size_t qb = align_up(q_rows * kD), qsb = align_up(q_rows * 4), kb = align_up(k_rows * kD),
+                 ksb = align_up(k_rows * 4), vtb = align_up(static_cast<size_t>(kv_heads) * tiles * kD * kBN),
+                 svb = align_up(kv_heads * kD * 4);
+    uint8_t* base8 = g_attn_scratch.get(qb + qsb + kb + ksb + vtb + 2 * svb);
+    if (!base8) return static_cast<int>(cudaErrorMemoryAllocation);
+    uint8_t* qc8 = base8;
+    float* qs8 = reinterpret_cast<float*>(base8 + qb);
+    uint8_t* kc8 = base8 + qb + qsb;
+    float* ks8 = reinterpret_cast<float*>(base8 + qb + qsb + kb);
+    uint8_t* vt = base8 + qb + qsb + kb + ksb;
+    float* sv = reinterpret_cast<float*>(vt + vtb);
+    unsigned* amax = reinterpret_cast<unsigned*>(vt + vtb + svb);
+    constexpr float kLog2e = 1.4426950408889634f;
+    rows_to_fp8<<<static_cast<unsigned>((q_rows + 7) / 8), 256>>>(q, q_rows, scale * kLog2e, qc8, qs8);
+    kc_nvfp4_to_fp8<<<static_cast<unsigned>((k_rows + 7) / 8), 256>>>(kcache, k_rows, norm, kc8, ks8);
+    if (cudaError_t e = cudaMemsetAsync(amax, 0, kv_heads * kD * 4, 0)) return static_cast<int>(e);
+    vc_nvfp4_amax<<<v_amax_blocks(kv_len), 256>>>(vcache, kv_len, kv_heads, norm, amax);
+    vc_nvfp4_to_fp8_t<<<dim3(static_cast<unsigned>(tiles), kv_heads), 256>>>(vcache, kv_len, kv_heads, norm, amax,
+                                                                             vt, sv);
+    if (const int e = velox_launch_status()) return e;
+    static bool configured8 = false;
+    if (!configured8) {
+        cudaFuncSetAttribute(flash_prefill_fp8pv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem8));
+        configured8 = true;
+    }
+    Attn8Args p8{qc8, qs8, kc8, ks8, vt, sv, out, tokens, heads, kv_heads, pos0,
+                 static_cast<int>(kv_len), static_cast<int>(tiles)};
+    flash_prefill_fp8pv_kernel<<<dim3((tokens + kBM - 1) / kBM, heads), kThreads, sizeof(Smem8)>>>(p8);
     return velox_launch_status();
 }
 
