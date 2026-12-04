@@ -557,6 +557,15 @@ pub struct FullAttnShape {
     pub head_dim: usize,
 }
 
+/// [`Backend::probe_pool`]: `tokens` rows of `width` values in all (equal sequences), pooled by
+/// `heads` probe vectors of `width`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbePoolShape {
+    pub tokens: usize,
+    pub heads: usize,
+    pub width: usize,
+}
+
 /// A stack of pre-norm transformer encoder layers over `seqs` equal-length sequences of
 /// `tokens / seqs` rows (SigLIP / FG-CLIP towers): per layer
 /// `x += out(attn(ln1(x)))`, then `x += fc2(gelu(fc1(ln2(x))))`, non-causal attention within each
@@ -1826,6 +1835,24 @@ pub trait Backend {
         _seqs: usize,
     ) -> Result<()> {
         Err(crate::Error::Unsupported("attention_pool".into()))
+    }
+    /// Pooling by fixed probe vectors over whole rows: for each of `seqs` equal-length sequences
+    /// of `x` (`[shape.tokens, width]` all together) and each head `h`,
+    /// `p = softmax_t(u[h] . x[t])` and `out[s][h] = sum_t p[t] x[t]`; `u` is `[heads, width]`
+    /// (scores as given: fold any scale into it), `out` `[seqs, heads, width]`.
+    ///
+    /// Attention pooling with one fixed query, rewritten: `q . (Wk x + bk)` is `(Wk^T q) . x` plus
+    /// a constant the softmax drops, and `sum_t p[t] (Wv x[t] + bv)` is `Wv (sum_t p[t] x[t]) + bv`,
+    /// so the key and value projections of every row reduce to one per pooled vector.
+    fn probe_pool(
+        &self,
+        _u: &Self::Buffer,
+        _x: &Self::Buffer,
+        _out: &mut Self::Buffer,
+        _shape: ProbePoolShape,
+        _seqs: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("probe_pool".into()))
     }
     /// `dst[i] = lut[src byte i]` for `len` bytes of `src` (a buffer written as bytes, e.g. by
     /// [`Self::upload_bytes`] or [`Self::write_at`] of byte-packed words); `lut` is 256 values.

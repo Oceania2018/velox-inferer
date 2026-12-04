@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::Value;
-use velox_core::backend::{Backend, Fence, FullAttnShape, GeluKind, VitLayer, VitShape, WeightView};
+use velox_core::backend::{Backend, Copy2dShape, Fence, FullAttnShape, ProbePoolShape, GeluKind, VitLayer, VitShape, WeightView};
 use velox_core::format::bf16_to_f32;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
@@ -279,6 +279,9 @@ pub struct FgClip2<B: Backend> {
     post_norm: (usize, usize),
     /// The probe's projected query, `[hidden]`.
     head_q: B::Buffer,
+    /// The probe folded through the key projection, per head: `u[h] = Wk[h]^T q[h] / sqrt(d)`,
+    /// `[heads, hidden]` (see [`Backend::probe_pool`]).
+    head_u: B::Buffer,
     /// [`pixel_table`] on the device.
     pixel_lut: B::Buffer,
     head_k: (WDesc, usize),
@@ -363,6 +366,20 @@ impl<B: Backend> FgClip2<B> {
             })
             .collect();
         let head_q = b.upload(&q)?;
+        // Scores q[h] . (Wk x + bk)[h] / sqrt(d) = u[h] . x + const (dropped by the softmax).
+        let wk = l.host_param("vision/head/key", h * h)?;
+        let d = h / cfg.heads;
+        let inv = 1.0 / (d as f64).sqrt();
+        let mut u = vec![0f32; cfg.heads * h];
+        for hh in 0..cfg.heads {
+            for (c, uc) in u[hh * h..(hh + 1) * h].iter_mut().enumerate() {
+                let dot: f64 = (hh * d..(hh + 1) * d)
+                    .map(|r| f64::from(q[r]) * f64::from(wk[r * h + c]))
+                    .sum();
+                *uc = (dot * inv) as f32;
+            }
+        }
+        let head_u = b.upload(&u)?;
         let pixel_lut = b.upload(&pixel_table())?;
         let head_k = lin(&mut l, "vision/head/key", h)?;
         let head_v = lin(&mut l, "vision/head/value", h)?;
@@ -402,6 +419,7 @@ impl<B: Backend> FgClip2<B> {
             vision,
             post_norm,
             head_q,
+            head_u,
             pixel_lut,
             head_k,
             head_v,
@@ -433,6 +451,52 @@ impl<B: Backend> FgClip2<B> {
             rows: d.rows,
             act: d.act,
         }
+    }
+
+    /// The pooling head's attention over the batch's `count` images (`n` rows of `ws.hn`) into
+    /// `ws.pooled`: probe pooling of the normed rows, then the value projection of each head's
+    /// pooled row, keeping that head's block (exact rewrite; see [`Backend::probe_pool`]). Where
+    /// the backend has no probe_pool (or this count would not fit `k`), the projections of
+    /// every row and attention pooling.
+    fn pool(&self, b: &B, ws: &mut ClipWs<B>, n: usize, count: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (h, heads) = (c.hidden, c.heads);
+        let d = h / heads;
+        if count * heads <= ws.rows {
+            let shape = ProbePoolShape { tokens: n, heads, width: h };
+            match b.probe_pool(&self.head_u, &ws.hn, &mut ws.k, shape, count) {
+                Ok(()) => {
+                    // v[i * heads + g] = Wv z[i][g]; head g's block of it is pooled[i][g].
+                    b.linear(&ws.k, &self.view(&self.head_v.0), &mut ws.v, count * heads)?;
+                    for g in 0..heads {
+                        b.copy2d(
+                            &ws.v,
+                            &mut ws.pooled,
+                            Copy2dShape {
+                                rows: count,
+                                cols: d,
+                                src_offset: g * h + g * d,
+                                src_stride: heads * h,
+                                dst_offset: g * d,
+                                dst_stride: h,
+                            },
+                        )?;
+                    }
+                    // The weights sum to 1, so the value bias passes through as is.
+                    return b.add_bias(&mut ws.pooled, &self.params[self.head_v.1], count, h);
+                }
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.linear_bias(b, &ws.hn, &self.head_k, &mut ws.k, n)?;
+        self.linear_bias(b, &ws.hn, &self.head_v, &mut ws.v, n)?;
+        let shape = FullAttnShape {
+            tokens: n,
+            heads,
+            head_dim: d,
+        };
+        b.attention_pool(&self.head_q, &ws.k, &ws.v, &mut ws.pooled, shape, count)
     }
 
     fn linear_bias(&self, b: &B, x: &B::Buffer, w: &(WDesc, usize), y: &mut B::Buffer, m: usize) -> Result<()> {
@@ -609,7 +673,8 @@ impl<B: Backend> FgClip2<B> {
                 )));
             }
             self.grid_pos(b, gh, gw)?;
-            let per = (ws.rows / len).min(MAX_SEQS);
+            // The head's pooled rows ([count * heads, hidden]) live in `k` / `v` ([rows, hidden]).
+            let per = (ws.rows / len).min(MAX_SEQS).min(ws.rows / c.heads).max(1);
             for chunk in idx.chunks(per) {
                 let (count, n) = (chunk.len(), chunk.len() * len);
                 let mut t = std::time::Instant::now();
@@ -668,14 +733,7 @@ impl<B: Backend> FgClip2<B> {
                 // Post layer norm, then the pooling head.
                 let pn = &self.params;
                 b.layer_norm(&ws.x, &pn[self.post_norm.0], &pn[self.post_norm.1], &mut ws.hn, n, h, c.vision_eps)?;
-                self.linear_bias(b, &ws.hn, &self.head_k, &mut ws.k, n)?;
-                self.linear_bias(b, &ws.hn, &self.head_v, &mut ws.v, n)?;
-                let shape = FullAttnShape {
-                    tokens: n,
-                    heads: c.heads,
-                    head_dim: h / c.heads,
-                };
-                b.attention_pool(&self.head_q, &ws.k, &ws.v, &mut ws.pooled, shape, count)?;
+                self.pool(b, ws, n, count)?;
                 self.linear_bias(b, &ws.pooled, &self.head_out, &mut ws.po, count)?;
                 b.layer_norm(&ws.po, &pn[self.head_norm.0], &pn[self.head_norm.1], &mut ws.pn, count, h, c.vision_eps)?;
                 b.linear(&ws.pn, &self.view(&self.head_fc1.0), &mut ws.pf, count)?;

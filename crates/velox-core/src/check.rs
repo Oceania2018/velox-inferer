@@ -28,6 +28,18 @@ pub fn attention_full_seqs(
     attention_full(q, k, v, out, s)
 }
 
+/// [`crate::Backend::probe_pool`]: `[heads, width]` probes, `seqs` equal sequences.
+pub fn probe_pool(u: usize, x: usize, out: usize, s: &crate::backend::ProbePoolShape, seqs: usize) -> Result<()> {
+    if s.tokens == 0 || s.heads == 0 || s.width == 0 || seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "probe_pool: {s:?} is not {seqs} equal non-empty sequences"
+        )));
+    }
+    need("probe_pool u", u, product(&[s.heads, s.width])?)?;
+    need("probe_pool x", x, product(&[s.tokens, s.width])?)?;
+    need("probe_pool out", out, product(&[seqs, s.heads, s.width])?)
+}
+
 /// [`crate::Backend::attention_pool`]: one `[heads, head_dim]` query, `seqs` equal sequences.
 pub fn attention_pool(
     q: usize,

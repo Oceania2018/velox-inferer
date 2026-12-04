@@ -9,7 +9,7 @@ use velox_core::backend::{
     ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
-    MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
+    MoeRouteShape, NormKind, PrevGateShape, ProbePoolShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
     RopeLayout, RopePosShape, RopeShape, RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
@@ -2974,6 +2974,29 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `probe_pool`: fixed probes pooling whole rows of each of `seqs` sequences.
+    fn probe_pool(&mut self, s: ProbePoolShape, seqs: usize) -> Result<()> {
+        let (u, x) = (
+            self.rng.vec(s.heads * s.width, 0.1),
+            self.rng.vec(s.tokens * s.width, 1.0),
+        );
+        let out_len = seqs * s.heads * s.width;
+        let mut want = vec![0.0; out_len];
+        CpuBackend.probe_pool(&u, &x, &mut want, s, seqs)?;
+        let (ud, xd) = (self.b.upload(&u)?, self.b.upload(&x)?);
+        let mut od = self.b.alloc(out_len)?;
+        self.b.probe_pool(&ud, &xd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, out_len)?;
+        self.record(
+            format!("probe_pool t={} h={} w={} seqs={seqs}", s.tokens, s.heads, s.width),
+            Some(Op::ProbePool),
+            &got,
+            &want,
+            2e-4,
+        );
+        Ok(())
+    }
+
     /// `attention_pool`: one query vector over each of `seqs` sequences.
     fn attention_pool(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
         let width = s.heads * s.head_dim;
@@ -4041,6 +4064,18 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             gelu: GeluKind::Tanh,
         },
         2,
+    )?;
+    s.rng = rng;
+    // The pooling head as probe_pool: heads not a multiple of the kernel's 4, a token count
+    // ending mid-chunk, a width ending mid-tile. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x9b0b));
+    s.probe_pool(
+        ProbePoolShape {
+            tokens: 3 * 70,
+            heads: 6,
+            width: 640,
+        },
+        3,
     )?;
     s.rng = rng;
     s.vision_elementwise(5, 1152)?;

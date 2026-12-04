@@ -2,6 +2,7 @@
 //! tuned kernels do not cover. Each wrapper re-validates, so it is safe to call directly.
 
 use velox_core::backend::PoolShape;
+use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
@@ -1176,6 +1177,15 @@ extern "C" {
         head_dim: i32,
     ) -> i32;
     fn velox_portable_lookup_u8(src: *const u8, lut: *const f32, dst: *mut f32, len: i64) -> i32;
+    fn velox_portable_probe_pool(
+        u: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        width: i32,
+        seqs: i32,
+    ) -> i32;
     fn velox_portable_attention_pool(
         q: *const f32,
         k: *const f32,
@@ -1319,6 +1329,33 @@ pub fn lookup_u8(src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: 
             )
         },
         "portable lookup_u8",
+    )
+}
+
+/// Fixed probes pooling whole rows of each of `seqs` sequences (see
+/// [`velox_core::Backend::probe_pool`]).
+pub fn probe_pool(
+    u: &CudaBuffer,
+    x: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: ProbePoolShape,
+    seqs: usize,
+) -> Result<()> {
+    check::probe_pool(u.len(), x.len(), out.len(), &s, seqs)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_probe_pool(
+                u.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                to_i32("tokens", s.tokens / seqs)?,
+                to_i32("heads", s.heads)?,
+                to_i32("width", s.width)?,
+                to_i32("seqs", seqs)?,
+            )
+        },
+        "portable probe_pool",
     )
 }
 

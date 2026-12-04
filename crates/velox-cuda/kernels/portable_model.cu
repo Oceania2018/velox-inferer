@@ -2259,6 +2259,109 @@ __global__ void attention_full_kernel(const float* __restrict__ q, const float* 
     }
 }
 
+// Probe pooling (Backend::probe_pool): per sequence and head, softmax over tokens of u[h] . x[t],
+// then the weighted sum of the rows. One 256-thread block per (sequence, PP_HEADS heads): the
+// heads' probes sit in shared memory, tokens go in chunks of PP_CHUNK (scores by warps, then an
+// online-softmax update), and each thread accumulates its COLS columns for every head.
+constexpr int PP_HEADS = 4, PP_CHUNK = 32, PP_THREADS = 256;
+
+template <int COLS>
+__global__ void __launch_bounds__(PP_THREADS) probe_pool_kernel(const float* __restrict__ u,
+                                                                const float* __restrict__ x,
+                                                                float* __restrict__ out, int tokens, int heads,
+                                                                int width) {
+    extern __shared__ float pp_smem[];
+    float* su = pp_smem;                        // [PP_HEADS][width]
+    float* ss = su + PP_HEADS * width;          // [PP_CHUNK][PP_HEADS]: scores, then weights
+    float* sm = ss + PP_CHUNK * PP_HEADS;       // running max
+    float* sl = sm + PP_HEADS;                  // running sum
+    float* sa = sl + PP_HEADS;                  // this chunk's rescale
+    const int seq = blockIdx.x, h0 = blockIdx.y * PP_HEADS, tid = threadIdx.x;
+    const int nh = min(PP_HEADS, heads - h0);
+    const int lane = tid & (VELOX_WARP - 1), warp = tid / VELOX_WARP;
+    for (int i = tid; i < PP_HEADS * width; i += PP_THREADS) {
+        const int hh = i / width;
+        su[i] = hh < nh ? u[static_cast<size_t>(h0 + hh) * width + i % width] : 0.0f;
+    }
+    if (tid < PP_HEADS) sm[tid] = -INFINITY, sl[tid] = 0.0f;
+    float acc[PP_HEADS][COLS];
+#pragma unroll
+    for (int hh = 0; hh < PP_HEADS; ++hh)
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) acc[hh][c] = 0.0f;
+    const float* xs = x + static_cast<size_t>(seq) * tokens * width;
+    __syncthreads();
+    for (int t0 = 0; t0 < tokens; t0 += PP_CHUNK) {
+        for (int j = warp; j < PP_CHUNK; j += PP_THREADS / VELOX_WARP) {
+            const int t = t0 + j;
+            float d[PP_HEADS] = {};
+            if (t < tokens) {
+                const float* xr = xs + static_cast<size_t>(t) * width;
+                for (int w = lane; w < width; w += VELOX_WARP) {
+                    const float xv = xr[w];
+#pragma unroll
+                    for (int hh = 0; hh < PP_HEADS; ++hh) d[hh] += su[hh * width + w] * xv;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < PP_HEADS; ++hh) {
+                const float v = velox_warp_sum(d[hh]);
+                if (lane == 0) ss[j * PP_HEADS + hh] = t < tokens && hh < nh ? v : -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (tid < PP_HEADS) {
+            float mx = sm[tid];
+            for (int j = 0; j < PP_CHUNK; ++j) mx = fmaxf(mx, ss[j * PP_HEADS + tid]);
+            sa[tid] = mx == -INFINITY ? 0.0f : expf(sm[tid] - mx);  // exp(-inf) = 0 on the first chunk
+            sm[tid] = mx;
+        }
+        __syncthreads();
+        for (int i = tid; i < PP_CHUNK * PP_HEADS; i += PP_THREADS) {
+            const float mx = sm[i % PP_HEADS];
+            ss[i] = mx == -INFINITY ? 0.0f : expf(ss[i] - mx);
+        }
+        __syncthreads();
+        if (tid < PP_HEADS) {
+            float sum = 0.0f;
+            for (int j = 0; j < PP_CHUNK; ++j) sum += ss[j * PP_HEADS + tid];
+            sl[tid] = sl[tid] * sa[tid] + sum;
+        }
+#pragma unroll
+        for (int hh = 0; hh < PP_HEADS; ++hh) {
+            const float a = sa[hh];
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) acc[hh][c] *= a;
+        }
+        const int n = min(PP_CHUNK, tokens - t0);
+        for (int j = 0; j < n; ++j) {
+            const float* xr = xs + static_cast<size_t>(t0 + j) * width;
+            float p[PP_HEADS];
+#pragma unroll
+            for (int hh = 0; hh < PP_HEADS; ++hh) p[hh] = ss[j * PP_HEADS + hh];
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                const int col = tid + c * PP_THREADS;
+                if (col < width) {
+                    const float xv = xr[col];
+#pragma unroll
+                    for (int hh = 0; hh < PP_HEADS; ++hh) acc[hh][c] += p[hh] * xv;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int hh = 0; hh < nh; ++hh) {
+        const float inv = 1.0f / sl[hh];
+        float* o = out + (static_cast<size_t>(seq) * heads + h0 + hh) * width;
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const int col = tid + c * PP_THREADS;
+            if (col < width) o[col] = acc[hh][c] * inv;
+        }
+    }
+}
+
 // Attention pooling (Backend::attention_pool): one shared query per head over each sequence's
 // keys. One warp per (head, sequence), online softmax like attention_full_kernel.
 template <int PER>
@@ -2406,6 +2509,21 @@ VELOX_API int velox_portable_attention_pool(const float* q, const float* k, cons
     else if (head_dim <= 64) attention_pool_kernel<2><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
     else if (head_dim <= 128) attention_pool_kernel<4><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
     else if (head_dim <= 256) attention_pool_kernel<8><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
+    else return VELOX_ERR_UNSUPPORTED;
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_probe_pool(const float* u, const float* x, float* out, int tokens, int heads, int width,
+                                        int seqs) {
+    if (seqs > 2147483647 || heads <= 0 || width <= 0 || (heads + PP_HEADS - 1) / PP_HEADS > 65535)
+        return VELOX_ERR_UNSUPPORTED;
+    const dim3 grid(seqs, (heads + PP_HEADS - 1) / PP_HEADS);
+    const size_t smem = (static_cast<size_t>(PP_HEADS) * width + PP_CHUNK * PP_HEADS + 3 * PP_HEADS) * sizeof(float);
+    if (smem > 48 * 1024) return VELOX_ERR_UNSUPPORTED;  // width <= ~3000 without the opt-in attribute
+    if (width <= 256) probe_pool_kernel<1><<<grid, PP_THREADS, smem>>>(u, x, out, tokens, heads, width);
+    else if (width <= 512) probe_pool_kernel<2><<<grid, PP_THREADS, smem>>>(u, x, out, tokens, heads, width);
+    else if (width <= 768) probe_pool_kernel<3><<<grid, PP_THREADS, smem>>>(u, x, out, tokens, heads, width);
+    else if (width <= 1024) probe_pool_kernel<4><<<grid, PP_THREADS, smem>>>(u, x, out, tokens, heads, width);
     else return VELOX_ERR_UNSUPPORTED;
     return velox_launch_status();
 }

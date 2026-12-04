@@ -4,6 +4,7 @@
 //! every device backend against, so clarity wins over speed here: never optimise it in ways that
 //! change its numerics.
 
+use velox_core::backend::ProbePoolShape;
 use velox_core::backend::{
     log_softmax_gather_row, top_k_row, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnShape,
@@ -628,6 +629,41 @@ impl Backend for CpuBackend {
         check::lookup_u8(src.len(), lut.len(), dst.len(), len)?;
         for (d, &b) in dst.iter_mut().zip(&as_bytes(src)[..len]) {
             *d = lut[b as usize];
+        }
+        Ok(())
+    }
+
+    fn probe_pool(
+        &self,
+        u: &Vec<f32>,
+        x: &Vec<f32>,
+        out: &mut Vec<f32>,
+        s: ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::probe_pool(u.len(), x.len(), out.len(), &s, seqs)?;
+        let (n, h, w) = (s.tokens / seqs, s.heads, s.width);
+        let mut scores = vec![0f64; n];
+        for i in 0..seqs {
+            let rows = &x[i * n * w..][..n * w];
+            for hh in 0..h {
+                let uh = &u[hh * w..][..w];
+                for (j, sc) in scores.iter_mut().enumerate() {
+                    *sc = dot(uh, &rows[j * w..][..w]);
+                }
+                let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let denom: f64 = scores
+                    .iter_mut()
+                    .map(|sc| {
+                        *sc = (*sc - max).exp();
+                        *sc
+                    })
+                    .sum();
+                for c in 0..w {
+                    let acc: f64 = (0..n).map(|j| scores[j] * f64::from(rows[j * w + c])).sum();
+                    out[(i * h + hh) * w + c] = (acc / denom) as f32;
+                }
+            }
         }
         Ok(())
     }

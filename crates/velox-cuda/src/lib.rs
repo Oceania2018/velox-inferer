@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
-use velox_core::backend::{VitLayer, VitShape};
+use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
@@ -1082,6 +1082,18 @@ pub trait CudaKernels: Send + Sync {
     /// [`Backend::lookup_u8`]; the default is the portable kernel.
     fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
         portable::lookup_u8(src, lut, dst, len)
+    }
+
+    /// [`Backend::probe_pool`]; the default is the portable kernel.
+    fn probe_pool(
+        &self,
+        u: &CudaBuffer,
+        x: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::probe_pool(u, x, out, s, seqs)
     }
 
     /// [`Backend::attention_pool`]; the default is the portable kernel.
@@ -3470,6 +3482,18 @@ impl Backend for CudaBackend {
         self.timed("attention_pool", || {
             self.kernels.attention_pool(q, k, v, out, s, seqs)
         })
+    }
+
+    fn probe_pool(
+        &self,
+        u: &CudaBuffer,
+        x: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::probe_pool(u.len, x.len, out.len, &s, seqs)?;
+        self.timed("probe_pool", || self.kernels.probe_pool(u, x, out, s, seqs))
     }
 
     fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
