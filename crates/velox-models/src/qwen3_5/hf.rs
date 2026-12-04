@@ -1476,12 +1476,14 @@ fn read_piece(
 
 mod dspine;
 mod fgclip2;
+mod qwen3_embed;
 pub(crate) use fgclip2::encode_fp8_rows;
 #[cfg(test)]
 mod tests;
 
 pub use dspine::{import_dspine, DSpineQuant};
 pub use fgclip2::{import_fgclip2, ClipQuant};
+pub use qwen3_embed::import_qwen3_embedding;
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections

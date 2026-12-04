@@ -6,7 +6,8 @@
 //! candidate) on an ordered similarity scale. As in the spec (docs.ollama.com/api/systemone),
 //! `images` are base64 strings shared by every question, answers carry their `type`, and errors
 //! are `{"error": "<message>"}`. Extensions: `rank`, `system`, `usage.cached_input_tokens`,
-//! `each_image` (a question asked of every image on its own) and `prefilter` (see [`Prefilter`]).
+//! `each_image` (a question asked of every image on its own) and `prefilter` (see [`Prefilter`]:
+//! a coarse ranking of an each_image question's images, or of a rank question's candidates).
 //! llama.cpp's form is accepted too: `images` as base64 data URLs, and `model` left out.
 //!
 //! Prompts, labels and answer formulas follow ninfer, except rank candidate ids, which are
@@ -47,21 +48,56 @@ const DEFAULT_RANK_SCALE: [&str; 5] = [
 const DEFAULT_SYSTEM: &str =
     "You answer decision questions about the given state. Follow the answer format exactly.";
 
-/// `prefilter` (extension) of an `each_image` question: the images are first ranked by the
-/// server's image-text model against `query` (the images encoded once for every question), and
-/// only the `top_k` best (whose sigmoid score is at least `min_score`) are judged; the rest answer
-/// `{"skipped": "prefilter"}`. Every image's answer carries its `coarse` score and rank. Lossy by
-/// design (a relevant image ranked below `top_k` is not judged), so callers opt in. Without an
-/// image-text model on the server every image is judged and the answer says
-/// `"prefilter": "unavailable"`.
+/// `prefilter` (extension): a cheap coarse ranking first, then only the best are judged by the
+/// chat model. Lossy by design (a relevant item ranked below `top_k` is not judged), so callers
+/// opt in.
+///
+/// - On an `each_image` question the images are ranked by the server's image-text model against
+///   `query` (the images encoded once for every question), and only the `top_k` best (whose
+///   sigmoid score is at least `min_score`) are judged; the rest answer
+///   `{"skipped": "prefilter"}`. Every image's answer carries its `coarse` score and rank. Without
+///   an image-text model every image is judged and the answer says `"prefilter": "unavailable"`.
+/// - On a `rank` question the candidates are ranked by the server's text embedding model: the
+///   cosine of each candidate's embedding with the query's (`Instruct: {instruction}\nQuery:
+///   {query}`), every text cut to [`RANK_PREFILTER_TOKENS`]. Only the `top_k` most similar (whose
+///   cosine is at least `min_score`) are listed in the prompt and graded; the others are in
+///   `similarities` as `null` (not graded) after the graded ones, never in `ranking`, and the
+///   answer's `coarse` maps every candidate to `{"score": cosine, "rank": r}` (0 = most similar).
+///   Without an embedding model every candidate is graded and the answer says
+///   `"prefilter": "unavailable"`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefilter {
-    /// Text the images are ranked against (default: the state).
+    /// Text the images / candidates are ranked against (default: the state).
     pub query: String,
     pub top_k: usize,
+    /// each_image: the floor of the sigmoid score; rank: of the cosine.
     pub min_score: Option<f32>,
-    /// 16x16 patches per image for the ranking (default 256).
+    /// each_image: 16x16 patches per image for the ranking (default 256).
     pub max_patches: usize,
+    /// rank: the task the query embedding is instructed with (default
+    /// [`DEFAULT_RANK_INSTRUCTION`]). A short task statement ranks better than the question's
+    /// full instructions.
+    pub instruction: String,
+}
+
+/// The instruction of a rank prefilter's query embedding when the request gives none.
+pub const DEFAULT_RANK_INSTRUCTION: &str =
+    "Given a description, retrieve past records about the same subject with the same kind of issue";
+
+/// Tokens of each text (query or candidate) a rank prefilter embeds, at most.
+pub const RANK_PREFILTER_TOKENS: usize = 512;
+
+/// What a rank question's prompt is rebuilt from when a prefilter keeps only some candidates
+/// ([`restrict_rank`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankSource {
+    pub state: String,
+    pub instructions: String,
+    pub system: String,
+    /// (key, text), sorted by key: the scoring order.
+    pub candidates: Vec<(String, String)>,
+    /// The request's images, which come first in the user turn.
+    pub images: Vec<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,8 +144,11 @@ pub struct Question {
     /// one for `images[i]` (the question's text, then that image, then the answer format), so
     /// every image is judged on its own. Its answer goes to `images[i]` of the question's.
     pub image: Option<usize>,
-    /// `each_image` questions only: rank the images first and judge the best (see [`Prefilter`]).
+    /// `each_image` and `rank` questions: rank the images / candidates first and judge the best
+    /// (see [`Prefilter`]).
     pub prefilter: Option<Prefilter>,
+    /// rank: the inputs of the prompt, to rebuild it over fewer candidates.
+    pub rank: Option<RankSource>,
 }
 
 #[derive(Debug)]
@@ -477,15 +516,41 @@ fn parse_rank(
         None => q.legend = DEFAULT_RANK_SCALE.map(String::from).to_vec(),
     }
 
-    let mut user = format!("{state}\n\nCandidates:");
-    for (id, (key, text)) in candidates.into_iter().enumerate() {
+    q.rank = Some(RankSource {
+        state: state.to_string(),
+        instructions: instructions.to_string(),
+        system: system.to_string(),
+        candidates,
+        images: Vec::new(),
+    });
+    render_rank(q, None);
+    Ok(())
+}
+
+/// (Re)builds a rank question's prompt, keys and branches from its [`RankSource`], over the
+/// candidates at `keep` (indexes into the source's, ascending) or all of them. Ids follow the
+/// listed candidates, so a restricted prompt is the prompt of a request with only those.
+fn render_rank(q: &mut Question, keep: Option<&[usize]>) {
+    let src = q.rank.as_ref().expect("a rank question");
+    let all: Vec<usize>;
+    let keep = match keep {
+        Some(k) => k,
+        None => {
+            all = (0..src.candidates.len()).collect();
+            &all
+        }
+    };
+    let mut user = format!("{}\n\nCandidates:", src.state);
+    let (mut keys, mut branches) = (Vec::new(), Vec::new());
+    for (id, &i) in keep.iter().enumerate() {
+        let (key, text) = &src.candidates[i];
         let id = rank_id(id);
         // Newlines inside a candidate would read as the start of the next candidate.
         user.push_str(&format!("\n[{id}] {}", text.replace('\n', " ")));
-        q.keys.push(key);
-        q.branches.push(format!("{id}] "));
+        keys.push(key.clone());
+        branches.push(format!("{id}] "));
     }
-    user.push_str(&format!("\n\n{instructions}\n"));
+    user.push_str(&format!("\n\n{}\n", src.instructions));
     for (level, description) in q.legend.iter().enumerate().rev() {
         user.push_str(&format!("\n{level}: {description}"));
     }
@@ -493,9 +558,28 @@ fn parse_rank(
         "\n\nI will name one candidate by its id. Reply with the id in brackets followed by its \
          rating.",
     );
-    q.request = scoring_request(system, user, "[");
+    let mut request = scoring_request(&src.system, user, "[");
+    // Images come before the text in the user turn, as in an ordinary vision prompt.
+    if !src.images.is_empty() {
+        let turn = &mut request["messages"][1];
+        let text = turn["content"].take();
+        let mut parts = src.images.clone();
+        parts.push(json!({"type": "text", "text": text}));
+        turn["content"] = Value::Array(parts);
+    }
+    q.request = request;
+    q.keys = keys;
+    q.branches = branches;
     q.candidates = (0..q.legend.len()).map(|l| l.to_string()).collect();
-    Ok(())
+}
+
+/// Keeps only the candidates at `keep` (indexes into the question's sorted candidates, any order)
+/// of a rank question: its prompt lists just those, with ids from the start.
+pub fn restrict_rank(q: &mut Question, keep: &[usize]) {
+    let mut keep = keep.to_vec();
+    keep.sort_unstable();
+    keep.dedup();
+    render_rank(q, Some(&keep));
 }
 
 /// The boundary of a `multipart/form-data` content type, if it is one.
@@ -717,6 +801,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             branches: Vec::new(),
             image: None,
             prefilter: None,
+            rank: None,
         };
         let (kind, build): (Kind, BuildFn) = match kind.as_str() {
             "choice" => (Kind::Choice, parse_choice),
@@ -746,7 +831,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         if each_image && images.is_empty() {
             return Err(bad_request(format!("{param}.each_image needs images")));
         }
-        q.prefilter = parse_prefilter(item, &param, &state, each_image)?;
+        q.prefilter = parse_prefilter(item, &param, &state, each_image, kind)?;
         q.kind = kind;
         build(item, &param, &state, &instructions, &system, &mut q)?;
         if each_image {
@@ -777,7 +862,13 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             continue;
         }
         // Images come before the text in the user turn, as in an ordinary vision prompt.
-        if !images.is_empty() {
+        if let Some(src) = q.rank.as_mut() {
+            // Rebuilt with the images, so a prefilter's restricted prompt keeps them.
+            src.images = images.clone();
+            if !images.is_empty() {
+                render_rank(&mut q, None);
+            }
+        } else if !images.is_empty() {
             let user = &mut q.request["messages"][1];
             let text = user["content"].take();
             let mut parts = images.clone();
@@ -794,17 +885,30 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
     })
 }
 
-fn parse_prefilter(item: &Value, param: &str, state: &str, each_image: bool) -> Result<Option<Prefilter>, ApiError> {
+fn parse_prefilter(
+    item: &Value,
+    param: &str,
+    state: &str,
+    each_image: bool,
+    kind: Kind,
+) -> Result<Option<Prefilter>, ApiError> {
     let p = match item.get("prefilter") {
         None | Some(Value::Null) => return Ok(None),
         Some(p) => p,
     };
     let param = format!("{param}.prefilter");
-    if !each_image {
-        return Err(bad_request(format!("{param} applies to each_image questions")));
+    let rank = kind == Kind::Rank;
+    if !each_image && !rank {
+        return Err(bad_request(format!("{param} applies to each_image and rank questions")));
     }
     if !p.is_object() {
         return Err(bad_request(format!("{param} must be an object")));
+    }
+    // Options of the other form are mistakes, not hints to ignore.
+    let foreign = if rank { "max_num_patches" } else { "instruction" };
+    if p.get(foreign).is_some_and(|v| !v.is_null()) {
+        let applies = if rank { "each_image" } else { "rank" };
+        return Err(bad_request(format!("{param}.{foreign} applies to {applies} questions")));
     }
     let query = match p.get("query") {
         None | Some(Value::Null) => state.to_string(),
@@ -823,22 +927,33 @@ fn parse_prefilter(item: &Value, param: &str, state: &str, each_image: bool) -> 
                 .ok_or_else(|| bad_request(format!("{param}.{key} must be an integer in [{lo}, {hi}]"))),
         }
     };
-    let top_k = int("top_k", 1, MAX_EACH_IMAGE_PROMPTS as u64)?
+    let most = if rank { MAX_RANK_CANDIDATES } else { MAX_EACH_IMAGE_PROMPTS };
+    let top_k = int("top_k", 1, most as u64)?
         .ok_or_else(|| bad_request(format!("{param}.top_k is required")))?;
     let max_patches = int("max_num_patches", 64, 4096)?.unwrap_or(256);
+    // A sigmoid score in [0, 1] for images; a cosine in [-1, 1] for rank candidates.
+    let floor = if rank { -1.0 } else { 0.0 };
     let min_score = match p.get("min_score") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_f64()
-                .filter(|s| (0.0..=1.0).contains(s))
-                .ok_or_else(|| bad_request(format!("{param}.min_score must be a number in [0, 1]")))? as f32,
+                .filter(|s| (floor..=1.0).contains(s))
+                .ok_or_else(|| bad_request(format!("{param}.min_score must be a number in [{floor}, 1]")))? as f32,
         ),
     };
+    let instruction = match p.get("instruction") {
+        None | Some(Value::Null) => DEFAULT_RANK_INSTRUCTION.to_string(),
+        Some(v) => require_text(v, &format!("{param}.instruction"))?,
+    };
+    if instruction.chars().count() > 1000 {
+        return Err(bad_request(format!("{param}.instruction must have at most 1000 characters")));
+    }
     Ok(Some(Prefilter {
         query,
         top_k,
         min_score,
         max_patches,
+        instruction,
     }))
 }
 
@@ -860,15 +975,57 @@ pub fn image_bytes<'a>(part: &Value, attachments: &[&'a [u8]], refs: &[String]) 
 /// Indexes of the images a prefilter keeps: the top `k` by logit whose sigmoid is at least
 /// `min_score`; and every index in rank order.
 pub fn candidates(logits: &[f32], k: usize, min_score: Option<f32>) -> (Vec<usize>, Vec<usize>) {
-    let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-    let picked = order
-        .iter()
-        .copied()
-        .take(k)
-        .filter(|&i| min_score.is_none_or(|m| sigmoid(logits[i]) >= m))
-        .collect();
+    top_k_above(logits, k, |x| min_score.is_none_or(|m| sigmoid(x) >= m))
+}
+
+/// Every index by descending score (ties to the lower index), and the first `k` of them whose
+/// score passes `keep`.
+pub fn top_k_above(scores: &[f32], k: usize, keep: impl Fn(f32) -> bool) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let picked = order.iter().copied().take(k).filter(|&i| keep(scores[i])).collect();
     (order, picked)
+}
+
+/// A prefiltered rank question's answer: `graded` is the answer over the candidates it kept
+/// (`None` when it kept none); the skipped ones are added to `similarities` as `null` after the
+/// graded ones (in coarse order), `coarse` maps every candidate to its cosine and rank, and
+/// `prefilter` is `info`. `source` is the question's full candidate list
+/// ([`RankSource::candidates`]), `order` its indexes by descending cosine.
+pub fn rank_with_skipped(
+    graded: Option<Value>,
+    q: &Question,
+    source: &[(String, String)],
+    cosines: &[f32],
+    order: &[usize],
+    info: Value,
+) -> Value {
+    let mut a = graded.unwrap_or_else(|| {
+        let legend: Map<String, Value> = q
+            .legend
+            .iter()
+            .enumerate()
+            .map(|(l, d)| (l.to_string(), d.clone().into()))
+            .collect();
+        json!({"type": "rank", "ranking": [], "similarities": {}, "legend": legend, "threshold": q.threshold})
+    });
+    if let Some(sim) = a["similarities"].as_object_mut() {
+        for &i in order {
+            let key = &source[i].0;
+            if !sim.contains_key(key) {
+                sim.insert(key.clone(), Value::Null);
+            }
+        }
+    }
+    let round4 = |x: f32| (f64::from(x) * 1e4).round() / 1e4;
+    let coarse: Map<String, Value> = order
+        .iter()
+        .enumerate()
+        .map(|(r, &i)| (source[i].0.clone(), json!({"score": round4(cosines[i]), "rank": r})))
+        .collect();
+    a["coarse"] = coarse.into();
+    a["prefilter"] = info;
+    a
 }
 
 pub fn sigmoid(x: f32) -> f32 {
@@ -1459,5 +1616,66 @@ mod tests {
         assert!(answer(&r.questions[3], &[0.0]).is_err());
         assert_eq!(output_tokens(&r.questions[3]), 3);
         assert_eq!(output_tokens(&r.questions[0]), 1);
+    }
+
+    #[test]
+    fn rank_prefilter_parses_with_its_own_options() {
+        let mut body = rank_body(json!({"x": "a", "y": "b"}));
+        body["questions"]["similar"]["prefilter"] = json!({"top_k": 256});
+        let q = &parse(&body).unwrap().questions[0];
+        let p = q.prefilter.clone().unwrap();
+        assert_eq!((p.top_k, p.query.as_str()), (256, "New request: kitchen faucet leaking"));
+        assert_eq!((p.instruction.as_str(), p.min_score), (DEFAULT_RANK_INSTRUCTION, None));
+        assert_eq!(q.rank.as_ref().unwrap().candidates.len(), 2);
+        body["questions"]["similar"]["prefilter"] = json!({"top_k": 8, "min_score": -0.25, "query": "leak", "instruction": "Find leaks"});
+        let p = parse(&body).unwrap().questions[0].prefilter.clone().unwrap();
+        assert_eq!((p.query.as_str(), p.instruction.as_str(), p.min_score), ("leak", "Find leaks", Some(-0.25)));
+        for bad in [
+            json!({"top_k": 257}),
+            json!({"top_k": 0}),
+            json!({"top_k": 4, "max_num_patches": 256}),
+            json!({"top_k": 4, "min_score": -1.5}),
+            json!({"top_k": 4, "instruction": ""}),
+        ] {
+            body["questions"]["similar"]["prefilter"] = bad.clone();
+            assert!(parse(&body).is_err(), "{bad}");
+        }
+        // The instruction is the rank form's; images keep max_num_patches.
+        let img = "data:image/png;base64,iVBORw0KGgo=";
+        let each = json!({"type": "noul", "instructions": "x", "each_image": true,
+                          "prefilter": {"top_k": 1, "instruction": "y"}});
+        assert!(parse(&json!({"state": "s", "images": [img], "questions": {"a": each}})).is_err());
+        let choice = json!({"type": "choice", "instructions": "x", "criteria": {"a": null, "b": null},
+                            "prefilter": {"top_k": 1}});
+        assert!(parse(&json!({"state": "s", "questions": {"a": choice}})).is_err());
+    }
+
+    #[test]
+    fn restrict_rank_lists_only_the_kept_candidates_with_fresh_ids() {
+        let mut body = rank_body(json!({"k1": "alpha", "k2": "beta\nlines", "k3": "gamma", "k4": "delta"}));
+        body["images"] = json!(["iVBORw0KGgoAAAA="]);
+        let mut q = parse(&body).unwrap().questions.remove(0);
+        let full = q.request.clone();
+        restrict_rank(&mut q, &[3, 1]);
+        assert_eq!(q.keys, ["k2", "k4"]);
+        assert_eq!(q.branches, ["AA] ", "BA] "]);
+        let text = user_text(&q);
+        assert!(text.contains("Candidates:\n[AA] beta lines\n[BA] delta\n\n"), "{text}");
+        assert!(!text.contains("alpha") && !text.contains("gamma"));
+        // The image still comes first, and nothing else of the prompt changed.
+        assert_eq!(q.request["messages"][1]["content"][0]["type"], "image_url");
+        assert_eq!(q.request["messages"][0], full["messages"][0]);
+        assert_eq!(q.request["messages"][2], full["messages"][2]);
+        // Keeping every candidate gives back the prompt as parsed.
+        restrict_rank(&mut q, &[0, 1, 2, 3]);
+        assert_eq!(q.request, full);
+        assert_eq!(q.keys, ["k1", "k2", "k3", "k4"]);
+    }
+
+    #[test]
+    fn top_k_above_applies_the_floor_after_the_cut() {
+        let (order, picked) = top_k_above(&[0.2, 0.9, -0.1, 0.5], 3, |x| x >= 0.3);
+        assert_eq!(order, vec![1, 3, 0, 2]);
+        assert_eq!(picked, vec![1, 3]);
     }
 }

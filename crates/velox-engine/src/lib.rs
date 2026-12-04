@@ -36,16 +36,18 @@ use velox_frontend::image::{
     decode_data_url, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
 };
 use velox_frontend::clip::{decode_image, ClipTokenizer};
+use velox_frontend::embed::EmbedTokenizer;
 use velox_frontend::{parse_output, Frontend};
 use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
+use velox_models::qwen3_embed::Qwen3Embed;
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
     EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
     Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
-    SlotGrant, SlotHold, SlotStatus,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, ScoreOutcome,
+    ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
@@ -360,6 +362,32 @@ pub struct Clip<B: Backend> {
     pub tokenizer: ClipTokenizer,
 }
 
+/// A text embedding model served next to the chat model (`/v1/embeddings`, System One rank
+/// `prefilter`): Qwen3-Embedding, its tokenizer and the name requests address it by. Like
+/// [`Clip`], it runs on the engine worker between forward calls, in the chat model's workspace
+/// memory.
+pub struct Embedder<B: Backend> {
+    pub model: Qwen3Embed<B>,
+    pub tokenizer: EmbedTokenizer,
+    pub id: String,
+}
+
+/// Models served next to the chat model ([`QwenEngine::with_side_models`]).
+pub struct SideModels<B: Backend> {
+    pub clip: Option<Clip<B>>,
+    pub embed: Option<Embedder<B>>,
+}
+
+/// Token ids for the worker to embed with [`Embedder`]; the answer is their unit embeddings.
+struct EmbedCall {
+    ids: Vec<Vec<u32>>,
+    reply: mpsc::Sender<Result<Vec<Vec<f32>>, CoreError>>,
+}
+
+/// Tokens the HTTP side hands the worker per [`EmbedCall`] at most (a few passes): a large
+/// `/v1/embeddings` request goes in several, so chat requests keep running between them.
+const EMBED_CALL_TOKENS: usize = 16384;
+
 /// Text and images for the worker to embed with [`Clip`]; the answer is the text embedding and
 /// the image embeddings in order.
 struct ClipCall {
@@ -378,6 +406,7 @@ struct Core<B: Backend> {
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
     clip: Option<Clip<B>>,
+    embed: Option<Embedder<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -674,6 +703,7 @@ enum Msg {
     Job(Job),
     Slot(SlotCall),
     Clip(ClipCall),
+    Embed(EmbedCall),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -1083,6 +1113,23 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
+        let side = SideModels { clip, embed: None };
+        Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
+    }
+
+    /// [`Self::new`] with the models served next to the chat model: an image-text model (System
+    /// One each_image `prefilter`) and a text embedding model (`/v1/embeddings`, rank
+    /// `prefilter`).
+    pub fn with_side_models(
+        b: B,
+        model: Qwen35Text<B>,
+        vision: Option<Qwen35Vision<B>>,
+        dflash: Option<DFlashModel<B>>,
+        side: SideModels<B>,
+        fe: Frontend,
+        cfg: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let SideModels { clip, embed } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
         let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
@@ -1261,6 +1308,7 @@ where
             vision,
             dflash,
             clip,
+            embed,
             fe,
             cfg,
             special,
@@ -1642,6 +1690,18 @@ impl<B: Backend> Core<B> {
         let _ = c.reply.send(r);
     }
 
+    /// Embeds an [`EmbedCall`]'s texts and answers it.
+    fn run_embed(&self, c: EmbedCall) {
+        let r = match &self.embed {
+            None => Err(CoreError::Unsupported("no text embedding model loaded".into())),
+            Some(e) => {
+                let refs: Vec<&[u32]> = c.ids.iter().map(Vec::as_slice).collect();
+                e.model.encode(&self.b, &refs)
+            }
+        };
+        let _ = c.reply.send(r);
+    }
+
     fn warm_up(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
@@ -1812,6 +1872,22 @@ impl<B: Backend> Core<B> {
             eprintln!(
                 "warm-up: fgclip2 ({:.0} MB of weights) in {:.1} ms",
                 c.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let Some(e) = &self.embed {
+            let t = Instant::now();
+            e.model.reserve(b, ws.scratch_chunks())?;
+            // A full pass (the buffers' largest use) and a single short text.
+            let rows = e.model.max_tokens();
+            let (one, _) = e.tokenizer.encode("warm-up", rows)?;
+            let long = vec![one[0]; rows];
+            e.model.encode(b, &[&long[..]])?;
+            e.model.encode(b, &[&one[..]])?;
+            eprintln!(
+                "warm-up: {} ({:.0} MB of weights, {rows} rows per pass) in {:.1} ms",
+                e.id,
+                e.model.bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -2064,6 +2140,7 @@ impl<B: Backend> Core<B> {
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
         let mut clip_calls: Vec<ClipCall> = Vec::new();
+        let mut embed_calls: Vec<EmbedCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -2106,6 +2183,7 @@ impl<B: Backend> Core<B> {
                             Msg::Job(j) => waiting.push_back(j),
                             Msg::Slot(c) => calls.push(c),
                             Msg::Clip(c) => clip_calls.push(c),
+                            Msg::Embed(c) => embed_calls.push(c),
                         }
                     }
                     drop(q);
@@ -2113,6 +2191,9 @@ impl<B: Backend> Core<B> {
                     // tens of milliseconds and its caller is waiting on it.
                     for c in clip_calls.drain(..) {
                         self.run_clip(c);
+                    }
+                    for c in embed_calls.drain(..) {
+                        self.run_embed(c);
                     }
                     break;
                 }
@@ -4795,6 +4876,90 @@ where
             query_tokens: used,
             query_truncated: truncated,
             decode_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        self.core.embed.as_ref().map(|e| e.id.as_str())
+    }
+
+    fn embed_max_tokens(&self) -> usize {
+        self.core.embed.as_ref().map_or(0, |e| e.model.max_tokens())
+    }
+
+    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
+        let e = self
+            .core
+            .embed
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no text embedding model loaded"))?;
+        let t0 = Instant::now();
+        let max_tokens = max_tokens.clamp(1, e.model.max_tokens());
+        // Texts are tokenized together (on several threads), token inputs cut the same way.
+        let texts: Vec<&str> = inputs
+            .iter()
+            .filter_map(|i| match i {
+                EmbedInput::Text(t) => Some(*t),
+                EmbedInput::Tokens(_) => None,
+            })
+            .collect();
+        let mut encoded = e.tokenizer.encode_many(&texts, max_tokens).map_err(core)?.into_iter();
+        let mut ids = Vec::with_capacity(inputs.len());
+        let mut truncated = Vec::with_capacity(inputs.len());
+        for (i, input) in inputs.iter().enumerate() {
+            let (t, cut) = match input {
+                EmbedInput::Text(_) => encoded.next().expect("one encoding per text"),
+                EmbedInput::Tokens(t) => {
+                    if let Some(&bad) = t.iter().find(|&&id| id as usize >= e.model.cfg.vocab) {
+                        return Err(ApiError::invalid(format!("input[{i}]: token {bad} is past the vocabulary")));
+                    }
+                    e.tokenizer.finish(t.to_vec(), max_tokens)
+                }
+            };
+            ids.push(t);
+            truncated.push(cut);
+        }
+        if let Some(i) = truncated.iter().position(|&c| c).filter(|_| !truncate) {
+            return Err(ApiError::invalid(format!(
+                "input[{i}] is longer than {max_tokens} tokens (pass \"truncate\": true to cut it)"
+            )));
+        }
+        let tokenize_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let tokens: Vec<usize> = ids.iter().map(Vec::len).collect();
+        // Calls of at most EMBED_CALL_TOKENS tokens, one after another: the worker runs chat
+        // steps between them.
+        let mut embeddings = Vec::with_capacity(ids.len());
+        let mut ids = ids.into_iter().peekable();
+        while ids.peek().is_some() {
+            let mut call = Vec::new();
+            let mut n = 0;
+            while let Some(next) = ids.peek() {
+                if !call.is_empty() && n + next.len() > EMBED_CALL_TOKENS {
+                    break;
+                }
+                n += next.len();
+                call.push(ids.next().expect("peeked"));
+            }
+            let (tx, rx) = mpsc::channel();
+            self.queue
+                .jobs
+                .lock()
+                .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+                .push_back(Msg::Embed(EmbedCall { ids: call, reply: tx }));
+            self.queue.cv.notify_one();
+            embeddings.extend(
+                rx.recv()
+                    .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+                    .map_err(core)?,
+            );
+        }
+        Ok(EmbedOutcome {
+            embeddings,
+            tokens,
+            truncated,
+            tokenize_ms,
             model_ms: t1.elapsed().as_secs_f64() * 1e3,
         })
     }
