@@ -1741,6 +1741,42 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_causal_seqs` (sequences packed back to back, each attending causally to its
+    /// own rows) against the CPU oracle.
+    fn causal_seqs(&mut self, lens: &[u32], heads: usize, kv_heads: usize, d: usize) -> Result<()> {
+        let mut starts = vec![0u32];
+        for &l in lens {
+            starts.push(starts[starts.len() - 1] + l);
+        }
+        let tokens = starts[starts.len() - 1] as usize;
+        let shape = velox_core::SeqsAttnShape {
+            tokens,
+            heads,
+            kv_heads,
+            head_dim: d,
+        };
+        let q = self.rng.vec(tokens * heads * d, 1.0);
+        let (k, v) = (
+            self.rng.vec(tokens * kv_heads * d, 1.0),
+            self.rng.vec(tokens * kv_heads * d, 1.0),
+        );
+        let mut want = vec![0.0; tokens * heads * d];
+        CpuBackend.attention_causal_seqs(&q, &k, &v, &mut want, &starts, shape)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(tokens * heads * d)?;
+        self.b
+            .attention_causal_seqs(&qd, &kd, &vd, &mut od, &starts, shape)?;
+        let got = fetch(self.b, &od, tokens * heads * d)?;
+        self.record(
+            format!("attention_causal_seqs lens {lens:?} heads {heads}/{kv_heads} x {d}"),
+            None,
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
     /// `rope_cos_sin` then `qk_norm_rope_kv` (fused q | k | v rows into scattered pool rows) against
     /// the CPU oracle; untouched pool rows must stay as they were.
     fn qkv_rope_pool(
@@ -4521,6 +4557,11 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // short single chunk, odd sizes for the zero border).
     s.pool_ops(&[1, 4, 129, 300], 16, 8, 128)?;
     s.pool_ops(&[2, 7], 4, 1, 64)?;
+    // Packed causal prefill: tile edges (64 query rows, 32 keys), single rows, GQA, and a
+    // head_dim without a tiled kernel (the ranges fallback).
+    s.causal_seqs(&[1, 63, 64, 65, 130, 3, 300], 16, 8, 128)?;
+    s.causal_seqs(&[33, 1, 97], 4, 1, 64)?;
+    s.causal_seqs(&[5, 40], 6, 2, 96)?;
     s.im2col_3x3s2(2, 128, 100, 1)?;
     s.im2col_3x3s2(3, 64, 50, 480)?;
     s.im2col_3x3s2(1, 32, 13, 480)?;

@@ -676,6 +676,38 @@ pub fn attention_ranges(
     Ok(())
 }
 
+/// `attention_causal_seqs`: a valid geometry, `starts` ascending from 0 to `tokens` with no
+/// empty sequence, and buffers that fit.
+pub fn attention_causal_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    starts: &[u32],
+    s: &crate::backend::SeqsAttnShape,
+) -> Result<()> {
+    if s.tokens == 0 || s.kv_heads == 0 || s.head_dim == 0 || s.heads % s.kv_heads != 0 {
+        return Err(Error::Shape(format!("attention_causal_seqs: {s:?}")));
+    }
+    if starts.len() < 2
+        || starts[0] != 0
+        || starts[starts.len() - 1] as usize != s.tokens
+        || starts.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(Error::Shape(format!(
+            "attention_causal_seqs: sequence starts {:?} for {} tokens",
+            &starts[..starts.len().min(8)],
+            s.tokens
+        )));
+    }
+    let qn = product(&[s.tokens, s.heads, s.head_dim])?;
+    let kn = product(&[s.tokens, s.kv_heads, s.head_dim])?;
+    need("attention_causal_seqs q", q, qn)?;
+    need("attention_causal_seqs out", out, qn)?;
+    need("attention_causal_seqs k", k, kn)?;
+    need("attention_causal_seqs v", v, kn)
+}
+
 /// `im2col_3x3s2`: the NHWC input and the patch matrix fit their buffers.
 pub fn im2col_3x3s2(x: usize, y: usize, s: &crate::backend::Im2colShape) -> Result<()> {
     if s.images == 0 || s.h == 0 || s.w == 0 || s.c == 0 {

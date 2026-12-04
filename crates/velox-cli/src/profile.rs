@@ -404,6 +404,22 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.rms_norm(x, w, y, rows, dim, eps, kind)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn add_rms_norm(
+        &self,
+        acc: &mut B::Buffer,
+        x: &B::Buffer,
+        w: &B::Buffer,
+        y: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        self.time("add_rms_norm", || {
+            self.inner.add_rms_norm(acc, x, w, y, rows, dim, eps, kind)
+        })
+    }
     fn rms_norm_gated(
         &self,
         x: &B::Buffer,
@@ -811,6 +827,19 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("attention_ranges", || {
             self.inner.attention_ranges(q, kp, vp, out, ranges, s)
+        })
+    }
+    fn attention_causal_seqs(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        starts: &[u32],
+        s: velox_core::SeqsAttnShape,
+    ) -> Result<()> {
+        self.time("attention_causal_seqs", || {
+            self.inner.attention_causal_seqs(q, k, v, out, starts, s)
         })
     }
     fn im2col_3x3s2(

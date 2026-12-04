@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
+use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
@@ -1332,6 +1333,19 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_ranges(q, kp, vp, out, ranges, shape)
     }
 
+    /// [`Backend::attention_causal_seqs`]; the default is the portable tiled kernel.
+    fn attention_causal_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        portable::attention_causal_seqs(q, k, v, out, starts, shape)
+    }
+
     fn dyn_conv(
         &self,
         x: &CudaBuffer,
@@ -2480,6 +2494,21 @@ impl Backend for CudaBackend {
         check::attention_ranges(q.len, kp.len, vp.len, out.len, ranges, &shape)?;
         self.staged("attention_ranges", || {
             self.kernels.attention_ranges(q, kp, vp, out, ranges, shape)
+        })
+    }
+
+    fn attention_causal_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        check::attention_causal_seqs(q.len, k.len, v.len, out.len, starts, &shape)?;
+        self.staged("attention_causal_seqs", || {
+            self.kernels.attention_causal_seqs(q, k, v, out, starts, shape)
         })
     }
 

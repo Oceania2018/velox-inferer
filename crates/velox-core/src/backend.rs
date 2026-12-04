@@ -379,6 +379,28 @@ impl PoolShape {
     }
 }
 
+/// Sequences packed back to back for [`Backend::attention_causal_seqs`]: `tokens` rows of q
+/// (`[tokens, heads, head_dim]`) and of K / V (`[tokens, kv_heads, head_dim]`, F32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeqsAttnShape {
+    pub tokens: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+}
+
+/// The `(start, length)` key range of every row of [`Backend::attention_causal_seqs`]: row `r` of
+/// the sequence starting at `starts[s]` attends to rows `starts[s] ..= r`.
+pub fn causal_seqs_ranges(starts: &[u32]) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(starts.last().copied().unwrap_or(0) as usize);
+    for w in starts.windows(2) {
+        for r in w[0]..w[1] {
+            out.push((w[0], r - w[0] + 1));
+        }
+    }
+    out
+}
+
 /// Host reference of [`Backend::attention_ranges`]: query row `r` (`[rows, heads, head_dim]`)
 /// attends, causally complete, to pool rows `ranges[r].0 .. ranges[r].0 + ranges[r].1`; query head
 /// `h` reads kv head `h / (heads / kv_heads)`. Scale `1 / sqrt(head_dim)`.
@@ -2238,6 +2260,39 @@ pub trait Backend {
         let o = attention_ranges_host(&qh, &kh, &vh, ranges, shape);
         let tmp = self.upload(&o)?;
         self.copy(&tmp, 0, out, 0, o.len())
+    }
+    /// Causal self-attention of several sequences packed back to back, nothing cached (a prefill
+    /// of many independent texts, e.g. an embedding model's batch): sequence `s` is rows
+    /// `starts[s] .. starts[s + 1]` (`starts` ascending from 0 to `shape.tokens`), and its row `r`
+    /// attends to the sequence's rows `starts[s] ..= r` of `k` / `v`. Softmax scale
+    /// `1 / sqrt(head_dim)`. The default runs [`Self::attention_ranges`] with the call's own K / V
+    /// rows as the pool ([`causal_seqs_ranges`]).
+    fn attention_causal_seqs(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        out: &mut Self::Buffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        crate::check::attention_causal_seqs(
+            self.len(q),
+            self.len(k),
+            self.len(v),
+            self.len(out),
+            starts,
+            &shape,
+        )?;
+        let pool = PoolShape {
+            rows: shape.tokens,
+            heads: shape.heads,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pool_rows: shape.tokens,
+            kv: KvFormat::F32,
+        };
+        self.attention_ranges(q, k, v, out, &causal_seqs_ranges(starts), pool)
     }
     /// Convolution patches; see [`Im2colShape`]. The default runs on the host through a download
     /// and an upload (the CPU backend's implementation); device backends override it.
