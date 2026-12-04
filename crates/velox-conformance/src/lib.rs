@@ -1273,6 +1273,59 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_cached` against `kv_load` then `attention` over the f32 rows on the same
+    /// backend, which it must equal bit for bit (direct or not): `tokens` queries after `pos0`
+    /// cached positions of a `format` cache.
+    fn attention_cached(
+        &mut self,
+        format: KvFormat,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        pos0: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let kv_len = pos0 + tokens;
+        let rows = kv_len * kv_heads;
+        let mut kvals = self.rng.vec(rows * head_dim, 3.0);
+        kvals[head_dim..2 * head_dim].fill(0.0); // a zero row (zero scales)
+        kvals[5 * head_dim + 7] = 300.0; // an outlier channel
+        let kc = encode_cache(format, &kvals, head_dim, false);
+        let vc = encode_cache(format, &self.rng.vec(rows * head_dim, 1.0), head_dim, true);
+        let q = self.rng.vec(tokens * heads * head_dim, 1.0);
+        let shape = AttnShape {
+            tokens,
+            heads,
+            kv_heads,
+            head_dim,
+            pos0,
+            kv: format,
+        };
+        let (kcd, vcd, qd) = (self.b.upload_bytes(&kc)?, self.b.upload_bytes(&vc)?, self.b.upload(&q)?);
+        let (mut kf, mut vf) = (self.b.alloc(rows * head_dim)?, self.b.alloc(rows * head_dim)?);
+        let n = tokens * heads * head_dim;
+        let mut want = self.b.alloc(n)?;
+        let all = KvStoreShape {
+            tokens: kv_len,
+            kv_heads,
+            head_dim,
+            pos0: 0,
+            format,
+        };
+        self.b.kv_load(&kcd, &vcd, &mut kf, &mut vf, all)?;
+        self.b.attention(&qd, &kf, &vf, &mut want, AttnShape { kv: KvFormat::F32, ..shape })?;
+        let want = fetch(self.b, &want, n)?;
+        let mut got = self.b.alloc(n)?;
+        self.b.attention_cached(&qd, &kcd, &vcd, &mut kf, &mut vf, &mut got, shape)?;
+        let got = fetch(self.b, &got, n)?;
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "attention_cached {format} heads={heads}/{kv_heads} d={head_dim} pos0={pos0} t={tokens} (bit mismatches {mismatches})"
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
     /// `kv_store` into caches holding valid prior rows; every cache row (written or not) is
     /// decoded on the host and must match the oracle exactly (the encoding is bit-exact).
     fn kv_store(
@@ -4032,6 +4085,14 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     ] {
         s.attention(a)?;
     }
+    // A prefill chunk over a quantized cache, direct (backends that read the cache straight into
+    // their attention operands) against kv_load + attention, bit for bit: past the FP8 value
+    // product's key count with a ragged last tile, below it, and two kv heads. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x4b56));
+    s.attention_cached(KvFormat::Nvfp4, 24, 4, 256, 8_500, 1_037)?;
+    s.attention_cached(KvFormat::Nvfp4, 24, 4, 256, 1_000, 600)?;
+    s.attention_cached(KvFormat::Nvfp4, 16, 2, 256, 9_001, 512)?;
+    s.rng = rng;
     // Quantized KV caches: store, then decode / verify / prefill over packed rows.
     for f in KvFormat::ALL {
         s.kv_store(f, 4, 256, 16_999, 1)?;

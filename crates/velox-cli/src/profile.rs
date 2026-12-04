@@ -506,6 +506,19 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("kv_load", || self.inner.kv_load(kc, vc, k, v, s))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        q: &B::Buffer,
+        kc: &B::Buffer,
+        vc: &B::Buffer,
+        kf: &mut B::Buffer,
+        vf: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        self.time("attention_cached", || self.inner.attention_cached(q, kc, vc, kf, vf, out, s))
+    }
     fn state_pack(
         &self,
         src: &B::Buffer,
