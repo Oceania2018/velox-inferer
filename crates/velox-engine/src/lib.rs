@@ -352,7 +352,7 @@ pub struct QwenEngine<B: Backend> {
     results: ScoreCache,
 }
 
-/// An image-text model served next to the chat model (`POST /v1/image-relevance`'s coarse
+/// An image-text model served next to the chat model (System One `prefilter`'s coarse
 /// stage): FG-CLIP 2 and its tokenizer. It runs on the engine worker between forward calls, in
 /// the chat model's workspace memory.
 pub struct Clip<B: Backend> {
@@ -1073,7 +1073,7 @@ where
         Self::with_clip(b, model, vision, dflash, None, fe, cfg)
     }
 
-    /// [`Self::new`] with an image-text model for `POST /v1/image-relevance`.
+    /// [`Self::new`] with an image-text model for System One `prefilter`.
     pub fn with_clip(
         b: B,
         model: Qwen35Text<B>,

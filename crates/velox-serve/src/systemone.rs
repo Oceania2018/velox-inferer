@@ -5,7 +5,8 @@
 //! keyed candidates against the shared state in one request (one prefill plus one short branch per
 //! candidate) on an ordered similarity scale. As in the spec (docs.ollama.com/api/systemone),
 //! `images` are base64 strings shared by every question, answers carry their `type`, and errors
-//! are `{"error": "<message>"}`. Extensions: `rank`, `system`, and `usage.cached_input_tokens`.
+//! are `{"error": "<message>"}`. Extensions: `rank`, `system`, `usage.cached_input_tokens`,
+//! `each_image` (a question asked of every image on its own) and `prefilter` (see [`Prefilter`]).
 //! llama.cpp's form is accepted too: `images` as base64 data URLs, and `model` left out.
 //!
 //! Prompts, labels and answer formulas follow ninfer, except rank candidate ids, which are
@@ -45,6 +46,23 @@ const DEFAULT_RANK_SCALE: [&str; 5] = [
 
 const DEFAULT_SYSTEM: &str =
     "You answer decision questions about the given state. Follow the answer format exactly.";
+
+/// `prefilter` (extension) of an `each_image` question: the images are first ranked by the
+/// server's image-text model against `query` (the images encoded once for every question), and
+/// only the `top_k` best (whose sigmoid score is at least `min_score`) are judged; the rest answer
+/// `{"skipped": "prefilter"}`. Every image's answer carries its `coarse` score and rank. Lossy by
+/// design (a relevant image ranked below `top_k` is not judged), so callers opt in. Without an
+/// image-text model on the server every image is judged and the answer says
+/// `"prefilter": "unavailable"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefilter {
+    /// Text the images are ranked against (default: the state).
+    pub query: String,
+    pub top_k: usize,
+    pub min_score: Option<f32>,
+    /// 16x16 patches per image for the ranking (default 256).
+    pub max_patches: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -90,6 +108,8 @@ pub struct Question {
     /// one for `images[i]` (the question's text, then that image, then the answer format), so
     /// every image is judged on its own. Its answer goes to `images[i]` of the question's.
     pub image: Option<usize>,
+    /// `each_image` questions only: rank the images first and judge the best (see [`Prefilter`]).
+    pub prefilter: Option<Prefilter>,
 }
 
 #[derive(Debug)]
@@ -100,6 +120,8 @@ pub struct Request {
     /// Decoder layers to score after (extension; the engine checks the range). `None`: the server's
     /// default (`VELOX_SYSTEMONE_LAYERS`, else every layer).
     pub layers: Option<usize>,
+    /// The request's images as `image_url` parts, in order (what `prefilter` ranks).
+    pub images: Vec<Value>,
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -584,6 +606,38 @@ pub fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String
     }
 }
 
+/// Standard base64 (padding optional, whitespace ignored); `None` when malformed.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in s.as_bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'=' {
+            break;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 /// Standard base64 with padding.
 pub fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -662,6 +716,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             candidates: Vec::new(),
             branches: Vec::new(),
             image: None,
+            prefilter: None,
         };
         let (kind, build): (Kind, BuildFn) = match kind.as_str() {
             "choice" => (Kind::Choice, parse_choice),
@@ -691,10 +746,12 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         if each_image && images.is_empty() {
             return Err(bad_request(format!("{param}.each_image needs images")));
         }
+        q.prefilter = parse_prefilter(item, &param, &state, each_image)?;
         q.kind = kind;
         build(item, &param, &state, &instructions, &system, &mut q)?;
         if each_image {
-            expanded += images.len();
+            // A prefiltered question judges at most top_k images.
+            expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
             if expanded > MAX_EACH_IMAGE_PROMPTS {
                 return Err(bad_request(format!(
                     "each_image questions times images must be at most {MAX_EACH_IMAGE_PROMPTS}"
@@ -733,7 +790,88 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         model,
         questions: out,
         layers,
+        images,
     })
+}
+
+fn parse_prefilter(item: &Value, param: &str, state: &str, each_image: bool) -> Result<Option<Prefilter>, ApiError> {
+    let p = match item.get("prefilter") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(p) => p,
+    };
+    let param = format!("{param}.prefilter");
+    if !each_image {
+        return Err(bad_request(format!("{param} applies to each_image questions")));
+    }
+    if !p.is_object() {
+        return Err(bad_request(format!("{param} must be an object")));
+    }
+    let query = match p.get("query") {
+        None | Some(Value::Null) => state.to_string(),
+        Some(v) => require_text(v, &format!("{param}.query"))?,
+    };
+    if query.trim().is_empty() || query.chars().count() > 2000 {
+        return Err(bad_request(format!("{param}.query must have 1 to 2000 characters")));
+    }
+    let int = |key: &str, lo: u64, hi: u64| -> Result<Option<usize>, ApiError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (lo..=hi).contains(n))
+                .map(|n| Some(n as usize))
+                .ok_or_else(|| bad_request(format!("{param}.{key} must be an integer in [{lo}, {hi}]"))),
+        }
+    };
+    let top_k = int("top_k", 1, MAX_EACH_IMAGE_PROMPTS as u64)?
+        .ok_or_else(|| bad_request(format!("{param}.top_k is required")))?;
+    let max_patches = int("max_num_patches", 64, 4096)?.unwrap_or(256);
+    let min_score = match p.get("min_score") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|s| (0.0..=1.0).contains(s))
+                .ok_or_else(|| bad_request(format!("{param}.min_score must be a number in [0, 1]")))? as f32,
+        ),
+    };
+    Ok(Some(Prefilter {
+        query,
+        top_k,
+        min_score,
+        max_patches,
+    }))
+}
+
+/// The encoded bytes of an image part of [`Request::images`]: a base64 data URL, or a reference
+/// to one of `attachments` (binary images sent next to the request).
+pub fn image_bytes<'a>(part: &Value, attachments: &[&'a [u8]]) -> Option<std::borrow::Cow<'a, [u8]>> {
+    let url = part["image_url"]["url"].as_str()?;
+    if url.starts_with(ATTACHMENT_SCHEME) {
+        return attachments
+            .iter()
+            .find(|a| attachment_ref(a) == url)
+            .map(|a| std::borrow::Cow::Borrowed(*a));
+    }
+    let (_, payload) = split_data_url(url)?;
+    base64_decode(payload).map(std::borrow::Cow::Owned)
+}
+
+/// Indexes of the images a prefilter keeps: the top `k` by logit whose sigmoid is at least
+/// `min_score`; and every index in rank order.
+pub fn candidates(logits: &[f32], k: usize, min_score: Option<f32>) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    let picked = order
+        .iter()
+        .copied()
+        .take(k)
+        .filter(|&i| min_score.is_none_or(|m| sigmoid(logits[i]) >= m))
+        .collect();
+    (order, picked)
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
 }
 
 /// Probabilities of `logprobs` renormalized among themselves (all zero when none is finite).
@@ -1029,6 +1167,50 @@ mod tests {
         // No request part.
         let only_image = b"--b\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nxx\r\n--b--\r\n";
         assert_eq!(from_multipart(only_image, "b").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn prefilter_parses_and_counts_top_k_toward_the_prompt_limit() {
+        let img = "data:image/png;base64,iVBORw0KGgo=";
+        let images: Vec<&str> = vec![img; 200];
+        let q = |pre: Value| json!({"type": "noul", "instructions": "Relevant?", "each_image": true, "prefilter": pre});
+        // Two questions over 200 images fit only because each judges at most its top_k.
+        let r = parse(&json!({"state": "a red bus", "images": images,
+            "questions": {"a": q(json!({"top_k": 16})), "b": q(json!({"top_k": 8, "query": "a cat", "min_score": 0.1}))}}))
+            .unwrap();
+        let a = r.questions.iter().find(|x| x.name == "a").unwrap().prefilter.clone().unwrap();
+        assert_eq!((a.query.as_str(), a.top_k, a.max_patches, a.min_score), ("a red bus", 16, 256, None));
+        let b = r.questions.iter().find(|x| x.name == "b").unwrap().prefilter.clone().unwrap();
+        assert_eq!((b.query.as_str(), b.min_score), ("a cat", Some(0.1)));
+        assert_eq!(r.images.len(), 200);
+        for bad in [json!({"top_k": 0}), json!({"top_k": 300}), json!({}), json!({"top_k": 4, "min_score": 2}), json!("x")] {
+            assert!(parse(&json!({"state": "s", "images": [img], "questions": {"a": q(bad.clone())}})).is_err(), "{bad}");
+        }
+        let plain = json!({"type": "noul", "instructions": "x", "prefilter": {"top_k": 4}});
+        assert!(parse(&json!({"state": "s", "images": [img], "questions": {"a": plain}})).is_err());
+    }
+
+    #[test]
+    fn base64_round_trips_and_image_bytes_reads_both_forms() {
+        for data in [&b""[..], b"a", b"ab", b"abc", b"\x00\xffhello world"] {
+            assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+        }
+        assert!(base64_decode("ab$c").is_none());
+        let png = b"\x89PNG fake";
+        let part = json!({"image_url": {"url": format!("data:image/png;base64,{}", base64_encode(png))}});
+        assert_eq!(image_bytes(&part, &[]).unwrap().as_ref(), png);
+        let att = json!({"image_url": {"url": attachment_ref(png)}});
+        assert_eq!(image_bytes(&att, &[&b"other"[..], &png[..]]).unwrap().as_ref(), png);
+        assert!(image_bytes(&att, &[]).is_none());
+    }
+
+    #[test]
+    fn candidates_take_the_top_logits_above_the_floor() {
+        let logits = [0.0, 3.0, -2.0, 1.0];
+        let (order, picked) = candidates(&logits, 2, None);
+        assert_eq!(order, vec![1, 3, 0, 2]);
+        assert_eq!(picked, vec![1, 3]);
+        assert_eq!(candidates(&logits, 3, Some(0.6)).1, vec![1, 3]);
     }
 
     #[test]

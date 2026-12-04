@@ -92,7 +92,7 @@ COMMANDS:
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
-                          fgclip2 component (serve --clip-artifact, POST /v1/image-relevance)
+                          fgclip2 component (serve --clip-artifact: System One prefilter)
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
@@ -140,8 +140,8 @@ COMMANDS:
       --dflash-short <n>    short block requests start with (7); = --dflash-drafts: no adaptation
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
-      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): serves POST /v1/image-relevance, coarse stage
-                                on the engine worker, fine stage System One each_image
+      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
+                                (runs on the engine worker, between chat forward calls)
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
