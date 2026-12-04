@@ -1845,6 +1845,12 @@ pub trait Backend {
         v: &mut Self::Buffer,
         shape: KvStoreShape,
     ) -> Result<()>;
+    /// Whether [`Self::attention_cached`] at `shape` reads the cache directly and leaves `kf` /
+    /// `vf` untouched: callers may then pass empty buffers (`alloc(0)`) instead of sizing f32 rows
+    /// for every visible position.
+    fn attention_cached_direct(&self, _shape: AttnShape) -> bool {
+        false
+    }
     /// Causal attention of a prefill chunk over a quantized cache (`shape.kv` not `F32`): the
     /// default decodes every visible row (`kv_load` of `0 .. pos0 + tokens` into `kf` / `vf`, each
     /// holding at least that many `kv_heads * head_dim` rows) and runs [`Self::attention`] over

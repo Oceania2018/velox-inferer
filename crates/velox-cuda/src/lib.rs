@@ -91,6 +91,13 @@ mod ffi {
 /// Launcher return codes below zero (see velox_common.cuh).
 const VELOX_ERR_UNSUPPORTED: i32 = -1;
 
+/// VELOX_KV_DIRECT=0: attention_cached always runs kv_load + attention (A/B; the direct path is
+/// bit-identical).
+fn kv_direct() -> bool {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var("VELOX_KV_DIRECT").map_or(true, |v| v != "0"))
+}
+
 /// CUDA runtime errors that corrupt the context: once one is returned, every later call fails
 /// too and only a new process recovers (illegal address, launch timeout, context destroyed,
 /// device assert, the 714-719 kernel faults, unknown).
@@ -793,6 +800,12 @@ pub trait CudaKernels: Send + Sync {
         _m: usize,
     ) -> Option<ActQuant> {
         None
+    }
+
+    /// Whether [`Self::attention_cached`] serves `shape` (it must then never report `Unsupported`
+    /// for it: callers stop providing f32 rows).
+    fn attention_cached_direct(&self, _shape: AttnShape) -> bool {
+        false
     }
 
     /// [`Backend::attention_cached`] reading the quantized cache directly (no f32 rows), equal bit
@@ -3365,6 +3378,10 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn attention_cached_direct(&self, shape: AttnShape) -> bool {
+        kv_direct() && self.kernels.attention_cached_direct(shape)
+    }
+
     fn attention_cached(
         &self,
         q: &CudaBuffer,
@@ -3375,10 +3392,7 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
         shape: AttnShape,
     ) -> Result<()> {
-        // VELOX_KV_DIRECT=0: always kv_load + attention (A/B; the direct path is bit-identical).
-        static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let direct = *DIRECT.get_or_init(|| std::env::var("VELOX_KV_DIRECT").map_or(true, |v| v != "0"));
-        if direct {
+        if kv_direct() {
             check::attention(q.len, k_cache.len, v_cache.len, out.len, &shape)?;
             let op = format!("attention_cached {:?} t={}", shape.kv, shape.tokens);
             match self.timed(&op, || self.kernels.attention_cached(q, k_cache, v_cache, out, shape)) {
