@@ -235,6 +235,23 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
         // Step k yields id k; steps past max_tokens - 1 are not queued (a step queued before an
         // EOS is wasted; the session is dropped anyway).
         let limit = fe.public_vocab;
+        // VELOX_PROFILE_TAIL=N: the prompt but its last N tokens first (reported as the warmup
+        // phase, which also warms every kernel), then those N alone: with --profile-ops, the op
+        // breakdown of one chunk at the head's context (a chat turn resuming a cached prefix).
+        let tail = std::env::var("VELOX_PROFILE_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&t| t > 0 && t < ids.len());
+        let ids = match tail {
+            Some(t) => {
+                let (head, rest) = ids.split_at(ids.len() - t);
+                model.advance(b, &mut session, &mut ws, head, None, &[])?;
+                b.synchronize()?;
+                on_phase("warmup");
+                rest.to_vec()
+            }
+            None => ids.clone(),
+        };
         let t1 = Instant::now();
         model.advance(b, &mut session, &mut ws, &ids, None, &[])?;
         model.argmax_into(b, &mut ws, limit, 0)?;
