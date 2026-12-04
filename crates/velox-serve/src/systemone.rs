@@ -26,6 +26,9 @@ const MAX_SCORE_LEVELS: usize = 10;
 /// Rank candidates. A rank branch is `"<id>] "` with a two-letter id (`rank_id`), well within
 /// [`MAX_BRANCH_TOKENS`].
 pub const MAX_RANK_CANDIDATES: usize = 256;
+/// Rank candidates of a question with a `prefilter`, at most: the embedding model ranks them all,
+/// the chat model still grades at most `top_k` (<= [`MAX_RANK_CANDIDATES`]).
+pub const MAX_PREFILTER_CANDIDATES: usize = 4096;
 /// Tokens of one rank branch, at most.
 pub const MAX_BRANCH_TOKENS: usize = 5;
 /// Prompts a request's `each_image` questions expand to (questions x images), at most.
@@ -463,9 +466,14 @@ fn parse_rank(
             "{param}.criteria must be an object of keyed candidate texts"
         )));
     };
-    if map.is_empty() || map.len() > MAX_RANK_CANDIDATES {
+    let prefiltered = item.get("prefilter").is_some_and(|p| !p.is_null());
+    let most = if prefiltered { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
+    if map.is_empty() || map.len() > most {
         return Err(with_code(
-            format!("{param}.criteria must have 1 to {MAX_RANK_CANDIDATES} candidates"),
+            format!(
+                "{param}.criteria must have 1 to {MAX_RANK_CANDIDATES} candidates \
+                 ({MAX_PREFILTER_CANDIDATES} with a prefilter)"
+            ),
             "too_many_candidates",
         ));
     }
@@ -523,7 +531,14 @@ fn parse_rank(
         candidates,
         images: Vec::new(),
     });
-    render_rank(q, None);
+    if map.len() <= MAX_RANK_CANDIDATES {
+        render_rank(q, None);
+    } else {
+        // More than one prompt can list: only a prefilter's cut is ever graded
+        // ([`restrict_rank`]); until then the prompt lists the first ones.
+        let first: Vec<usize> = (0..MAX_RANK_CANDIDATES).collect();
+        render_rank(q, Some(&first));
+    }
     Ok(())
 }
 
@@ -1616,6 +1631,22 @@ mod tests {
         assert!(answer(&r.questions[3], &[0.0]).is_err());
         assert_eq!(output_tokens(&r.questions[3]), 3);
         assert_eq!(output_tokens(&r.questions[0]), 1);
+    }
+
+    #[test]
+    fn rank_prefilter_takes_more_candidates_than_a_prompt_lists() {
+        let many = |n: usize| Value::Object((0..n).map(|i| (format!("k{i:04}"), json!(format!("text {i}")))).collect());
+        let mut body = rank_body(many(MAX_RANK_CANDIDATES + 1));
+        assert!(parse(&body).is_err(), "over the prompt limit without a prefilter");
+        body["questions"]["similar"]["prefilter"] = json!({"top_k": 32});
+        let mut q = parse(&body).unwrap().questions.remove(0);
+        assert_eq!(q.rank.as_ref().unwrap().candidates.len(), MAX_RANK_CANDIDATES + 1);
+        // The placeholder prompt lists at most one prompt's worth; the cut lists only its own.
+        assert_eq!(q.keys.len(), MAX_RANK_CANDIDATES);
+        restrict_rank(&mut q, &[MAX_RANK_CANDIDATES, 3]);
+        assert_eq!(q.keys, ["k0003", "k0256"]);
+        body["questions"]["similar"]["criteria"] = many(MAX_PREFILTER_CANDIDATES + 1);
+        assert!(parse(&body).is_err(), "over the prefilter limit");
     }
 
     #[test]

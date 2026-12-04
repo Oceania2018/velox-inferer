@@ -45,7 +45,9 @@ worker between chat forward calls, before the request takes a lane.
   max_num_patches?}`. Images below the cut answer `{"skipped": "prefilter"}`; every image's answer
   has `coarse: {score, rank}` (score: sigmoid of the image-text logit).
 - `rank` questions (`--embed-artifact`, Qwen3-Embedding): `{query?, top_k (1..256), min_score?,
-  instruction?}`. The query (default: the state) is embedded as `Instruct: {instruction}
+  instruction?}`. With a prefilter a rank question may have up to 4096 candidates (256 without);
+  the chat model still grades at most `top_k`. On a server without the embedding model more than
+  256 candidates is a 400. The query (default: the state) is embedded as `Instruct: {instruction}
 Query:
   {query}`, every candidate text as it is, each cut to 512 tokens; candidates are ordered by cosine
   and the `top_k` best whose cosine is at least `min_score` (in [-1, 1]) are listed in the prompt

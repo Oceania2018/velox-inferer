@@ -1260,6 +1260,18 @@ impl Server {
         }
         if self.engine.embedder().is_none() {
             for &i in &asks {
+                let q = &req.questions[i];
+                let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+                if n > systemone::MAX_RANK_CANDIDATES {
+                    return Err(ApiError::invalid(format!(
+                        "questions.{}: prefilter is unavailable on this server (no text embedding model), \
+                         and grading every candidate allows at most {} ({n} given)",
+                        q.name,
+                        systemone::MAX_RANK_CANDIDATES
+                    )));
+                }
+            }
+            for &i in &asks {
                 out.insert(req.questions[i].name.clone(), RankPrefilterRun { coarse: None });
             }
             return Ok(out);
