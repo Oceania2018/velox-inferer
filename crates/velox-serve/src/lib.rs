@@ -274,23 +274,6 @@ pub struct CoarseOutcome {
     pub model_ms: f64,
 }
 
-/// The engine's scoring request for one System One question.
-fn score_query<'a>(
-    q: &'a systemone::Question,
-    slot_token: Option<&'a str>,
-    layers: Option<usize>,
-    attachments: &'a [&'a [u8]],
-) -> ScoreQuery<'a> {
-    ScoreQuery {
-        request: &q.request,
-        candidates: &q.candidates,
-        branches: &q.branches,
-        slot_token,
-        layers,
-        attachments,
-    }
-}
-
 /// A prefiltered question's coarse stage (see `ChatServer::prefilter`).
 struct PrefilterRun {
     kind: systemone::Kind,
@@ -983,68 +966,9 @@ impl Server {
         let n_images = req.images.len();
         let pre = self.prefilter(&mut req, attachments)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
-        // Per-image questions of different names (e.g. several descriptions over the same images)
-        // are independent: each group runs on its own lane, side by side. Every other question
-        // stays in one group, sharing one prefill. A reserved lane (slot_token) keeps the whole
-        // request on that lane.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut shared = Vec::new();
-        for (i, q) in req.questions.iter().enumerate() {
-            if q.image.is_none() {
-                shared.push(i);
-                continue;
-            }
-            match groups.iter_mut().find(|g| req.questions[g[0]].name == q.name) {
-                Some(g) => g.push(i),
-                None => groups.push(vec![i]),
-            }
-        }
-        if !shared.is_empty() {
-            groups.push(shared);
-        }
         let t_lane = Instant::now();
-        let (outcomes, t0) = if groups.len() > 1 && slot_token.is_none() {
-            let req = &req;
-            let per: Vec<Result<Vec<ScoreOutcome>, ApiError>> = std::thread::scope(|sc| {
-                let handles: Vec<_> = groups
-                    .iter()
-                    .map(|g| {
-                        sc.spawn(move || {
-                            let _lane = self.lane_permit(None);
-                            let qs: Vec<ScoreQuery<'_>> = g
-                                .iter()
-                                .map(|&i| score_query(&req.questions[i], None, req.layers, attachments))
-                                .collect();
-                            self.engine.score(&qs)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("scoring panicked"))))
-                    .collect()
-            });
-            let mut out: Vec<Option<ScoreOutcome>> = vec![None; req.questions.len()];
-            for (g, r) in groups.iter().zip(per) {
-                for (&i, o) in g.iter().zip(r?) {
-                    out[i] = Some(o);
-                }
-            }
-            let out = out
-                .into_iter()
-                .map(|o| o.ok_or_else(|| ApiError::internal("a question was not scored")))
-                .collect::<Result<Vec<_>, _>>()?;
-            (out, t_lane)
-        } else {
-            let _lane = self.lane_permit(slot_token);
-            let t0 = Instant::now();
-            let qs: Vec<ScoreQuery<'_>> = req
-                .questions
-                .iter()
-                .map(|q| score_query(q, slot_token, req.layers, attachments))
-                .collect();
-            (if qs.is_empty() { Vec::new() } else { self.engine.score(&qs)? }, t0)
-        };
+        let _lane = self.lane_permit(slot_token);
+        let t0 = Instant::now();
         let mut answers = Map::new();
         // each_image answers by image index: a prefilter leaves gaps (filled in below).
         for (name, p) in &pre {
@@ -1052,6 +976,19 @@ impl Server {
         }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
+        let queries: Vec<ScoreQuery<'_>> = req
+            .questions
+            .iter()
+            .map(|q| ScoreQuery {
+                request: &q.request,
+                candidates: &q.candidates,
+                branches: &q.branches,
+                slot_token,
+                layers: req.layers,
+                attachments,
+            })
+            .collect();
+        let outcomes = if queries.is_empty() { Vec::new() } else { self.engine.score(&queries)? };
         for (q, o) in req.questions.iter().zip(&outcomes) {
             match systemone::answer(q, &o.logprobs) {
                 // `each_image`: one answer per image, at the image's index.
