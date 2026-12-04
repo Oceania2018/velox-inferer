@@ -5,4 +5,5 @@ pub mod experts;
 pub mod fgclip2;
 pub mod qwen3_5;
 pub mod qwen3_asr;
+pub mod qwen3_embed;
 pub mod qwen4_exp;
