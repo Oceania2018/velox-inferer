@@ -2381,6 +2381,22 @@ VELOX_API int velox_portable_attention_full(const float* q, const float* k, cons
     return velox_launch_status();
 }
 
+__global__ void lookup_u8_kernel(const uint8_t* __restrict__ src, const float* __restrict__ lut, float* __restrict__ dst,
+                                 long long len) {
+    __shared__ float t[256];
+    t[threadIdx.x] = lut[threadIdx.x];
+    __syncthreads();
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
+         i += static_cast<long long>(gridDim.x) * blockDim.x)
+        dst[i] = t[src[i]];
+}
+
+VELOX_API int velox_portable_lookup_u8(const uint8_t* src, const float* lut, float* dst, long long len) {
+    if (len <= 0) return 0;
+    lookup_u8_kernel<<<velox_grid_1d(len, 256), 256>>>(src, lut, dst, len);
+    return velox_launch_status();
+}
+
 VELOX_API int velox_portable_attention_pool(const float* q, const float* k, const float* v, float* out, int tokens,
                                             int heads, int head_dim, int seqs) {
     if (seqs > 65535 || heads > 65535) return VELOX_ERR_UNSUPPORTED;

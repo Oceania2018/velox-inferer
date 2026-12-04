@@ -518,6 +518,9 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.attention_pool(q, k, v, out, s, seqs)
         })
     }
+    fn lookup_u8(&self, src: &B::Buffer, lut: &B::Buffer, dst: &mut B::Buffer, len: usize) -> Result<()> {
+        self.time("lookup_u8", || self.inner.lookup_u8(src, lut, dst, len))
+    }
     fn vit_scratch(&self, s: velox_core::VitShape) -> Vec<usize> {
         self.inner.vit_scratch(s)
     }

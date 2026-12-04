@@ -61,6 +61,7 @@ pub enum Op {
     RmsResidualAdd,
     AttentionPool,
     VitLayers,
+    LookupU8,
 }
 
 impl Op {
@@ -119,6 +120,7 @@ impl Op {
         Op::RmsResidualAdd,
         Op::AttentionPool,
         Op::VitLayers,
+        Op::LookupU8,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -177,6 +179,7 @@ impl Op {
             Op::RmsResidualAdd => "rms_residual_add",
             Op::AttentionPool => "attention_pool",
             Op::VitLayers => "vit_layers",
+            Op::LookupU8 => "lookup_u8",
         }
     }
 }

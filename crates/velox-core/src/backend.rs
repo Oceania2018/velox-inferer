@@ -1827,6 +1827,18 @@ pub trait Backend {
     ) -> Result<()> {
         Err(crate::Error::Unsupported("attention_pool".into()))
     }
+    /// `dst[i] = lut[src byte i]` for `len` bytes of `src` (a buffer written as bytes, e.g. by
+    /// [`Self::upload_bytes`] or [`Self::write_at`] of byte-packed words); `lut` is 256 values.
+    /// Image pixels travel as bytes and become normalized f32 on the device.
+    fn lookup_u8(
+        &self,
+        _src: &Self::Buffer,
+        _lut: &Self::Buffer,
+        _dst: &mut Self::Buffer,
+        _len: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("lookup_u8".into()))
+    }
     /// f32 lengths of the scratch buffers [`Self::vit_layers`] needs for `shape` (callers may
     /// allocate them for the largest shape they run and reuse them for smaller ones).
     fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {

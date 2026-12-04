@@ -1079,6 +1079,11 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_full_seqs(q, k, v, out, s, seqs)
     }
 
+    /// [`Backend::lookup_u8`]; the default is the portable kernel.
+    fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+        portable::lookup_u8(src, lut, dst, len)
+    }
+
     /// [`Backend::attention_pool`]; the default is the portable kernel.
     fn attention_pool(
         &self,
@@ -3465,6 +3470,11 @@ impl Backend for CudaBackend {
         self.timed("attention_pool", || {
             self.kernels.attention_pool(q, k, v, out, s, seqs)
         })
+    }
+
+    fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+        check::lookup_u8(src.len, lut.len, dst.len, len)?;
+        self.timed("lookup_u8", || self.kernels.lookup_u8(src, lut, dst, len))
     }
 
     fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {

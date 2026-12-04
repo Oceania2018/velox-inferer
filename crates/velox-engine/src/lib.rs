@@ -1795,7 +1795,7 @@ impl<B: Backend> Core<B> {
             c.model.reserve(b, ws.scratch_chunks())?;
             let side = c.model.cfg.pos_side;
             let p = ClipPatches {
-                data: vec![0.0; side * side * c.model.cfg.patch_features()],
+                data: vec![0u8; side * side * c.model.cfg.patch_features()],
                 gh: side,
                 gw: side,
             };

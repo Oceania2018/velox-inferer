@@ -1175,6 +1175,7 @@ extern "C" {
         heads: i32,
         head_dim: i32,
     ) -> i32;
+    fn velox_portable_lookup_u8(src: *const u8, lut: *const f32, dst: *mut f32, len: i64) -> i32;
     fn velox_portable_attention_pool(
         q: *const f32,
         k: *const f32,
@@ -1302,6 +1303,23 @@ pub fn attention_full_seqs(
         )?;
     }
     Ok(())
+}
+
+/// `dst[i] = lut[src byte i]` (see [`velox_core::Backend::lookup_u8`]).
+pub fn lookup_u8(src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+    check::lookup_u8(src.len(), lut.len(), dst.len(), len)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_lookup_u8(
+                src.as_ptr().cast::<u8>(),
+                lut.as_ptr(),
+                dst.as_mut_ptr(),
+                len as i64,
+            )
+        },
+        "portable lookup_u8",
+    )
 }
 
 /// One shared query per head pooled over each of `seqs` sequences (see

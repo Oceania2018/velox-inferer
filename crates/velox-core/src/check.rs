@@ -50,6 +50,13 @@ pub fn attention_pool(
     need("attention_pool out", out, product(&[seqs, width])?)
 }
 
+/// [`crate::Backend::lookup_u8`]: `len` source bytes (in f32 words), a 256-entry table.
+pub fn lookup_u8(src: usize, lut: usize, dst: usize, len: usize) -> Result<()> {
+    need("lookup_u8 src", src, len.div_ceil(4))?;
+    need("lookup_u8 lut", lut, 256)?;
+    need("lookup_u8 dst", dst, len)
+}
+
 /// [`crate::Backend::vit_layers`]: the residual stream `x` and the geometry.
 pub fn vit_layers(x: usize, s: VitShape) -> Result<()> {
     if s.tokens == 0
