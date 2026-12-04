@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::Value;
-use velox_core::backend::{Backend, FullAttnShape, GeluKind, VitLayer, VitShape, WeightView};
+use velox_core::backend::{Backend, Fence, FullAttnShape, GeluKind, VitLayer, VitShape, WeightView};
 use velox_core::format::bf16_to_f32;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
@@ -244,10 +244,13 @@ struct ClipWs<B: Backend> {
     rows: usize,
     /// A batch's pixels, `[rows, patch_features]` bytes, and as model input (f32).
     pixels: B::Buffer,
-    /// Pinned system memory the pixels are packed into and copied from (`None`: the backend has
-    /// none; they go through `write_at`). Reused per batch: the batch's download waits for its
-    /// copy before the next batch packs.
-    staging: Option<B::Buffer>,
+    /// Pinned system memory the pixels are packed into and copied from (empty: the backend has
+    /// none; they go through `write_at`). Two, alternating: the host packs the next batch into
+    /// one while the device runs the batch copied from the other.
+    staging: Vec<B::Buffer>,
+    /// The encoded images of a call, `[images, hidden]`, downloaded once at its end (own
+    /// memory, grown to the largest call).
+    feats: Option<B::Buffer>,
     input: B::Buffer,
     x: B::Buffer,
     scratch: Vec<B::Buffer>,
@@ -495,14 +498,18 @@ impl<B: Backend> FgClip2<B> {
         let scratch = bufs.split_off(11);
         let [pixels, input, x, hn, k, v, pooled, po, pn, pf, p2]: [B::Buffer; 11] =
             bufs.try_into().ok().expect("eleven buffers");
-        let staging = b
-            .alloc_host((rows * feat).div_ceil(4))
-            .ok()
-            .filter(|s| b.host_bytes(s).is_some());
+        let staging: Vec<B::Buffer> = (0..2)
+            .map_while(|_| {
+                b.alloc_host((rows * feat).div_ceil(4))
+                    .ok()
+                    .filter(|s| b.host_bytes(s).is_some())
+            })
+            .collect();
         *guard = Some(ClipWs {
             rows,
             pixels,
             staging,
+            feats: None,
             input,
             x,
             scratch,
@@ -571,7 +578,17 @@ impl<B: Backend> FgClip2<B> {
             }
         }
         let vlayers = self.vit_layers(&self.vision);
-        let mut out = vec![Vec::new(); images.len()];
+        let need = images.len() * h;
+        if ws.feats.as_ref().is_none_or(|f| b.len(f) < need) {
+            ws.feats = None;
+            ws.feats = Some(b.alloc(need)?);
+        }
+        // Per staging buffer: `None` unused this call, else the point after the device's copy out
+        // of it (`Some(None)`: the backend has no fences, so synchronize instead).
+        let mut copied: [Option<Option<Fence>>; 2] = [None, None];
+        let mut batch = 0usize;
+        // Image index of each row of `feats`, in the order the batches ran.
+        let mut order: Vec<usize> = Vec::with_capacity(images.len());
         // VELOX_DEBUG_CLIP: per-stage times (synchronizing between stages, so slower overall).
         let dbg = std::env::var_os("VELOX_DEBUG_CLIP").is_some();
         let mut stages = [0f64; 5];
@@ -614,12 +631,8 @@ impl<B: Backend> FgClip2<B> {
                         }
                     });
                 };
-                match ws.staging.as_mut() {
-                    Some(st) => {
-                        pack(b.host_bytes_mut(st).expect("pinned staging"));
-                        b.copy(st, 0, &mut ws.pixels, 0, words)?;
-                    }
-                    None => {
+                match ws.staging.len() {
+                    0 => {
                         let mut w = vec![0f32; words];
                         // SAFETY: `w` holds at least n * feat bytes; any bit pattern is an f32.
                         pack(unsafe {
@@ -627,7 +640,20 @@ impl<B: Backend> FgClip2<B> {
                         });
                         b.write_at(&mut ws.pixels, 0, &w)?;
                     }
+                    stagings => {
+                        let slot = batch % stagings;
+                        // The device may still be copying the batch before last out of this one.
+                        match copied[slot].take() {
+                            Some(Some(f)) => f.wait()?,
+                            Some(None) => b.synchronize()?,
+                            None => {}
+                        }
+                        pack(b.host_bytes_mut(&mut ws.staging[slot]).expect("pinned staging"));
+                        b.copy(&ws.staging[slot], 0, &mut ws.pixels, 0, words)?;
+                        copied[slot] = Some(b.fence()?);
+                    }
                 }
+                batch += 1;
                 lap(b, 0, &mut t)?;
                 b.lookup_u8(&ws.pixels, &self.pixel_lut, &mut ws.input, n * feat)?;
                 self.linear_bias(b, &ws.input, &self.patch, &mut ws.x, n)?;
@@ -657,13 +683,19 @@ impl<B: Backend> FgClip2<B> {
                 self.linear_bias(b, &ws.pf, &self.head_fc2, &mut ws.p2, count)?;
                 b.add(&mut ws.p2, &ws.po, count * h)?;
                 lap(b, 3, &mut t)?;
-                let mut host = vec![0f32; count * h];
-                b.download(&ws.p2, &mut host)?;
-                lap(b, 4, &mut t)?;
-                for (j, &i) in chunk.iter().enumerate() {
-                    out[i] = unit(&host[j * h..(j + 1) * h]);
-                }
+                // Kept on the device: no wait here, so the host packs the next batch meanwhile.
+                let feats = ws.feats.as_mut().expect("allocated above");
+                b.copy(&ws.p2, 0, feats, order.len() * h, count * h)?;
+                order.extend_from_slice(chunk);
             }
+        }
+        let mut t = std::time::Instant::now();
+        let mut host = vec![0f32; order.len() * h];
+        b.download(ws.feats.as_ref().expect("allocated above"), &mut host)?;
+        lap(b, 4, &mut t)?;
+        let mut out = vec![Vec::new(); images.len()];
+        for (j, &i) in order.iter().enumerate() {
+            out[i] = unit(&host[j * h..(j + 1) * h]);
         }
         if dbg {
             eprintln!(
