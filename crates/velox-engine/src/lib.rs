@@ -44,7 +44,7 @@ use velox_models::qwen3_5::{
     Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    ApiError, ChatEngine, CoarseOutcome, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
     SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -3735,7 +3735,9 @@ impl<B: Backend> Core<B> {
         Ok((lane.session.pos, None))
     }
 
-    fn load_images(&self, urls: &[String]) -> Result<Vec<ImagePatches>, ApiError> {
+    /// Decodes and preprocesses `urls`: base64 data URLs, or `velox-bytes:` references to
+    /// `attachments` (binary images sent next to the request).
+    fn load_images(&self, urls: &[String], attachments: &[&[u8]]) -> Result<Vec<ImagePatches>, ApiError> {
         if urls.is_empty() {
             return Ok(Vec::new());
         }
@@ -3744,8 +3746,23 @@ impl<B: Backend> Core<B> {
                 "this model was loaded without vision; images are not accepted",
             ));
         };
+        let refs: Vec<String> = if urls.iter().any(|u| u.starts_with(systemone::ATTACHMENT_SCHEME)) {
+            attachments.iter().map(|b| systemone::attachment_ref(b)).collect()
+        } else {
+            Vec::new()
+        };
+        let refs = &refs;
         let one = |u: &String| -> Result<ImagePatches, ApiError> {
-            let (rgb, w, h) = decode_data_url(u).map_err(|e| ApiError::invalid(e.to_string()))?;
+            let (rgb, w, h) = if u.starts_with(systemone::ATTACHMENT_SCHEME) {
+                let i = refs
+                    .iter()
+                    .position(|r| r == u)
+                    .ok_or_else(|| ApiError::invalid(format!("no attached image for {u}")))?;
+                decode_image(attachments[i])
+            } else {
+                decode_data_url(u)
+            }
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
             preprocess(&rgb, w, h, min_px, max_px).map_err(|e| ApiError::invalid(e.to_string()))
         };
         if urls.len() < 2 {
@@ -4032,7 +4049,7 @@ impl<B: Backend> Core<B> {
         let t_tpl = t_req.elapsed();
         let ids = self.fe.encode(&text).map_err(core)?;
         let t_tok = t_req.elapsed();
-        let images = self.load_images(&urls)?;
+        let images = self.load_images(&urls, &[])?;
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             eprintln!(
                 "[request] template {:.1} ms, tokenize {:.1} ms ({} ids), images {:.1} ms ({})",
@@ -4171,6 +4188,7 @@ impl<B: Backend> Core<B> {
         &self,
         d: Draft,
         decoded: &mut Vec<(String, ImagePatches)>,
+        attachments: &[&[u8]],
     ) -> Result<Question, ApiError> {
         let mut images = Vec::with_capacity(d.urls.len());
         for u in d.urls {
@@ -4178,7 +4196,7 @@ impl<B: Backend> Core<B> {
                 Some((_, img)) => images.push(img.clone()),
                 None => {
                     let img = self
-                        .load_images(std::slice::from_ref(&u))?
+                        .load_images(std::slice::from_ref(&u), attachments)?
                         .pop()
                         .expect("one image per URL");
                     images.push(img.clone());
@@ -4931,13 +4949,14 @@ where
                 .filter(|u| seen.insert(u.as_str()))
                 .cloned()
                 .collect();
+            let attachments = queries.first().map_or(&[][..], |q| q.attachments);
             let mut decoded: Vec<(String, ImagePatches)> = {
-                let imgs = self.core.load_images(&urls)?;
+                let imgs = self.core.load_images(&urls, attachments)?;
                 urls.into_iter().zip(imgs).collect()
             };
             let qs = drafts
                 .into_iter()
-                .map(|d| self.core.expand_score(d, &mut decoded))
+                .map(|d| self.core.expand_score(d, &mut decoded, attachments))
                 .collect::<Result<Vec<_>, _>>()?;
             if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
                 eprintln!(
