@@ -563,6 +563,17 @@ impl<B: Backend> FgClip2<B> {
         }
         let vlayers = self.vit_layers(&self.vision);
         let mut out = vec![Vec::new(); images.len()];
+        // VELOX_DEBUG_CLIP: per-stage times (synchronizing between stages, so slower overall).
+        let dbg = std::env::var_os("VELOX_DEBUG_CLIP").is_some();
+        let mut stages = [0f64; 5];
+        let mut lap = |b: &B, i: usize, t: &mut std::time::Instant| -> Result<()> {
+            if dbg {
+                b.synchronize()?;
+                stages[i] += t.elapsed().as_secs_f64() * 1e3;
+                *t = std::time::Instant::now();
+            }
+            Ok(())
+        };
         for ((gh, gw), idx) in groups {
             let len = gh * gw;
             if len > ws.rows {
@@ -575,6 +586,7 @@ impl<B: Backend> FgClip2<B> {
             let per = (ws.rows / len).min(MAX_SEQS);
             for chunk in idx.chunks(per) {
                 let (count, n) = (chunk.len(), chunk.len() * len);
+                let mut t = std::time::Instant::now();
                 // The pixels as bytes packed into words, into the persistent buffer.
                 let mut words = vec![0f32; (n * feat).div_ceil(4)];
                 {
@@ -587,6 +599,7 @@ impl<B: Backend> FgClip2<B> {
                     }
                 }
                 b.write_at(&mut ws.pixels, 0, &words)?;
+                lap(b, 0, &mut t)?;
                 b.lookup_u8(&ws.pixels, &self.pixel_lut, &mut ws.input, n * feat)?;
                 self.linear_bias(b, &ws.input, &self.patch, &mut ws.x, n)?;
                 {
@@ -594,7 +607,9 @@ impl<B: Backend> FgClip2<B> {
                     // The grid's positions broadcast over the batch's images.
                     b.add_bias(&mut ws.x, &cache[&(gh, gw)], count, len * h)?;
                 }
+                lap(b, 1, &mut t)?;
                 b.vit_layers(&mut ws.x, &vlayers, self.shape(n, count, c.vision_eps), &mut ws.scratch)?;
+                lap(b, 2, &mut t)?;
                 // Post layer norm, then the pooling head.
                 let pn = &self.params;
                 b.layer_norm(&ws.x, &pn[self.post_norm.0], &pn[self.post_norm.1], &mut ws.hn, n, h, c.vision_eps)?;
@@ -612,12 +627,25 @@ impl<B: Backend> FgClip2<B> {
                 b.add_bias_gelu(&mut ws.pf, &pn[self.head_fc1.1], count, inter, GeluKind::Tanh)?;
                 self.linear_bias(b, &ws.pf, &self.head_fc2, &mut ws.p2, count)?;
                 b.add(&mut ws.p2, &ws.po, count * h)?;
+                lap(b, 3, &mut t)?;
                 let mut host = vec![0f32; b.len(&ws.p2)];
                 b.download(&ws.p2, &mut host)?;
+                lap(b, 4, &mut t)?;
                 for (j, &i) in chunk.iter().enumerate() {
                     out[i] = unit(&host[j * h..(j + 1) * h]);
                 }
             }
+        }
+        if dbg {
+            eprintln!(
+                "[clip] {} images: pack+upload {:.1} embed {:.1} layers {:.1} head {:.1} download {:.1} ms",
+                images.len(),
+                stages[0],
+                stages[1],
+                stages[2],
+                stages[3],
+                stages[4]
+            );
         }
         Ok(out)
     }
