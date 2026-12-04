@@ -628,7 +628,7 @@ impl<B: Backend> FgClip2<B> {
                 self.linear_bias(b, &ws.pf, &self.head_fc2, &mut ws.p2, count)?;
                 b.add(&mut ws.p2, &ws.po, count * h)?;
                 lap(b, 3, &mut t)?;
-                let mut host = vec![0f32; b.len(&ws.p2)];
+                let mut host = vec![0f32; count * h];
                 b.download(&ws.p2, &mut host)?;
                 lap(b, 4, &mut t)?;
                 for (j, &i) in chunk.iter().enumerate() {
@@ -683,7 +683,8 @@ impl<B: Backend> FgClip2<B> {
         b.layer_norm(&ws.x, &pn[self.final_norm.0], &pn[self.final_norm.1], &mut ws.hn, n, h, c.text_eps)?;
         // The head over every position is cheap (one small GEMM); the last row is the embedding.
         self.linear_bias(b, &ws.hn, &self.longtext, &mut ws.k, n)?;
-        let mut host = vec![0f32; b.len(&ws.k)];
+        // Only the request's rows (the buffer holds a whole image batch).
+        let mut host = vec![0f32; n * h];
         b.download(&ws.k, &mut host)?;
         Ok(unit(&host[(n - 1) * h..n * h]))
     }
