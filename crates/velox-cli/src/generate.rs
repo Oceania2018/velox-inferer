@@ -252,8 +252,26 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
             }
             None => ids.clone(),
         };
+        // VELOX_NCU_TAIL=1 (with VELOX_PROFILE_TAIL): only that chunk is captured, for
+        // `ncu --profile-from-start off` (per-kernel device time without per-op synchronization).
+        let ncu = tail.is_some() && std::env::var_os("VELOX_NCU_TAIL").is_some();
+        #[cfg(feature = "cuda")]
+        if ncu {
+            velox_cuda::profiler(true)?;
+        }
         let t1 = Instant::now();
         model.advance(b, &mut session, &mut ws, &ids, None, &[])?;
+        if tail.is_some() {
+            // The chunk alone: the first sampled token's decode step is its own phase below.
+            b.synchronize()?;
+            #[cfg(feature = "cuda")]
+            if ncu {
+                velox_cuda::profiler(false)?;
+            }
+            eprintln!("tail chunk {} tokens in {:.1} ms", ids.len(), t1.elapsed().as_secs_f64() * 1e3);
+            on_phase("prefill");
+        }
+        let _ = ncu;
         model.argmax_into(b, &mut ws, limit, 0)?;
         if max_tokens >= 2 {
             model.advance_from(b, &mut session, &mut ws)?;
@@ -261,7 +279,7 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
         }
         let mut next = model.next_id(b, &ws, 0)?;
         let prefill = t1.elapsed().as_secs_f64();
-        on_phase("prefill");
+        on_phase(if tail.is_some() { "first-token" } else { "prefill" });
         let mut out = Vec::new();
         let t2 = Instant::now();
         let mut step = 0usize;
