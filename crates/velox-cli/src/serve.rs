@@ -253,8 +253,25 @@ where
     let chunk = engine_cfg.chunk.max(1024);
     let margin = 1536 + (chunk - 1024) * 9 / 16;
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
-    Ok(Box::new(QwenEngine::new(
-        b, model, vision, dflash, fe, engine_cfg,
+    // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for POST /v1/image-relevance.
+    let clip = match a.get("clip-artifact") {
+        Some(p) => {
+            let t3 = Instant::now();
+            let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let model = velox_models::fgclip2::FgClip2::load(&b, &ca)?;
+            let tokenizer = velox_frontend::clip::ClipTokenizer::from_artifact(&ca)?;
+            eprintln!(
+                "fgclip2 loaded ({:.2} GB) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                t3.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(velox_engine::Clip { model, tokenizer })
+        }
+        None => None,
+    };
+    Ok(Box::new(QwenEngine::with_clip(
+        b, model, vision, dflash, clip, fe, engine_cfg,
     )?))
 }
 
@@ -308,10 +325,11 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = a
-        .get("draft-artifact")
+    let draft = ["draft-artifact", "clip-artifact"]
+        .iter()
+        .filter_map(|k| a.get(k))
         .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
-        .unwrap_or_default();
+        .collect::<String>();
     eprintln!(
         "listening on http://{host}:{port} | model {model_id} ({architecture}, {}{draft}, {}) | variant {} | profile {profile} | {}",
         file_name(&art.path),

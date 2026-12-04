@@ -5,7 +5,7 @@ use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PrevGateShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
-    WeightView,
+    VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -26,6 +26,42 @@ pub fn attention_full_seqs(
         )));
     }
     attention_full(q, k, v, out, s)
+}
+
+/// [`crate::Backend::attention_pool`]: one `[heads, head_dim]` query, `seqs` equal sequences.
+pub fn attention_pool(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    s: &FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    if s.tokens == 0 || s.heads == 0 || s.head_dim == 0 || seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "attention_pool: {s:?} is not {seqs} equal non-empty sequences"
+        )));
+    }
+    let width = product(&[s.heads, s.head_dim])?;
+    let len = product(&[s.tokens, width])?;
+    need("attention_pool q", q, width)?;
+    need("attention_pool k", k, len)?;
+    need("attention_pool v", v, len)?;
+    need("attention_pool out", out, product(&[seqs, width])?)
+}
+
+/// [`crate::Backend::vit_layers`]: the residual stream `x` and the geometry.
+pub fn vit_layers(x: usize, s: VitShape) -> Result<()> {
+    if s.tokens == 0
+        || s.seqs == 0
+        || s.tokens % s.seqs != 0
+        || s.heads == 0
+        || s.hidden % s.heads != 0
+        || s.intermediate == 0
+    {
+        return Err(Error::Shape(format!("vit_layers geometry {s:?}")));
+    }
+    need("vit_layers x", x, product(&[s.tokens, s.hidden])?)
 }
 
 pub fn attention_full(q: usize, k: usize, v: usize, out: usize, s: &FullAttnShape) -> Result<()> {

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
+use velox_core::backend::{VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
@@ -1076,6 +1077,37 @@ pub trait CudaKernels: Send + Sync {
         seqs: usize,
     ) -> Result<()> {
         portable::attention_full_seqs(q, k, v, out, s, seqs)
+    }
+
+    /// [`Backend::attention_pool`]; the default is the portable kernel.
+    fn attention_pool(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::attention_pool(q, k, v, out, s, seqs)
+    }
+
+    /// Scratch lengths when this kernel set runs [`Backend::vit_layers`] for `shape` itself, else
+    /// `None` (the default): the backend then composes the stack from its other ops.
+    fn vit_scratch(&self, _shape: VitShape) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// [`Backend::vit_layers`] in this kernel set's own kernels, for shapes [`Self::vit_scratch`]
+    /// accepted (with scratch of those lengths). Never called otherwise.
+    fn vit_layers(
+        &self,
+        _x: &mut CudaBuffer,
+        _layers: &[VitLayer<'_, CudaBuffer>],
+        _shape: VitShape,
+        _scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        Err(Error::Unsupported("vit_layers kernels".into()))
     }
 
     /// The operand precision of `attention_full`; see [`Backend::attention_full_precision`].
@@ -3418,6 +3450,43 @@ impl Backend for CudaBackend {
 
     fn attention_full_precision(&self, s: FullAttnShape) -> AttnPrecision {
         self.kernels.attention_full_precision(s)
+    }
+
+    fn attention_pool(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_pool(q.len, k.len, v.len, out.len, &s, seqs)?;
+        self.timed("attention_pool", || {
+            self.kernels.attention_pool(q, k, v, out, s, seqs)
+        })
+    }
+
+    fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {
+        self.kernels
+            .vit_scratch(shape)
+            .unwrap_or_else(|| velox_core::backend::vit_scratch_composed(shape))
+    }
+
+    fn vit_layers(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        shape: VitShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        check::vit_layers(x.len, shape)?;
+        if self.kernels.vit_scratch(shape).is_some() {
+            return self.timed("vit_layers", || {
+                self.kernels.vit_layers(x, layers, shape, scratch)
+            });
+        }
+        velox_core::backend::vit_layers_composed(self, x, layers, shape, scratch)
     }
 
     fn attention_full_seqs(

@@ -524,7 +524,7 @@ pub fn from_multipart(body: &[u8], boundary: &str) -> Result<Value, ApiError> {
 }
 
 /// `(name, content)` of each part of a `multipart/form-data` body.
-fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String, &'a [u8])>, ApiError> {
+pub fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String, &'a [u8])>, ApiError> {
     let bad = || bad_request("malformed multipart body");
     let delim = format!("--{boundary}").into_bytes();
     let find = |hay: &[u8], needle: &[u8], from: usize| -> Option<usize> {
@@ -563,7 +563,7 @@ fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String, &'
 }
 
 /// Standard base64 with padding.
-fn base64_encode(data: &[u8]) -> String {
+pub fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {

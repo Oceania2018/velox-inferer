@@ -11,6 +11,7 @@
 //! [`ChatEngine`]. Model execution lives behind that trait.
 
 pub mod build_info;
+pub mod relevance;
 pub mod systemone;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,6 +37,15 @@ impl ApiError {
             status: 400,
             kind: "invalid_request_error",
             code: "invalid_request",
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        ApiError {
+            status: 500,
+            kind: "server_error",
+            code: "internal_error",
             message: message.into(),
         }
     }
@@ -230,6 +240,35 @@ pub trait ChatEngine: Send + Sync {
     fn load(&self) -> Option<EngineLoad> {
         None
     }
+    /// Whether [`Self::relevance_coarse`] is implemented (an image-text model is loaded). Without
+    /// it `POST /v1/image-relevance` answers 404.
+    fn relevance(&self) -> bool {
+        false
+    }
+    /// The coarse stage of `/v1/image-relevance`: decodes `images` (JPEG / PNG), each resized to
+    /// at most `max_patches` 16x16 patches, and returns one relevance logit per image for
+    /// `query` (an image-text model's `cos * scale + bias`; its sigmoid is the probability).
+    fn relevance_coarse(
+        &self,
+        _query: &str,
+        _images: &[&[u8]],
+        _max_patches: usize,
+    ) -> Result<CoarseOutcome, ApiError> {
+        Err(ApiError::not_implemented("this engine has no image-text model"))
+    }
+}
+
+/// [`ChatEngine::relevance_coarse`]'s answer.
+#[derive(Clone, Debug, Default)]
+pub struct CoarseOutcome {
+    /// One per image, in order.
+    pub logits: Vec<f32>,
+    /// The query's tokens (with the end token), and whether it was cut to the model's length.
+    pub query_tokens: usize,
+    pub query_truncated: bool,
+    /// Decoding and preprocessing the images, and the model's device time (queue included).
+    pub decode_ms: f64,
+    pub model_ms: f64,
 }
 
 /// Engine for a model whose execution path velox does not implement yet. Loading, health,
@@ -592,6 +631,13 @@ impl Server {
                 self.engine.idle();
                 r
             }
+            ("POST", "/v1/image-relevance") if self.engine.relevance() => {
+                let r = self.image_relevance(w, &req.content_type, &req.body);
+                let _ = w.flush();
+                let _ = w.shutdown(std::net::Shutdown::Write);
+                self.engine.idle();
+                r
+            }
             ("POST", "/v1/slots/reserve") => self.slot_reserve(w, &req.body),
             ("POST", "/v1/slots/release") => self.slot_release(w, &req.body),
             ("GET", "/v1/slots") => match self.engine.slot_status() {
@@ -878,22 +924,26 @@ impl Server {
                 Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
             },
         };
-        let req = match systemone::parse(&raw) {
-            Ok(r) => r,
-            Err(e) => return fail(w, e),
-        };
+        match self.systemone_value(&raw, t_req) {
+            Ok(body) => respond_json(w, 200, &body),
+            Err(e) => fail(w, e),
+        }
+    }
+
+    /// A System One request (`raw`, as `/v1/systemone` takes it, images as base64) answered: the
+    /// response body. Counts the request's tokens and latency (not the request itself or its
+    /// errors; the caller does).
+    fn systemone_value(&self, raw: &Value, t_req: Instant) -> Result<Value, ApiError> {
+        let req = systemone::parse(raw)?;
         let slot_token = raw.get("slot_token").and_then(Value::as_str);
         let model = req.model.as_deref().unwrap_or(&self.cfg.model_id);
         if model != self.cfg.model_id {
-            return fail(
-                w,
-                ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model '{model}' not found"),
-                },
-            );
+            return Err(ApiError {
+                status: 404,
+                kind: "invalid_request_error",
+                code: "model_not_found",
+                message: format!("model '{model}' not found"),
+            });
         }
         let t_lane = Instant::now();
         let _lane = self.lane_permit(slot_token);
@@ -912,10 +962,7 @@ impl Server {
                 layers: req.layers,
             })
             .collect();
-        let outcomes = match self.engine.score(&queries) {
-            Ok(o) => o,
-            Err(e) => return fail(w, e),
-        };
+        let outcomes = self.engine.score(&queries)?;
         for (q, o) in req.questions.iter().zip(&outcomes) {
             match systemone::answer(q, &o.logprobs) {
                 // `each_image`: one answer per image, in image order (the prompts come in order).
@@ -930,7 +977,7 @@ impl Server {
                 Ok(a) => {
                     answers.insert(q.name.clone(), a);
                 }
-                Err(e) => return fail(w, e),
+                Err(e) => return Err(e),
             };
             input += o.prompt_tokens;
             cached += o.cached_tokens.min(o.prompt_tokens);
@@ -960,7 +1007,84 @@ impl Server {
         if layers > 0 {
             body["usage"]["layers"] = layers.into();
         }
-        respond_json(w, 200, &body)
+        Ok(body)
+    }
+
+    fn image_relevance(&self, w: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+        let t_req = Instant::now();
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match self.image_relevance_value(content_type, body, t_req) {
+            Ok(v) => respond_json(w, 200, &v),
+            Err(e) => {
+                self.count_error(&e, t_req);
+                respond_json(w, e.status, &json!({"error": e.message}))
+            }
+        }
+    }
+
+    /// `/v1/image-relevance` (see [`relevance`]): the coarse logits, then System One `each_image`
+    /// over the top candidates.
+    fn image_relevance_value(&self, content_type: &str, body: &[u8], t_req: Instant) -> Result<Value, ApiError> {
+        let r = relevance::parse(content_type, body)?;
+        let coarse = self.engine.relevance_coarse(&r.query, &r.images, r.max_num_patches)?;
+        if coarse.logits.len() != r.images.len() {
+            return Err(ApiError::internal(format!(
+                "{} coarse logits for {} images",
+                coarse.logits.len(),
+                r.images.len()
+            )));
+        }
+        let t_coarse = Instant::now();
+        let k = if r.fine && self.engine.scores() { r.coarse_top_k } else { 0 };
+        let (order, picked) = relevance::candidates(&coarse.logits, k, r.coarse_min_score);
+        let mut judged = Vec::new();
+        let mut usage = json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0});
+        if !picked.is_empty() {
+            let mut raw = relevance::fine_request(&r.query, &self.cfg.model_id);
+            raw["images"] = Value::Array(
+                picked
+                    .iter()
+                    .map(|&i| Value::String(systemone::base64_encode(r.images[i])))
+                    .collect(),
+            );
+            let v = self.systemone_value(&raw, t_req)?;
+            let ps = v["answers"]["relevant"]["images"]
+                .as_array()
+                .ok_or_else(|| ApiError::internal("System One gave no per-image answers"))?;
+            if ps.len() != picked.len() {
+                return Err(ApiError::internal(format!(
+                    "{} answers for {} images",
+                    ps.len(),
+                    picked.len()
+                )));
+            }
+            for (&i, a) in picked.iter().zip(ps) {
+                let p = a["noul"].as_f64().ok_or_else(|| ApiError::internal("answer without noul"))?;
+                judged.push((i, p as f32));
+            }
+            usage = v["usage"].clone();
+        }
+        let t_fine = Instant::now();
+        let (results, relevant) = relevance::results(&coarse.logits, &order, &judged, r.threshold);
+        let ms = |d: std::time::Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
+        let coarse_total = (t_coarse - t_req).as_secs_f64() * 1e3;
+        Ok(json!({
+            "results": results,
+            "relevant_indices": relevant,
+            "query_tokens": coarse.query_tokens,
+            "query_truncated": coarse.query_truncated,
+            "fine_judged": picked.len(),
+            "fine_mode": "each_image",
+            "usage": usage,
+            "timings_ms": {
+                "decode": (coarse.decode_ms * 10.0).round() / 10.0,
+                "coarse_preprocess": (coarse.decode_ms * 10.0).round() / 10.0,
+                "coarse_gpu": (coarse.model_ms * 10.0).round() / 10.0,
+                "coarse_total": (coarse_total * 10.0).round() / 10.0,
+                "fine": ms(t_fine - t_coarse),
+                "total": ms(t_fine - t_req),
+            },
+        }))
     }
 
     fn chat(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {

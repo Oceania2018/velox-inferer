@@ -1175,6 +1175,16 @@ extern "C" {
         heads: i32,
         head_dim: i32,
     ) -> i32;
+    fn velox_portable_attention_pool(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        seqs: i32,
+    ) -> i32;
     fn velox_portable_layer_norm(
         x: *const f32,
         w: *const f32,
@@ -1292,6 +1302,35 @@ pub fn attention_full_seqs(
         )?;
     }
     Ok(())
+}
+
+/// One shared query per head pooled over each of `seqs` sequences (see
+/// [`velox_core::Backend::attention_pool`]).
+pub fn attention_pool(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    check::attention_pool(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_attention_pool(
+                q.as_ptr(),
+                k.as_ptr(),
+                v.as_ptr(),
+                out.as_mut_ptr(),
+                to_i32("tokens", s.tokens / seqs)?,
+                to_i32("heads", s.heads)?,
+                to_i32("head_dim", s.head_dim)?,
+                to_i32("seqs", seqs)?,
+            )
+        },
+        "portable attention_pool",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

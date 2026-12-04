@@ -2259,6 +2259,48 @@ __global__ void attention_full_kernel(const float* __restrict__ q, const float* 
     }
 }
 
+// Attention pooling (Backend::attention_pool): one shared query per head over each sequence's
+// keys. One warp per (head, sequence), online softmax like attention_full_kernel.
+template <int PER>
+__global__ void attention_pool_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                      const float* __restrict__ v, float* __restrict__ out, int tokens, int heads,
+                                      int head_dim, float scale) {
+    const int h = blockIdx.x, seq = blockIdx.y, lane = threadIdx.x;
+    float qr[PER], acc[PER];
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int d = lane + p * VELOX_WARP;
+        qr[p] = d < head_dim ? q[static_cast<size_t>(h) * head_dim + d] * scale : 0.0f;
+        acc[p] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (int j = 0; j < tokens; ++j) {
+        const size_t kv_off = ((static_cast<size_t>(seq) * tokens + j) * heads + h) * head_dim;
+        float s = 0.0f;
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            const int d = lane + p * VELOX_WARP;
+            if (d < head_dim) s += qr[p] * k[kv_off + d];
+        }
+        s = velox_warp_sum(s);
+        const float m_new = fmaxf(m, s);
+        const float corr = expf(m - m_new), pj = expf(s - m_new);
+        l = l * corr + pj;
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            const int d = lane + p * VELOX_WARP;
+            if (d < head_dim) acc[p] = acc[p] * corr + pj * v[kv_off + d];
+        }
+        m = m_new;
+    }
+    const size_t o_off = (static_cast<size_t>(seq) * heads + h) * head_dim;
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int d = lane + p * VELOX_WARP;
+        if (d < head_dim) out[o_off + d] = acc[p] / l;
+    }
+}
+
 __global__ void layer_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
                                   float* __restrict__ y, int dim, float eps) {
     __shared__ float scratch[VELOX_WARP];
@@ -2335,6 +2377,19 @@ VELOX_API int velox_portable_attention_full(const float* q, const float* k, cons
     else if (head_dim <= 64) attention_full_kernel<2><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
     else if (head_dim <= 128) attention_full_kernel<4><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
     else if (head_dim <= 256) attention_full_kernel<8><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
+    else return VELOX_ERR_UNSUPPORTED;
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_attention_pool(const float* q, const float* k, const float* v, float* out, int tokens,
+                                            int heads, int head_dim, int seqs) {
+    if (seqs > 65535 || heads > 65535) return VELOX_ERR_UNSUPPORTED;
+    const dim3 grid(heads, seqs);
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+    if (head_dim <= 32) attention_pool_kernel<1><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
+    else if (head_dim <= 64) attention_pool_kernel<2><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
+    else if (head_dim <= 128) attention_pool_kernel<4><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
+    else if (head_dim <= 256) attention_pool_kernel<8><<<grid, VELOX_WARP>>>(q, k, v, out, tokens, heads, head_dim, scale);
     else return VELOX_ERR_UNSUPPORTED;
     return velox_launch_status();
 }

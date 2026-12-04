@@ -122,7 +122,7 @@ struct VisionWs<B: Backend> {
 
 /// Buffers of `lens` f32 slots over physical memory: `shared` chunks first, then chunks of their
 /// own (returned with them). Plain allocations without virtual memory or `shared` chunks.
-fn alloc_over<B: Backend>(
+pub(crate) fn alloc_over<B: Backend>(
     b: &B,
     lens: &[usize],
     shared: &[B::Chunk],

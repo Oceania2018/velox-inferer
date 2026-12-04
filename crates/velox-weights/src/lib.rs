@@ -120,6 +120,10 @@ pub struct FileEntry {
 /// their target's artifact.
 pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine"];
 
+/// Components served next to a chat model from an artifact of their own (`velox import-dspine`,
+/// `velox import-fgclip2`): an artifact holding only these needs no `text` component.
+pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "fgclip2"];
+
 pub struct Artifact {
     pub path: PathBuf,
     pub container: Container,
@@ -482,11 +486,12 @@ impl Artifact {
             .get("components")
             .and_then(Value::as_object)
             .ok_or_else(|| Error::Format("components must be an object".into()))?;
-        // A drafter-only artifact (e.g. `velox import-dspine`) is served next to its target's.
+        // A drafter-only artifact (e.g. `velox import-dspine`) is served next to its target's,
+        // as is an FG-CLIP 2 one (`velox import-fgclip2`).
         let drafter_only = !comps.is_empty()
             && comps
                 .keys()
-                .all(|k| DRAFTER_COMPONENTS.contains(&k.as_str()));
+                .all(|k| SIDECAR_COMPONENTS.contains(&k.as_str()));
         if !comps.contains_key("text") && !drafter_only {
             return bad("components must include 'text'");
         }
