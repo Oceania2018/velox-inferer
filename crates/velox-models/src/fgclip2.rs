@@ -599,10 +599,20 @@ impl<B: Backend> FgClip2<B> {
                 // The pixels as bytes, packed straight into pinned memory and copied from there
                 // (or packed into words and written, without it).
                 let words = (n * feat).div_ceil(4);
+                // On several threads: one thread copies ~6 GB/s, a 16k-patch batch is 12 MB.
                 let pack = |bytes: &mut [u8]| {
-                    for (j, &i) in chunk.iter().enumerate() {
-                        bytes[j * len * feat..(j + 1) * len * feat].copy_from_slice(&images[i].data);
-                    }
+                    let each = len * feat;
+                    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+                    let per = chunk.len().div_ceil(threads).max(1);
+                    std::thread::scope(|sc| {
+                        for (dst, ids) in bytes[..chunk.len() * each].chunks_mut(per * each).zip(chunk.chunks(per)) {
+                            sc.spawn(move || {
+                                for (d, &i) in dst.chunks_mut(each).zip(ids) {
+                                    d.copy_from_slice(&images[i].data);
+                                }
+                            });
+                        }
+                    });
                 };
                 match ws.staging.as_mut() {
                     Some(st) => {
