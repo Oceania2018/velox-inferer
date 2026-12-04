@@ -1095,12 +1095,13 @@ impl Server {
             }
             return Ok(out);
         }
+        let refs: Vec<String> = attachments.iter().map(|a| systemone::attachment_ref(a)).collect();
         let bytes = req
             .images
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                systemone::image_bytes(p, attachments)
+                systemone::image_bytes(p, attachments, &refs)
                     .ok_or_else(|| ApiError::invalid(format!("images[{i}]: not readable as image data")))
             })
             .collect::<Result<Vec<_>, _>>()?;

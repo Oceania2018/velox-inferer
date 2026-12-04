@@ -843,14 +843,15 @@ fn parse_prefilter(item: &Value, param: &str, state: &str, each_image: bool) -> 
 }
 
 /// The encoded bytes of an image part of [`Request::images`]: a base64 data URL, or a reference
-/// to one of `attachments` (binary images sent next to the request).
-pub fn image_bytes<'a>(part: &Value, attachments: &[&'a [u8]]) -> Option<std::borrow::Cow<'a, [u8]>> {
+/// to one of `attachments` (binary images sent next to the request) whose [`attachment_ref`]s are
+/// `refs` (hashed once by the caller: hashing every attachment per lookup is quadratic).
+pub fn image_bytes<'a>(part: &Value, attachments: &[&'a [u8]], refs: &[String]) -> Option<std::borrow::Cow<'a, [u8]>> {
     let url = part["image_url"]["url"].as_str()?;
     if url.starts_with(ATTACHMENT_SCHEME) {
-        return attachments
+        return refs
             .iter()
-            .find(|a| attachment_ref(a) == url)
-            .map(|a| std::borrow::Cow::Borrowed(*a));
+            .position(|r| r == url)
+            .map(|i| std::borrow::Cow::Borrowed(attachments[i]));
     }
     let (_, payload) = split_data_url(url)?;
     base64_decode(payload).map(std::borrow::Cow::Owned)
@@ -1198,10 +1199,12 @@ mod tests {
         assert!(base64_decode("ab$c").is_none());
         let png = b"\x89PNG fake";
         let part = json!({"image_url": {"url": format!("data:image/png;base64,{}", base64_encode(png))}});
-        assert_eq!(image_bytes(&part, &[]).unwrap().as_ref(), png);
+        assert_eq!(image_bytes(&part, &[], &[]).unwrap().as_ref(), png);
         let att = json!({"image_url": {"url": attachment_ref(png)}});
-        assert_eq!(image_bytes(&att, &[&b"other"[..], &png[..]]).unwrap().as_ref(), png);
-        assert!(image_bytes(&att, &[]).is_none());
+        let both = [&b"other"[..], &png[..]];
+        let refs: Vec<String> = both.iter().map(|a| attachment_ref(a)).collect();
+        assert_eq!(image_bytes(&att, &both, &refs).unwrap().as_ref(), png);
+        assert!(image_bytes(&att, &[], &[]).is_none());
     }
 
     #[test]
