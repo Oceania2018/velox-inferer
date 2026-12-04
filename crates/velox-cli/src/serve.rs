@@ -254,7 +254,8 @@ where
     let margin = 1536 + (chunk - 1024) * 9 / 16;
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
     // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for POST /v1/image-relevance.
-    let clip = match a.get("clip-artifact") {
+    // "none" or empty: no image-text model (compose passes the flag unconditionally).
+    let clip = match a.get("clip-artifact").filter(|p| !p.is_empty() && *p != "none") {
         Some(p) => {
             let t3 = Instant::now();
             let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -328,6 +329,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let draft = ["draft-artifact", "clip-artifact"]
         .iter()
         .filter_map(|k| a.get(k))
+        .filter(|p| !p.is_empty() && *p != "none")
         .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
         .collect::<String>();
     eprintln!(
