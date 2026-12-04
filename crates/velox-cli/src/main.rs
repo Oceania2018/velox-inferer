@@ -5,6 +5,7 @@ mod asr;
 mod bench;
 mod bench_verify;
 mod clip;
+mod vision_check;
 mod drafter;
 mod generate;
 mod profile;
@@ -95,6 +96,7 @@ COMMANDS:
                           fgclip2 component (serve --clip-artifact: System One prefilter)
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
+  vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
       --input <path> --output <path> [--to vi|ninfer] [--part-limit <bytes>]
   asr                     Qwen3-ASR on golden clips: stage timings and reference checks
@@ -216,6 +218,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("clip-check") => clip::run(a),
+        Some("vision-check") => vision_check::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
         Some("serve-asr") => serve_asr::run(a),

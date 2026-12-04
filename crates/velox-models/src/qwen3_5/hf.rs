@@ -1476,6 +1476,7 @@ fn read_piece(
 
 mod dspine;
 mod fgclip2;
+pub(crate) use fgclip2::encode_fp8_rows;
 #[cfg(test)]
 mod tests;
 

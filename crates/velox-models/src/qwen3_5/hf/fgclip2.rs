@@ -83,7 +83,7 @@ fn read_f32(b: &Builder<'_>, name: &str, rows: Option<(u64, u64)>) -> Result<(Ve
 
 /// `x` (`[n, k]`) as `fp8_e4m3fn_row_bf16` / `row_scale_v1`: per row, the BF16 multiplier
 /// `amax / 448` and codes `e4m3(x / multiplier)`, so every row uses the full E4M3 range.
-fn encode_fp8_rows(x: &[f32], n: usize, k: usize) -> Vec<u8> {
+pub(crate) fn encode_fp8_rows(x: &[f32], n: usize, k: usize) -> Vec<u8> {
     let codes_len = align256(n * k);
     let mut out = vec![0u8; codes_len + 2 * n];
     for r in 0..n {
