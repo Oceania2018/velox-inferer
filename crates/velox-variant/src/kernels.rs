@@ -10,7 +10,7 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    LinearDst, NormKind, WeightView,
+    GeluKind, LinearDst, NormKind, VitLayer, VitShape, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -929,6 +929,70 @@ impl GgmlAct {
 
 pub struct Rtx5090Kernels;
 
+/// One layer for `velox_5090_vit_layer` (kernels/rtx5090_vit.cu): parent payload pointers and
+/// view offsets of the FP8 matrices, f32 vectors.
+#[repr(C)]
+struct VeloxVitLayer {
+    ln1_w: *const f32,
+    ln1_b: *const f32,
+    qkv_w: *const u8,
+    qkv_parent_rows: i64,
+    qkv_row_begin: i64,
+    q_b: *const f32,
+    k_b: *const f32,
+    v_b: *const f32,
+    out_w: *const u8,
+    out_parent_rows: i64,
+    out_row_begin: i64,
+    out_b: *const f32,
+    ln2_w: *const f32,
+    ln2_b: *const f32,
+    fc1_w: *const u8,
+    fc1_parent_rows: i64,
+    fc1_row_begin: i64,
+    fc1_b: *const f32,
+    fc2_w: *const u8,
+    fc2_parent_rows: i64,
+    fc2_row_begin: i64,
+    fc2_b: *const f32,
+}
+
+extern "C" {
+    fn velox_5090_vit_scratch(tokens: i32, hidden: i32, heads: i32, inter: i32) -> i64;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_5090_vit_layer(
+        x: *mut f32,
+        l: *const VeloxVitLayer,
+        rows: i32,
+        seqs: i32,
+        hidden: i32,
+        heads: i32,
+        inter: i32,
+        eps: f32,
+        scratch: *mut std::ffi::c_void,
+        scratch_bytes: i64,
+    ) -> i32;
+}
+
+/// Whether the fused encoder layer serves `vit_layers` (`VELOX_VIT_FUSED=0` turns it off, for
+/// comparisons with the composed path).
+fn vit_fused() -> bool {
+    std::env::var("VELOX_VIT_FUSED").map_or(true, |v| v != "0")
+}
+
+/// An FP8 row-scaled view's (parent payload, parent rows, first row), checked for `rows` x `k`.
+fn fp8_view(w: &WeightView<'_, CudaBuffer>, rows: usize, k: usize, what: &str) -> Result<(*const u8, i64, i64)> {
+    if w.format != WeightFormat::Fp8RowBf16 || w.rows != rows || w.k != k {
+        return Err(Error::Unsupported(format!(
+            "fused vit_layers: {what} is {} [{}, {}], needs fp8_e4m3fn_row_bf16 [{rows}, {k}]",
+            w.format.name(),
+            w.rows,
+            w.k
+        )));
+    }
+    Ok((w.buf.as_ptr().cast::<u8>(), w.parent_rows as i64, w.row_begin as i64))
+}
+
 impl Rtx5090Kernels {
     /// SwiGLU over separate gate / up parents at prefill widths, GGML and at most one of them
     /// IQ3_XXS (GGUF imports keep GGML blocks but turn IQ3_XXS planar): one GEMM into `out`, the
@@ -1186,6 +1250,7 @@ impl CudaKernels for Rtx5090Kernels {
             Op::AttentionFull,
             Op::LinearSwiglu,
             Op::MoeExperts,
+            Op::VitLayers,
         ]
     }
 
@@ -1545,6 +1610,99 @@ impl CudaKernels for Rtx5090Kernels {
             },
             "rtx5060 attention_full",
         )
+    }
+
+    fn vit_scratch(&self, s: VitShape) -> Option<Vec<usize>> {
+        if !vit_fused() || s.gelu != GeluKind::Tanh {
+            return None;
+        }
+        let (t, h, heads, inter) = (
+            i32::try_from(s.tokens).ok()?,
+            i32::try_from(s.hidden).ok()?,
+            i32::try_from(s.heads).ok()?,
+            i32::try_from(s.intermediate).ok()?,
+        );
+        // SAFETY: pure size computation.
+        let bytes = unsafe { velox_5090_vit_scratch(t, h, heads, inter) };
+        (bytes > 0).then(|| vec![(bytes as usize).div_ceil(4)])
+    }
+
+    fn vit_layers(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        let [buf] = scratch else {
+            return Err(Error::Shape(format!(
+                "fused vit_layers: {} scratch buffers, expected 1",
+                scratch.len()
+            )));
+        };
+        let (h, inter) = (s.hidden, s.intermediate);
+        for l in layers {
+            let (q, k, v) = (
+                fp8_view(&l.q, h, h, "q")?,
+                fp8_view(&l.k, h, h, "k")?,
+                fp8_view(&l.v, h, h, "v")?,
+            );
+            // q, k and v run as one GEMM over adjacent rows of one parent.
+            if q.0 != k.0 || k.0 != v.0 || k.2 != q.2 + h as i64 || v.2 != k.2 + h as i64 {
+                return Err(Error::Unsupported(
+                    "fused vit_layers: q, k, v are not adjacent rows of one parent".into(),
+                ));
+            }
+            let (out, fc1, fc2) = (
+                fp8_view(&l.out, h, h, "out")?,
+                fp8_view(&l.fc1, inter, h, "fc1")?,
+                fp8_view(&l.fc2, h, inter, "fc2")?,
+            );
+            let c = VeloxVitLayer {
+                ln1_w: l.norm1.0.as_ptr(),
+                ln1_b: l.norm1.1.as_ptr(),
+                qkv_w: q.0,
+                qkv_parent_rows: q.1,
+                qkv_row_begin: q.2,
+                q_b: l.q_bias.as_ptr(),
+                k_b: l.k_bias.as_ptr(),
+                v_b: l.v_bias.as_ptr(),
+                out_w: out.0,
+                out_parent_rows: out.1,
+                out_row_begin: out.2,
+                out_b: l.out_bias.as_ptr(),
+                ln2_w: l.norm2.0.as_ptr(),
+                ln2_b: l.norm2.1.as_ptr(),
+                fc1_w: fc1.0,
+                fc1_parent_rows: fc1.1,
+                fc1_row_begin: fc1.2,
+                fc1_b: l.fc1_bias.as_ptr(),
+                fc2_w: fc2.0,
+                fc2_parent_rows: fc2.1,
+                fc2_row_begin: fc2.2,
+                fc2_b: l.fc2_bias.as_ptr(),
+            };
+            // SAFETY: CudaBackend validated x against the shape; the scratch is the size
+            // vit_scratch asked for (the kernel checks it again); the views were checked above.
+            status(
+                unsafe {
+                    velox_5090_vit_layer(
+                        x.as_mut_ptr(),
+                        &c,
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("seqs", s.seqs)?,
+                        to_i32("hidden", h)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("intermediate", inter)?,
+                        s.eps,
+                        buf.as_mut_ptr().cast(),
+                        (buf.len() * 4) as i64,
+                    )
+                },
+                "rtx5090 vit_layer",
+            )?;
+        }
+        Ok(())
     }
 
     fn attention_full_seqs(

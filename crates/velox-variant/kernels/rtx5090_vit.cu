@@ -1,0 +1,666 @@
+// RTX 5090 fused ViT encoder layer (Backend::vit_layers; FG-CLIP 2 / SigLIP towers): FP8 row-scaled
+// weights x FP8 row-scaled activations on block-scaled MMA, with every elementwise step fused into a
+// neighbour so the f32 [tokens, width] intermediates of the composed path never exist:
+//
+//   ln_quant      x (f32)         -> layer_norm -> E4M3 codes + row scale           (LN1, LN2)
+//   gemm<QKV>     codes x Wqkv    -> + q|k|v bias -> f16 [tokens, 3h]
+//   vit_attn      f16 q|k|v       -> softmax(q k^T / 8) v per head and image -> bf16 [tokens, h]
+//   quant_bf16    bf16            -> E4M3 codes + row scale
+//   gemm<RES>     codes x Wout    -> + bias, x += (f32 residual stream, in place)
+//   gemm<GELU>    codes x Wfc1    -> + bias, gelu_tanh -> bf16 [tokens, inter]
+//   quant_bf16, gemm<RES> (fc2)
+//
+// The GEMM is the cp.async / ldmatrix / mma.sync kind::mxf8f6f4 loop of rtx5090_gemm.cu (unit
+// UE8M0 block scales, so it runs at full rate with FP32 accumulation; row scales applied in the
+// epilogue) on 128 x 128 tiles. Activation rounding matches quant_fp8_kernel (scale = amax / 448,
+// RNE, saturating), so the numerics are the composed path's (Fp8Row linear, f16 attention).
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <type_traits>
+
+#include "velox_common.cuh"
+
+namespace {
+
+__device__ __forceinline__ uint8_t to_e4m3(float v) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(smem_u32(p)));
+}
+__device__ __forceinline__ void ldmatrix_x4_t(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(smem_u32(p)));
+}
+__device__ __forceinline__ void mma_fp8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7fu), "h"((uint16_t)0),
+          "h"((uint16_t)0), "r"(0x7fu), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ float gelu_tanh(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Row quantizers: one warp per row. scale = amax / 448, codes = e4m3(v * (1 / scale)) (the
+// operations and order of quant_fp8_kernel). Rows in [rows, rows_pad) are zeros.
+
+template <int PER>  // values per lane: width / 32
+__device__ __forceinline__ void store_row_codes(const float (&v)[PER], int lane, uint8_t* out, float* scale_out) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    amax = velox_warp_max(amax);
+    const float scale = __fdiv_rn(amax, 448.0f);
+    const float inv = scale > 0.0f ? __fdiv_rn(1.0f, scale) : 0.0f;
+    // Lane owns elements lane*4 + 128*j .. +3 (4 consecutive codes per 32-bit store).
+#pragma unroll
+    for (int j = 0; j < PER / 4; ++j) {
+        const uint32_t w = to_e4m3(__fmul_rn(v[4 * j], inv)) | (to_e4m3(__fmul_rn(v[4 * j + 1], inv)) << 8) |
+                           (to_e4m3(__fmul_rn(v[4 * j + 2], inv)) << 16) |
+                           (static_cast<uint32_t>(to_e4m3(__fmul_rn(v[4 * j + 3], inv))) << 24);
+        *reinterpret_cast<uint32_t*>(out + j * 128 + lane * 4) = w;
+    }
+    if (lane == 0) *scale_out = scale;
+}
+
+// x: [rows, W] f32 -> layer norm (population variance) -> codes [rows_pad, W], scale [rows_pad].
+template <int W>
+__global__ void ln_quant_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+                                int rows, int rows_pad, float eps, uint8_t* __restrict__ codes,
+                                float* __restrict__ scale) {
+    constexpr int PER = W / 32;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (row >= rows_pad) return;
+    uint8_t* out = codes + static_cast<long long>(row) * W;
+    if (row >= rows) {
+#pragma unroll
+        for (int j = 0; j < PER / 4; ++j) *reinterpret_cast<uint32_t*>(out + j * 128 + lane * 4) = 0u;
+        if (lane == 0) scale[row] = 0.0f;
+        return;
+    }
+    const float* xr = x + static_cast<long long>(row) * W;
+    float v[PER];
+#pragma unroll
+    for (int j = 0; j < PER / 4; ++j) {
+        const float4 t = *reinterpret_cast<const float4*>(xr + j * 128 + lane * 4);
+        v[4 * j] = t.x, v[4 * j + 1] = t.y, v[4 * j + 2] = t.z, v[4 * j + 3] = t.w;
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) s += v[i];
+    const float mean = velox_warp_sum(s) / W;
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const float d = v[i] - mean;
+        ss += d * d;
+    }
+    const float inv = rsqrtf(velox_warp_sum(ss) / W + eps);
+#pragma unroll
+    for (int j = 0; j < PER / 4; ++j) {
+        const float4 tw = *reinterpret_cast<const float4*>(w + j * 128 + lane * 4);
+        const float4 tb = *reinterpret_cast<const float4*>(b + j * 128 + lane * 4);
+        v[4 * j] = (v[4 * j] - mean) * inv * tw.x + tb.x;
+        v[4 * j + 1] = (v[4 * j + 1] - mean) * inv * tw.y + tb.y;
+        v[4 * j + 2] = (v[4 * j + 2] - mean) * inv * tw.z + tb.z;
+        v[4 * j + 3] = (v[4 * j + 3] - mean) * inv * tw.w + tb.w;
+    }
+    store_row_codes<PER>(v, lane, out, scale + row);
+}
+
+// x: [rows, W] bf16 -> codes [rows_pad, W], scale [rows_pad].
+template <int W>
+__global__ void quant_bf16_kernel(const __nv_bfloat16* __restrict__ x, int rows, int rows_pad,
+                                  uint8_t* __restrict__ codes, float* __restrict__ scale) {
+    constexpr int PER = W / 32;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    if (row >= rows_pad) return;
+    uint8_t* out = codes + static_cast<long long>(row) * W;
+    if (row >= rows) {
+#pragma unroll
+        for (int j = 0; j < PER / 4; ++j) *reinterpret_cast<uint32_t*>(out + j * 128 + lane * 4) = 0u;
+        if (lane == 0) scale[row] = 0.0f;
+        return;
+    }
+    const __nv_bfloat16* xr = x + static_cast<long long>(row) * W;
+    float v[PER];
+#pragma unroll
+    for (int j = 0; j < PER / 4; ++j) {
+        const uint2 t = *reinterpret_cast<const uint2*>(xr + j * 128 + lane * 4);
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&t.x));
+        const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&t.y));
+        v[4 * j] = a.x, v[4 * j + 1] = a.y, v[4 * j + 2] = c.x, v[4 * j + 3] = c.y;
+    }
+    store_row_codes<PER>(v, lane, out, scale + row);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GEMM: y[t, n] = (sum_k a[t, k] w[row_begin + n, k]) * a_scale[t] * w_scale[row_begin + n] + bias[n],
+// then the epilogue. 128 x 128 tiles, 8 warps of 64 x 32, BK = 64 bytes per stage, 4 stages.
+
+constexpr int BM = 128, BN = 128, BK = 64, ST = 4, WM = 2, WN = 4, MT = 4, NT = 4, KS = BK / 32;
+constexpr int GEMM_THREADS = WM * WN * 32;
+
+enum Epi { kQkv = 0, kRes = 1, kGelu = 2 };
+
+struct GemmArgs {
+    const uint8_t* a;        // [m_pad, k] codes
+    const float* a_scale;    // [m_pad]
+    const uint8_t* w;        // parent payload: [parent_rows, k] codes, then BF16 row scales at align256
+    long long parent_rows;
+    long long row_begin;
+    int n;                   // output columns (view rows)
+    int m;
+    int k;
+    const float* bias0;      // bias of columns [0, n0_len) (QKV: q, k, v biases of h each)
+    const float* bias1;
+    const float* bias2;
+    int split;               // QKV: h (columns per bias); else n
+    void* y;                 // QKV: f16 [m, n]; RES: f32 [m, n] (+=); GELU: bf16 [m, n]
+};
+
+struct GemmSmem {
+    uint8_t a[ST][BM * BK];
+    uint8_t b[ST][BN * BK];
+};
+
+// 16-byte chunk c of row r lives at chunk c ^ ((r >> 1) & 3) (64-byte rows; see rtx5090_gemm.cu).
+__device__ __forceinline__ int swz64(int row, int byte) {
+    return row * BK + ((((byte >> 4) ^ ((row >> 1) & 3)) & 3) << 4) + (byte & 15);
+}
+
+__device__ __forceinline__ void gemm_load(GemmSmem& s, const GemmArgs& p, int stage, int kt, int m0, int n0) {
+    constexpr int CH = BK / 16;
+    const int kbyte = kt * BK;
+#pragma unroll
+    for (int idx = threadIdx.x; idx < BM * CH; idx += GEMM_THREADS) {
+        const int row = idx / CH, c = idx % CH;
+        const bool ok = m0 + row < p.m;
+        cp_async16(s.a[stage] + swz64(row, c * 16), p.a + static_cast<long long>(ok ? m0 + row : 0) * p.k + kbyte + c * 16,
+                   ok);
+    }
+#pragma unroll
+    for (int idx = threadIdx.x; idx < BN * CH; idx += GEMM_THREADS) {
+        const int row = idx / CH, c = idx % CH;
+        const bool ok = n0 + row < p.n;
+        const long long wr = p.row_begin + (ok ? n0 + row : 0);
+        cp_async16(s.b[stage] + swz64(row, c * 16), p.w + wr * p.k + kbyte + c * 16, ok);
+    }
+}
+
+template <int EPI>
+__global__ void __launch_bounds__(GEMM_THREADS, 1) vit_gemm_kernel(GemmArgs p) {
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    GemmSmem& s = *reinterpret_cast<GemmSmem*>(smem_raw);
+    const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int wm = warp / WN, wn = warp % WN;
+    const int kt_count = p.k / BK;
+#pragma unroll
+    for (int st = 0; st < ST - 1; ++st) {
+        if (st < kt_count) gemm_load(s, p, st, st, m0, n0);
+        cp_commit();
+    }
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) acc[i][j][v] = 0.0f;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3), a_byte = (lane >> 4) << 4;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_byte = ((lane >> 3) & 1) << 4;
+    constexpr int WROWS = MT * 16;
+    for (int i = 0; i < kt_count; ++i) {
+        cp_wait<ST - 2>();
+        __syncthreads();
+        const int next = i + ST - 1;
+        if (next < kt_count) gemm_load(s, p, next % ST, next, m0, n0);
+        cp_commit();
+        const int st = i % ST;
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+            uint32_t af[MT][4], bf[NT][2];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                ldmatrix_x4(af[mt], s.a[st] + swz64(wm * WROWS + mt * 16 + a_row, ks * 32 + a_byte));
+#pragma unroll
+            for (int nt = 0; nt < NT; nt += 2) {
+                uint32_t t4[4];
+                ldmatrix_x4(t4, s.b[st] + swz64(wn * (NT * 8) + nt * 8 + b_row, ks * 32 + b_byte));
+                bf[nt][0] = t4[0], bf[nt][1] = t4[1], bf[nt + 1][0] = t4[2], bf[nt + 1][1] = t4[3];
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) mma_fp8(acc[mt][nt], af[mt], bf[nt][0], bf[nt][1]);
+        }
+    }
+    cp_wait<0>();
+
+    // Epilogue: c0, c1 at (row g, cols 2q, 2q + 1); c2, c3 at row g + 8. n is even and the output
+    // widths are multiples of 8, so a pair is either wholly in range or wholly out.
+    const uint16_t* wscale =
+        reinterpret_cast<const uint16_t*>(p.w + (p.parent_rows * p.k + 255) / 256 * 256) + p.row_begin;
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int n = n0 + wn * (NT * 8) + nt * 8 + 2 * q;
+        if (n >= p.n) continue;
+        const float f0 = __uint_as_float(static_cast<uint32_t>(wscale[n]) << 16);
+        const float f1 = __uint_as_float(static_cast<uint32_t>(wscale[n + 1]) << 16);
+        float b0, b1;
+        if (EPI == kQkv) {
+            const int part = n / p.split, c = n - part * p.split;
+            const float* bp = part == 0 ? p.bias0 : part == 1 ? p.bias1 : p.bias2;
+            b0 = bp[c], b1 = bp[c + 1];
+        } else {
+            b0 = p.bias0[n], b1 = p.bias0[n + 1];
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
+                if (t >= p.m) continue;
+                const float xs = p.a_scale[t];
+                const float v0 = acc[mt][nt][2 * h] * f0 * xs + b0;
+                const float v1 = acc[mt][nt][2 * h + 1] * f1 * xs + b1;
+                const long long o = static_cast<long long>(t) * p.n + n;
+                if (EPI == kQkv) {
+                    *reinterpret_cast<__half2*>(static_cast<__half*>(p.y) + o) = __floats2half2_rn(v0, v1);
+                } else if (EPI == kRes) {
+                    float2* y = reinterpret_cast<float2*>(static_cast<float*>(p.y) + o);
+                    float2 r = *y;
+                    r.x += v0, r.y += v1;
+                    *y = r;
+                } else {
+                    *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(p.y) + o) =
+                        __floats2bfloat162_rn(gelu_tanh(v0), gelu_tanh(v1));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attention: FlashAttention-2 on f16 tensor cores (rtx5090_vit_attn.cu's schedule, head_dim 64),
+// reading q | k | v straight from the QKV GEMM's packed f16 rows and writing bf16.
+
+constexpr int A_BM = 64, A_BN = 64, A_WARPS = 4, A_THREADS = A_WARPS * 32, D = 64, SD = D + 8;
+
+struct AttnSmem {
+    __half k[2][A_BN * SD];
+    __half v[2][A_BN * SD];
+};
+
+struct AttnArgs {
+    const __half* qkv;     // [seqs * tokens, 3 * hidden]
+    __nv_bfloat16* out;    // [seqs * tokens, hidden]
+    int tokens, heads, hidden;
+    float scale_log2;
+};
+
+__device__ __forceinline__ void attn_load(AttnSmem& s, const AttnArgs& p, int stage, int kt, int h) {
+    constexpr int CH = D / 8;
+    const long long stride = 3LL * p.hidden;
+    for (int idx = threadIdx.x; idx < A_BN * CH; idx += A_THREADS) {
+        const int row = idx / CH, c = idx % CH;
+        const int key = kt * A_BN + row;
+        const bool ok = key < p.tokens;
+        const long long base = (static_cast<long long>(blockIdx.z) * p.tokens + (ok ? key : 0)) * stride + h * D + c * 8;
+        cp_async16(s.k[stage] + row * SD + c * 8, p.qkv + base + p.hidden, ok);
+        cp_async16(s.v[stage] + row * SD + c * 8, p.qkv + base + 2 * p.hidden, ok);
+    }
+}
+
+__global__ void __launch_bounds__(A_THREADS) vit_attn_kernel(AttnArgs p) {
+    constexpr int KSTEPS = D / 16, NO = D / 8;
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    AttnSmem& s = *reinterpret_cast<AttnSmem*>(smem_raw);
+    const int h = blockIdx.y, t0 = blockIdx.x * A_BM;
+    const long long seq_row = static_cast<long long>(blockIdx.z) * p.tokens;
+    const long long stride = 3LL * p.hidden;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, q4 = lane & 3;
+    const int r0 = t0 + warp * 16 + g, r1 = r0 + 8;
+
+    uint32_t qf[KSTEPS][4];
+    {
+        const __half* q0 = p.qkv + (seq_row + (r0 < p.tokens ? r0 : 0)) * stride + h * D;
+        const __half* q1 = p.qkv + (seq_row + (r1 < p.tokens ? r1 : 0)) * stride + h * D;
+#pragma unroll
+        for (int ks = 0; ks < KSTEPS; ++ks) {
+            const int c = ks * 16 + 2 * q4;
+            qf[ks][0] = r0 < p.tokens ? *reinterpret_cast<const uint32_t*>(q0 + c) : 0u;
+            qf[ks][1] = r1 < p.tokens ? *reinterpret_cast<const uint32_t*>(q1 + c) : 0u;
+            qf[ks][2] = r0 < p.tokens ? *reinterpret_cast<const uint32_t*>(q0 + c + 8) : 0u;
+            qf[ks][3] = r1 < p.tokens ? *reinterpret_cast<const uint32_t*>(q1 + c + 8) : 0u;
+        }
+    }
+    float o[NO][4];
+#pragma unroll
+    for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    const int n_tiles = (p.tokens + A_BN - 1) / A_BN;
+
+    attn_load(s, p, 0, 0, h);
+    cp_commit();
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int st = kt & 1;
+        if (kt + 1 < n_tiles) {
+            attn_load(s, p, st ^ 1, kt + 1, h);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        float sc[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < KSTEPS; ++ks) {
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                uint32_t b[4];
+                const int row = np * 16 + (lane & 7) + ((lane >> 4) << 3);
+                ldmatrix_x4(b, s.k[st] + row * SD + ks * 16 + (((lane >> 3) & 1) << 3));
+                mma_f16(sc[2 * np], qf[ks], b[0], b[1]);
+                mma_f16(sc[2 * np + 1], qf[ks], b[2], b[3]);
+            }
+        }
+        const int key0 = kt * A_BN;
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const bool ok = key0 + nt * 8 + 2 * q4 + e < p.tokens;
+                sc[nt][e] = ok ? sc[nt][e] * p.scale_log2 : -INFINITY;
+                sc[nt][2 + e] = ok ? sc[nt][2 + e] * p.scale_log2 : -INFINITY;
+                mx0 = fmaxf(mx0, sc[nt][e]);
+                mx1 = fmaxf(mx1, sc[nt][2 + e]);
+            }
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+        const float ref0 = mn0 == -INFINITY ? 0.0f : mn0, ref1 = mn1 == -INFINITY ? 0.0f : mn1;
+        const float al0 = exp2f(m0 - ref0), al1 = exp2f(m1 - ref1);
+        m0 = mn0, m1 = mn1;
+        float ps0 = 0.0f, ps1 = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            sc[nt][0] = exp2f(sc[nt][0] - ref0);
+            sc[nt][1] = exp2f(sc[nt][1] - ref0);
+            sc[nt][2] = exp2f(sc[nt][2] - ref1);
+            sc[nt][3] = exp2f(sc[nt][3] - ref1);
+            ps0 += sc[nt][0] + sc[nt][1];
+            ps1 += sc[nt][2] + sc[nt][3];
+        }
+        l0 = l0 * al0 + ps0;
+        l1 = l1 * al1 + ps1;
+#pragma unroll
+        for (int i = 0; i < NO; ++i) {
+            o[i][0] *= al0, o[i][1] *= al0;
+            o[i][2] *= al1, o[i][3] *= al1;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t a[4] = {pack_h2(sc[2 * j][0], sc[2 * j][1]), pack_h2(sc[2 * j][2], sc[2 * j][3]),
+                                   pack_h2(sc[2 * j + 1][0], sc[2 * j + 1][1]),
+                                   pack_h2(sc[2 * j + 1][2], sc[2 * j + 1][3])};
+            const int vrow = j * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+#pragma unroll
+            for (int dn = 0; dn < D / 16; ++dn) {
+                uint32_t b[4];
+                ldmatrix_x4_t(b, s.v[st] + vrow * SD + dn * 16 + ((lane >> 4) << 3));
+                mma_f16(o[2 * dn], a, b[0], b[1]);
+                mma_f16(o[2 * dn + 1], a, b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < NO; ++nt) {
+        const int c = h * D + nt * 8 + 2 * q4;
+        if (r0 < p.tokens)
+            *reinterpret_cast<__nv_bfloat162*>(p.out + (seq_row + r0) * p.hidden + c) =
+                __floats2bfloat162_rn(o[nt][0] * inv0, o[nt][1] * inv0);
+        if (r1 < p.tokens)
+            *reinterpret_cast<__nv_bfloat162*>(p.out + (seq_row + r1) * p.hidden + c) =
+                __floats2bfloat162_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+template <int EPI>
+int launch_gemm(const GemmArgs& a) {
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(vit_gemm_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(GemmSmem));
+        configured = true;
+    }
+    const dim3 grid((a.n + BN - 1) / BN, (a.m + BM - 1) / BM);
+    vit_gemm_kernel<EPI><<<grid, GEMM_THREADS, sizeof(GemmSmem)>>>(a);
+    return velox_launch_status();
+}
+
+template <class F>
+int dispatch_width(int w, F&& f) {
+    switch (w) {
+        // Row kernels give each lane 4 consecutive values per 128: widths are multiples of 128.
+        case 256: return f(std::integral_constant<int, 256>{});
+        case 512: return f(std::integral_constant<int, 512>{});
+        case 768: return f(std::integral_constant<int, 768>{});
+        case 1024: return f(std::integral_constant<int, 1024>{});
+        case 1536: return f(std::integral_constant<int, 1536>{});
+        case 3072: return f(std::integral_constant<int, 3072>{});
+        case 4096: return f(std::integral_constant<int, 4096>{});
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
+}
+
+bool width_ok(int w) {
+    return dispatch_width(w, [](auto) { return 0; }) == 0;
+}
+
+size_t align256(size_t x) { return (x + 255) / 256 * 256; }
+
+}  // namespace
+
+// One encoder layer's parameters (see velox_core::backend::VitLayer). Weight pointers are parent
+// payloads (FP8 codes, then BF16 row scales); `*_row_begin` the view's first row.
+struct VeloxVitLayer {
+    const float* ln1_w;
+    const float* ln1_b;
+    const uint8_t* qkv_w;
+    long long qkv_parent_rows;
+    long long qkv_row_begin;
+    const float* q_b;
+    const float* k_b;
+    const float* v_b;
+    const uint8_t* out_w;
+    long long out_parent_rows;
+    long long out_row_begin;
+    const float* out_b;
+    const float* ln2_w;
+    const float* ln2_b;
+    const uint8_t* fc1_w;
+    long long fc1_parent_rows;
+    long long fc1_row_begin;
+    const float* fc1_b;
+    const uint8_t* fc2_w;
+    long long fc2_parent_rows;
+    long long fc2_row_begin;
+    const float* fc2_b;
+};
+
+// Bytes of scratch velox_5090_vit_layer needs (0: shape unsupported): activation codes and row
+// scales (padded to the GEMM tile), the QKV / fc1 output (they alias: q|k|v is dead after
+// attention) and the attention output.
+VELOX_API long long velox_5090_vit_scratch(int tokens, int hidden, int heads, int inter) {
+    if (tokens <= 0 || heads <= 0 || hidden != heads * D || hidden % BK || inter % BK || !width_ok(hidden) ||
+        !width_ok(inter))
+        return 0;
+    const size_t m_pad = (static_cast<size_t>(tokens) + BM - 1) / BM * BM;
+    const size_t wide = static_cast<size_t>(inter > hidden ? inter : hidden);
+    const size_t big = static_cast<size_t>(tokens) * (3 * hidden > inter ? 3 * hidden : inter) * 2;
+    return static_cast<long long>(align256(m_pad * wide) + align256(m_pad * 4) + align256(big) +
+                                  align256(static_cast<size_t>(tokens) * hidden * 2));
+}
+
+// One pre-norm layer over x ([seqs * tokens_per_seq, hidden] f32, in place).
+VELOX_API int velox_5090_vit_layer(float* x, const VeloxVitLayer* l, int rows, int seqs, int hidden, int heads,
+                                   int inter, float eps, void* scratch, long long scratch_bytes) {
+    if (seqs <= 0 || rows % seqs) return VELOX_ERR_UNSUPPORTED;
+    const long long need = velox_5090_vit_scratch(rows, hidden, heads, inter);
+    if (need == 0 || need > scratch_bytes || seqs > 65535 || heads > 65535) return VELOX_ERR_UNSUPPORTED;
+    const size_t m_pad = (static_cast<size_t>(rows) + BM - 1) / BM * BM;
+    const size_t wide = static_cast<size_t>(inter > hidden ? inter : hidden);
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    uint8_t* codes = base;
+    float* rscale = reinterpret_cast<float*>(base + align256(m_pad * wide));
+    uint8_t* big = base + align256(m_pad * wide) + align256(m_pad * 4);
+    __half* qkv = reinterpret_cast<__half*>(big);
+    __nv_bfloat16* fc = reinterpret_cast<__nv_bfloat16*>(big);
+    const size_t big_bytes = static_cast<size_t>(rows) * (3 * hidden > inter ? 3 * hidden : inter) * 2;
+    __nv_bfloat16* att = reinterpret_cast<__nv_bfloat16*>(big + align256(big_bytes));
+
+    const int rows_pad = static_cast<int>(m_pad);
+    const int row_blocks = (rows_pad + 7) / 8;  // 8 warps (rows) per 256-thread block
+    int st;
+    auto ln = [&](const float* w, const float* b) {
+        return dispatch_width(hidden, [&](auto W) {
+            ln_quant_kernel<decltype(W)::value><<<row_blocks, 256>>>(x, w, b, rows, rows_pad, eps, codes, rscale);
+            return velox_launch_status();
+        });
+    };
+    auto quant = [&](const __nv_bfloat16* src, int width) {
+        return dispatch_width(width, [&](auto W) {
+            quant_bf16_kernel<decltype(W)::value><<<row_blocks, 256>>>(src, rows, rows_pad, codes, rscale);
+            return velox_launch_status();
+        });
+    };
+    // VELOX_VIT_PROF=1: per-stage device time (events), printed every 64 layers.
+    static const bool prof = getenv("VELOX_VIT_PROF") != nullptr;
+    static double acc_ms[9] = {0};
+    static int calls = 0;
+    cudaEvent_t ev[10];
+    int evn = 0;
+    auto mark = [&]() {
+        if (!prof) return;
+        cudaEventCreate(&ev[evn]);
+        cudaEventRecord(ev[evn]);
+        ++evn;
+    };
+    mark();
+    GemmArgs g{};
+    g.a = codes;
+    g.a_scale = rscale;
+    g.m = rows;
+
+    // Attention block.
+    if ((st = ln(l->ln1_w, l->ln1_b))) return st;
+    mark();
+    g.w = l->qkv_w, g.parent_rows = l->qkv_parent_rows, g.row_begin = l->qkv_row_begin;
+    g.n = 3 * hidden, g.k = hidden, g.bias0 = l->q_b, g.bias1 = l->k_b, g.bias2 = l->v_b, g.split = hidden, g.y = qkv;
+    if ((st = launch_gemm<kQkv>(g))) return st;
+    mark();
+    {
+        static bool configured = false;
+        if (!configured) {
+            cudaFuncSetAttribute(vit_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(AttnSmem));
+            configured = true;
+        }
+        const int tokens = rows / seqs;
+        const AttnArgs a{qkv, att, tokens, heads, hidden, 1.4426950408889634f / sqrtf(static_cast<float>(D))};
+        vit_attn_kernel<<<dim3((tokens + A_BM - 1) / A_BM, heads, seqs), A_THREADS, sizeof(AttnSmem)>>>(a);
+        if ((st = velox_launch_status())) return st;
+    }
+    mark();
+    if ((st = quant(att, hidden))) return st;
+    mark();
+    g.w = l->out_w, g.parent_rows = l->out_parent_rows, g.row_begin = l->out_row_begin;
+    g.n = hidden, g.k = hidden, g.bias0 = l->out_b, g.split = hidden, g.y = x;
+    if ((st = launch_gemm<kRes>(g))) return st;
+    mark();
+
+    // MLP block.
+    if ((st = ln(l->ln2_w, l->ln2_b))) return st;
+    mark();
+    g.w = l->fc1_w, g.parent_rows = l->fc1_parent_rows, g.row_begin = l->fc1_row_begin;
+    g.n = inter, g.k = hidden, g.bias0 = l->fc1_b, g.split = inter, g.y = fc;
+    if ((st = launch_gemm<kGelu>(g))) return st;
+    mark();
+    if ((st = quant(fc, inter))) return st;
+    mark();
+    g.w = l->fc2_w, g.parent_rows = l->fc2_parent_rows, g.row_begin = l->fc2_row_begin;
+    g.n = hidden, g.k = inter, g.bias0 = l->fc2_b, g.split = hidden, g.y = x;
+    if ((st = launch_gemm<kRes>(g))) return st;
+    mark();
+    if (prof) {
+        cudaEventSynchronize(ev[evn - 1]);
+        for (int i = 0; i + 1 < evn; ++i) {
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev[i], ev[i + 1]);
+            acc_ms[i] += ms;
+        }
+        for (int i = 0; i < evn; ++i) cudaEventDestroy(ev[i]);
+        if (++calls % 64 == 0) {
+            static const char* names[9] = {"ln1", "qkv", "attn", "quant_o", "out", "ln2", "fc1", "quant_f", "fc2"};
+            fprintf(stderr, "[vit-prof] %d layers, rows %d:", calls, rows);
+            for (int i = 0; i < 9; ++i) fprintf(stderr, " %s %.3f", names[i], acc_ms[i] / calls);
+            fprintf(stderr, " ms/layer%c", 10);
+        }
+    }
+    return 0;
+}
