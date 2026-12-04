@@ -2961,6 +2961,19 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `lookup_u8` over `len` bytes (not a multiple of 4).
+    fn lookup_u8(&mut self, len: usize) -> Result<()> {
+        let bytes: Vec<u8> = (0..len).map(|_| (self.rng.next_u64() >> 56) as u8).collect();
+        let lut = self.rng.vec(256, 3.0);
+        let want: Vec<f32> = bytes.iter().map(|&b| lut[b as usize]).collect();
+        let (sd, ld) = (self.b.upload_bytes(&bytes)?, self.b.upload(&lut)?);
+        let mut dd = self.b.alloc(len)?;
+        self.b.lookup_u8(&sd, &ld, &mut dd, len)?;
+        let got = fetch(self.b, &dd, len)?;
+        self.record(format!("lookup_u8 len={len}"), Some(Op::LookupU8), &got, &want, 0.0);
+        Ok(())
+    }
+
     /// `attention_pool`: one query vector over each of `seqs` sequences.
     fn attention_pool(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
         let width = s.heads * s.head_dim;
@@ -4005,6 +4018,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // FG-CLIP 2 (velox_models::fgclip2): the pooling head's attention and an encoder stack of
     // FP8 layers over three ragged sequences. Their own seed, as above.
     let rng = std::mem::replace(&mut s.rng, Rng::new(0xc11b));
+    s.lookup_u8(3 * 768 + 5)?;
     s.attention_pool(
         FullAttnShape {
             tokens: 3 * 70,

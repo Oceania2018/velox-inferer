@@ -624,6 +624,14 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn lookup_u8(&self, src: &Vec<f32>, lut: &Vec<f32>, dst: &mut Vec<f32>, len: usize) -> Result<()> {
+        check::lookup_u8(src.len(), lut.len(), dst.len(), len)?;
+        for (d, &b) in dst.iter_mut().zip(&as_bytes(src)[..len]) {
+            *d = lut[b as usize];
+        }
+        Ok(())
+    }
+
     fn attention_pool(
         &self,
         q: &Vec<f32>,

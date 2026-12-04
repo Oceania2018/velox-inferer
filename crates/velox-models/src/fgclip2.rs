@@ -164,13 +164,20 @@ pub fn aa_resize(src: &[f32], in_h: usize, in_w: usize, c: usize, out_h: usize, 
     out
 }
 
-/// An image as the vision tower takes it.
+/// An image as the vision tower takes it: uint8 pixels in patch order, normalized on the device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipPatches {
-    /// `[gh * gw, 3 * patch * patch]`.
-    pub data: Vec<f32>,
+    /// `[gh * gw, 3 * patch * patch]` pixel values.
+    pub data: Vec<u8>,
     pub gh: usize,
     pub gw: usize,
+}
+
+/// Pixel value -> model input: `(v * (1/255) - 0.5) / 0.5`, as the processor computes it in f32.
+pub fn pixel_table() -> Vec<f32> {
+    (0..=255u32)
+        .map(|v| (v as f32 * 0.003_921_568_627_450_98_f32 - 0.5) / 0.5)
+        .collect()
 }
 
 /// SigLIP 2 preprocessing of an RGB8 image: resize to [`target_size`] (antialiased bilinear,
@@ -192,17 +199,13 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, patch: usize, max_patches: usi
             .collect::<Vec<u8>>();
         &resized
     };
-    // (v * (1/255) - 0.5) / 0.5, as the processor computes it in f32.
-    let lut: Vec<f32> = (0..=255u32)
-        .map(|v| (v as f32 * 0.003_921_568_627_450_98_f32 - 0.5) / 0.5)
-        .collect();
     let (gh, gw) = (th / patch, tw / patch);
     let mut data = Vec::with_capacity(gh * gw * 3 * patch * patch);
     for py in 0..gh {
         for px in 0..gw {
             for y in 0..patch {
                 let row = ((py * patch + y) * tw + px * patch) * 3;
-                data.extend(img[row..row + patch * 3].iter().map(|&v| lut[v as usize]));
+                data.extend_from_slice(&img[row..row + patch * 3]);
             }
         }
     }
@@ -239,6 +242,9 @@ const MAX_SEQS: usize = 512;
 struct ClipWs<B: Backend> {
     /// Rows the buffers hold.
     rows: usize,
+    /// A batch's pixels, `[rows, patch_features]` bytes, and as model input (f32).
+    pixels: B::Buffer,
+    input: B::Buffer,
     x: B::Buffer,
     scratch: Vec<B::Buffer>,
     /// Post layer norm, the pooling head's keys and values: `[rows, hidden]`.
@@ -266,6 +272,8 @@ pub struct FgClip2<B: Backend> {
     post_norm: (usize, usize),
     /// The probe's projected query, `[hidden]`.
     head_q: B::Buffer,
+    /// [`pixel_table`] on the device.
+    pixel_lut: B::Buffer,
     head_k: (WDesc, usize),
     head_v: (WDesc, usize),
     head_out: (WDesc, usize),
@@ -348,6 +356,7 @@ impl<B: Backend> FgClip2<B> {
             })
             .collect();
         let head_q = b.upload(&q)?;
+        let pixel_lut = b.upload(&pixel_table())?;
         let head_k = lin(&mut l, "vision/head/key", h)?;
         let head_v = lin(&mut l, "vision/head/value", h)?;
         let head_out = lin(&mut l, "vision/head/output", h)?;
@@ -386,6 +395,7 @@ impl<B: Backend> FgClip2<B> {
             vision,
             post_norm,
             head_q,
+            pixel_lut,
             head_k,
             head_v,
             head_out,
@@ -472,15 +482,19 @@ impl<B: Backend> FgClip2<B> {
         let (h, inter) = (self.cfg.hidden, self.cfg.intermediate);
         let rows = batch_rows().max(self.cfg.text_len);
         let scratch_lens = b.vit_scratch(self.shape(rows, 1, self.cfg.vision_eps));
-        let mut lens = vec![rows * h, rows * h, rows * h, rows * h];
+        let feat = self.cfg.patch_features();
+        let mut lens = vec![(rows * feat).div_ceil(4), rows * feat];
+        lens.extend([rows * h, rows * h, rows * h, rows * h]);
         lens.extend([MAX_SEQS * h, MAX_SEQS * h, MAX_SEQS * h, MAX_SEQS * inter, MAX_SEQS * h]);
         lens.extend(&scratch_lens);
         let (mut bufs, own) = alloc_over(b, &lens, shared)?;
-        let scratch = bufs.split_off(9);
-        let [x, hn, k, v, pooled, po, pn, pf, p2]: [B::Buffer; 9] =
-            bufs.try_into().ok().expect("nine buffers");
+        let scratch = bufs.split_off(11);
+        let [pixels, input, x, hn, k, v, pooled, po, pn, pf, p2]: [B::Buffer; 11] =
+            bufs.try_into().ok().expect("eleven buffers");
         *guard = Some(ClipWs {
             rows,
+            pixels,
+            input,
             x,
             scratch,
             hn,
@@ -561,12 +575,20 @@ impl<B: Backend> FgClip2<B> {
             let per = (ws.rows / len).min(MAX_SEQS);
             for chunk in idx.chunks(per) {
                 let (count, n) = (chunk.len(), chunk.len() * len);
-                let mut patches = Vec::with_capacity(n * feat);
-                for &i in chunk {
-                    patches.extend_from_slice(&images[i].data);
+                // The pixels as bytes packed into words, into the persistent buffer.
+                let mut words = vec![0f32; (n * feat).div_ceil(4)];
+                {
+                    // SAFETY: `words` holds at least n * feat bytes; any bit pattern is an f32.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4)
+                    };
+                    for (j, &i) in chunk.iter().enumerate() {
+                        bytes[j * len * feat..(j + 1) * len * feat].copy_from_slice(&images[i].data);
+                    }
                 }
-                let input = b.upload(&patches)?;
-                self.linear_bias(b, &input, &self.patch, &mut ws.x, n)?;
+                b.write_at(&mut ws.pixels, 0, &words)?;
+                b.lookup_u8(&ws.pixels, &self.pixel_lut, &mut ws.input, n * feat)?;
+                self.linear_bias(b, &ws.input, &self.patch, &mut ws.x, n)?;
                 {
                     let cache = self.pos.lock().map_err(|_| Error::Backend("fgclip2 position cache poisoned".into()))?;
                     // The grid's positions broadcast over the batch's images.
