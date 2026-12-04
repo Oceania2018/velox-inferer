@@ -581,7 +581,25 @@ pub struct VitShape {
     /// Layer-norm epsilon.
     pub eps: f32,
     pub gelu: GeluKind,
+    /// Rotary positions on q and k ([`Backend::vit_layers_rope`]); `false`: none
+    /// ([`Backend::vit_layers`]).
+    pub rope: bool,
 }
+
+/// The rotary positions of [`Backend::vit_layers_rope`]: `table` from [`Backend::rope_table`] of
+/// `positions` for `shape` (whose tokens, heads and head_dim are the stack's).
+pub struct VitRope<'a, Buf> {
+    pub table: &'a Buf,
+    pub positions: &'a [u32],
+    pub shape: RopePosShape,
+}
+
+impl<Buf> Clone for VitRope<'_, Buf> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Buf> Copy for VitRope<'_, Buf> {}
 
 impl VitShape {
     pub fn head_dim(&self) -> usize {
@@ -625,13 +643,38 @@ pub fn vit_layers_composed<B: Backend + ?Sized>(
     s: VitShape,
     scratch: &mut [B::Buffer],
 ) -> Result<()> {
+    crate::check::vit_layers(b.len(x), s)?;
+    composed_layers(b, x, layers, s, None, scratch)
+}
+
+/// [`Backend::vit_layers_rope`] from existing ops (the trait's default): [`vit_layers_composed`]
+/// with q and k rotated after their biases ([`Backend::add_bias_rope`]).
+pub fn vit_layers_rope_composed<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    rope: VitRope<'_, B::Buffer>,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
+    crate::check::vit_layers_rope(b.len(x), s, &rope.shape, rope.positions.len())?;
+    composed_layers(b, x, layers, s, Some(rope), scratch)
+}
+
+fn composed_layers<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    rope: Option<VitRope<'_, B::Buffer>>,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
     let [h, q, k, v, attn, o, f] = scratch else {
         return Err(crate::Error::Shape(format!(
             "vit_layers: {} scratch buffers, the composition needs 7",
             scratch.len()
         )));
     };
-    crate::check::vit_layers(b.len(x), s)?;
     let (n, hd) = (s.tokens, s.hidden);
     let attn_shape = FullAttnShape {
         tokens: n,
@@ -645,8 +688,16 @@ pub fn vit_layers_composed<B: Backend + ?Sized>(
         b.linear(h, &l.q, q, n)?;
         b.linear(h, &l.k, k, n)?;
         b.linear(h, &l.v, v, n)?;
-        b.add_bias(q, l.q_bias, n, hd)?;
-        b.add_bias(k, l.k_bias, n, hd)?;
+        match rope {
+            Some(r) => {
+                b.add_bias_rope(q, Some(l.q_bias), r.positions, r.table, r.shape)?;
+                b.add_bias_rope(k, Some(l.k_bias), r.positions, r.table, r.shape)?;
+            }
+            None => {
+                b.add_bias(q, l.q_bias, n, hd)?;
+                b.add_bias(k, l.k_bias, n, hd)?;
+            }
+        }
         b.add_bias(v, l.v_bias, n, hd)?;
         b.attention_full_seqs(q, k, v, attn, attn_shape, s.seqs)?;
         b.linear(attn, &l.out, o, n)?;
@@ -1883,6 +1934,20 @@ pub trait Backend {
         scratch: &mut [Self::Buffer],
     ) -> Result<()> {
         vit_layers_composed(self, x, layers, shape, scratch)
+    }
+    /// [`Self::vit_layers`] for a tower with rotary positions (`shape.rope`, the Qwen3.5 vision
+    /// tower's 2D RoPE): after their projections and biases, q and k rotate by `rope` before
+    /// attention ([`Self::add_bias_rope`]'s rotation). Scratch from [`Self::vit_scratch`] of the
+    /// same shape.
+    fn vit_layers_rope(
+        &self,
+        x: &mut Self::Buffer,
+        layers: &[VitLayer<'_, Self::Buffer>],
+        shape: VitShape,
+        rope: VitRope<'_, Self::Buffer>,
+        scratch: &mut [Self::Buffer],
+    ) -> Result<()> {
+        vit_layers_rope_composed(self, x, layers, shape, rope, scratch)
     }
     /// `y = (x - mean) / sqrt(var + eps) * w + b` per row (population variance).
     #[allow(clippy::too_many_arguments)]
