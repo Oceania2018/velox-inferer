@@ -249,11 +249,12 @@ pub trait ChatEngine: Send + Sync {
         false
     }
     /// The coarse stage of `/v1/image-relevance`: decodes `images` (JPEG / PNG), each resized to
-    /// at most `max_patches` 16x16 patches, and returns one relevance logit per image for
-    /// `query` (an image-text model's `cos * scale + bias`; its sigmoid is the probability).
+    /// at most `max_patches` 16x16 patches, encodes them once, and returns one relevance logit
+    /// per image for each of `queries` (an image-text model's `cos * scale + bias`; its sigmoid
+    /// is the probability).
     fn relevance_coarse(
         &self,
-        _query: &str,
+        _queries: &[&str],
         _images: &[&[u8]],
         _max_patches: usize,
     ) -> Result<CoarseOutcome, ApiError> {
@@ -264,11 +265,11 @@ pub trait ChatEngine: Send + Sync {
 /// [`ChatEngine::relevance_coarse`]'s answer.
 #[derive(Clone, Debug, Default)]
 pub struct CoarseOutcome {
-    /// One per image, in order.
-    pub logits: Vec<f32>,
-    /// The query's tokens (with the end token), and whether it was cut to the model's length.
-    pub query_tokens: usize,
-    pub query_truncated: bool,
+    /// Per query, one per image, in order.
+    pub logits: Vec<Vec<f32>>,
+    /// Per query: its tokens (with the end token), and whether it was cut to the model's length.
+    pub query_tokens: Vec<usize>,
+    pub query_truncated: Vec<bool>,
     /// Decoding and preprocessing the images, and the model's device time (queue included).
     pub decode_ms: f64,
     pub model_ms: f64,
@@ -1031,25 +1032,82 @@ impl Server {
         }
     }
 
-    /// `/v1/image-relevance` (see [`relevance`]): the coarse logits, then System One `each_image`
-    /// over the top candidates.
+    /// `/v1/image-relevance` (see [`relevance`]): the coarse logits (the images encoded once for
+    /// every description), then per description System One `each_image` over its top candidates,
+    /// the descriptions' fine stages side by side.
     fn image_relevance_value(&self, content_type: &str, body: &[u8], t_req: Instant) -> Result<Value, ApiError> {
         let r = relevance::parse(content_type, body)?;
-        let coarse = self.engine.relevance_coarse(&r.query, &r.images, r.max_num_patches)?;
-        if coarse.logits.len() != r.images.len() {
+        let queries: Vec<&str> = r.queries.iter().map(String::as_str).collect();
+        let coarse = self.engine.relevance_coarse(&queries, &r.images, r.max_num_patches)?;
+        if coarse.logits.len() != queries.len() || coarse.logits.iter().any(|l| l.len() != r.images.len()) {
             return Err(ApiError::internal(format!(
-                "{} coarse logits for {} images",
-                coarse.logits.len(),
+                "coarse logits for {} queries x {} images do not match",
+                queries.len(),
                 r.images.len()
             )));
         }
         let t_coarse = Instant::now();
+        let fine = |qi: usize| -> Result<(Value, f64), ApiError> {
+            let t = Instant::now();
+            let v = self.relevance_fine(&r, qi, &coarse, t_req)?;
+            Ok((v, t.elapsed().as_secs_f64() * 1e3))
+        };
+        let per: Vec<(Value, f64)> = if queries.len() == 1 {
+            vec![fine(0)?]
+        } else {
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = (0..queries.len()).map(|qi| sc.spawn(move || fine(qi))).collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("fine stage panicked"))))
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
+        let t_fine = Instant::now();
+        let r1 = |x: f64| (x * 10.0).round() / 10.0;
+        let ms = |d: std::time::Duration| r1(d.as_secs_f64() * 1e3);
+        let coarse_total = (t_coarse - t_req).as_secs_f64() * 1e3;
+        let timings = json!({
+            "decode": r1(coarse.decode_ms),
+            "coarse_preprocess": r1(coarse.decode_ms),
+            "coarse_gpu": r1(coarse.model_ms),
+            "coarse_total": r1(coarse_total),
+            "fine": ms(t_fine - t_coarse),
+            "total": ms(t_fine - t_req),
+        });
+        if queries.len() == 1 {
+            let (mut v, _) = per.into_iter().next().expect("one query");
+            v["timings_ms"] = timings;
+            return Ok(v);
+        }
+        let list: Vec<Value> = per
+            .into_iter()
+            .enumerate()
+            .map(|(qi, (mut v, fine_ms))| {
+                v["query"] = Value::String(r.queries[qi].clone());
+                v["timings_ms"] = json!({"fine": r1(fine_ms)});
+                v
+            })
+            .collect();
+        Ok(json!({"queries": list, "fine_mode": "each_image", "timings_ms": timings}))
+    }
+
+    /// One description's ranking: its candidates judged by System One (`each_image`), and the
+    /// response fields of [`Self::image_relevance_value`] except the timings.
+    fn relevance_fine(
+        &self,
+        r: &relevance::Request<'_>,
+        qi: usize,
+        coarse: &CoarseOutcome,
+        t_req: Instant,
+    ) -> Result<Value, ApiError> {
+        let logits = &coarse.logits[qi];
         let k = if r.fine && self.engine.scores() { r.coarse_top_k } else { 0 };
-        let (order, picked) = relevance::candidates(&coarse.logits, k, r.coarse_min_score);
+        let (order, picked) = relevance::candidates(logits, k, r.coarse_min_score);
         let mut judged = Vec::new();
         let mut usage = json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0});
         if !picked.is_empty() {
-            let mut raw = relevance::fine_request(&r.query, &self.cfg.model_id);
+            let mut raw = relevance::fine_request(&r.queries[qi], &self.cfg.model_id);
             // The candidates' bytes go to the engine as they came (no base64).
             let bytes: Vec<&[u8]> = picked.iter().map(|&i| r.images[i]).collect();
             raw["images"] = Value::Array(
@@ -1075,26 +1133,15 @@ impl Server {
             }
             usage = v["usage"].clone();
         }
-        let t_fine = Instant::now();
-        let (results, relevant) = relevance::results(&coarse.logits, &order, &judged, r.threshold);
-        let ms = |d: std::time::Duration| (d.as_secs_f64() * 1e4).round() / 10.0;
-        let coarse_total = (t_coarse - t_req).as_secs_f64() * 1e3;
+        let (results, relevant) = relevance::results(logits, &order, &judged, r.threshold);
         Ok(json!({
             "results": results,
             "relevant_indices": relevant,
-            "query_tokens": coarse.query_tokens,
-            "query_truncated": coarse.query_truncated,
+            "query_tokens": coarse.query_tokens[qi],
+            "query_truncated": coarse.query_truncated[qi],
             "fine_judged": picked.len(),
             "fine_mode": "each_image",
             "usage": usage,
-            "timings_ms": {
-                "decode": (coarse.decode_ms * 10.0).round() / 10.0,
-                "coarse_preprocess": (coarse.decode_ms * 10.0).round() / 10.0,
-                "coarse_gpu": (coarse.model_ms * 10.0).round() / 10.0,
-                "coarse_total": (coarse_total * 10.0).round() / 10.0,
-                "fine": ms(t_fine - t_coarse),
-                "total": ms(t_fine - t_req),
-            },
         }))
     }
 
