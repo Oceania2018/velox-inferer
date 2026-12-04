@@ -353,6 +353,21 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> bool {
         self.inner.fuses_swiglu(gate, up, m)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        x: &B::Buffer,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        mid: &mut B::Buffer,
+        y: &mut B::Buffer,
+        m: usize,
+        scratch: &mut B::Buffer,
+    ) -> Result<()> {
+        let name = if m > 1 { "swiglu_down m>1" } else { "swiglu_down m=1" };
+        self.time(name, || self.inner.swiglu_down(x, gate, up, down, mid, y, m, scratch))
+    }
     fn embed(
         &self,
         ids: &[u32],

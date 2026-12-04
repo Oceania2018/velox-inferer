@@ -1347,6 +1347,27 @@ pub trait Backend {
             None => self.linear_act(gate, m),
         }
     }
+    /// A whole SwiGLU FFN: `y = down(silu(x . gate^T) * (x . up^T))` for `m` rows, `mid`
+    /// (`[m, gate.rows]`) holding the activations in between. The default runs
+    /// [`Self::linear_swiglu`] into `mid` (with `scratch` as it takes it), then [`Self::linear`] of
+    /// `down`. Backends may run the two GEMMs fused (the first writing its output already in the
+    /// second's activation format, say); the result must equal the default's bit for bit, and
+    /// `mid` is then left with unspecified contents.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        x: &Self::Buffer,
+        gate: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        down: &WeightView<'_, Self::Buffer>,
+        mid: &mut Self::Buffer,
+        y: &mut Self::Buffer,
+        m: usize,
+        scratch: &mut Self::Buffer,
+    ) -> Result<()> {
+        self.linear_swiglu(x, gate, up, mid, m, scratch)?;
+        self.linear(mid, down, y, m)
+    }
     /// Embedding lookup: `out[t, :] = W[ids[t], :]` decoded, for a `[vocab, k]` table view.
     fn embed(
         &self,

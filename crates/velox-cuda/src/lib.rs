@@ -795,6 +795,23 @@ pub trait CudaKernels: Send + Sync {
         None
     }
 
+    /// A fused [`Backend::swiglu_down`] (no intermediate), equal bit for bit to `linear_swiglu`
+    /// then `linear` of `down`. `Unsupported` (the default) when these views or rows do not fit;
+    /// the backend then runs the two. A kernel that has to give up after writing `y` reports
+    /// `Unsupported` too: the composed run overwrites it.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        _x: &CudaBuffer,
+        _gate: &WeightView<'_, CudaBuffer>,
+        _up: &WeightView<'_, CudaBuffer>,
+        _down: &WeightView<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _m: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("fused swiglu_down".into()))
+    }
+
     fn embed(
         &self,
         ids: &[u32],
@@ -2230,6 +2247,39 @@ impl Backend for CudaBackend {
             return self.timed(&op, || self.kernels.linear_swiglu(x, gate, up, out, m));
         }
         velox_core::backend::linear_swiglu_composed(self, x, gate, up, out, m, scratch)
+    }
+
+    fn swiglu_down(
+        &self,
+        x: &CudaBuffer,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        mid: &mut CudaBuffer,
+        y: &mut CudaBuffer,
+        m: usize,
+        scratch: &mut CudaBuffer,
+    ) -> Result<()> {
+        // VELOX_SWIGLU_DOWN=0: always the two calls (A/B; the fused kernel is bit-identical).
+        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fused = *FUSED.get_or_init(|| std::env::var("VELOX_SWIGLU_DOWN").map_or(true, |v| v != "0"));
+        if fused && self.kernels.linear_swiglu_act(gate, up, m).is_some() {
+            check::linear(x.len, gate, gate.buf.len, mid.len, m)?;
+            check::linear(x.len, up, up.buf.len, mid.len, m)?;
+            check::linear(mid.len, down, down.buf.len, y.len, m)?;
+            let op = format!(
+                "swiglu_down {} m={m} [{}x{}]",
+                gate.format.name(),
+                gate.rows,
+                gate.k
+            );
+            match self.timed(&op, || self.kernels.swiglu_down(x, gate, up, down, y, m)) {
+                Err(Error::Unsupported(_)) => {}
+                r => return r,
+            }
+        }
+        self.linear_swiglu(x, gate, up, mid, m, scratch)?;
+        self.linear(mid, down, y, m)
     }
 
     fn fuses_swiglu(
