@@ -518,6 +518,16 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.attention_pool(q, k, v, out, s, seqs)
         })
     }
+    fn probe_pool(
+        &self,
+        u: &B::Buffer,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+        s: velox_core::backend::ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("probe_pool", || self.inner.probe_pool(u, x, out, s, seqs))
+    }
     fn lookup_u8(&self, src: &B::Buffer, lut: &B::Buffer, dst: &mut B::Buffer, len: usize) -> Result<()> {
         self.time("lookup_u8", || self.inner.lookup_u8(src, lut, dst, len))
     }

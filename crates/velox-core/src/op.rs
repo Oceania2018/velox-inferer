@@ -62,6 +62,7 @@ pub enum Op {
     AttentionPool,
     VitLayers,
     LookupU8,
+    ProbePool,
 }
 
 impl Op {
@@ -121,6 +122,7 @@ impl Op {
         Op::AttentionPool,
         Op::VitLayers,
         Op::LookupU8,
+        Op::ProbePool,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -180,6 +182,7 @@ impl Op {
             Op::AttentionPool => "attention_pool",
             Op::VitLayers => "vit_layers",
             Op::LookupU8 => "lookup_u8",
+            Op::ProbePool => "probe_pool",
         }
     }
 }
