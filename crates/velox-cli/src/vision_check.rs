@@ -3,7 +3,7 @@
 //! and the time of each.
 //!
 //!   velox vision-check --artifact <model .vi> --images <dir of .jpg/.png> [--count 16]
-//!       [--min-pixels 65536] [--max-pixels 65536] [--reps 3]
+//!       [--min-pixels 65536] [--max-pixels 65536] [--reps 3] [--gap-ms 0]
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -35,8 +35,14 @@ fn cos(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// Every image of the batch at once (one grid), the embeddings downloaded; and the median time
-/// of `reps` more encodes.
-fn encode<B: Backend>(b: &B, v: &Qwen35Vision<B>, imgs: &[ImagePatches], reps: usize) -> Result<(Vec<f32>, f64)> {
+/// of `reps` more encodes, each after `gap_ms` of idle (a GPU left idle drops its clocks).
+fn encode<B: Backend>(
+    b: &B,
+    v: &Qwen35Vision<B>,
+    imgs: &[ImagePatches],
+    reps: usize,
+    gap_ms: u64,
+) -> Result<(Vec<f32>, f64)> {
     let (gh, gw) = (imgs[0].grid_h, imgs[0].grid_w);
     let patches: Vec<f32> = imgs.iter().flat_map(|i| i.data.iter().copied()).collect();
     let out = v.encode_many(b, &patches, gh, gw, imgs.len())?;
@@ -46,6 +52,9 @@ fn encode<B: Backend>(b: &B, v: &Qwen35Vision<B>, imgs: &[ImagePatches], reps: u
     let mut times = Vec::new();
     for _ in 0..reps {
         b.synchronize()?;
+        if gap_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+        }
         let t = Instant::now();
         let o = v.encode_many(b, &patches, gh, gw, imgs.len())?;
         b.synchronize()?;
@@ -63,6 +72,7 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
         .ok_or_else(|| Error::Config("artifact text config has no hidden_size".into()))? as usize;
     let count: usize = a.parse("count", 16)?;
     let reps: usize = a.parse("reps", 3)?;
+    let gap_ms: u64 = a.parse("gap-ms", 0)?;
     let min_px: u64 = a.parse("min-pixels", 65536)?;
     let max_px: u64 = a.parse("max-pixels", 65536)?;
     let dir = Path::new(required(a, "images")?);
@@ -93,11 +103,11 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
 
     std::env::remove_var("VELOX_VISION_FP8");
     let base = Qwen35Vision::load(b, &art, text_hidden)?;
-    let (want, t_base) = encode(b, &base, &imgs, reps)?;
+    let (want, t_base) = encode(b, &base, &imgs, reps, gap_ms)?;
     drop(base);
     std::env::set_var("VELOX_VISION_FP8", "1");
     let fused = Qwen35Vision::load(b, &art, text_hidden)?;
-    let (got, t_fused) = encode(b, &fused, &imgs, reps)?;
+    let (got, t_fused) = encode(b, &fused, &imgs, reps, gap_ms)?;
 
     let w = fused.cfg.out_hidden;
     let tokens = gh * gw / 4;
