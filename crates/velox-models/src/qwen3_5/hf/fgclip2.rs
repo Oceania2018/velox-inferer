@@ -1,6 +1,6 @@
 //! FG-CLIP 2 (`qihoo360/fg-clip2-*`, HF `Fgclip2Model`, float32 safetensors) as a standalone `.vi`
 //! holding only the `fgclip2` component, served next to the chat model
-//! (`velox serve --clip-artifact`) for `POST /v1/image-relevance`. See [`crate::fgclip2`].
+//! (`velox serve --clip-artifact`) for System One `prefilter`. See [`crate::fgclip2`].
 //!
 //! Bindings (`{t}` is `vision` or `text`):
 //!

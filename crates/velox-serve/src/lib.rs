@@ -11,7 +11,6 @@
 //! [`ChatEngine`]. Model execution lives behind that trait.
 
 pub mod build_info;
-pub mod relevance;
 pub mod systemone;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -244,11 +243,11 @@ pub trait ChatEngine: Send + Sync {
         None
     }
     /// Whether [`Self::relevance_coarse`] is implemented (an image-text model is loaded). Without
-    /// it `POST /v1/image-relevance` answers 404.
+    /// it System One `prefilter` is unavailable (every image is judged).
     fn relevance(&self) -> bool {
         false
     }
-    /// The coarse stage of `/v1/image-relevance`: decodes `images` (JPEG / PNG), each resized to
+    /// System One `prefilter`'s coarse stage: decodes `images` (JPEG / PNG), each resized to
     /// at most `max_patches` 16x16 patches, encodes them once, and returns one relevance logit
     /// per image for each of `queries` (an image-text model's `cos * scale + bias`; its sigmoid
     /// is the probability).
@@ -273,6 +272,22 @@ pub struct CoarseOutcome {
     /// Decoding and preprocessing the images, and the model's device time (queue included).
     pub decode_ms: f64,
     pub model_ms: f64,
+}
+
+/// A prefiltered question's coarse stage (see `ChatServer::prefilter`).
+struct PrefilterRun {
+    kind: systemone::Kind,
+    /// `None`: no image-text model on this server, every image judged.
+    ranked: Option<Ranked>,
+}
+
+struct Ranked {
+    /// Per image: sigmoid of the coarse logit, and rank (0 = best).
+    score: Vec<f32>,
+    rank: Vec<usize>,
+    judged: usize,
+    query_tokens: usize,
+    query_truncated: bool,
 }
 
 /// Engine for a model whose execution path velox does not implement yet. Loading, health,
@@ -635,13 +650,6 @@ impl Server {
                 self.engine.idle();
                 r
             }
-            ("POST", "/v1/image-relevance") if self.engine.relevance() => {
-                let r = self.image_relevance(w, &req.content_type, &req.body);
-                let _ = w.flush();
-                let _ = w.shutdown(std::net::Shutdown::Write);
-                self.engine.idle();
-                r
-            }
             ("POST", "/v1/slots/reserve") => self.slot_reserve(w, &req.body),
             ("POST", "/v1/slots/release") => self.slot_release(w, &req.body),
             ("GET", "/v1/slots") => match self.engine.slot_status() {
@@ -943,9 +951,9 @@ impl Server {
         t_req: Instant,
         attachments: &[&[u8]],
     ) -> Result<Value, ApiError> {
-        let req = systemone::parse(raw)?;
+        let mut req = systemone::parse(raw)?;
         let slot_token = raw.get("slot_token").and_then(Value::as_str);
-        let model = req.model.as_deref().unwrap_or(&self.cfg.model_id);
+        let model = req.model.clone().unwrap_or_else(|| self.cfg.model_id.clone());
         if model != self.cfg.model_id {
             return Err(ApiError {
                 status: 404,
@@ -954,10 +962,18 @@ impl Server {
                 message: format!("model '{model}' not found"),
             });
         }
+        // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
+        let n_images = req.images.len();
+        let pre = self.prefilter(&mut req, attachments)?;
+        let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
         let t_lane = Instant::now();
         let _lane = self.lane_permit(slot_token);
         let t0 = Instant::now();
         let mut answers = Map::new();
+        // each_image answers by image index: a prefilter leaves gaps (filled in below).
+        for (name, p) in &pre {
+            answers.insert(name.clone(), json!({"type": p.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]}));
+        }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
         let queries: Vec<ScoreQuery<'_>> = req
@@ -972,16 +988,16 @@ impl Server {
                 attachments,
             })
             .collect();
-        let outcomes = self.engine.score(&queries)?;
+        let outcomes = if queries.is_empty() { Vec::new() } else { self.engine.score(&queries)? };
         for (q, o) in req.questions.iter().zip(&outcomes) {
             match systemone::answer(q, &o.logprobs) {
-                // `each_image`: one answer per image, in image order (the prompts come in order).
+                // `each_image`: one answer per image, at the image's index.
                 Ok(a) if q.image.is_some() => {
                     let entry = answers.entry(q.name.clone()).or_insert_with(|| {
-                        json!({"type": q.kind.name(), "each_image": true, "images": []})
+                        json!({"type": q.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
                     });
-                    if let Some(list) = entry["images"].as_array_mut() {
-                        list.push(a);
+                    if let Some(slot) = entry["images"].get_mut(q.image.unwrap_or(0)) {
+                        *slot = a;
                     }
                 }
                 Ok(a) => {
@@ -994,6 +1010,26 @@ impl Server {
             output += systemone::output_tokens(q);
             queue_ms += o.queue_ms;
             layers = layers.max(o.layers);
+        }
+        // Prefiltered questions: the skipped images, and every image's coarse score and rank.
+        for (name, p) in &pre {
+            let entry = &mut answers[name];
+            match &p.ranked {
+                None => entry["prefilter"] = "unavailable".into(),
+                Some(r) => {
+                    entry["prefilter"] = json!({"judged": r.judged, "query_tokens": r.query_tokens,
+                                                "query_truncated": r.query_truncated});
+                    if let Some(list) = entry["images"].as_array_mut() {
+                        for (i, a) in list.iter_mut().enumerate() {
+                            if a.is_null() {
+                                *a = json!({"skipped": "prefilter"});
+                            }
+                            let round4 = |x: f32| (f64::from(x) * 1e4).round() / 1e4;
+                            a["coarse"] = json!({"score": round4(r.score[i]), "rank": r.rank[i]});
+                        }
+                    }
+                }
+            }
         }
         self.prompt_tokens.fetch_add(input, Ordering::Relaxed);
         self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
@@ -1017,132 +1053,93 @@ impl Server {
         if layers > 0 {
             body["usage"]["layers"] = layers.into();
         }
+        if !pre.is_empty() {
+            let r1 = |x: f64| (x * 10.0).round() / 10.0;
+            body["timings_ms"] = json!({"prefilter": r1(prefilter_ms), "total": r1(t_req.elapsed().as_secs_f64() * 1e3)});
+        }
         Ok(body)
     }
 
-    fn image_relevance(&self, w: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
-        let t_req = Instant::now();
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        match self.image_relevance_value(content_type, body, t_req) {
-            Ok(v) => respond_json(w, 200, &v),
-            Err(e) => {
-                self.count_error(&e, t_req);
-                respond_json(w, e.status, &json!({"error": e.message}))
+    /// Runs the request's `prefilter`s (see [`systemone::Prefilter`]): one coarse ranking of the
+    /// images for every prefiltered question (encoded once), then drops the prompts of the images
+    /// each question does not keep. Without an image-text model every image stays (answers say
+    /// so), as long as that fits the each_image limit.
+    fn prefilter(
+        &self,
+        req: &mut systemone::Request,
+        attachments: &[&[u8]],
+    ) -> Result<std::collections::BTreeMap<String, PrefilterRun>, ApiError> {
+        let mut asks: Vec<(String, systemone::Kind, systemone::Prefilter)> = Vec::new();
+        for q in &req.questions {
+            if let Some(p) = &q.prefilter {
+                if !asks.iter().any(|(n, ..)| n == &q.name) {
+                    asks.push((q.name.clone(), q.kind, p.clone()));
+                }
             }
         }
-    }
-
-    /// `/v1/image-relevance` (see [`relevance`]): the coarse logits (the images encoded once for
-    /// every description), then per description System One `each_image` over its top candidates,
-    /// the descriptions' fine stages side by side.
-    fn image_relevance_value(&self, content_type: &str, body: &[u8], t_req: Instant) -> Result<Value, ApiError> {
-        let r = relevance::parse(content_type, body)?;
-        let queries: Vec<&str> = r.queries.iter().map(String::as_str).collect();
-        let coarse = self.engine.relevance_coarse(&queries, &r.images, r.max_num_patches)?;
-        if coarse.logits.len() != queries.len() || coarse.logits.iter().any(|l| l.len() != r.images.len()) {
-            return Err(ApiError::internal(format!(
-                "coarse logits for {} queries x {} images do not match",
-                queries.len(),
-                r.images.len()
-            )));
+        let mut out = std::collections::BTreeMap::new();
+        if asks.is_empty() {
+            return Ok(out);
         }
-        let t_coarse = Instant::now();
-        let fine = |qi: usize| -> Result<(Value, f64), ApiError> {
-            let t = Instant::now();
-            let v = self.relevance_fine(&r, qi, &coarse, t_req)?;
-            Ok((v, t.elapsed().as_secs_f64() * 1e3))
-        };
-        let per: Vec<(Value, f64)> = if queries.len() == 1 {
-            vec![fine(0)?]
-        } else {
-            std::thread::scope(|sc| {
-                let handles: Vec<_> = (0..queries.len()).map(|qi| sc.spawn(move || fine(qi))).collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("fine stage panicked"))))
-                    .collect::<Result<Vec<_>, _>>()
-            })?
-        };
-        let t_fine = Instant::now();
-        let r1 = |x: f64| (x * 10.0).round() / 10.0;
-        let ms = |d: std::time::Duration| r1(d.as_secs_f64() * 1e3);
-        let coarse_total = (t_coarse - t_req).as_secs_f64() * 1e3;
-        let timings = json!({
-            "decode": r1(coarse.decode_ms),
-            "coarse_preprocess": r1(coarse.decode_ms),
-            "coarse_gpu": r1(coarse.model_ms),
-            "coarse_total": r1(coarse_total),
-            "fine": ms(t_fine - t_coarse),
-            "total": ms(t_fine - t_req),
-        });
-        if queries.len() == 1 {
-            let (mut v, _) = per.into_iter().next().expect("one query");
-            v["timings_ms"] = timings;
-            return Ok(v);
-        }
-        let list: Vec<Value> = per
-            .into_iter()
-            .enumerate()
-            .map(|(qi, (mut v, fine_ms))| {
-                v["query"] = Value::String(r.queries[qi].clone());
-                v["timings_ms"] = json!({"fine": r1(fine_ms)});
-                v
-            })
-            .collect();
-        Ok(json!({"queries": list, "fine_mode": "each_image", "timings_ms": timings}))
-    }
-
-    /// One description's ranking: its candidates judged by System One (`each_image`), and the
-    /// response fields of [`Self::image_relevance_value`] except the timings.
-    fn relevance_fine(
-        &self,
-        r: &relevance::Request<'_>,
-        qi: usize,
-        coarse: &CoarseOutcome,
-        t_req: Instant,
-    ) -> Result<Value, ApiError> {
-        let logits = &coarse.logits[qi];
-        let k = if r.fine && self.engine.scores() { r.coarse_top_k } else { 0 };
-        let (order, picked) = relevance::candidates(logits, k, r.coarse_min_score);
-        let mut judged = Vec::new();
-        let mut usage = json!({"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0});
-        if !picked.is_empty() {
-            let mut raw = relevance::fine_request(&r.queries[qi], &self.cfg.model_id);
-            // The candidates' bytes go to the engine as they came (no base64).
-            let bytes: Vec<&[u8]> = picked.iter().map(|&i| r.images[i]).collect();
-            raw["images"] = Value::Array(
-                bytes
-                    .iter()
-                    .map(|b| Value::String(systemone::attachment_ref(b)))
-                    .collect(),
-            );
-            let v = self.systemone_value(&raw, t_req, &bytes)?;
-            let ps = v["answers"]["relevant"]["images"]
-                .as_array()
-                .ok_or_else(|| ApiError::internal("System One gave no per-image answers"))?;
-            if ps.len() != picked.len() {
-                return Err(ApiError::internal(format!(
-                    "{} answers for {} images",
-                    ps.len(),
-                    picked.len()
+        if !self.engine.relevance() {
+            let prompts = req.questions.iter().filter(|q| q.image.is_some()).count();
+            if prompts > systemone::MAX_EACH_IMAGE_PROMPTS {
+                return Err(ApiError::invalid(format!(
+                    "prefilter is unavailable on this server (no image-text model), and judging every image takes {prompts} \
+                     each_image prompts (at most {})",
+                    systemone::MAX_EACH_IMAGE_PROMPTS
                 )));
             }
-            for (&i, a) in picked.iter().zip(ps) {
-                let p = a["noul"].as_f64().ok_or_else(|| ApiError::internal("answer without noul"))?;
-                judged.push((i, p as f32));
+            for (name, kind, _) in asks {
+                out.insert(name, PrefilterRun { kind, ranked: None });
             }
-            usage = v["usage"].clone();
+            return Ok(out);
         }
-        let (results, relevant) = relevance::results(logits, &order, &judged, r.threshold);
-        Ok(json!({
-            "results": results,
-            "relevant_indices": relevant,
-            "query_tokens": coarse.query_tokens[qi],
-            "query_truncated": coarse.query_truncated[qi],
-            "fine_judged": picked.len(),
-            "fine_mode": "each_image",
-            "usage": usage,
-        }))
+        let bytes = req
+            .images
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                systemone::image_bytes(p, attachments)
+                    .ok_or_else(|| ApiError::invalid(format!("images[{i}]: not readable as image data")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
+        let queries: Vec<&str> = asks.iter().map(|(_, _, p)| p.query.as_str()).collect();
+        let max_patches = asks.iter().map(|(_, _, p)| p.max_patches).max().unwrap_or(256);
+        let coarse = self.engine.relevance_coarse(&queries, &refs, max_patches)?;
+        if coarse.logits.len() != asks.len() || coarse.logits.iter().any(|l| l.len() != refs.len()) {
+            return Err(ApiError::internal("prefilter: coarse scores do not match the request"));
+        }
+        let mut keep = std::collections::HashMap::new();
+        for (k, (name, kind, p)) in asks.into_iter().enumerate() {
+            let logits = &coarse.logits[k];
+            let (order, picked) = systemone::candidates(logits, p.top_k, p.min_score);
+            let mut rank = vec![0usize; logits.len()];
+            for (r, &i) in order.iter().enumerate() {
+                rank[i] = r;
+            }
+            let mut kept = vec![false; logits.len()];
+            for &i in &picked {
+                kept[i] = true;
+            }
+            out.insert(name.clone(), PrefilterRun {
+                kind,
+                ranked: Some(Ranked {
+                    score: logits.iter().map(|&l| systemone::sigmoid(l)).collect(),
+                    rank,
+                    judged: picked.len(),
+                    query_tokens: coarse.query_tokens[k],
+                    query_truncated: coarse.query_truncated[k],
+                }),
+            });
+            keep.insert(name, kept);
+        }
+        req.questions.retain(|q| match (q.image, keep.get(&q.name)) {
+            (Some(i), Some(kept)) => kept[i],
+            _ => true,
+        });
+        Ok(out)
     }
 
     fn chat(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {

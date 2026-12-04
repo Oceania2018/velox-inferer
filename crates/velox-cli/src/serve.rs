@@ -253,7 +253,7 @@ where
     let chunk = engine_cfg.chunk.max(1024);
     let margin = 1536 + (chunk - 1024) * 9 / 16;
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
-    // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for POST /v1/image-relevance.
+    // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One prefilter.
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
     let clip = match a.get("clip-artifact").filter(|p| !p.is_empty() && *p != "none") {
         Some(p) => {
