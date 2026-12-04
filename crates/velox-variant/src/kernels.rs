@@ -1949,7 +1949,18 @@ impl CudaKernels for Rtx5090Kernels {
             || parts()
                 .filter(|(p, _)| ggml_mmvq(&p.w, m).is_some())
                 .count()
-                > 1;
+                > 1
+            // Whole NVFP4 projections at prefill widths: one quantization pass for all of them
+            // (velox_5090_linears_a4).
+            || (linears_a4()
+                && m > A4_5060_MAX_M
+                && parts()
+                    .filter(|(p, ld)| {
+                        linear_part_whole(p, *ld)
+                            && matches!(self.linear_act(&p.w, m), ActQuant::Nvfp4 { .. })
+                    })
+                    .count()
+                    > 1);
         let ranges = parts().any(|(p, ld)| !linear_part_whole(p, ld));
         (shared || ranges)
             && parts().all(|(p, ld)| linears_in_place(&p.w, m) || linear_part_whole(p, ld))
