@@ -344,8 +344,10 @@ __global__ void __launch_bounds__(kMvThreads, 2)
     const int W = d.width, tpe = W / 16;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     __shared__ float vals[A4 ? kMvMaxRows : 1][16];
-    pdl_trigger();
+    // Wait before triggering: with the trigger first, a PDL-launched down kernel captured in a CUDA
+    // graph read stale gate output (graph-only; direct launches were fine).
     pdl_wait();
+    pdl_trigger();
     const int tiles = *count * tpe;
     for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
         const MvGroup grp = groups[tile / tpe];
@@ -542,7 +544,9 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     const int qblocks = A4 ? (rows * (H / 16) + kMvThreads - 1) / kMvThreads : 0;
     const int max_tiles = (pairs < E ? pairs : E) * (W / 16);
     const size_t route_smem = 2 * sizeof(int) * E, down_smem = sizeof(float) * pairs * kMvDownRows;
-    if (cudaError_t e = mv_launch(kr, 1 + qblocks, route_smem, true, ids, pairs, k, E, groups, count, x, rows, H, gu, xc, xs))
+    // The route kernel launches without PDL (conservative: the op's predecessor in a captured graph
+    // may be a copy node); the edges inside the op are kernel to kernel.
+    if (cudaError_t e = mv_launch(kr, 1 + qblocks, route_smem, false, ids, pairs, k, E, groups, count, x, rows, H, gu, xc, xs))
         return static_cast<int>(e);
     if (cudaError_t e = mv_launch(kg, max_tiles < gate_grid ? max_tiles : gate_grid, 0, true, d,
                                   static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
