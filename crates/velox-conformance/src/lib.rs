@@ -3058,7 +3058,7 @@ impl<B: Backend> Suite<'_, B> {
             kv: KvFormat::F32,
             ..s
         };
-        let precision = self.b.attention_precision(s);
+        let precision = self.b.attention_sparse_precision(&s);
         let mut qr = q.clone();
         round_attention_inputs(&mut qr, &mut kr, &mut vr, f32_shape, precision);
         let mut want = vec![0.0; q_len];

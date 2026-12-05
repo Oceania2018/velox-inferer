@@ -2115,6 +2115,11 @@ pub trait Backend {
     fn attention_precision(&self, _shape: AttnShape) -> AttnPrecision {
         AttnPrecision::Exact
     }
+    /// The operand precision `attention_sparse` uses for this shape, as
+    /// [`Self::attention_precision`] reports it for `attention`.
+    fn attention_sparse_precision(&self, _shape: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
     /// Whether `attention` of this shape may run inside a replayed graph step (its kernel reads
     /// the per-call position and caches from staged values). Batched speculative windows stay
     /// within the widths this allows.
@@ -2872,7 +2877,8 @@ pub trait Backend {
     ) -> Result<()>;
     /// [`Self::attention`] in which token `t` attends only to the cache positions listed in
     /// `sel[t·sel_len ..][.. sel_len]` (i32 bits; negative entries are skipped), each below
-    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_precision`] reports for `shape`.
+    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_sparse_precision`] reports for
+    /// `shape`.
     #[allow(clippy::too_many_arguments)]
     fn attention_sparse(
         &self,

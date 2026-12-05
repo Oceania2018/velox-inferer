@@ -948,6 +948,11 @@ pub trait CudaKernels: Send + Sync {
         AttnPrecision::Exact
     }
 
+    /// The operand precision of `attention_sparse`; see [`Backend::attention_sparse_precision`].
+    fn attention_sparse_precision(&self, _s: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
+
     /// Whether `attention` of this shape may run in a replayed graph step; see
     /// [`Backend::attention_replays`]. The portable kernels stage their position and caches for
     /// any shape, but a variant that routes some shapes to kernels taking them by value must
@@ -3508,6 +3513,10 @@ impl Backend for CudaBackend {
 
     fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
         self.kernels.attention_precision(s)
+    }
+
+    fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
+        self.kernels.attention_sparse_precision(s)
     }
 
     fn attention_replays(&self, s: AttnShape) -> bool {
