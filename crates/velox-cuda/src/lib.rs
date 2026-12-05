@@ -11,14 +11,15 @@ use std::sync::{Arc, Mutex};
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::SeqsAttnShape;
-use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape, KvStoreShape, LinearDst,
-    MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopePosShape, RopeShape, RowGateShape, WeightView, GRAPH_STATIC,
+    MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
+    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, WeightView,
+    GRAPH_STATIC,
 };
+use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
     check, profile, DeviceProfile, Error, GpuArch, KvFormat, Op, Result, StateFormat, VariantInfo,
 };
@@ -1564,10 +1565,38 @@ pub trait CudaKernels: Send + Sync {
         &self,
         raw: &CudaBuffer,
         weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
         shape: QsaPoolShape,
     ) -> Result<()> {
-        portable::qsa_pool(raw, weight, pooled, shape)
+        portable::qsa_pool(raw, weight, positions, pooled, shape)
+    }
+
+    fn store_rows_bf16(
+        &self,
+        src: &CudaBuffer,
+        dst: &mut CudaBuffer,
+        shape: StoreRowsShape,
+    ) -> Result<()> {
+        portable::store_rows_bf16(src, dst, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        portable::ple_embed(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
     }
 
     fn qsa_select(
@@ -2847,13 +2876,64 @@ impl Backend for CudaBackend {
         &self,
         raw: &CudaBuffer,
         weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
         shape: QsaPoolShape,
     ) -> Result<()> {
-        check::qsa_pool(raw.len, weight.len, pooled.len, &shape)?;
-        // Stages its first block and caches for graph steps: runs (to stage) in replays too.
+        check::qsa_pool(
+            raw.len,
+            weight.len,
+            positions.map(|p| p.len),
+            pooled.len,
+            &shape,
+        )?;
+        // Stages its first block, caches and positions for graph steps: runs (to stage) in
+        // replays too.
         self.staged("qsa_pool", || {
-            self.kernels.qsa_pool(raw, weight, pooled, shape)
+            self.kernels.qsa_pool(raw, weight, positions, pooled, shape)
+        })
+    }
+
+    fn store_rows_bf16(
+        &self,
+        src: &CudaBuffer,
+        dst: &mut CudaBuffer,
+        shape: StoreRowsShape,
+    ) -> Result<()> {
+        check::store_rows_bf16(src.len, dst.len, &shape)?;
+        self.staged("store_rows_bf16", || {
+            self.kernels.store_rows_bf16(src, dst, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        check::ple_embed(
+            table.len,
+            lut.len,
+            ctl.len,
+            ids.len,
+            ids_offset,
+            hist_in.len,
+            hist_out.len,
+            out.len,
+            &shape,
+        )?;
+        self.staged("ple_embed", || {
+            self.kernels.ple_embed(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            )
         })
     }
 
@@ -2866,7 +2946,8 @@ impl Backend for CudaBackend {
         shape: QsaSelectShape,
     ) -> Result<()> {
         check::qsa_select(q.len, pooled.len, sel.len, scratch.len, &shape)?;
-        self.timed("qsa_select", || {
+        // Stages its position and pooled cache for graph steps: runs (to stage) in replays too.
+        self.staged("qsa_select", || {
             self.kernels.qsa_select(q, pooled, sel, scratch, shape)
         })
     }
@@ -2883,7 +2964,8 @@ impl Backend for CudaBackend {
         shape: AttnShape,
     ) -> Result<()> {
         check::attention_sparse(q.len, k.len, v.len, sel.len, sel_len, out.len, &shape)?;
-        self.timed("attention_sparse", || {
+        // Stages its caches for graph steps: runs (to stage) in replays too.
+        self.staged("attention_sparse", || {
             self.kernels
                 .attention_sparse(q, k, v, sel, sel_len, out, shape)
         })

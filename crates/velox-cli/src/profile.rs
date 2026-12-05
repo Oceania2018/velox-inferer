@@ -9,8 +9,9 @@ use std::time::Instant;
 use velox_core::backend::{
     ActQuant, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape, Copy2dShape,
     DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape, GdnShape, GeluKind, HcCombineShape,
-    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, WeightView,
+    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
+    QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape,
+    WeightView,
 };
 use velox_core::{DeviceProfile, Op, Result, StateFormat};
 
@@ -1092,10 +1093,41 @@ impl<B: Backend> Backend for Profiled<B> {
         &self,
         raw: &B::Buffer,
         weight: &B::Buffer,
+        positions: Option<&B::Buffer>,
         pooled: &mut B::Buffer,
         s: QsaPoolShape,
     ) -> Result<()> {
-        self.time("qsa_pool", || self.inner.qsa_pool(raw, weight, pooled, s))
+        self.time("qsa_pool", || {
+            self.inner.qsa_pool(raw, weight, positions, pooled, s)
+        })
+    }
+    fn store_rows_bf16(
+        &self,
+        src: &B::Buffer,
+        dst: &mut B::Buffer,
+        s: StoreRowsShape,
+    ) -> Result<()> {
+        self.time("store_rows_bf16", || {
+            self.inner.store_rows_bf16(src, dst, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed", || {
+            self.inner
+                .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
     }
     fn qsa_select(
         &self,

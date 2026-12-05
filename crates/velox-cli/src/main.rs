@@ -44,6 +44,7 @@ COMMANDS:
       --kv-bits <n>         KV cache bits per element        (default 16)
       --sequences <n>       concurrent sequences             (default 1)
   selftest                Conformance suite against the CPU reference
+                          [--suite qwen4-ops] (only the Qwen4 QSA cache / PLE op cases)
   bench                   Synthetic decoder-stack benchmark
       --model <name>        shape preset (default llama-3.1-8b)
       --layers <n>          layers to instantiate (default 2)
@@ -398,8 +399,20 @@ fn plan_cmd(a: &Args) -> Result<ExitCode> {
 fn selftest(a: &Args) -> Result<ExitCode> {
     let sel = select::backend(a)?;
     println!("backend {}", sel.with(|b| b.describe()));
+    let qwen4_ops = match a.get("suite").unwrap_or("all") {
+        "all" => false,
+        "qwen4-ops" => true,
+        other => {
+            return Err(velox_core::Error::Config(format!(
+                "unknown --suite {other} (all, qwen4-ops)"
+            )))
+        }
+    };
     let results = match &sel {
+        Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         Selected::Cpu(b) => velox_conformance::run(b)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => velox_conformance::run(b)?,
     };

@@ -1,6 +1,7 @@
 //! Safe wrappers over the portable kernels. Variants call these as the fallback for shapes their
 //! tuned kernels do not cover. Each wrapper re-validates, so it is safe to call directly.
 
+use std::ffi::c_void;
 use velox_core::backend::PoolShape;
 use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
@@ -8,8 +9,9 @@ use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape,
-    KvStoreShape, MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape, WeightView,
+    KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
+    QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape,
+    StoreRowsShape, WeightView,
 };
 use velox_core::check::{self, to_i32};
 use velox_core::kv::{hadamard_norm, KvFormat};
@@ -2623,9 +2625,10 @@ extern "C" {
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_pool(
-        raw: *const f32,
+        raw: *const c_void,
         w: *const f32,
-        pooled: *mut f32,
+        positions: *const f32,
+        pooled: *mut c_void,
         block0: i32,
         blocks: i32,
         ratio: i32,
@@ -2633,12 +2636,51 @@ extern "C" {
         rotary: i32,
         theta: f32,
         eps: f32,
+        raw_off: i64,
+        raw_stride: i64,
+        pooled_off: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        pos_delta: i64,
+        axes: i32,
+        params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_store_rows_bf16(
+        src: *const f32,
+        dst: *mut c_void,
+        rows: i32,
+        dim: i32,
+        row0: i64,
+        stride: i64,
+        offset: i64,
+        params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_ple_embed(
+        table: *const c_void,
+        lut: *const f32,
+        ctl: *const f32,
+        ids: *const f32,
+        ids_offset: i64,
+        hist_in: *const f32,
+        hist_out: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        hpn: i32,
+        row_dim: i32,
+        eos: u32,
+        rows: i64,
+        shard_rows: i64,
+        shard_stride: i64,
+        rows_per_page: i32,
+        row_bytes: i32,
         params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_select(
         q: *const f32,
-        pooled: *const f32,
+        pooled: *const c_void,
         sel: *mut f32,
         scratch: *mut f32,
         tokens: i32,
@@ -2647,6 +2689,11 @@ extern "C" {
         pos0: i32,
         ratio: i32,
         budget: i32,
+        poff: i64,
+        pstride: i64,
+        bf16: i32,
+        grid_blocks: i32,
+        params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_attention_sparse(
@@ -2663,17 +2710,8 @@ extern "C" {
         scale: f32,
         format: i32,
         norm: f32,
+        params: *const i64,
     ) -> i32;
-}
-
-/// Ops whose per-call host values (positions, block ranges) are not staged for graph replay.
-fn outside_graphs(what: &str) -> Result<()> {
-    if graph_mode() != GraphMode::None {
-        return Err(Error::Unsupported(format!(
-            "{what} inside a recorded graph step"
-        )));
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2962,24 +3000,40 @@ pub fn moe_experts(
 pub fn qsa_pool(
     raw: &CudaBuffer,
     weight: &CudaBuffer,
+    positions: Option<&CudaBuffer>,
     pooled: &mut CudaBuffer,
     s: QsaPoolShape,
 ) -> Result<()> {
-    check::qsa_pool(raw.len(), weight.len(), pooled.len(), &s)?;
+    check::qsa_pool(
+        raw.len(),
+        weight.len(),
+        positions.map(CudaBuffer::len),
+        pooled.len(),
+        &s,
+    )?;
     to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
-    // Graph steps stage the first block and the caches (the block count is the step's shape).
-    let Some(params) =
-        graph_params(&[s.block0 as i64, raw.as_ptr() as i64, pooled.as_ptr() as i64])?
+    let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
+    // Graph steps stage the first block, the block count (0 included: one recording serves steps
+    // that complete a block and steps that do not), the caches and the positions.
+    let Some(params) = graph_params(&[
+        s.block0 as i64,
+        raw.as_ptr() as i64,
+        pooled.as_ptr() as i64,
+        s.pos_delta,
+        pos as i64,
+        s.blocks as i64,
+    ])?
     else {
         return Ok(());
     };
-    // SAFETY: buffer extents validated above.
+    // SAFETY: buffer extents (strided, in the cache's element type) validated above.
     status(
         unsafe {
             velox_portable_qsa_pool(
-                raw.as_ptr(),
+                raw.as_ptr().cast(),
                 weight.as_ptr(),
-                pooled.as_mut_ptr(),
+                pos,
+                pooled.as_mut_ptr().cast(),
                 s.block0 as i32,
                 to_i32("blocks", s.blocks)?,
                 to_i32("ratio", s.ratio)?,
@@ -2987,10 +3041,103 @@ pub fn qsa_pool(
                 to_i32("rotary_dim", s.rotary_dim)?,
                 s.theta,
                 s.eps,
+                s.raw_offset as i64,
+                s.raw_stride as i64,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                s.pos_delta,
+                to_i32("axes", s.axes.max(1))?,
                 params,
             )
         },
         "portable qsa_pool",
+    )
+}
+
+pub fn store_rows_bf16(src: &CudaBuffer, dst: &mut CudaBuffer, s: StoreRowsShape) -> Result<()> {
+    check::store_rows_bf16(src.len(), dst.len(), &s)?;
+    to_i32("rows * dim", s.rows * s.dim)?;
+    // Graph steps stage the first row and the cache: a recording serves any position and session.
+    let Some(params) = graph_params(&[s.row0 as i64, dst.as_ptr() as i64])? else {
+        return Ok(());
+    };
+    // SAFETY: both extents validated above.
+    status(
+        unsafe {
+            velox_portable_store_rows_bf16(
+                src.as_ptr(),
+                dst.as_mut_ptr().cast(),
+                s.rows as i32,
+                s.dim as i32,
+                s.row0 as i64,
+                s.stride as i64,
+                s.offset as i64,
+                params,
+            )
+        },
+        "portable store_rows_bf16",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed(
+    table: &CudaBuffer,
+    lut: &CudaBuffer,
+    ctl: &CudaBuffer,
+    ids: &CudaBuffer,
+    ids_offset: usize,
+    hist_in: &CudaBuffer,
+    hist_out: &mut CudaBuffer,
+    out: &mut CudaBuffer,
+    s: PleEmbedShape,
+) -> Result<()> {
+    check::ple_embed(
+        table.len(),
+        lut.len(),
+        ctl.len(),
+        ids.len(),
+        ids_offset,
+        hist_in.len(),
+        hist_out.len(),
+        out.len(),
+        &s,
+    )?;
+    to_i32("tokens * heads", s.tokens * s.heads())?;
+    // Graph steps stage the id offset and the session's history.
+    let Some(params) = graph_params(&[
+        ids_offset as i64,
+        hist_in.as_ptr() as i64,
+        hist_out.as_ptr() as i64,
+    ])?
+    else {
+        return Ok(());
+    };
+    // SAFETY: extents validated above; hashed rows past the shards are never read.
+    status(
+        unsafe {
+            velox_portable_ple_embed(
+                table.as_ptr().cast(),
+                lut.as_ptr(),
+                ctl.as_ptr(),
+                ids.as_ptr(),
+                ids_offset as i64,
+                hist_in.as_ptr(),
+                hist_out.as_mut_ptr(),
+                out.as_mut_ptr(),
+                s.tokens as i32,
+                to_i32("heads_per_ngram", s.heads_per_ngram)?,
+                to_i32("row_dim", s.row_dim)?,
+                s.eos,
+                (s.shards * s.shard_rows) as i64,
+                s.shard_rows as i64,
+                s.shard_stride as i64,
+                to_i32("rows_per_page", s.rows_per_page)?,
+                to_i32("row_bytes", s.row_bytes)?,
+                params,
+            )
+        },
+        "portable ple_embed",
     )
 }
 
@@ -3002,14 +3149,22 @@ pub fn qsa_select(
     s: QsaSelectShape,
 ) -> Result<()> {
     check::qsa_select(q.len(), pooled.len(), sel.len(), scratch.len(), &s)?;
-    outside_graphs("qsa_select")?;
     to_i32("positions", s.pos0 + s.tokens)?;
+    // Graph steps stage the position and the pooled cache; the score grid then covers the
+    // step's KV bucket and the kernels take the block count from the staged position.
+    let grid_blocks = match graph_mode() {
+        GraphMode::None => s.complete_blocks(s.tokens - 1),
+        _ => kv_grid(s.pos0 + s.tokens) / s.ratio,
+    };
+    let Some(params) = graph_params(&[s.pos0 as i64, pooled.as_ptr() as i64])? else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above.
     status(
         unsafe {
             velox_portable_qsa_select(
                 q.as_ptr(),
-                pooled.as_ptr(),
+                pooled.as_ptr().cast(),
                 sel.as_mut_ptr(),
                 scratch.as_mut_ptr(),
                 to_i32("tokens", s.tokens)?,
@@ -3018,6 +3173,11 @@ pub fn qsa_select(
                 s.pos0 as i32,
                 to_i32("ratio", s.ratio)?,
                 to_i32("budget", s.budget)?,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                to_i32("grid blocks", grid_blocks)?,
+                params,
             )
         },
         "portable qsa_select",
@@ -3035,8 +3195,12 @@ pub fn attention_sparse(
     s: AttnShape,
 ) -> Result<()> {
     check::attention_sparse(q.len(), k.len(), v.len(), sel.len(), sel_len, out.len(), &s)?;
-    outside_graphs("attention_sparse")?;
     to_i32("kv_len", s.kv_len())?;
+    // Graph steps stage the caches: the selection carries every position, so a recording serves
+    // any position and session.
+    let Some(params) = graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])? else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above; selected positions index rows below kv_len.
     status(
         unsafe {
@@ -3054,6 +3218,7 @@ pub fn attention_sparse(
                 s.scale(),
                 kv_format_code(s.kv),
                 hadamard_norm(s.head_dim),
+                params,
             )
         },
         "portable attention_sparse",

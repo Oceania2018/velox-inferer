@@ -3,9 +3,9 @@
 
 use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PrevGateShape,
-    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
-    VitShape, WeightView,
+    FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PleEmbedShape,
+    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
+    RowGateShape, StoreRowsShape, VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -1099,11 +1099,45 @@ pub fn moe_experts<B>(
     need("moe_experts y", y, wide)
 }
 
-pub fn qsa_pool(raw: usize, weight: usize, pooled: usize, s: &QsaPoolShape) -> Result<()> {
-    if s.blocks == 0 || s.ratio == 0 || s.dim == 0 {
+/// f32 slots a strided cache needs for `rows` rows of `dim` elements (`bf16`: two per slot).
+fn strided_slots(
+    what: &str,
+    rows: usize,
+    dim: usize,
+    offset: usize,
+    stride: usize,
+    bf16: bool,
+) -> Result<usize> {
+    if stride < dim {
+        return Err(Error::Shape(format!(
+            "{what}: row stride {stride} is below the row width {dim}"
+        )));
+    }
+    let elems = match rows {
+        0 => 0,
+        _ => product(&[rows - 1, stride])?
+            .checked_add(offset)
+            .and_then(|e| e.checked_add(dim))
+            .ok_or_else(|| Error::Shape(format!("{what}: extent overflows")))?,
+    };
+    Ok(if bf16 { elems.div_ceil(2) } else { elems })
+}
+
+pub fn qsa_pool(
+    raw: usize,
+    weight: usize,
+    positions: Option<usize>,
+    pooled: usize,
+    s: &QsaPoolShape,
+) -> Result<()> {
+    if s.ratio == 0 || s.dim == 0 {
         return Err(Error::Shape(format!(
             "qsa_pool dims must be non-zero: {s:?}"
         )));
+    }
+    if s.blocks == 0 {
+        // Nothing to pool (a graph step that completes no block this time).
+        return need("qsa_pool weight", weight, s.dim);
     }
     if s.rotary_dim > s.dim || !s.rotary_dim.is_multiple_of(2) {
         return Err(Error::Shape(format!(
@@ -1111,9 +1145,109 @@ pub fn qsa_pool(raw: usize, weight: usize, pooled: usize, s: &QsaPoolShape) -> R
         )));
     }
     let end = s.block0 + s.blocks;
-    need("qsa_pool raw", raw, product(&[end, s.ratio, s.dim])?)?;
+    let raw_rows = product(&[end, s.ratio])?;
+    let raw_need = strided_slots(
+        "qsa_pool raw",
+        raw_rows,
+        s.dim,
+        s.raw_offset,
+        s.raw_stride,
+        s.bf16,
+    )?;
+    need("qsa_pool raw", raw, raw_need)?;
     need("qsa_pool weight", weight, s.dim)?;
-    need("qsa_pool pooled", pooled, product(&[end, s.dim])?)
+    let pooled_need = strided_slots(
+        "qsa_pool pooled",
+        end,
+        s.dim,
+        s.pooled_offset,
+        s.pooled_stride,
+        s.bf16,
+    )?;
+    need("qsa_pool pooled", pooled, pooled_need)?;
+    match positions {
+        Some(len) => {
+            if s.axes == 0 {
+                return Err(Error::Shape(format!(
+                    "qsa_pool positions need axes > 0: {s:?}"
+                )));
+            }
+            need("qsa_pool positions", len, product(&[s.axes, s.blocks])?)
+        }
+        None => {
+            let first = (s.block0 * s.ratio) as i128 + i128::from(s.pos_delta);
+            let last = ((end - 1) * s.ratio) as i128 + i128::from(s.pos_delta);
+            if first < 0 || last > i128::from(i32::MAX) {
+                return Err(Error::Shape(format!(
+                    "qsa_pool positions {first}..={last} leave 0..=i32::MAX: {s:?}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn store_rows_bf16(src: usize, dst: usize, s: &StoreRowsShape) -> Result<()> {
+    if s.rows == 0 || s.dim == 0 {
+        return Err(Error::Shape(format!(
+            "store_rows_bf16 dims must be non-zero: {s:?}"
+        )));
+    }
+    need("store_rows_bf16 src", src, product(&[s.rows, s.dim])?)?;
+    let rows = s
+        .row0
+        .checked_add(s.rows)
+        .ok_or_else(|| Error::Shape(format!("store_rows_bf16 rows overflow: {s:?}")))?;
+    let slots = strided_slots("store_rows_bf16 dst", rows, s.dim, s.offset, s.stride, true)?;
+    need("store_rows_bf16 dst", dst, slots)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed(
+    table: usize,
+    lut: usize,
+    ctl: usize,
+    ids: usize,
+    ids_offset: usize,
+    hist_in: usize,
+    hist_out: usize,
+    out: usize,
+    s: &PleEmbedShape,
+) -> Result<()> {
+    let bad = |why: &str| Err(Error::Shape(format!("ple_embed {why}: {s:?}")));
+    if s.tokens == 0 || s.heads_per_ngram == 0 || s.shards == 0 || s.shard_rows == 0 {
+        return bad("dims must be non-zero");
+    }
+    if s.row_dim == 0 || !s.row_dim.is_multiple_of(16) {
+        return bad("row_dim must be a non-zero multiple of 16");
+    }
+    if s.row_bytes != s.row_dim / 2 + s.row_dim / 16 {
+        return bad("row_bytes must be row_dim / 2 + row_dim / 16");
+    }
+    if s.rows_per_page == 0 || s.rows_per_page * s.row_bytes > PleEmbedShape::PAGE {
+        return bad("rows_per_page rows must fit a 4096-byte page");
+    }
+    if s.shards > 1 && s.shard_stride < s.shard_page_bytes() {
+        return bad("shards overlap (shard_stride below their pages)");
+    }
+    let rows = product(&[s.shards, s.shard_rows])?;
+    if rows > 1 << 32 {
+        return bad("more rows than the u32 row domain");
+    }
+    let last = s.shard_rows - 1;
+    let table_bytes = product(&[s.shards - 1, s.shard_stride])?
+        + (last / s.rows_per_page) * PleEmbedShape::PAGE
+        + (last % s.rows_per_page + 1) * s.row_bytes;
+    need("ple_embed table", table, table_bytes.div_ceil(4))?;
+    need("ple_embed lut", lut, product(&[s.shards, 127, 16])?)?;
+    need("ple_embed ctl", ctl, (3 + 2 * s.heads()) * 2)?;
+    let ids_end = ids_offset
+        .checked_add(s.tokens)
+        .ok_or_else(|| Error::Shape("ple_embed ids offset overflows".into()))?;
+    need("ple_embed ids", ids, ids_end)?;
+    need("ple_embed hist_in", hist_in, 2)?;
+    need("ple_embed hist_out", hist_out, 2)?;
+    need("ple_embed out", out, product(&[s.tokens, s.width()])?)
 }
 
 pub fn qsa_select(
@@ -1135,7 +1269,15 @@ pub fn qsa_select(
     }
     let blocks = s.complete_blocks(s.tokens - 1);
     need("qsa_select q", q, product(&[s.tokens, s.heads, s.dim])?)?;
-    need("qsa_select pooled", pooled, product(&[blocks, s.dim])?)?;
+    let pooled_need = strided_slots(
+        "qsa_select pooled",
+        blocks,
+        s.dim,
+        s.pooled_offset,
+        s.pooled_stride,
+        s.bf16,
+    )?;
+    need("qsa_select pooled", pooled, pooled_need)?;
     need("qsa_select sel", sel, product(&[s.tokens, s.sel_len()])?)?;
     need("qsa_select scratch", scratch, product(&[s.tokens, blocks])?)
 }

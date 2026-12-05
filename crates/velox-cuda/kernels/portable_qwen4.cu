@@ -12,6 +12,8 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf
 
 __device__ __forceinline__ float siluf_(float x) { return x * sigmoidf_(x); }
 
+__device__ __forceinline__ float bf16_f32_(unsigned b) { return __uint_as_float(b << 16); }
+
 // ---- rms_norm_groups: one block per (row, group) ----
 
 __global__ void rms_norm_groups_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
@@ -212,57 +214,242 @@ __global__ void moe_route_wide_kernel(const float* __restrict__ logits, float* _
 }
 
 // ---- QSA pooling: one block per block row; dim <= 1024 ----
+// Caches are strided (element offsets / strides) and hold f32 or bf16 (BF16) elements. Positions:
+// `positions` [axes, blocks] (axis-major, i32 bits; pair i uses axis i % axes) or, when null,
+// b * ratio + pos_delta for every axis.
 
-__global__ void qsa_pool_kernel(const float* __restrict__ raw, const float* __restrict__ w, float* __restrict__ pooled,
-                                int block0, int ratio, int dim, int rotary, float theta, float eps,
-                                const long long* __restrict__ pp) {
+__device__ __forceinline__ long long qsa_pool_pos(const float* positions, int axes, int blocks, int i, int pair,
+                                                  int b, int ratio, long long delta) {
+    if (positions != nullptr) return static_cast<int>(__float_as_uint(positions[(pair % axes) * blocks + i]));
+    return static_cast<long long>(b) * ratio + delta;
+}
+
+// (sin, cos) of pair j's angle pos * theta^(-j/half): the f64 phase reduced to [-pi, pi] (as NInfer's
+// indexer), then the f32 sine/cosine (`fast`: __sincosf, NInfer's; otherwise sincosf).
+__device__ __forceinline__ void qsa_pool_sincos(long long pos, float theta, int j, int half, bool fast, float* sn,
+                                                float* cs) {
+    const double phase = static_cast<double>(pos) *
+                         pow(static_cast<double>(theta), -static_cast<double>(j) / static_cast<double>(half));
+    if (phase <= 2147483647.0) {
+        const double inv_two_pi = 0.15915494309189533577, two_pi = 6.2831853071795864769;
+        const float reduced = static_cast<float>(phase - nearbyint(phase * inv_two_pi) * two_pi);
+        if (fast)
+            __sincosf(reduced, sn, cs);
+        else
+            sincosf(reduced, sn, cs);
+    } else {
+        double sd, cd;
+        sincos(phase, &sd, &cd);
+        *sn = static_cast<float>(sd);
+        *cs = static_cast<float>(cd);
+    }
+}
+
+// One pooled block: block index i of the call, block b = block0 + i.
+template <bool BF16>
+__device__ __forceinline__ void qsa_pool_block(const void* __restrict__ raw, const float* __restrict__ w,
+                                               const float* __restrict__ positions, void* __restrict__ pooled, int i,
+                                               int b, int ratio, int dim, int rotary, float theta, float eps,
+                                               long long raw_off, long long raw_stride, long long pooled_off,
+                                               long long pooled_stride, long long pos_delta, int axes, int blocks,
+                                               float* scratch, float* v) {
+    const int c = threadIdx.x;
+    const int half = rotary / 2;
+    const long long out_at = pooled_off + static_cast<long long>(b) * pooled_stride + c;
+    if constexpr (BF16) {
+        // NInfer's indexer: f32 mean of bf16 rows -> bf16 -> f32 RMS norm * weight -> f32 rotation -> bf16.
+        const unsigned short* r = static_cast<const unsigned short*>(raw);
+        float x = 0.0f;
+        if (c < dim) {
+            const float inv_ratio = 1.0f / static_cast<float>(ratio);
+            for (int j = 0; j < ratio; ++j) {
+                const long long at = raw_off + (static_cast<long long>(b) * ratio + j) * raw_stride + c;
+                x = __fadd_rn(x, __fmul_rn(bf16_f32_(r[at]), inv_ratio));
+            }
+            x = bf16_f32_(velox_bf16_bits(x));
+        }
+        const float ss = velox_block_sum(c < dim ? x * x : 0.0f, scratch);
+        const float inv = rsqrtf(ss * (1.0f / static_cast<float>(dim)) + eps);
+        if (c < dim) v[c] = __fmul_rn(__fmul_rn(x, inv), w[c]);
+        __syncthreads();
+        if (c >= dim) return;
+        float out = v[c];
+        if (c < rotary) {
+            const int j = c < half ? c : c - half;
+            const long long pos = qsa_pool_pos(positions, axes, blocks, i, j, b, ratio, pos_delta);
+            float sn, cs;
+            qsa_pool_sincos(pos, theta, j, half, true, &sn, &cs);
+            out = c < half ? __fsub_rn(__fmul_rn(v[c], cs), __fmul_rn(v[c + half], sn))
+                           : __fadd_rn(__fmul_rn(v[c], cs), __fmul_rn(v[c - half], sn));
+        }
+        static_cast<unsigned short*>(pooled)[out_at] = velox_bf16_bits(out);
+    } else {
+        const float* r = static_cast<const float*>(raw);
+        float mean = 0.0f;
+        if (c < dim) {
+            for (int j = 0; j < ratio; ++j)
+                mean += r[raw_off + (static_cast<long long>(b) * ratio + j) * raw_stride + c];
+            mean /= static_cast<float>(ratio);
+        }
+        const float ss = velox_block_sum(c < dim ? mean * mean : 0.0f, scratch);
+        const float inv = rsqrtf(ss / static_cast<float>(dim) + eps);
+        if (c < dim) v[c] = mean * inv * w[c];
+        __syncthreads();
+        if (c >= dim) return;
+        float out = v[c];
+        if (c < rotary) {
+            const int j = c < half ? c : c - half;
+            const long long pos = qsa_pool_pos(positions, axes, blocks, i, j, b, ratio, pos_delta);
+            float sn, cs;
+            qsa_pool_sincos(pos, theta, j, half, false, &sn, &cs);
+            out = c < half ? v[c] * cs - v[c + half] * sn : v[c] * cs + v[c - half] * sn;
+        }
+        static_cast<float*>(pooled)[out_at] = out;
+    }
+}
+
+template <bool BF16>
+__global__ void qsa_pool_kernel(const void* __restrict__ raw, const float* __restrict__ w,
+                                const float* __restrict__ positions, void* __restrict__ pooled, int block0,
+                                int ratio, int dim, int rotary, float theta, float eps, long long raw_off,
+                                long long raw_stride, long long pooled_off, long long pooled_stride,
+                                long long pos_delta, int axes, int blocks, const long long* __restrict__ pp) {
     __shared__ float scratch[VELOX_WARP];
     extern __shared__ float v[];
     if (pp != nullptr) {
         block0 = static_cast<int>(pp[0]);
-        raw = reinterpret_cast<const float*>(pp[1]);
-        pooled = reinterpret_cast<float*>(pp[2]);
+        raw = reinterpret_cast<const void*>(pp[1]);
+        pooled = reinterpret_cast<void*>(pp[2]);
+        pos_delta = pp[3];
+        positions = reinterpret_cast<const float*>(pp[4]);
+        blocks = static_cast<int>(pp[5]);
     }
-    const int b = block0 + blockIdx.x, c = threadIdx.x;
-    float mean = 0.0f;
-    if (c < dim) {
-        for (int i = 0; i < ratio; ++i) mean += raw[(static_cast<size_t>(b) * ratio + i) * dim + c];
-        mean /= static_cast<float>(ratio);
+    // Each CTA loops over blocks, so a recorded grid serves any staged block count (0 included).
+    for (int i = blockIdx.x; i < blocks; i += gridDim.x) {
+        qsa_pool_block<BF16>(raw, w, positions, pooled, i, block0 + i, ratio, dim, rotary, theta, eps, raw_off,
+                             raw_stride, pooled_off, pooled_stride, pos_delta, axes, blocks, scratch, v);
+        __syncthreads();
     }
-    const float ss = velox_block_sum(c < dim ? mean * mean : 0.0f, scratch);
-    const float inv = rsqrtf(ss / static_cast<float>(dim) + eps);
-    if (c < dim) v[c] = mean * inv * w[c];
-    __syncthreads();
-    if (c >= dim) return;
-    float out = v[c];
-    const int half = rotary / 2;
-    if (c < rotary) {
-        const int i = c < half ? c : c - half;
-        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rotary));
-        float sn, cs;
-        sincosf(static_cast<float>(b * ratio) * freq, &sn, &cs);
-        out = c < half ? v[c] * cs - v[c + half] * sn : v[c] * cs + v[c - half] * sn;
+}
+
+// ---- store_rows_bf16: dst[offset + (row0 + t) * stride + c] = bf16(src[t][c]) ----
+
+__global__ void store_rows_bf16_kernel(const float* __restrict__ src, unsigned short* __restrict__ dst, int rows,
+                                       int dim, long long row0, long long stride, long long offset,
+                                       const long long* __restrict__ pp) {
+    if (pp != nullptr) {
+        row0 = pp[0];
+        dst = reinterpret_cast<unsigned short*>(pp[1]);
     }
-    pooled[static_cast<size_t>(b) * dim + c] = out;
+    const long long n = static_cast<long long>(rows) * dim;
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long t = i / dim, c = i % dim;
+        dst[offset + (row0 + t) * stride + c] = velox_bf16_bits(src[i]);
+    }
+}
+
+// ---- ple_embed: one warp per (token, head); the 72-byte row is read in one coalesced request ----
+
+constexpr int kPleWarps = 4;
+constexpr int kPleRowWords = 1024;  // row bytes <= 4096
+
+__device__ __forceinline__ unsigned long long ple_ctl(const float* ctl, int i) {
+    return static_cast<unsigned long long>(__float_as_uint(ctl[2 * i])) |
+           static_cast<unsigned long long>(__float_as_uint(ctl[2 * i + 1])) << 32;
+}
+
+// NInfer: the non-negative remainder of u read as a signed i64.
+__device__ __forceinline__ unsigned long long ple_index(unsigned long long u, unsigned long long vocab) {
+    if (vocab == 0) return 0;
+    const bool negative = u >> 63;
+    const unsigned long long index = (negative ? 0ull - u : u) % vocab;
+    return negative && index ? vocab - index : index;
+}
+
+__global__ void __launch_bounds__(kPleWarps * VELOX_WARP)
+ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restrict__ lut, const float* __restrict__ ctl,
+                 const float* __restrict__ ids, long long ids_offset, const float* __restrict__ hist_in,
+                 float* __restrict__ hist_out, float* __restrict__ out, int tokens, int hpn, int row_dim,
+                 unsigned eos, long long rows, long long shard_rows, long long shard_stride, int rows_per_page,
+                 int row_bytes, const long long* __restrict__ pp) {
+    __shared__ unsigned long long rowbuf[kPleWarps][kPleRowWords / 2];
+    if (pp != nullptr) {
+        ids_offset = pp[0];
+        hist_in = reinterpret_cast<const float*>(pp[1]);
+        hist_out = reinterpret_cast<float*>(pp[2]);
+    }
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int heads = 2 * hpn;
+    const long long item = static_cast<long long>(blockIdx.x) * kPleWarps + warp;
+    // Id k of hist_in ++ ids.
+    auto tok = [&](long long k) -> unsigned long long {
+        return __float_as_uint(k < 2 ? hist_in[k] : ids[ids_offset + k - 2]);
+    };
+    if (item == 0 && lane == 0) {
+        hist_out[0] = __uint_as_float(static_cast<unsigned>(tok(tokens)));
+        hist_out[1] = __uint_as_float(static_cast<unsigned>(tok(tokens + 1)));
+    }
+    if (item >= static_cast<long long>(tokens) * heads) return;
+    const int t = static_cast<int>(item / heads), h = static_cast<int>(item % heads);
+    const unsigned long long x = tok(t + 2), p = tok(t + 1), o = p == eos ? eos : tok(t);
+    unsigned long long u = x * ple_ctl(ctl, 0) ^ p * ple_ctl(ctl, 1);
+    if (h >= hpn) u ^= o * ple_ctl(ctl, 2);
+    const unsigned long long r = ple_ctl(ctl, 3 + heads + h) + ple_index(u, ple_ctl(ctl, 3 + h));
+    float* dst = out + static_cast<long long>(t) * heads * row_dim + static_cast<long long>(h) * row_dim;
+    if (r >= static_cast<unsigned long long>(rows)) {
+        for (int i = lane; i < row_dim; i += VELOX_WARP) dst[i] = 0.0f;
+        return;
+    }
+    const long long shard = static_cast<long long>(r / shard_rows), l = static_cast<long long>(r % shard_rows);
+    const unsigned char* src = table + shard * shard_stride + (l / rows_per_page) * 4096 + (l % rows_per_page) * row_bytes;
+    unsigned char* rb = reinterpret_cast<unsigned char*>(rowbuf[warp]);
+    const unsigned long long a = reinterpret_cast<unsigned long long>(src) | static_cast<unsigned long long>(row_bytes);
+    if ((a & 7) == 0) {
+        for (int i = lane; i < row_bytes / 8; i += VELOX_WARP)
+            rowbuf[warp][i] = reinterpret_cast<const unsigned long long*>(src)[i];
+    } else if ((a & 3) == 0) {
+        for (int i = lane; i < row_bytes / 4; i += VELOX_WARP)
+            reinterpret_cast<unsigned*>(rb)[i] = reinterpret_cast<const unsigned*>(src)[i];
+    } else {
+        for (int i = lane; i < row_bytes; i += VELOX_WARP) rb[i] = src[i];
+    }
+    __syncwarp();
+    const float* lt = lut + shard * 127 * 16;
+    for (int i = lane; i < row_dim; i += VELOX_WARP) {
+        const unsigned code = (rb[i / 2] >> (4 * (i & 1))) & 15u;
+        const unsigned scale = min(static_cast<unsigned>(rb[row_dim / 2 + i / 16]), 126u);
+        dst[i] = lt[scale * 16 + code];
+    }
 }
 
 // ---- QSA selection ----
 
+__device__ __forceinline__ float qsa_cache_at(const void* p, long long i, bool bf16) {
+    return bf16 ? bf16_f32_(static_cast<const unsigned short*>(p)[i]) : static_cast<const float*>(p)[i];
+}
+
 // scores[t][b] = sum_h relu(q[t][h] . pooled[b]) / sqrt(dim) for the blocks query t sees.
-__global__ void qsa_score_kernel(const float* __restrict__ q, const float* __restrict__ pooled,
+template <bool BF16>
+__global__ void qsa_score_kernel(const float* __restrict__ q, const void* __restrict__ pooled,
                                  float* __restrict__ scores, int tokens, int heads, int dim, int pos0, int ratio,
-                                 int nblocks) {
+                                 long long poff, long long pstride, const long long* __restrict__ pp) {
+    if (pp != nullptr) {
+        pos0 = static_cast<int>(pp[0]);
+        pooled = reinterpret_cast<const void*>(pp[1]);
+    }
+    const int nblocks = (pos0 + tokens) / ratio;
     const long long n = static_cast<long long>(tokens) * nblocks;
     for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
         const int t = static_cast<int>(i / nblocks), b = static_cast<int>(i % nblocks);
         if (b >= (pos0 + t + 1) / ratio) continue;
-        const float* pb = pooled + static_cast<size_t>(b) * dim;
+        const long long pb = poff + static_cast<long long>(b) * pstride;
         float sum = 0.0f;
         for (int h = 0; h < heads; ++h) {
             const float* qh = q + (static_cast<size_t>(t) * heads + h) * dim;
             float d = 0.0f;
-            for (int c = 0; c < dim; ++c) d += qh[c] * pb[c];
+            for (int c = 0; c < dim; ++c) d += qh[c] * qsa_cache_at(pooled, pb + c, BF16);
             sum += fmaxf(d, 0.0f);
         }
         scores[i] = sum / sqrtf(static_cast<float>(dim));
@@ -291,12 +478,14 @@ __device__ __forceinline__ int block_scan(int v, int* sh, int* total) {
 // their bits order as unsigned), then emit selected blocks' members in ascending order, then the
 // tail, then -1 padding.
 __global__ void __launch_bounds__(kSelThreads)
-qsa_pick_kernel(const float* __restrict__ scores, float* __restrict__ sel, int nblocks, int pos0, int ratio, int top,
-                int sel_len) {
+qsa_pick_kernel(const float* __restrict__ scores, float* __restrict__ sel, int tokens, int pos0, int ratio, int top,
+                int sel_len, const long long* __restrict__ pp) {
     __shared__ int hist[256];
     __shared__ int sh[kSelThreads];
     __shared__ unsigned s_prefix;
     __shared__ int s_need;
+    if (pp != nullptr) pos0 = static_cast<int>(pp[0]);
+    const int nblocks = (pos0 + tokens) / ratio;
     const int t = blockIdx.x;
     const int nc = (pos0 + t + 1) / ratio;
     const float* sc = scores + static_cast<size_t>(t) * nblocks;
@@ -421,25 +610,70 @@ VELOX_API int velox_portable_moe_route(const float* logits, float* ids, float* w
     return velox_launch_status();
 }
 
-// params: null, or device [block0, raw, pooled] staged by a graph step.
-VELOX_API int velox_portable_qsa_pool(const float* raw, const float* w, float* pooled, int block0, int blocks, int ratio,
-                                      int dim, int rotary, float theta, float eps, const long long* params) {
+// params: null, or device [block0, raw, pooled, pos_delta, positions, blocks] staged by a graph step; the
+// grid recorded then serves any staged block count (0: nothing to pool).
+VELOX_API int velox_portable_qsa_pool(const void* raw, const float* w, const float* positions, void* pooled,
+                                      int block0, int blocks, int ratio, int dim, int rotary, float theta, float eps,
+                                      long long raw_off, long long raw_stride, long long pooled_off,
+                                      long long pooled_stride, int bf16, long long pos_delta, int axes,
+                                      const long long* params) {
     if (dim > 1024) return VELOX_ERR_UNSUPPORTED;
+    if (blocks <= 0 && params == nullptr) return 0;
+    const int grid = blocks > 0 ? blocks : 1;
     const int threads = (dim + VELOX_WARP - 1) / VELOX_WARP * VELOX_WARP;
-    qsa_pool_kernel<<<blocks, threads, dim * sizeof(float)>>>(raw, w, pooled, block0, ratio, dim, rotary, theta, eps,
-                                                               params);
+    const size_t smem = dim * sizeof(float);
+    if (bf16)
+        qsa_pool_kernel<true><<<grid, threads, smem>>>(raw, w, positions, pooled, block0, ratio, dim, rotary, theta,
+                                                       eps, raw_off, raw_stride, pooled_off, pooled_stride, pos_delta,
+                                                       axes, blocks, params);
+    else
+        qsa_pool_kernel<false><<<grid, threads, smem>>>(raw, w, positions, pooled, block0, ratio, dim, rotary, theta,
+                                                        eps, raw_off, raw_stride, pooled_off, pooled_stride, pos_delta,
+                                                        axes, blocks, params);
     return velox_launch_status();
 }
 
-VELOX_API int velox_portable_qsa_select(const float* q, const float* pooled, float* sel, float* scratch, int tokens,
-                                        int heads, int dim, int pos0, int ratio, int budget) {
-    const int nblocks = (pos0 + tokens) / ratio;
+// params: null, or device [row0, dst] staged by a graph step.
+VELOX_API int velox_portable_store_rows_bf16(const float* src, void* dst, int rows, int dim, long long row0,
+                                             long long stride, long long offset, const long long* params) {
+    const long long n = static_cast<long long>(rows) * dim;
+    store_rows_bf16_kernel<<<velox_grid_1d(n, 256), 256>>>(src, static_cast<unsigned short*>(dst), rows, dim, row0,
+                                                            stride, offset, params);
+    return velox_launch_status();
+}
+
+// params: null, or device [ids_offset, hist_in, hist_out] staged by a graph step.
+VELOX_API int velox_portable_ple_embed(const void* table, const float* lut, const float* ctl, const float* ids,
+                                       long long ids_offset, const float* hist_in, float* hist_out, float* out,
+                                       int tokens, int hpn, int row_dim, unsigned eos, long long rows,
+                                       long long shard_rows, long long shard_stride, int rows_per_page, int row_bytes,
+                                       const long long* params) {
+    if (row_bytes > 4 * kPleRowWords) return VELOX_ERR_UNSUPPORTED;
+    const long long items = static_cast<long long>(tokens) * 2 * hpn;
+    const long long grid = (items + kPleWarps - 1) / kPleWarps;
+    if (grid > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
+    ple_embed_kernel<<<static_cast<unsigned>(grid), kPleWarps * VELOX_WARP>>>(
+        static_cast<const unsigned char*>(table), lut, ctl, ids, ids_offset, hist_in, hist_out, out, tokens, hpn,
+        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, params);
+    return velox_launch_status();
+}
+
+// params: null, or device [pos0, pooled] staged by a graph step; grid_blocks then sizes the score
+// grid (the step's bucket), the kernels read the block count from the staged position.
+VELOX_API int velox_portable_qsa_select(const float* q, const void* pooled, float* sel, float* scratch, int tokens,
+                                        int heads, int dim, int pos0, int ratio, int budget, long long poff,
+                                        long long pstride, int bf16, int grid_blocks, const long long* params) {
     const int sel_len = budget + ratio - 1;
-    if (nblocks > 0) {
-        const long long n = static_cast<long long>(tokens) * nblocks;
-        qsa_score_kernel<<<velox_grid_1d(n, 256), 256>>>(q, pooled, scratch, tokens, heads, dim, pos0, ratio, nblocks);
+    if (grid_blocks > 0 || params != nullptr) {
+        const long long n = static_cast<long long>(tokens) * (grid_blocks > 0 ? grid_blocks : 1);
+        if (bf16)
+            qsa_score_kernel<true><<<velox_grid_1d(n, 256), 256>>>(q, pooled, scratch, tokens, heads, dim, pos0, ratio,
+                                                                   poff, pstride, params);
+        else
+            qsa_score_kernel<false><<<velox_grid_1d(n, 256), 256>>>(q, pooled, scratch, tokens, heads, dim, pos0,
+                                                                    ratio, poff, pstride, params);
         if (const int e = velox_launch_status()) return e;
     }
-    qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, nblocks, pos0, ratio, budget / ratio, sel_len);
+    qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, tokens, pos0, ratio, budget / ratio, sel_len, params);
     return velox_launch_status();
 }

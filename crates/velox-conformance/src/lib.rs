@@ -24,6 +24,7 @@ use velox_core::{ModelSpec, Op, Result, StateFormat};
 use velox_cpu::CpuBackend;
 
 mod qwen4;
+mod qwen4_ops;
 
 #[derive(Clone, Debug)]
 pub struct CaseResult {
@@ -2986,28 +2987,20 @@ impl<B: Backend> Suite<'_, B> {
         dim: usize,
         rotary_dim: usize,
     ) -> Result<()> {
-        let s = QsaPoolShape {
-            block0,
-            blocks,
-            ratio,
-            dim,
-            rotary_dim,
-            theta: 1e7,
-            eps: 1e-6,
-        };
+        let s = QsaPoolShape::dense(block0, blocks, ratio, dim, rotary_dim, 1e7, 1e-6);
         let end = block0 + blocks;
         let raw = self.rng.vec(end * ratio * dim, 2.0);
         let w = self.rng.vec(dim, 1.5);
         let pooled0 = self.rng.vec(end * dim, 1.0);
         let mut want = pooled0.clone();
-        CpuBackend.qsa_pool(&raw, &w, &mut want, s)?;
+        CpuBackend.qsa_pool(&raw, &w, None, &mut want, s)?;
         let (rd, wd) = (self.b.upload(&raw)?, self.b.upload(&w)?);
         let mut pd = self.b.upload(&pooled0)?;
-        self.b.qsa_pool(&rd, &wd, &mut pd, s)?;
+        self.b.qsa_pool(&rd, &wd, None, &mut pd, s)?;
         let got = fetch(self.b, &pd, end * dim)?;
         let name =
             format!("qsa_pool blocks {block0}+{blocks} ratio={ratio} dim={dim} rot={rotary_dim}");
-        // Normalised values of a few units rotated by f32 angles of up to ~300 rad.
+        // Normalised values of a few units; the rotation uses the f64-reduced phase.
         self.record(name, Some(Op::QsaPool), &got, &want, 5e-5);
         Ok(())
     }
@@ -3675,6 +3668,18 @@ fn moe_reference(
         }
     }
     Ok(y)
+}
+
+/// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
+/// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
+pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    let mut s = Suite {
+        b,
+        rng: Rng::new(7),
+        results: Vec::new(),
+    };
+    qwen4_ops::cases(&mut s)?;
+    Ok(s.results)
 }
 
 pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
@@ -4656,24 +4661,11 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         (40, 230, 128),
         (3, 2100, 2048),
     ] {
-        let sh = QsaSelectShape {
-            tokens,
-            heads: 4,
-            dim: 128,
-            pos0,
-            ratio: 4,
-            budget,
-        };
+        let sh = QsaSelectShape::dense_cache(tokens, 4, 128, pos0, 4, budget);
         s.qsa_select(sh)?;
     }
-    s.qsa_select(QsaSelectShape {
-        tokens: 7,
-        heads: 3,
-        dim: 40,
-        pos0: 61,
-        ratio: 3,
-        budget: 30,
-    })?;
+    s.qsa_select(QsaSelectShape::dense_cache(7, 3, 40, 61, 3, 30))?;
+    qwen4_ops::cases(&mut s)?;
     for kv in [
         KvFormat::F32,
         KvFormat::Bf16,

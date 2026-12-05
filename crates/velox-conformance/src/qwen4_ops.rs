@@ -1,0 +1,662 @@
+//! Qwen4-35B-A3B ops: QSA caches as strided bf16 rows of a paged buffer (`store_rows_bf16`,
+//! `qsa_pool` with 1-D offset or MRoPE positions, `qsa_select`), the PLE n-gram NF4 lookup
+//! (`ple_embed`), and the decode-step ops recorded in a graph and replayed at another position on
+//! other caches.
+
+use velox_core::backend::{
+    ple_hash_ctl, AttnShape, Backend, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    GRAPH_STATIC,
+};
+use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
+use velox_core::{graph_kv_index, KvFormat, Op, Result};
+use velox_cpu::CpuBackend;
+
+use crate::{fetch, Suite};
+
+/// The Qwen4-35B-A3B op cases.
+pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
+    // QSA selection over a bf16 pooled cache inside a paged buffer, and a strided f32 one.
+    for (tokens, pos0, budget) in [(5, 0, 64), (1, 900, 256), (40, 230, 128), (3, 2100, 2048)] {
+        s.qsa_select_cache(QsaSelectShape {
+            pooled_offset: 24,
+            pooled_stride: 200,
+            bf16: true,
+            ..QsaSelectShape::dense_cache(tokens, 4, 128, pos0, 4, budget)
+        })?;
+    }
+    s.qsa_select_cache(QsaSelectShape {
+        pooled_offset: 3,
+        pooled_stride: 41,
+        ..QsaSelectShape::dense_cache(7, 3, 40, 61, 3, 30)
+    })?;
+    // Qwen4-35B-A3B: QSA caches as strided rows of a paged buffer, f32 and bf16, 1-D positions
+    // (with a rope_delta) and 3-axis interleaved MRoPE positions of each block's first token.
+    for bf16 in [false, true] {
+        for (block0, blocks, layout, pos) in [
+            (0, 1, (0, 128, 0, 128), PoolPos::Delta(0)),
+            (5, 70, (16, 160, 8, 136), PoolPos::Delta(0)),
+            (12, 40, (7, 131, 5, 129), PoolPos::Delta(-37)),
+            (9, 33, (16, 160, 8, 136), PoolPos::Axes(3)),
+            (2000, 3, (0, 256, 64, 256), PoolPos::Delta(1234)),
+        ] {
+            s.qsa_pool_cache(block0, blocks, 128, 64, bf16, layout, pos)?;
+        }
+    }
+    for (rows, dim, row0, stride, offset) in [
+        (1, 128, 77, 136, 4),
+        (37, 128, 5, 128, 0),
+        (9, 40, 3, 45, 1),
+    ] {
+        s.store_rows_bf16(StoreRowsShape {
+            rows,
+            dim,
+            row0,
+            stride,
+            offset,
+        })?;
+    }
+    // PLE: the 128-wide table (72-byte rows, 8-byte aligned), a shard stride that only keeps
+    // 4-byte alignment, a 160-wide table (90-byte rows, byte path), pinned host memory.
+    s.ple_embed(1, 128, 3, 200, 16, false)?;
+    s.ple_embed(37, 128, 3, 200, 4, true)?;
+    s.ple_embed(9, 160, 2, 130, 3, true)?;
+    s.ple_embed(300, 128, 4, 1000, 8, true)?;
+    s.qsa_graph_replay()?;
+    Ok(())
+}
+
+/// How a pooled block's rotary positions are given.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PoolPos {
+    /// `b·ratio + delta` on every axis.
+    Delta(i64),
+    /// An explicit `[axes, blocks]` positions buffer (interleaved MRoPE).
+    Axes(usize),
+}
+
+/// Strided cache addressing of a QSA pool case: (raw offset, raw stride, pooled offset, pooled
+/// stride), in elements.
+pub(crate) type CacheLayout = (usize, usize, usize, usize);
+
+/// f32 slots holding `elems` random bf16 values (two per slot).
+fn bf16_slots(rng: &mut velox_core::rng::Rng, elems: usize, scale: f32) -> Vec<f32> {
+    let v = rng.vec(elems.div_ceil(2) * 2, scale);
+    v.chunks(2)
+        .map(|p| {
+            let w = u32::from(f32_to_bf16(p[0])) | u32::from(f32_to_bf16(p[1])) << 16;
+            f32::from_bits(w)
+        })
+        .collect()
+}
+
+/// Every bf16 element of f32 slots, as f32.
+fn unpack_bf16(slots: &[f32]) -> Vec<f32> {
+    slots
+        .iter()
+        .flat_map(|s| {
+            let w = s.to_bits();
+            [bf16_to_f32(w as u16), bf16_to_f32((w >> 16) as u16)]
+        })
+        .collect()
+}
+
+/// The 16-bit halves of f32 slots as numbers: bit-exact comparison through `record`.
+fn halves(slots: &[f32]) -> Vec<f32> {
+    slots
+        .iter()
+        .flat_map(|s| {
+            let w = s.to_bits();
+            [(w & 0xffff) as f32, (w >> 16) as f32]
+        })
+        .collect()
+}
+
+/// Fraction of bf16 elements that differ between two bf16 caches.
+fn bf16_mismatch(got: &[f32], want: &[f32]) -> f32 {
+    let (g, w) = (halves(got), halves(want));
+    let n = g.iter().zip(&w).filter(|(a, b)| a != b).count();
+    n as f32 / g.len().max(1) as f32
+}
+
+/// u32 values as f32 slots holding their bits.
+fn id_slots(ids: &[u32]) -> Vec<f32> {
+    ids.iter().map(|&v| f32::from_bits(v)).collect()
+}
+
+/// Elements of a strided cache of `rows` rows (plus one element of slack).
+fn strided_elems(rows: usize, dim: usize, offset: usize, stride: usize) -> usize {
+    offset + (rows - 1) * stride + dim + 1
+}
+
+/// A random PLE table in the `row_paged_g16_4k_v1` layout with its LUT and controls.
+struct PleFixture {
+    table: Vec<u8>,
+    lut: Vec<f32>,
+    ctl: Vec<f32>,
+    shape: PleEmbedShape,
+}
+
+impl<B: Backend> Suite<'_, B> {
+    fn ple_fixture(
+        &mut self,
+        tokens: usize,
+        row_dim: usize,
+        shards: usize,
+        shard_rows: usize,
+        stride_pad: usize,
+    ) -> Result<PleFixture> {
+        let hpn = 8;
+        let (row_bytes, rows_per_page) = PleEmbedShape::nf4_geometry(row_dim);
+        let mut shape = PleEmbedShape {
+            tokens,
+            heads_per_ngram: hpn,
+            row_dim,
+            eos: 7,
+            shards,
+            shard_rows,
+            shard_stride: 0,
+            rows_per_page,
+            row_bytes,
+        };
+        // Each shard's divisor sits right after its last page, then `stride_pad` bytes.
+        shape.shard_stride = shape.shard_page_bytes() + stride_pad;
+        let len = (shards - 1) * shape.shard_stride + shape.shard_page_bytes() + 4;
+        let mut table: Vec<u8> = (0..len).map(|_| self.rng.next_u64() as u8).collect();
+        let mut lut = Vec::with_capacity(shards * 127 * 16);
+        for s in 0..shards {
+            let base = s * shape.shard_stride;
+            for l in 0..shard_rows {
+                let at = base
+                    + (l / rows_per_page) * PleEmbedShape::PAGE
+                    + (l % rows_per_page) * row_bytes;
+                for g in 0..row_dim / 16 {
+                    let r = self.rng.next_u64();
+                    // Mostly valid scale bytes; a few invalid ones (read as 126).
+                    table[at + row_dim / 2 + g] = if r % 97 == 0 { 0xff } else { (r % 127) as u8 };
+                }
+            }
+            let divisor = 0.01 + 10.0 * self.rng.uniform().abs();
+            let at = base + shape.shard_page_bytes();
+            table[at..at + 4].copy_from_slice(&divisor.to_le_bytes());
+            lut.extend(nf4_lut(divisor)?);
+        }
+        let rows = (shards * shard_rows) as u64;
+        let heads = 2 * hpn;
+        let m = [0, 1, 2].map(|_| self.rng.next_u64() | 1);
+        let mut vocab = Vec::with_capacity(heads);
+        let mut offsets = Vec::with_capacity(heads);
+        let mut off = 0u64;
+        for h in 0..heads {
+            // Head 1 has a single row (every hash maps to it).
+            let v = if h == 1 {
+                1
+            } else {
+                1 + self.rng.next_u64() % (rows / heads as u64)
+            };
+            vocab.push(v);
+            offsets.push(off);
+            off += v;
+        }
+        // The last head overhangs the table: those rows read as +0.
+        offsets[heads - 1] = rows - vocab[heads - 1] / 2;
+        let ctl = ple_hash_ctl(m, &vocab, &offsets);
+        Ok(PleFixture {
+            table,
+            lut,
+            ctl,
+            shape,
+        })
+    }
+
+    /// `ple_embed` against the oracle, bit for bit: random table bytes and divisors, ids with EOS
+    /// cuts, a history, the table in device or pinned host memory.
+    pub(crate) fn ple_embed(
+        &mut self,
+        tokens: usize,
+        row_dim: usize,
+        shards: usize,
+        shard_rows: usize,
+        stride_pad: usize,
+        host: bool,
+    ) -> Result<()> {
+        let f = self.ple_fixture(tokens, row_dim, shards, shard_rows, stride_pad)?;
+        let s = f.shape;
+        let eos = s.eos;
+        let ids: Vec<u32> = (0..tokens + 3)
+            .map(|i| {
+                let r = self.rng.next_u64();
+                if r % 5 == 0 || i == 4 {
+                    eos
+                } else {
+                    (r >> 8) as u32 % 50_000
+                }
+            })
+            .collect();
+        let ids = id_slots(&ids);
+        let offset = 3;
+        let hist = id_slots(&[self.rng.next_u64() as u32 % 1000, eos]);
+        let width = tokens * s.width();
+        let table_slots = velox_core::backend::bytes_slots(&f.table);
+        let mut want = vec![0.0; width];
+        let mut want_hist = vec![0.0; 2];
+        CpuBackend.ple_embed(
+            &table_slots,
+            &f.lut,
+            &f.ctl,
+            &ids,
+            offset,
+            &hist,
+            &mut want_hist,
+            &mut want,
+            s,
+        )?;
+        let td = if host {
+            self.b.upload_bytes_host(&f.table)?
+        } else {
+            self.b.upload_bytes(&f.table)?
+        };
+        let (ld, cd, id, hd) = (
+            self.b.upload(&f.lut)?,
+            self.b.upload(&f.ctl)?,
+            self.b.upload(&ids)?,
+            self.b.upload(&hist)?,
+        );
+        let mut hod = self.b.alloc(2)?;
+        let mut od = self.b.alloc(width)?;
+        self.b
+            .ple_embed(&td, &ld, &cd, &id, offset, &hd, &mut hod, &mut od, s)?;
+        let got = fetch(self.b, &od, width)?;
+        let got_hist = fetch(self.b, &hod, 2)?;
+        let name = format!(
+            "ple_embed t={tokens} row_dim={row_dim} shards={shards}x{shard_rows} pad={stride_pad}{}",
+            if host { " host" } else { "" }
+        );
+        let zeros = want.iter().filter(|v| v.to_bits() == 0).count();
+        // Bit-exact: compare the words (signed zero included) and the history ids.
+        let bits = |v: &[f32]| halves(v);
+        let (mut g, mut w) = (bits(&got), bits(&want));
+        g.extend(bits(&got_hist));
+        w.extend(bits(&want_hist));
+        self.record(
+            format!("{name} ({zeros} +0 values)"),
+            Some(Op::PleEmbed),
+            &g,
+            &w,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `store_rows_bf16` into a strided cache, bit for bit.
+    pub(crate) fn store_rows_bf16(&mut self, s: StoreRowsShape) -> Result<()> {
+        let src = self.rng.vec(s.rows * s.dim, 3.0);
+        let elems = strided_elems(s.row0 + s.rows, s.dim, s.offset, s.stride);
+        let dst0 = bf16_slots(&mut self.rng, elems, 1.0);
+        let mut want = dst0.clone();
+        CpuBackend.store_rows_bf16(&src, &mut want, s)?;
+        let sd = self.b.upload(&src)?;
+        let mut dd = self.b.upload(&dst0)?;
+        self.b.store_rows_bf16(&sd, &mut dd, s)?;
+        let got = fetch(self.b, &dd, dst0.len())?;
+        let name = format!(
+            "store_rows_bf16 rows={} dim={} row0={} stride={} off={}",
+            s.rows, s.dim, s.row0, s.stride, s.offset
+        );
+        self.record(
+            name,
+            Some(Op::StoreRowsBf16),
+            &halves(&got),
+            &halves(&want),
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `qsa_pool` on strided caches (f32 or bf16) with 1-D offset or MRoPE positions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_pool_cache(
+        &mut self,
+        block0: usize,
+        blocks: usize,
+        dim: usize,
+        rot: usize,
+        bf16: bool,
+        layout: CacheLayout,
+        pos: PoolPos,
+    ) -> Result<()> {
+        let ratio = 4;
+        let (raw_offset, raw_stride, pooled_offset, pooled_stride) = layout;
+        let end = block0 + blocks;
+        let (pos_delta, axes) = match pos {
+            PoolPos::Delta(d) => (d, 1),
+            PoolPos::Axes(a) => (0, a),
+        };
+        let s = QsaPoolShape {
+            block0,
+            blocks,
+            ratio,
+            dim,
+            rotary_dim: rot,
+            theta: 1e7,
+            eps: 1e-6,
+            raw_offset,
+            raw_stride,
+            pooled_offset,
+            pooled_stride,
+            bf16,
+            pos_delta,
+            axes,
+        };
+        let raw_elems = strided_elems(end * ratio, dim, raw_offset, raw_stride);
+        let pooled_elems = strided_elems(end, dim, pooled_offset, pooled_stride);
+        let (raw, pooled0) = if bf16 {
+            (
+                bf16_slots(&mut self.rng, raw_elems, 2.0),
+                bf16_slots(&mut self.rng, pooled_elems, 1.0),
+            )
+        } else {
+            (
+                self.rng.vec(raw_elems, 2.0),
+                self.rng.vec(pooled_elems, 1.0),
+            )
+        };
+        let w = self.rng.vec(dim, 1.5);
+        // MRoPE coordinates of each block's first token: t grows, h and w stay in a grid.
+        let positions: Option<Vec<f32>> = match pos {
+            PoolPos::Delta(_) => None,
+            PoolPos::Axes(a) => {
+                let mut p = vec![0.0; a * blocks];
+                for i in 0..blocks {
+                    for ax in 0..a {
+                        let v = if ax == 0 {
+                            (block0 + i) as u32 * 4 + 1000
+                        } else {
+                            (self.rng.next_u64() % 64) as u32
+                        };
+                        p[ax * blocks + i] = f32::from_bits(v);
+                    }
+                }
+                Some(p)
+            }
+        };
+        let mut want = pooled0.clone();
+        CpuBackend.qsa_pool(&raw, &w, positions.as_ref(), &mut want, s)?;
+        let (rd, wd) = (self.b.upload(&raw)?, self.b.upload(&w)?);
+        let pd_pos = positions.as_ref().map(|p| self.b.upload(p)).transpose()?;
+        let mut pd = self.b.upload(&pooled0)?;
+        self.b.qsa_pool(&rd, &wd, pd_pos.as_ref(), &mut pd, s)?;
+        let got = fetch(self.b, &pd, pooled0.len())?;
+        let name = format!(
+            "qsa_pool {} blocks {block0}+{blocks} dim={dim} rot={rot} layout={layout:?} {pos:?}",
+            if bf16 { "bf16" } else { "f32" }
+        );
+        if bf16 {
+            // One-ulp bf16 flips (rsqrtf, __sincosf, sum order) are allowed, but must be rare.
+            let mism = bf16_mismatch(&got, &want);
+            self.record(
+                name.clone(),
+                Some(Op::QsaPool),
+                &unpack_bf16(&got),
+                &unpack_bf16(&want),
+                8e-3,
+            );
+            self.record(
+                format!("{name}, bf16 words differing"),
+                Some(Op::QsaPool),
+                &[mism],
+                &[0.0],
+                0.02,
+            );
+        } else {
+            self.record(name, Some(Op::QsaPool), &got, &want, 5e-5);
+        }
+        Ok(())
+    }
+
+    /// `qsa_select` over a strided pooled cache (f32 or bf16).
+    pub(crate) fn qsa_select_cache(&mut self, s: QsaSelectShape) -> Result<()> {
+        let blocks = s.complete_blocks(s.tokens - 1).max(1);
+        let q = self.rng.vec(s.tokens * s.heads * s.dim, 1.0);
+        let elems = strided_elems(blocks, s.dim, s.pooled_offset, s.pooled_stride);
+        let pooled = if s.bf16 {
+            bf16_slots(&mut self.rng, elems, 1.0)
+        } else {
+            self.rng.vec(elems, 1.0)
+        };
+        let len = s.tokens * s.sel_len();
+        let mut want = vec![0.0; len];
+        let mut scratch = vec![0.0; s.tokens * blocks];
+        CpuBackend.qsa_select(&q, &pooled, &mut want, &mut scratch, s)?;
+        let (qd, pd) = (self.b.upload(&q)?, self.b.upload(&pooled)?);
+        let mut sd = self.b.alloc(len)?;
+        let mut scd = self.b.alloc(s.tokens * blocks)?;
+        self.b.qsa_select(&qd, &pd, &mut sd, &mut scd, s)?;
+        let as_num =
+            |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as i32 as f32).collect() };
+        let got = as_num(&fetch(self.b, &sd, len)?);
+        let name = format!(
+            "qsa_select {} t={} pos0={} budget={} pooled@{}+b*{}",
+            if s.bf16 { "bf16" } else { "f32" },
+            s.tokens,
+            s.pos0,
+            s.budget,
+            s.pooled_offset,
+            s.pooled_stride
+        );
+        self.record(name, Some(Op::QsaSelect), &got, &as_num(&want), 0.0);
+        Ok(())
+    }
+
+    /// A decode step of the Qwen4 QSA + PLE path recorded in a static graph: run eagerly at one
+    /// position, recorded at a second on other caches, replayed at a third on the first caches.
+    /// Every op stages its position and caches, so the replay must match the oracle.
+    pub(crate) fn qsa_graph_replay(&mut self) -> Result<()> {
+        let (dim, ratio, qheads, budget) = (128, 4, 4, 16);
+        let (heads, kv_heads, head_dim) = (4, 2, 64);
+        let cap = 128; // positions
+        let (raw_off, raw_stride, pooled_off, pooled_stride) = (4, 136, 8, 160);
+        let raw_elems = strided_elems(cap, dim, raw_off, raw_stride);
+        let pooled_elems = strided_elems(cap / ratio, dim, pooled_off, pooled_stride);
+        let kv_len = cap * kv_heads * head_dim;
+        let f = self.ple_fixture(1, 128, 2, 150, 16)?;
+        let ple = f.shape;
+        // Shared per-step inputs.
+        let ik = self.rng.vec(dim, 2.0);
+        let iq = self.rng.vec(qheads * dim, 1.0);
+        let q = self.rng.vec(heads * head_dim, 1.0);
+        let w = self.rng.vec(dim, 1.5);
+        let ids = id_slots(&[11, ple.eos, 12345, 4, ple.eos, 77]);
+        // Two sessions' caches (identical initial contents, distinct buffers).
+        let raw0 = bf16_slots(&mut self.rng, raw_elems, 2.0);
+        let pooled0 = bf16_slots(&mut self.rng, pooled_elems, 1.0);
+        let k0 = self.rng.vec(kv_len, 1.0);
+        let v0 = self.rng.vec(kv_len, 1.0);
+        let hist0 = id_slots(&[ple.eos, 99]);
+        let b = self.b;
+        let table_slots = velox_core::backend::bytes_slots(&f.table);
+        let (td, ld, cd) = (
+            b.upload_bytes_host(&f.table)?,
+            b.upload(&f.lut)?,
+            b.upload(&f.ctl)?,
+        );
+        let (ikd, iqd, qd, wd, idd) = (
+            b.upload(&ik)?,
+            b.upload(&iq)?,
+            b.upload(&q)?,
+            b.upload(&w)?,
+            b.upload(&ids)?,
+        );
+        struct Sess<Buf> {
+            raw: Buf,
+            pooled: Buf,
+            k: Buf,
+            v: Buf,
+            hist_in: Buf,
+            hist_out: Buf,
+        }
+        let mut sess = Vec::new();
+        for _ in 0..2 {
+            sess.push(Sess {
+                raw: b.upload(&raw0)?,
+                pooled: b.upload(&pooled0)?,
+                k: b.upload(&k0)?,
+                v: b.upload(&v0)?,
+                hist_in: b.upload(&hist0)?,
+                hist_out: b.alloc(2)?,
+            });
+        }
+        let sel_shape = |pos0| QsaSelectShape {
+            tokens: 1,
+            heads: qheads,
+            dim,
+            pos0,
+            ratio,
+            budget,
+            pooled_offset: pooled_off,
+            pooled_stride,
+            bf16: true,
+        };
+        let sel_len = sel_shape(0).sel_len();
+        let mut sel = b.alloc(sel_len)?;
+        let mut scratch = b.alloc(cap / ratio)?;
+        let mut att = b.alloc(heads * head_dim)?;
+        let mut pout = b.alloc(ple.width())?;
+        // Blocks a one-token step at pos0 completes: 0 or 1.
+        let pool_shape = |pos0: usize| QsaPoolShape {
+            block0: pos0 / ratio,
+            blocks: (pos0 + 1) / ratio - pos0 / ratio,
+            ratio,
+            dim,
+            rotary_dim: 64,
+            theta: 1e7,
+            eps: 1e-6,
+            raw_offset: raw_off,
+            raw_stride,
+            pooled_offset: pooled_off,
+            pooled_stride,
+            bf16: true,
+            pos_delta: -5,
+            axes: 1,
+        };
+        let store_shape = |pos0| StoreRowsShape {
+            rows: 1,
+            dim,
+            row0: pos0,
+            stride: raw_stride,
+            offset: raw_off,
+        };
+        let attn = |pos0| AttnShape {
+            tokens: 1,
+            heads,
+            kv_heads,
+            head_dim,
+            pos0,
+            kv: KvFormat::F32,
+        };
+        // One KV bucket: eager, recorded completing no block, then replays that complete one,
+        // none, and one again (on the first session's caches).
+        let runs = [
+            (97usize, 0usize, 0usize),
+            (98, 1, 1),
+            (103, 0, 2),
+            (106, 0, 3),
+            (111, 0, 4),
+        ];
+        let key = GRAPH_STATIC | 0x51 << 8 | graph_kv_index(112) << 24;
+        for &(pos0, si, ids_off) in &runs {
+            let s = &mut sess[si];
+            b.graph(key, &mut || {
+                b.store_rows_bf16(&ikd, &mut s.raw, store_shape(pos0))?;
+                b.qsa_pool(&s.raw, &wd, None, &mut s.pooled, pool_shape(pos0))?;
+                b.qsa_select(&iqd, &s.pooled, &mut sel, &mut scratch, sel_shape(pos0))?;
+                b.attention_sparse(&qd, &s.k, &s.v, &sel, sel_len, &mut att, attn(pos0))?;
+                b.ple_embed(
+                    &td,
+                    &ld,
+                    &cd,
+                    &idd,
+                    ids_off,
+                    &s.hist_in,
+                    &mut s.hist_out,
+                    &mut pout,
+                    ple,
+                )
+            })?;
+        }
+        // Oracle of session 0 after its steps.
+        let cpu = CpuBackend;
+        let (mut raw_w, mut pooled_w) = (raw0.clone(), pooled0.clone());
+        for pos0 in [97, 103, 106, 111] {
+            cpu.store_rows_bf16(&ik, &mut raw_w, store_shape(pos0))?;
+            cpu.qsa_pool(&raw_w, &w, None, &mut pooled_w, pool_shape(pos0))?;
+        }
+        let s0 = &sess[0];
+        let raw_g = fetch(b, &s0.raw, raw0.len())?;
+        let pooled_g = fetch(b, &s0.pooled, pooled0.len())?;
+        let sel_g = fetch(b, &sel, sel_len)?;
+        let att_g = fetch(b, &att, heads * head_dim)?;
+        let pout_g = fetch(b, &pout, ple.width())?;
+        let hist_g = fetch(b, &s0.hist_out, 2)?;
+        // Selection and attention of the replay from the device's own pooled cache / selection.
+        let mut sel_w = vec![0.0; sel_len];
+        let mut scr = vec![0.0; cap / ratio];
+        cpu.qsa_select(&iq, &pooled_g, &mut sel_w, &mut scr, sel_shape(111))?;
+        let mut att_w = vec![0.0; heads * head_dim];
+        cpu.attention_sparse(&q, &k0, &v0, &sel_g, sel_len, &mut att_w, attn(111))?;
+        let mut pout_w = vec![0.0; ple.width()];
+        let mut hist_w = vec![0.0; 2];
+        cpu.ple_embed(
+            &table_slots,
+            &f.lut,
+            &f.ctl,
+            &ids,
+            4,
+            &hist0,
+            &mut hist_w,
+            &mut pout_w,
+            ple,
+        )?;
+        let name = "graph replay (97 eager, 98 recorded, 103/106/111 replayed)";
+        self.record(
+            format!("{name}: store_rows_bf16"),
+            Some(Op::StoreRowsBf16),
+            &halves(&raw_g),
+            &halves(&raw_w),
+            0.0,
+        );
+        self.record(
+            format!("{name}: qsa_pool bf16"),
+            Some(Op::QsaPool),
+            &unpack_bf16(&pooled_g),
+            &unpack_bf16(&pooled_w),
+            8e-3,
+        );
+        let as_num =
+            |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as i32 as f32).collect() };
+        self.record(
+            format!("{name}: qsa_select bf16"),
+            Some(Op::QsaSelect),
+            &as_num(&sel_g),
+            &as_num(&sel_w),
+            0.0,
+        );
+        self.record(
+            format!("{name}: attention_sparse"),
+            Some(Op::AttentionSparse),
+            &att_g,
+            &att_w,
+            2e-4,
+        );
+        let (mut g, mut wv) = (halves(&pout_g), halves(&pout_w));
+        g.extend(halves(&hist_g));
+        wv.extend(halves(&hist_w));
+        self.record(
+            format!("{name}: ple_embed"),
+            Some(Op::PleEmbed),
+            &g,
+            &wv,
+            0.0,
+        );
+        Ok(())
+    }
+}
