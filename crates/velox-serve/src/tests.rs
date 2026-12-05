@@ -766,24 +766,21 @@ impl ChatEngine for Reranking {
         "Reranking"
     }
 
-    /// Stage 0: "no ..." descriptions are exclusions, "two ..." reasoning, the rest retrieval.
+    /// Stage 0's exclusion parts: "X without Y" shows X, "no Y" anything.
     fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
         let user = req["messages"][1]["content"].as_str().unwrap_or_default();
-        RERANK_SEEN.lock().unwrap().push(format!("generate {user}"));
-        let desc = user.split("description:\n\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
-        let reply = if let Some(rest) = desc.strip_prefix("no ") {
-            format!("EXCLUDE: {rest}")
-        } else if desc.starts_with("two ") {
-            "REASON".to_string()
-        } else {
-            "RETRIEVE".to_string()
+        let desc = user.split("description \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
+        RERANK_SEEN.lock().unwrap().push(format!("generate {desc}"));
+        let reply = match desc.split_once(" without ") {
+            Some((base, excluded)) => format!("SHOW: {base}\nWITHOUT: {excluded}"),
+            None => format!("SHOW: none\nWITHOUT: {}", desc.trim_start_matches("no ")),
         };
         emit(Delta::Content(reply));
         Ok(Outcome {
             finish_reason: "stop".into(),
             prompt_tokens: 30,
             cached_tokens: 0,
-            completion_tokens: 3,
+            completion_tokens: 6,
             queue_ms: 0.0,
             prompt_ms: 0.0,
             predicted_ms: 0.0,
@@ -796,8 +793,25 @@ impl ChatEngine for Reranking {
         true
     }
 
+    /// Stage 0's classification (choice A retrieve, B exclude, C reason): "no ..." and "...
+    /// without ..." exclude, "two ..." reasons; every other question as [`Scoring`].
     fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
-        Scoring.score(queries)
+        let mut out = Scoring.score(queries)?;
+        for (q, o) in queries.iter().zip(out.iter_mut()) {
+            let text = q.request.to_string();
+            let Some(rest) = text.split("An image search description: \\\"").nth(1) else { continue };
+            let desc = rest.split("\\\"").next().unwrap_or_default();
+            RERANK_SEEN.lock().unwrap().push("classify".into());
+            let pick = if desc.starts_with("no ") || desc.contains(" without ") {
+                1
+            } else if desc.starts_with("two ") {
+                2
+            } else {
+                0
+            };
+            o.logprobs = (0..3).map(|i| if i == pick { -0.1 } else { -5.0 }).collect();
+        }
+        Ok(out)
     }
 
     fn embedder(&self) -> Option<&str> {
@@ -852,8 +866,11 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     assert_eq!(s, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let a = &v["answers"]["similar"];
-    assert_eq!(a["similarities"], json!({"b": 0.9f32 as f64, "a": 0.1f32 as f64}), "{body}");
-    assert_eq!(a["ranking"], json!([{"key": "b", "similarity": 0.9f32 as f64}]));
+    // Unverified: the reranker's order, no similarity (nothing compared with a threshold).
+    assert_eq!(a["similarities"], json!({"b": null, "a": null}), "{body}");
+    assert_eq!(a["ranking"], json!([{"key": "b", "rerank": 0.9, "verified": false},
+                                    {"key": "a", "rerank": 0.1, "verified": false}]));
+    assert_eq!(a["rerank"], json!({"b": 0.9, "a": 0.1}));
     assert_eq!(a["type"], "rank");
     assert!(a["legend"].is_object() && a["threshold"] == 0.5);
     assert_eq!(v["usage"], json!({"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 2}));
@@ -871,8 +888,9 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     let v: Value = serde_json::from_str(&body).unwrap();
     let d = &v["answers"]["dog"];
     assert_eq!(d["each_image"], true, "{body}");
-    assert_eq!(d["images"][0], json!({"type": "noul", "noul": 0.8f32 as f64}), "{body}");
-    assert_eq!(d["images"][1]["noul"], 0.2f32 as f64);
+    assert_eq!(d["images"][0], json!({"type": "noul", "noul": null, "verified": false, "rerank": 0.8}), "{body}");
+    assert_eq!(d["images"][1]["rerank"], 0.2);
+    assert_eq!(d["pipeline"]["top"], json!([0, 1]));
     assert_eq!(v["answers"]["pick"]["choice"], "a");
     // Asking for the reranker where it does not judge is a 400.
     let mut bad = req.clone();
@@ -905,7 +923,7 @@ fn many_candidates_get_the_automatic_prefilter() {
     assert_eq!(v["usage"]["output_tokens"], auto_text());
     let sims = a["similarities"].as_object().unwrap();
     assert_eq!(sims.len(), n);
-    assert_eq!(sims.values().filter(|x| x.is_null()).count(), 6);
+    assert_eq!(a["rerank"].as_object().unwrap().len(), auto_text());
     // An explicit prefilter wins.
     let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, json!({"top_k": 3})).to_string());
     assert_eq!(s, 200, "{out}");
@@ -917,70 +935,85 @@ fn many_candidates_get_the_automatic_prefilter() {
 }
 
 #[test]
-fn the_pipeline_verifies_the_reranker_top_with_the_chat_model() {
+fn the_pipeline_routes_by_the_understood_description() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls }));
-    // Rank: the reranker orders, the chat model (Scoring: every candidate at level 0, irrelevant)
-    // verifies ceil(1 * 1) = 1, the reranker's best; nothing passes, so the ranking is empty.
+    let seen = || RERANK_SEEN.lock().unwrap().clone();
+    // Rank asks for verification: the chat model (Scoring: every candidate at level 0,
+    // irrelevant) verifies ceil(1 * 1) = 1, the reranker's best; nothing passes, so the ranking
+    // is empty, never padded.
     let req = json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
         "criteria": {"a": "valve stuck", "b": "pump seal leaking", "c": "door"},
-        "judge": "rerank", "pipeline": {"k": 1, "verify": 1}}}});
+        "judge": "rerank", "pipeline": {"reasoning_top_k": 1, "verify": 1}}}});
     let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
     assert_eq!(s, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let a = &v["answers"]["similar"];
     assert_eq!(a["ranking"], json!([]), "{body}");
     assert!(a["similarities"]["b"].is_number() && a["similarities"]["a"].is_null(), "{body}");
-    assert_eq!(a["rerank"]["b"], 0.9);
     assert_eq!(a["pipeline"], json!({"candidates": 3, "reranked": 3, "verified": 1, "relevant": 0, "k": 1}));
-    // The reranker's three pairs and the verified candidate's branch.
     assert_eq!(v["usage"]["output_tokens"], 3 + 1, "{body}");
 
-    // each_image: the chat model (P(true) ~ 0.95) verifies the reranker's best image.
-    let images = |instructions: &str| {
+    let images = |instructions: &str, pipeline: Value| {
         json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {"q": {"type": "noul",
-            "instructions": instructions, "each_image": true, "judge": "rerank", "pipeline": {"k": 1, "verify": 1}}}})
+            "instructions": instructions, "each_image": true, "judge": "rerank", "pipeline": pipeline}}})
     };
-    let (s, body) = http(port, "POST", "/v1/systemone", &images("a dog").to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let q = &v["answers"]["q"];
-    assert!(q["images"][0]["noul"].as_f64().unwrap_or_else(|| panic!("{body}")) > 0.9, "{body}");
-    assert_eq!(q["images"][0]["rerank"], 0.8);
-    assert_eq!(q["images"][1], json!({"type": "noul", "noul": null, "rerank": 0.2}));
+    let k1 = json!({"reasoning_top_k": 1, "verify": 1});
+    let ask = |body: Value| -> Value {
+        let (s, out) = http(port, "POST", "/v1/systemone", &body.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str::<Value>(&out).unwrap()["answers"]["q"].clone()
+    };
+    // Retrieve: the reranker alone; its top K, unverified; no generation.
+    RERANK_SEEN.lock().unwrap().clear();
+    let q = ask(images("a dog", Value::Null));
+    assert_eq!(q["pipeline"]["stage0"]["class"], "retrieve", "{q}");
+    assert_eq!(q["pipeline"]["top"], json!([0, 1]));
+    assert_eq!(q["pipeline"]["verified"], 0);
+    assert_eq!(q["images"][0], json!({"type": "noul", "noul": null, "verified": false, "rerank": 0.8}));
+    assert!(!seen().iter().any(|l| l.starts_with("generate")), "{:?}", seen());
+    // Reason: the chat model verifies the reranker's top ceil(1.5 * 1) = 2 (both); P ~ 0.95, the
+    // reranker's order breaks the tie.
+    let q = ask(images("two dogs", json!({"reasoning_top_k": 1})));
+    assert_eq!(q["pipeline"]["stage0"]["class"], "reason", "{q}");
+    assert_eq!(q["pipeline"]["verified"], 2);
     assert_eq!(q["pipeline"]["top"], json!([0]));
-    assert_eq!(q["pipeline"]["stage0"]["class"], "retrieve");
-
-    // An exclusion: judged for its positive form, which the reranker and the chat model see; the
-    // reranker's bottom image (B) is verified and the chat model's P inverted: it shows dogs, so
-    // it is not a match, and the top is empty rather than padded.
+    assert_eq!(q["images"][1]["verified"], true);
+    assert!(q["images"][1]["noul"].as_f64().unwrap() > 0.9);
+    // An exclusion with a base retrieves by the base; the chat model judges the original.
     RERANK_SEEN.lock().unwrap().clear();
-    let (s, body) = http(port, "POST", "/v1/systemone", &images("no dogs").to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let q = &v["answers"]["q"];
-    assert_eq!(q["pipeline"]["stage0"]["class"], "exclude", "{body}");
-    assert_eq!(q["pipeline"]["stage0"]["positive"], "dogs");
-    assert_eq!(q["pipeline"]["stage0"]["inverted"], true);
-    assert!(q["images"][1]["noul"].as_f64().unwrap() < 0.1, "{body}");
-    assert!(q["images"][0]["noul"].is_null(), "{body}");
-    assert_eq!(q["pipeline"]["top"], json!([]));
-    let seen = RERANK_SEEN.lock().unwrap().clone();
-    assert!(seen.iter().any(|l| l == "rerank Does the image show dogs?"), "{seen:?}");
-
-    // Reasoning verifies everything the reranker kept; stage 0 off skips the generation.
-    let (_, body) = http(port, "POST", "/v1/systemone", &images("two dogs").to_string());
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["answers"]["q"]["pipeline"]["verified"], 2, "{body}");
+    let q = ask(images("a street without cars", k1.clone()));
+    let s0 = &q["pipeline"]["stage0"];
+    assert_eq!((s0["class"].as_str(), s0["base"].as_str(), s0["excluded"].as_str()), (Some("exclude"), Some("a street"), Some("cars")), "{q}");
+    assert_eq!(s0["retrieval"], "base");
+    assert!(seen().iter().any(|l| l == "rerank Does the image show a street?"), "{:?}", seen());
+    assert_eq!(q["pipeline"]["top"], json!([0]), "{q}");
+    // Without a base: the images least like what it excludes (B, the reranker's lowest for
+    // "dogs"), verified for the original with no inversion of the chat model's P.
     RERANK_SEEN.lock().unwrap().clear();
-    let mut off = images("no dogs");
-    off["questions"]["q"]["pipeline"]["understand"] = false.into();
-    let (_, body) = http(port, "POST", "/v1/systemone", &off.to_string());
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert!(v["answers"]["q"]["pipeline"].get("stage0").is_none(), "{body}");
-    assert!(!RERANK_SEEN.lock().unwrap().iter().any(|l| l.starts_with("generate")));
+    let q = ask(images("no dogs", k1.clone()));
+    assert_eq!(q["pipeline"]["stage0"]["retrieval"], "least like excluded", "{q}");
+    assert!(seen().iter().any(|l| l == "rerank Does the image show dogs?"), "{:?}", seen());
+    assert_eq!(q["images"][1]["verified"], true);
+    assert_eq!(q["images"][1]["rerank"], 0.8, "inverted reranker order: {q}");
+    assert!(q["images"][1]["noul"].as_f64().unwrap() > 0.9);
+    assert_eq!(q["pipeline"]["top"], json!([1]));
+    // The same description again: from the cache, no classification or generation.
+    RERANK_SEEN.lock().unwrap().clear();
+    let q = ask(images("no dogs", k1.clone()));
+    assert_eq!(q["pipeline"]["stage0"]["source"], "cache", "{q}");
+    assert!(!seen().iter().any(|l| l == "classify" || l.starts_with("generate")), "{:?}", seen());
+    // Stage 0 off: no classification, the chat model verifies.
+    RERANK_SEEN.lock().unwrap().clear();
+    let q = ask(images("a cat", json!({"reasoning_top_k": 1, "verify": 1, "understand": false})));
+    assert!(q["pipeline"].get("stage0").is_none(), "{q}");
+    assert_eq!(q["pipeline"]["verified"], 1);
+    assert!(!seen().iter().any(|l| l == "classify"), "{:?}", seen());
+    // reasoning_top_k 0: the reranker alone, no stage 0.
+    let q = ask(images("no cats", json!({"reasoning_top_k": 0})));
+    assert!(q["pipeline"].get("stage0").is_none() && q["pipeline"]["verified"] == 0, "{q}");
     // Bad pipeline fields are 400s.
-    let mut bad = images("a dog");
-    bad["questions"]["q"]["pipeline"]["verify"] = 0.5.into();
-    assert_eq!(http(port, "POST", "/v1/systemone", &bad.to_string()).0, 400);
+    for bad in [json!({"verify": 0.5}), json!({"reasoning_top_k": 300}), json!({"understand": 1})] {
+        assert_eq!(http(port, "POST", "/v1/systemone", &images("a dog", bad).to_string()).0, 400);
+    }
 }

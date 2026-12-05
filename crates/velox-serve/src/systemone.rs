@@ -119,11 +119,11 @@ pub enum Judge {
 /// optional, the server's defaults otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PipelineOpts {
-    /// How many candidates the caller looks at (the top K the chat model verifies).
-    pub k: Option<usize>,
-    /// Candidates the chat model verifies, as a factor of K; `Some(None)`: `"verify": false`,
-    /// no verification (the reranker's answers as they are).
-    pub verify: Option<Option<f64>>,
+    /// K of the chat model's verification (`reasoning_top_k`; `k` is accepted too): the top K the
+    /// caller reads. 0: the chat model never runs (nor stage 0); `"verify": false` means 0 too.
+    pub reasoning_top_k: Option<usize>,
+    /// Candidates the chat model verifies, as a factor of K.
+    pub verify: Option<f64>,
     /// Whether the description is classified first (stage 0).
     pub understand: Option<bool>,
 }
@@ -985,24 +985,26 @@ fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiErr
         Some(_) => return Err(bad_request(format!("{param}.pipeline must be an object"))),
     };
     let mut o = PipelineOpts::default();
-    match p.get("k") {
-        None | Some(Value::Null) => {}
-        Some(k) => {
-            o.k = Some(
-                k.as_u64()
-                    .filter(|n| (1..=MAX_RANK_CANDIDATES as u64).contains(n))
-                    .ok_or_else(|| bad_request(format!("{param}.pipeline.k must be an integer in [1, 256]")))?
-                    as usize,
-            )
+    for key in ["k", "reasoning_top_k"] {
+        match p.get(key) {
+            None | Some(Value::Null) => {}
+            Some(k) => {
+                o.reasoning_top_k = Some(
+                    k.as_u64()
+                        .filter(|n| *n <= MAX_RANK_CANDIDATES as u64)
+                        .ok_or_else(|| bad_request(format!("{param}.pipeline.{key} must be an integer in [0, 256]")))?
+                        as usize,
+                )
+            }
         }
     }
     match p.get("verify") {
         None | Some(Value::Null) => {}
-        Some(Value::Bool(false)) => o.verify = Some(None),
+        Some(Value::Bool(false)) => o.reasoning_top_k = Some(0),
         Some(f) => {
-            o.verify = Some(Some(f.as_f64().filter(|x| (1.0..=16.0).contains(x)).ok_or_else(|| {
+            o.verify = Some(f.as_f64().filter(|x| (1.0..=16.0).contains(x)).ok_or_else(|| {
                 bad_request(format!("{param}.pipeline.verify must be false or a number in [1, 16]"))
-            })?))
+            })?)
         }
     }
     match p.get("understand") {
@@ -1013,9 +1015,11 @@ fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiErr
     Ok(o)
 }
 
-/// Replaces `from` with `to` in what a question shows its judges: the instructions, the state,
-/// the prefilter's query and the chat model's prompt (its text parts). Returns whether `from`
-/// was found anywhere. Stage 0 turns an exclusion ("no people") into its positive form this way.
+/// Replaces `from` with `to` in what a question retrieves by: the instructions, the state, the
+/// description and the prefilter's query, which the coarse model and the reranker read. The chat
+/// model's prompt (`request`) is left as it is: it judges the original. Returns whether `from`
+/// was found anywhere. Stage 0 retrieves an exclusion ("a street without cars") by its base ("a
+/// street") this way.
 pub fn replace_description(q: &mut Question, from: &str, to: &str) -> bool {
     if from.is_empty() {
         return false;
@@ -1035,26 +1039,6 @@ pub fn replace_description(q: &mut Question, from: &str, to: &str) -> bool {
     if let Some(p) = q.prefilter.as_mut() {
         sub(&mut p.query);
     }
-    if let Some(r) = q.rank.as_mut() {
-        sub(&mut r.instructions);
-        sub(&mut r.state);
-    }
-    fn walk(v: &mut Value, sub: &mut dyn FnMut(&mut String)) {
-        match v {
-            Value::String(t) => sub(t),
-            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, sub)),
-            Value::Object(m) => {
-                for (k, x) in m.iter_mut() {
-                    // Image data stays as it is.
-                    if k != "image_url" {
-                        walk(x, sub);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    walk(&mut q.request["messages"], &mut sub);
     found
 }
 

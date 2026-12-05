@@ -542,7 +542,10 @@ impl Drop for LaneGuard<'_> {
 
 pub struct Server {
     cfg: Config,
-    engine: Box<dyn ChatEngine>,
+    /// Shared with stage 0's workers (see `Server::understand`).
+    engine: Arc<dyn ChatEngine>,
+    /// Stage 0 results by description text, across requests.
+    stage0: Arc<Mutex<pipeline::Stage0Cache>>,
     lanes: Lanes,
     requests: AtomicU64,
     errors: AtomicU64,
@@ -667,7 +670,8 @@ impl Server {
         };
         Arc::new(Server {
             cfg,
-            engine,
+            engine: Arc::from(engine),
+            stage0: Arc::new(Mutex::new(pipeline::Stage0Cache::new(1024))),
             lanes,
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -1076,7 +1080,7 @@ impl Server {
         let understood = self.understand(&mut req, slot_token)?;
         let inverted: std::collections::HashSet<String> = understood
             .iter()
-            .filter(|(_, (c, applied, _))| *applied && matches!(c, pipeline::Class::Exclude(_)))
+            .filter(|(_, (_, inverted, _))| *inverted)
             .map(|(n, _)| n.clone())
             .collect();
         self.auto_prefilter(&mut req);
@@ -1286,7 +1290,9 @@ impl Server {
             } else {
                 logits
             };
-            let (order, picked) = systemone::candidates(by, p.top_k, p.min_score);
+            // An inverted question's floor would read the wrong way round: none.
+            let floor = if inverted.contains(&name) { None } else { p.min_score };
+            let (order, picked) = systemone::candidates(by, p.top_k, floor);
             let mut rank = vec![0usize; logits.len()];
             for (r, &i) in order.iter().enumerate() {
                 rank[i] = r;
@@ -1314,62 +1320,95 @@ impl Server {
         Ok(out)
     }
 
-    /// Stage 0 (see [`pipeline`]): one short chat-model generation per distinct description of
-    /// the reranker-judged each_image questions that verify and understand (their explicit
-    /// `prefilter.query`, else their instructions), on a lane. An exclusion is applied at once:
-    /// the description is replaced by its positive form wherever the question shows it (the
-    /// instructions become [`pipeline::positive_question`] when they were the description).
-    /// Returns per question name: the class, whether it was applied, and the answer's `stage0`.
+    /// Stage 0 (see [`pipeline`]) for the reranker-judged each_image questions that understand:
+    /// each distinct description (the explicit `prefilter.query`, else the instructions) is
+    /// classified once, from the cache when it holds it, else on a worker thread the request waits
+    /// for at most [`pipeline::understand_timeout`] (a late result still fills the cache; the
+    /// question then counts as `reason`). An exclusion is retrieved by its base, or without one by
+    /// what it excludes, read inverted: the description is replaced in the question's retrieval
+    /// fields (instructions that were the description itself become "Does the image show
+    /// {text}?"); the chat model's prompt keeps the original. Returns per question name: the
+    /// class, whether retrieval is inverted, and the answer's `stage0`.
     fn understand(
         &self,
         req: &mut systemone::Request,
-        slot_token: Option<&str>,
+        _slot_token: Option<&str>,
     ) -> Result<std::collections::HashMap<String, (pipeline::Class, bool, Value)>, ApiError> {
         let mut out = std::collections::HashMap::new();
         let mut asks: Vec<(String, String)> = Vec::new();
         for q in &req.questions {
-            let s = pipeline::Settings::of(q);
-            if q.image.is_some() && s.understand && s.verify.is_some() && self.reranks(q) && !asks.iter().any(|(n, _)| *n == q.name) {
+            if q.image.is_some()
+                && pipeline::Settings::of(q).understand
+                && self.reranks(q)
+                && !asks.iter().any(|(n, _)| *n == q.name)
+            {
                 asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone())));
             }
         }
         if asks.is_empty() {
             return Ok(out);
         }
-        let _lane = self.lane_permit(slot_token);
-        let mut cache: std::collections::HashMap<String, (pipeline::Class, f64)> = std::collections::HashMap::new();
-        for (name, desc) in asks {
-            if !cache.contains_key(&desc) {
-                let t = Instant::now();
-                let mut text = String::new();
-                let class = match self.engine.generate(&pipeline::stage0_request(&desc), &mut |d| {
-                    if let Delta::Content(c) = d {
-                        text.push_str(&c);
-                    }
-                }) {
-                    Ok(_) => pipeline::parse_stage0(&text),
-                    Err(e) => {
-                        eprintln!("[systemone] stage 0 failed ({}); judging as retrieve", e.message);
-                        pipeline::Class::Retrieve
-                    }
-                };
-                cache.insert(desc.clone(), (class, t.elapsed().as_secs_f64() * 1e3));
+        let t0 = Instant::now();
+        // Each distinct description: from the cache, or a worker classifying it.
+        let mut pending: std::collections::HashMap<String, std::sync::mpsc::Receiver<pipeline::Class>> =
+            std::collections::HashMap::new();
+        let mut found: std::collections::HashMap<String, (pipeline::Class, &'static str)> =
+            std::collections::HashMap::new();
+        for (_, desc) in &asks {
+            if found.contains_key(desc) || pending.contains_key(desc) {
+                continue;
             }
-            let (class, ms) = cache[&desc].clone();
-            let mut applied = true;
-            if let pipeline::Class::Exclude(pos) = &class {
-                applied = false;
+            if let Some(c) = self.stage0.lock().ok().and_then(|mut m| m.get(desc)) {
+                found.insert(desc.clone(), (c, "cache"));
+                continue;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (engine, cache, text) = (self.engine.clone(), self.stage0.clone(), desc.clone());
+            std::thread::spawn(move || {
+                let class = pipeline::classify(engine.as_ref(), &text);
+                if let Ok(mut m) = cache.lock() {
+                    m.insert(text, class.clone());
+                }
+                let _ = tx.send(class);
+            });
+            pending.insert(desc.clone(), rx);
+        }
+        let deadline = t0 + pipeline::understand_timeout();
+        for (desc, rx) in pending {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let got = match rx.recv_timeout(wait) {
+                Ok(c) => (c, "model"),
+                Err(_) => {
+                    eprintln!("[systemone] stage 0 timed out for a description; verifying with the chat model");
+                    (pipeline::Class::Reason, "timeout")
+                }
+            };
+            found.insert(desc, got);
+        }
+        let ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+        for (name, desc) in asks {
+            let (class, source) = found[&desc].clone();
+            let mut inverted = false;
+            let mut info = json!({"class": class.name(), "source": source, "ms": ms});
+            if let pipeline::Class::Exclude { base, excluded } = &class {
+                info["base"] = base.clone().into();
+                info["excluded"] = excluded.clone().into();
+                let (text, by_excluded) = if base.is_empty() { (excluded, true) } else { (base, false) };
+                let mut applied = false;
                 for q in req.questions.iter_mut().filter(|q| q.name == name) {
-                    let to = if q.description.is_some() { pos.clone() } else { pipeline::positive_question(pos) };
+                    let to = if q.description.is_some() { text.clone() } else { pipeline::retrieval_question(text) };
                     applied |= systemone::replace_description(q, &desc, &to);
                 }
+                inverted = applied && by_excluded;
+                info["retrieval"] = if !applied {
+                    "description".into()
+                } else if by_excluded {
+                    "least like excluded".into()
+                } else {
+                    "base".into()
+                };
             }
-            let mut info = json!({"class": class.name(), "ms": (ms * 10.0).round() / 10.0});
-            if let pipeline::Class::Exclude(pos) = &class {
-                info["positive"] = pos.clone().into();
-                info["inverted"] = applied.into();
-            }
-            out.insert(name, (class, applied, info));
+            out.insert(name, (class, inverted, info));
         }
         Ok(out)
     }
@@ -1413,9 +1452,8 @@ impl Server {
                 _ => (n_images > auto_images()).then(|| systemone::Prefilter {
                     // The description may be in either (the image-text model cuts it to its
                     // text length): the question first, then the state.
-                    query: format!("{}
-{}", q.instructions, q.state).chars().take(2000).collect(),
-                    top_k: auto_images(),
+                    query: format!("{}\n{}", q.instructions, q.state).chars().take(2000).collect(),
+                    top_k: auto_images_keep(),
                     min_score: None,
                     max_patches: 256,
                     instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
@@ -1498,22 +1536,24 @@ impl Server {
             let first = &mine[owned[0]];
             positions += g.len() as u64;
             let settings = pipeline::Settings::of(first);
-            if settings.verify.is_some() {
-                // Stage 3: the chat model verifies the reranker's top (see `pipeline`).
-                let (class, applied, info) = understood
-                    .get(name)
-                    .cloned()
-                    .unwrap_or((pipeline::Class::Retrieve, true, Value::Null));
-                let class = if applied { class } else { pipeline::Class::Retrieve };
-                let inverted = matches!(class, pipeline::Class::Exclude(_));
-                let scores: Vec<f32> = g.iter().map(|&x| if inverted { 1.0 - x } else { x }).collect();
-                let mut plan = pipeline::Plan::new(first.kind, &settings, &class, scores);
-                plan.stage0 = (!info.is_null()).then_some(info);
-                if first.kind == systemone::Kind::Rank {
-                    let src = &first.rank.as_ref().expect("a rank question").candidates;
-                    plan.keys = first.keys.clone();
-                    plan.threshold = first.threshold;
-                    plan.candidates = src.len();
+            // The route (see `pipeline`): rank verifies when it asks (K > 0); each_image by its
+            // stage 0 class (without stage 0, K > 0 verifies).
+            let (class, inverted, info) = understood.get(name).cloned().unwrap_or((
+                pipeline::Class::Reason,
+                false,
+                Value::Null,
+            ));
+            let verifying = settings.k > 0 && (first.kind == systemone::Kind::Rank || class.verifies());
+            let scores: Vec<f32> = g.iter().map(|&x| if inverted { 1.0 - x } else { x }).collect();
+            let mut plan = pipeline::Plan::new(first.kind, &settings, verifying, scores);
+            plan.stage0 = (!info.is_null()).then_some(info);
+            if first.kind == systemone::Kind::Rank {
+                let src = &first.rank.as_ref().expect("a rank question").candidates;
+                plan.keys = first.keys.clone();
+                plan.threshold = first.threshold;
+                plan.candidates = src.len();
+                if plan.verifying {
+                    // Stage 3: the chat model over the reranker's top only.
                     let keep: Vec<usize> = plan
                         .verified
                         .iter()
@@ -1523,31 +1563,20 @@ impl Server {
                     systemone::restrict_rank(&mut q, &keep);
                     req.questions.push(q);
                 } else {
-                    plan.images = owned.iter().map(|&qi| mine[qi].image.unwrap_or(0)).collect();
-                    plan.candidates = n_images;
-                    answers.entry(name.clone()).or_insert_with(|| {
-                        json!({"type": first.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
-                    });
-                    for &j in &plan.verified {
-                        req.questions.push(mine[owned[j]].clone());
-                    }
+                    // The answer's legend and threshold, without similarities.
+                    answers.insert(name.clone(), systemone::rank_answer(first, &vec![0.0; first.keys.len()]));
                 }
-                plans.push((name.clone(), plan));
-                continue;
-            }
-            if first.kind == systemone::Kind::Rank {
-                let sims: Vec<f64> = g.iter().map(|&x| f64::from(x)).collect();
-                answers.insert(name.clone(), systemone::rank_answer(first, &sims));
-                continue;
-            }
-            let entry = answers.entry(name.clone()).or_insert_with(|| {
-                json!({"type": first.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
-            });
-            for (&qi, &score) in owned.iter().zip(g) {
-                if let Some(slot) = entry["images"].get_mut(mine[qi].image.unwrap_or(0)) {
-                    *slot = systemone::noul_answer(f64::from(score));
+            } else {
+                plan.images = owned.iter().map(|&qi| mine[qi].image.unwrap_or(0)).collect();
+                plan.candidates = n_images;
+                answers.entry(name.clone()).or_insert_with(|| {
+                    json!({"type": first.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
+                });
+                for &j in &plan.verified {
+                    req.questions.push(mine[owned[j]].clone());
                 }
             }
+            plans.push((name.clone(), plan));
         }
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             eprintln!(
@@ -1952,6 +1981,13 @@ pub fn auto_text() -> usize {
 pub fn auto_images() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_count("VELOX_RERANK_AUTO_IMAGES", DEFAULT_AUTO_IMAGES).min(systemone::MAX_EACH_IMAGE_PROMPTS))
+}
+
+/// Images the automatic prefilter keeps above [`auto_images`] (`VELOX_RERANK_AUTO_IMAGES_KEEP`,
+/// default 16: FG-CLIP's top 16 held the gold image for 99.3% of the Flickr queries).
+pub fn auto_images_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("VELOX_RERANK_AUTO_IMAGES_KEEP", 16).min(systemone::MAX_EACH_IMAGE_PROMPTS))
 }
 
 /// The automatic prefilter's defaults (see docs/systemone.md for the measurements).

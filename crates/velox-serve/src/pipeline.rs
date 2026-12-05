@@ -1,39 +1,45 @@
-//! System One's staged judging of reranker-judged questions (`rank`, each_image `noul`; see
-//! docs/systemone.md):
+//! System One's routed judging of reranker-judged questions (`rank`, each_image `noul`; see
+//! docs/systemone.md). The chat model understands an each_image description once and the route
+//! follows from it:
 //!
-//! 0. **understand** (each_image only, switchable): one short chat-model generation classifies
-//!    the description as `retrieve`, `exclude` (with its positive form: "no people" -> "people")
-//!    or `reason` (counts, comparisons, conditions);
+//! 0. **understand** (each_image, unless `reasoning_top_k` is 0 or `understand` is false): a
+//!    scoring pass of the chat model (choice-style logits, no generation) classifies the
+//!    description as `retrieve`, `exclude` or `reason`; for `exclude` a short bounded generation
+//!    names what the photo must show (`base`, may be empty) and what it must not (`excluded`).
+//!    Cached per description text across requests; bounded by a timeout, after which the
+//!    description counts as `reason` (the chat model then verifies, which is always correct).
 //! 1. **prefilter**: the coarse model keeps the best items (automatic above a size, or the
-//!    request's own `prefilter`); for an exclusion the images least like the positive form;
+//!    request's own `prefilter`) for the retrieval text: the description, or for an exclusion its
+//!    `base`, or (no base) the images least like `excluded`;
 //! 2. **rerank**: the reranker scores every item kept; its score only orders them;
-//! 3. **verify**: the chat model judges the reranker's top `ceil(verify * K)` (all it kept, at most
-//!    [`reason_cap`], for `reason`; the bottom ones of the positive form for `exclude`). The top K
-//!    are the verified items the chat model judges relevant, by its value (the reranker's order
-//!    breaks ties); fewer than K pass: fewer are returned, never unverified ones.
+//! 3. **verify** (`exclude`, `reason`; rank questions that ask for it): the chat model judges the
+//!    ORIGINAL description (it understands negation and counts) on the reranker's top
+//!    `ceil(verify * K)`; the top K are the verified items it judges relevant, by its value (the
+//!    reranker's order breaks ties), never padded with unverified ones. `retrieve` stops after
+//!    the reranker: its top K are the reranker's, marked unverified.
 //!
-//! Nothing compares a reranker score with a threshold. This module holds the parts without an
-//! engine: settings, the stage 0 prompt and its parsing, which items go to the chat model, and
-//! the answers built from its verdicts.
+//! Nothing compares a reranker score with a threshold. This module holds the parts without the
+//! server: settings, stage 0 (prompts, parsing, the cache), which items the chat model verifies,
+//! and the answers.
+
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use crate::systemone::{Kind, Question};
+use crate::systemone::{self, Kind, Question};
+use crate::{ApiError, ChatEngine, Delta, ScoreQuery};
 
-/// K when neither the question's `limit` (rank) nor `pipeline.k` gives one (`VELOX_PIPELINE_K`).
+/// Each_image K when the question gives no `reasoning_top_k` (`VELOX_PIPELINE_K`, default 8);
+/// also the length of an unverified top list.
 pub fn default_k() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_parse("VELOX_PIPELINE_K").filter(|&n: &usize| n >= 1).unwrap_or(8))
+    *N.get_or_init(|| env_parse("VELOX_PIPELINE_K").unwrap_or(8))
 }
 
-/// The verification factor (`VELOX_PIPELINE_VERIFY`: a number >= 1, or `false` / `0`: none).
-pub fn default_verify() -> Option<f64> {
-    static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("VELOX_PIPELINE_VERIFY").as_deref() {
-        Ok("false" | "0") => None,
-        Ok(v) => Some(v.parse::<f64>().ok().filter(|x| *x >= 1.0).unwrap_or(1.5)),
-        Err(_) => Some(1.5),
-    })
+/// The verification batch as a factor of K (`VELOX_PIPELINE_VERIFY`, >= 1, default 1.5).
+pub fn default_verify() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_parse::<f64>("VELOX_PIPELINE_VERIFY").filter(|x| *x >= 1.0).unwrap_or(1.5))
 }
 
 /// Whether stage 0 runs by default (`VELOX_PIPELINE_UNDERSTAND`, default on; `0` / `false` off).
@@ -42,12 +48,11 @@ pub fn default_understand() -> bool {
     *U.get_or_init(|| !matches!(std::env::var("VELOX_PIPELINE_UNDERSTAND").as_deref(), Ok("0" | "false")))
 }
 
-/// Items the chat model verifies at most for a `reason` description (`VELOX_PIPELINE_REASON_CAP`,
-/// default 32): relevance order is weak evidence for counts and conditions, so it checks all the
-/// reranker kept, up to this.
-pub fn reason_cap() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_CAP").filter(|&n: &usize| n >= 1).unwrap_or(32))
+/// How long a request waits for stage 0 (`VELOX_PIPELINE_UNDERSTAND_MS`, default 800): past it
+/// the description counts as `reason` and the result, when it comes, still fills the cache.
+pub fn understand_timeout() -> std::time::Duration {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*N.get_or_init(|| env_parse("VELOX_PIPELINE_UNDERSTAND_MS").unwrap_or(800)))
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -57,21 +62,27 @@ fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
 /// A question's resolved settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// K of the chat model's stage; 0: it never runs (nor stage 0).
     pub k: usize,
-    /// `None`: no verification (the reranker's answers as they are).
-    pub verify: Option<f64>,
+    /// Length of the top list (`k`, or for an unverified answer the question's `limit` / the
+    /// default K).
+    pub list: usize,
+    pub verify: f64,
     pub understand: bool,
 }
 
 impl Settings {
-    /// `pipeline` over the defaults; a rank question's `limit` is its K unless `pipeline.k`
-    /// says otherwise. Stage 0 applies to each_image questions only.
+    /// `pipeline` over the defaults: each_image questions verify K = 8 by default, rank questions
+    /// only when they ask (`reasoning_top_k` > 0).
     pub fn of(q: &Question) -> Self {
         let p = &q.pipeline;
+        let image = q.kind == Kind::Noul;
+        let k = p.reasoning_top_k.unwrap_or(if image { default_k() } else { 0 });
         Settings {
-            k: p.k.or(q.limit).unwrap_or_else(default_k),
+            k,
+            list: if k > 0 { k } else { q.limit.unwrap_or_else(default_k).max(1) },
             verify: p.verify.unwrap_or_else(default_verify),
-            understand: q.kind == Kind::Noul && p.understand.unwrap_or_else(default_understand),
+            understand: image && k > 0 && p.understand.unwrap_or_else(default_understand),
         }
     }
 }
@@ -79,10 +90,10 @@ impl Settings {
 /// Stage 0's reading of a description.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Class {
-    /// It names what the image should show: the pipeline as it is.
+    /// It names what the image should show: the reranker alone.
     Retrieve,
-    /// It asks for images without something; the positive form names that something.
-    Exclude(String),
+    /// It asks for images without `excluded`, showing `base` (empty: anything).
+    Exclude { base: String, excluded: String },
     /// It needs counting, comparing or checking a condition.
     Reason,
 }
@@ -91,60 +102,153 @@ impl Class {
     pub fn name(&self) -> &'static str {
         match self {
             Class::Retrieve => "retrieve",
-            Class::Exclude(_) => "exclude",
+            Class::Exclude { .. } => "exclude",
             Class::Reason => "reason",
         }
     }
+
+    /// Whether the chat model verifies this class's candidates.
+    pub fn verifies(&self) -> bool {
+        !matches!(self, Class::Retrieve)
+    }
 }
 
-/// The chat request that classifies `description` (greedy, a few tokens, thinking off).
-pub fn stage0_request(description: &str) -> Value {
+/// The choice question that classifies `description` (one scoring pass).
+pub fn classify_question(description: &str) -> Result<Question, ApiError> {
+    let body = json!({
+        "state": format!("An image search description: \"{description}\""),
+        "system": "You classify image search descriptions.",
+        "questions": {"kind": {
+            "type": "choice",
+            "instructions": "What does the description ask for?",
+            "criteria": {
+                "retrieve": "photos showing what it names: objects, animals, people, a scene, attributes or an action \
+                             (\"a cat\", \"a dog on a sofa\", \"a red bus\")",
+                "exclude": "photos WITHOUT something, said outright or implied (\"no people\", \"not a cat\", \
+                            \"a street without cars\", \"an empty street\", \"a room with nobody in it\")",
+                "reason": "photos to check by counting, comparing or testing a condition (\"two dogs\", \
+                           \"more cats than dogs\", \"a clock showing 3 o'clock\", \"exactly one elephant\")",
+            },
+        }},
+    });
+    let mut r = systemone::parse(&body)?;
+    Ok(r.questions.remove(0))
+}
+
+/// The bounded generation that splits an exclusion into what the photo shows and what it must not.
+pub fn exclude_request(description: &str) -> Value {
     let user = format!(
-        "An image search looks for photos matching this description:\n\"{description}\"\n\n\
-         Classify the description. Reply with exactly one line:\n\
-         RETRIEVE - it names what the photo should show (objects, people, scenes, attributes, actions)\n\
-         EXCLUDE: <what must be absent, as a positive description> - it asks for photos WITHOUT \
-         something (e.g. \"no people\" -> EXCLUDE: people; \"not a cat\" -> EXCLUDE: a cat)\n\
-         REASON - it needs counting, comparing or checking a condition (e.g. \"two dogs\", \
-         \"more cats than dogs\", \"a clock showing 3 o'clock\")"
+        "The image search description \"{description}\" asks for photos without something.\n\
+         Reply in exactly two lines:\nSHOW: <what the photo must show, or none>\n\
+         WITHOUT: <what must not be in the photo>"
     );
     json!({
         "messages": [
-            {"role": "system", "content": "You classify image search descriptions. Follow the reply format exactly."},
+            {"role": "system", "content": "You rewrite image search descriptions. Follow the reply format exactly."},
             {"role": "user", "content": user},
         ],
-        "max_tokens": 40,
+        "max_tokens": 24,
         "temperature": 0.0,
         "presence_penalty": 0.0,
         "chat_template_kwargs": {"enable_thinking": false},
     })
 }
 
-/// The class in stage 0's reply; anything unreadable is `retrieve` (the pipeline as without
-/// stage 0), as is an exclusion without a positive form.
-pub fn parse_stage0(reply: &str) -> Class {
-    let line = reply.trim().lines().next().unwrap_or_default().trim();
-    let line = line.trim_start_matches(['*', '-', ' ', '`']);
-    let upper = line.to_ascii_uppercase();
-    if upper.starts_with("EXCLUDE") {
-        let positive = line
-            .split_once(':')
-            .map(|(_, p)| p.trim().trim_matches(['"', '\'', '`', '.', ' ']).to_string())
-            .unwrap_or_default();
-        if positive.is_empty() {
-            return Class::Retrieve;
-        }
-        return Class::Exclude(positive);
-    }
-    if upper.starts_with("REASON") {
-        return Class::Reason;
-    }
-    Class::Retrieve
+/// The question the reranker and the coarse model retrieve by when the description was the whole
+/// instructions and an exclusion replaces it by `text`.
+pub fn retrieval_question(text: &str) -> String {
+    format!("Does the image show {text}?")
 }
 
-/// The question text that asks for `positive` where the description was the whole instructions.
-pub fn positive_question(positive: &str) -> String {
-    format!("Does the image show {positive}?")
+/// `(base, excluded)` from the generation's reply; `None` without an `excluded` part.
+pub fn parse_exclude(reply: &str) -> Option<(String, String)> {
+    let mut base = String::new();
+    let mut excluded = String::new();
+    for line in reply.lines() {
+        let line = line.trim().trim_start_matches(['*', '-', ' ']);
+        let clean = |s: &str| s.trim().trim_matches(['"', '\'', '`', '.', '*', ' ']).to_string();
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("SHOW") {
+            base = line.split_once(':').map(|(_, v)| clean(v)).unwrap_or_default();
+        } else if upper.starts_with("WITHOUT") {
+            excluded = line.split_once(':').map(|(_, v)| clean(v)).unwrap_or_default();
+        }
+    }
+    if matches!(base.to_ascii_lowercase().as_str(), "none" | "nothing" | "anything" | "n/a" | "-") {
+        base.clear();
+    }
+    (!excluded.is_empty()).then_some((base, excluded))
+}
+
+/// Stage 0 on the engine: the scoring pass, and for `exclude` the generation. An exclusion
+/// without a readable `excluded` part, or any failure, is `reason`.
+pub fn classify(engine: &dyn ChatEngine, description: &str) -> Class {
+    let run = || -> Result<Class, ApiError> {
+        let q = classify_question(description)?;
+        let query = ScoreQuery {
+            request: &q.request,
+            candidates: &q.candidates,
+            branches: &q.branches,
+            slot_token: None,
+            layers: None,
+            attachments: &[],
+        };
+        let out = engine.score(std::slice::from_ref(&query))?;
+        let a = systemone::answer(&q, &out.first().map(|o| o.logprobs.clone()).unwrap_or_default())?;
+        Ok(match a["choice"].as_str() {
+            Some("retrieve") => Class::Retrieve,
+            Some("exclude") => {
+                let mut text = String::new();
+                engine.generate(&exclude_request(description), &mut |d| {
+                    if let Delta::Content(c) = d {
+                        text.push_str(&c);
+                    }
+                })?;
+                match parse_exclude(&text) {
+                    Some((base, excluded)) => Class::Exclude { base, excluded },
+                    None => Class::Reason,
+                }
+            }
+            _ => Class::Reason,
+        })
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("[systemone] stage 0 failed ({}); verifying with the chat model", e.message);
+        Class::Reason
+    })
+}
+
+/// Stage 0 results by description text, across requests (least recently used out).
+pub struct Stage0Cache {
+    map: HashMap<String, Class>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl Stage0Cache {
+    pub fn new(cap: usize) -> Self {
+        Stage0Cache { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(1) }
+    }
+
+    pub fn get(&mut self, text: &str) -> Option<Class> {
+        let c = self.map.get(text)?.clone();
+        if let Some(i) = self.order.iter().position(|t| t == text) {
+            let t = self.order.remove(i).expect("present");
+            self.order.push_back(t);
+        }
+        Some(c)
+    }
+
+    pub fn insert(&mut self, text: String, class: Class) {
+        if self.map.insert(text.clone(), class).is_none() {
+            self.order.push_back(text);
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
 }
 
 /// Indexes of `scores` from the highest (ties: the lower index first).
@@ -154,31 +258,22 @@ pub fn order(scores: &[f32]) -> Vec<usize> {
     o
 }
 
-/// How many of `reranked` items the chat model verifies.
-pub fn verify_count(s: &Settings, class: &Class, reranked: usize) -> usize {
-    let n = match (class, s.verify) {
-        (_, None) => 0,
-        (Class::Reason, Some(_)) => reason_cap().max(s.k),
-        (_, Some(f)) => (f * s.k as f64).ceil() as usize,
-    };
-    n.min(reranked)
-}
-
 /// A reranker-judged question between stage 2 and its answer.
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub kind: Kind,
-    pub k: usize,
+    /// Length of the top list.
+    pub list: usize,
     /// rank: the reranked candidates' keys; each_image: the reranked images' indexes.
     pub keys: Vec<String>,
     pub images: Vec<usize>,
-    /// The reranker's score per reranked item, oriented so higher matches the question better
-    /// (`1 - score` of the positive form for an exclusion).
+    /// The reranker's score per reranked item, oriented so higher is the better candidate
+    /// (`1 - score` of `excluded` for an exclusion without a base).
     pub scores: Vec<f32>,
+    /// Whether the chat model verifies (else the answer is the reranker's order, unverified).
+    pub verifying: bool,
     /// Indexes into `keys` / `images` the chat model verifies.
     pub verified: Vec<usize>,
-    /// An exclusion: the chat model judged the positive form, so its P is inverted.
-    pub inverted: bool,
     pub threshold: f64,
     /// Items of the question before any stage (rank candidates; images).
     pub candidates: usize,
@@ -186,28 +281,30 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The items stage 3 verifies: the top of `scores` (an exclusion's `scores` are already
-    /// inverted, so its top is the bottom of the positive form).
-    pub fn new(kind: Kind, s: &Settings, class: &Class, scores: Vec<f32>) -> Plan {
-        let n = verify_count(s, class, scores.len());
+    /// The chat model verifies the reranker's top `ceil(verify * K)` when `verifying`.
+    pub fn new(kind: Kind, s: &Settings, verifying: bool, scores: Vec<f32>) -> Plan {
+        let n = if verifying { ((s.verify * s.k as f64).ceil() as usize).min(scores.len()) } else { 0 };
         let verified = order(&scores).into_iter().take(n).collect();
         Plan {
             kind,
-            k: s.k,
+            list: s.list,
             keys: Vec::new(),
             images: Vec::new(),
             scores,
+            verifying: verifying && n > 0,
             verified,
-            inverted: matches!(class, Class::Exclude(_)),
             threshold: 0.5,
             candidates: 0,
             stage0: None,
         }
     }
 
-    fn summary(&self, relevant: usize) -> Value {
+    fn summary(&self, relevant: Option<usize>) -> Value {
         let mut p = json!({"candidates": self.candidates, "reranked": self.scores.len(),
-                           "verified": self.verified.len(), "relevant": relevant, "k": self.k});
+                           "verified": self.verified.len(), "k": self.list});
+        if let Some(r) = relevant {
+            p["relevant"] = r.into();
+        }
         if let Some(s) = &self.stage0 {
             p["stage0"] = s.clone();
         }
@@ -219,24 +316,33 @@ fn round4(x: f64) -> f64 {
     (x * 1e4).round() / 1e4
 }
 
-/// A rank question's answer from the chat model's answer over the verified candidates
-/// (`graded`): their similarities, `ranking` = the verified ones at least `threshold`, by
-/// similarity (the reranker's order breaks ties), at most K; the unverified reranked
-/// candidates as `null` after them; `rerank`: every reranked candidate's score; `pipeline`.
+/// A rank question's answer. Verifying (`graded`: the chat model's answer over the verified
+/// candidates): their similarities, `ranking` = the verified ones at least `threshold`, by
+/// similarity (the reranker's order breaks ties), at most K. Not verifying (`graded`: the
+/// question's empty answer, for its legend and threshold): every similarity `null`, `ranking` =
+/// the reranker's top K as `{"key", "rerank", "verified": false}`. Both: unverified candidates
+/// `null` in `similarities` (reranker order), `rerank` for every reranked candidate, `pipeline`.
 pub fn finish_rank(plan: &Plan, graded: &Value) -> Value {
     let sims = &graded["similarities"];
-    let mut verified: Vec<(usize, f64)> =
-        plan.verified.iter().map(|&i| (i, sims[&plan.keys[i]].as_f64().unwrap_or(0.0))).collect();
-    verified.sort_by(|a, b| b.1.total_cmp(&a.1).then(plan.scores[b.0].total_cmp(&plan.scores[a.0])));
     let mut similarities = Map::new();
     let mut ranking = Vec::new();
-    for &(i, sim) in &verified {
-        similarities.insert(plan.keys[i].clone(), sim.into());
-        if sim >= plan.threshold && ranking.len() < plan.k {
-            ranking.push(json!({"key": plan.keys[i], "similarity": sim}));
+    let mut relevant = None;
+    if plan.verifying {
+        let mut verified: Vec<(usize, f64)> =
+            plan.verified.iter().map(|&i| (i, sims[&plan.keys[i]].as_f64().unwrap_or(0.0))).collect();
+        verified.sort_by(|a, b| b.1.total_cmp(&a.1).then(plan.scores[b.0].total_cmp(&plan.scores[a.0])));
+        for &(i, sim) in &verified {
+            similarities.insert(plan.keys[i].clone(), sim.into());
+            if sim >= plan.threshold && ranking.len() < plan.list {
+                ranking.push(json!({"key": plan.keys[i], "similarity": sim}));
+            }
+        }
+        relevant = Some(verified.iter().filter(|v| v.1 >= plan.threshold).count());
+    } else {
+        for i in order(&plan.scores).into_iter().take(plan.list) {
+            ranking.push(json!({"key": plan.keys[i], "rerank": round4(f64::from(plan.scores[i])), "verified": false}));
         }
     }
-    let relevant = verified.iter().filter(|v| v.1 >= plan.threshold).count();
     let mut rerank = Map::new();
     for i in order(&plan.scores) {
         if !similarities.contains_key(&plan.keys[i]) {
@@ -253,32 +359,35 @@ pub fn finish_rank(plan: &Plan, graded: &Value) -> Value {
 }
 
 /// An each_image question's answer (`entry`, the chat model's verdicts already at their images):
-/// verified images keep their `noul` (inverted for an exclusion: P of matching the original
-/// description), unverified reranked images get `noul: null`; every reranked image gets its
-/// `rerank` score; `pipeline.top` lists the top K: verified images with `noul >= 0.5`, by `noul`
-/// (the reranker's order breaks ties).
+/// verified images keep the chat model's `noul` and say `"verified": true`; other reranked images
+/// answer `{"type": "noul", "noul": null, "verified": false}`; every reranked image has its
+/// `rerank` score. `pipeline.top` is the top K: verifying, the verified images with `noul >= 0.5`
+/// by `noul` (the reranker's order breaks ties); otherwise the reranker's top K.
 pub fn finish_images(plan: &Plan, entry: &mut Value) {
     let mut top: Vec<(usize, f64)> = Vec::new();
     let Some(list) = entry["images"].as_array_mut() else { return };
     for (j, &img) in plan.images.iter().enumerate() {
         let Some(slot) = list.get_mut(img) else { continue };
-        if plan.verified.contains(&j) {
-            if let Some(p) = slot["noul"].as_f64() {
-                let p = if plan.inverted { 1.0 - p } else { p };
-                slot["noul"] = p.into();
-                if p >= 0.5 {
-                    top.push((j, p));
-                }
+        if plan.verified.contains(&j) && slot["noul"].is_number() {
+            let p = slot["noul"].as_f64().unwrap_or(0.0);
+            slot["verified"] = true.into();
+            if p >= 0.5 {
+                top.push((j, p));
             }
         } else {
-            *slot = json!({"type": "noul", "noul": Value::Null});
+            *slot = json!({"type": "noul", "noul": Value::Null, "verified": false});
         }
         slot["rerank"] = round4(f64::from(plan.scores[j])).into();
     }
-    top.sort_by(|a, b| b.1.total_cmp(&a.1).then(plan.scores[b.0].total_cmp(&plan.scores[a.0])));
-    let relevant = top.len();
+    let (top, relevant): (Vec<usize>, Option<usize>) = if plan.verifying {
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then(plan.scores[b.0].total_cmp(&plan.scores[a.0])));
+        let n = top.len();
+        (top.iter().take(plan.list).map(|&(j, _)| plan.images[j]).collect(), Some(n))
+    } else {
+        (order(&plan.scores).into_iter().take(plan.list).map(|j| plan.images[j]).collect(), None)
+    };
     let mut summary = plan.summary(relevant);
-    summary["top"] = top.iter().take(plan.k).map(|&(j, _)| plan.images[j]).collect::<Vec<_>>().into();
+    summary["top"] = top.into();
     entry["pipeline"] = summary;
 }
 
@@ -287,39 +396,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stage0_replies_parse_leniently() {
-        assert_eq!(parse_stage0("RETRIEVE"), Class::Retrieve);
-        assert_eq!(parse_stage0("EXCLUDE: people"), Class::Exclude("people".into()));
-        assert_eq!(parse_stage0("Exclude: \"letters B, N, M\".\n"), Class::Exclude("letters B, N, M".into()));
-        assert_eq!(parse_stage0("**REASON** - two dogs"), Class::Reason);
-        // No positive form, or anything else: the plain pipeline.
-        assert_eq!(parse_stage0("EXCLUDE"), Class::Retrieve);
-        assert_eq!(parse_stage0("I think this is about cats"), Class::Retrieve);
-        let r = stage0_request("no people");
-        assert!(r["messages"][1]["content"].as_str().unwrap().contains("\"no people\""));
-        assert_eq!(r["chat_template_kwargs"]["enable_thinking"], false);
+    fn exclusions_split_into_base_and_excluded() {
+        assert_eq!(parse_exclude("SHOW: a street\nWITHOUT: cars"), Some(("a street".into(), "cars".into())));
+        assert_eq!(parse_exclude("show: none\nwithout: \"people\"."), Some((String::new(), "people".into())));
+        assert_eq!(parse_exclude("**SHOW:** a kitchen\n**WITHOUT:** people"), Some(("a kitchen".into(), "people".into())));
+        assert_eq!(parse_exclude("SHOW: a street"), None);
+        assert_eq!(parse_exclude("I cannot tell"), None);
+        let q = classify_question("no people").unwrap();
+        assert_eq!(q.keys, ["retrieve", "exclude", "reason"]);
+        assert!(q.request.to_string().contains("no people"));
+        assert_eq!(exclude_request("x")["max_tokens"], 24);
     }
 
-    fn settings(k: usize, verify: Option<f64>) -> Settings {
-        Settings { k, verify, understand: false }
+    #[test]
+    fn the_cache_keeps_the_most_recent() {
+        let mut c = Stage0Cache::new(2);
+        c.insert("a".into(), Class::Retrieve);
+        c.insert("b".into(), Class::Reason);
+        assert_eq!(c.get("a"), Some(Class::Retrieve));
+        c.insert("c".into(), Class::Retrieve);
+        // "b" was the least recently used.
+        assert_eq!(c.get("b"), None);
+        assert!(c.get("a").is_some() && c.get("c").is_some());
+    }
+
+    fn settings(k: usize) -> Settings {
+        Settings { k, list: k.max(1), verify: 1.5, understand: false }
     }
 
     #[test]
     fn verification_takes_the_reranker_top() {
-        let s = settings(2, Some(1.5));
-        let p = Plan::new(Kind::Noul, &s, &Class::Retrieve, vec![0.1, 0.9, 0.5, 0.7, 0.2]);
+        let p = Plan::new(Kind::Noul, &settings(2), true, vec![0.1, 0.9, 0.5, 0.7, 0.2]);
         // ceil(1.5 * 2) = 3: the three best by the reranker.
         assert_eq!(p.verified, vec![1, 3, 2]);
-        assert_eq!(verify_count(&settings(8, Some(1.5)), &Class::Retrieve, 5), 5);
-        assert_eq!(verify_count(&settings(8, None), &Class::Retrieve, 5), 0);
-        assert_eq!(verify_count(&settings(2, Some(1.5)), &Class::Reason, 100), reason_cap());
-        assert!(Plan::new(Kind::Noul, &s, &Class::Exclude("x".into()), vec![0.5]).inverted);
+        assert!(p.verifying);
+        let p = Plan::new(Kind::Noul, &settings(2), false, vec![0.1, 0.9]);
+        assert!(p.verified.is_empty() && !p.verifying);
     }
 
     #[test]
     fn rank_top_k_holds_only_verified_relevant_candidates() {
-        let s = settings(2, Some(1.5));
-        let mut p = Plan::new(Kind::Rank, &s, &Class::Retrieve, vec![0.9, 0.8, 0.7, 0.6]);
+        let mut p = Plan::new(Kind::Rank, &settings(2), true, vec![0.9, 0.8, 0.7, 0.6]);
         p.keys = ["a", "b", "c", "d"].map(String::from).to_vec();
         p.candidates = 10;
         // The chat model over a, b, c: b irrelevant, c and a relevant (equal: the reranker's
@@ -333,27 +450,35 @@ mod tests {
         assert!(a["similarities"]["d"].is_null());
         assert_eq!(a["rerank"]["d"], 0.6);
         assert_eq!(a["pipeline"], json!({"candidates": 10, "reranked": 4, "verified": 3, "relevant": 2, "k": 2}));
+        // Unverified: the reranker's top K, every similarity null.
+        let mut p = Plan::new(Kind::Rank, &Settings { k: 0, list: 2, verify: 1.5, understand: false }, false, vec![0.2, 0.9, 0.5]);
+        p.keys = ["a", "b", "c"].map(String::from).to_vec();
+        let a = finish_rank(&p, &json!({"type": "rank", "similarities": {}, "ranking": [], "legend": {}, "threshold": 0.5}));
+        assert_eq!(a["ranking"], json!([{"key": "b", "rerank": 0.9, "verified": false},
+                                        {"key": "c", "rerank": 0.5, "verified": false}]));
+        assert!(a["similarities"].as_object().unwrap().values().all(Value::is_null));
+        assert!(a["pipeline"].get("relevant").is_none());
     }
 
     #[test]
-    fn image_top_k_and_exclusions() {
-        let s = settings(1, Some(2.0));
-        let mut p = Plan::new(Kind::Noul, &s, &Class::Retrieve, vec![0.9, 0.3, 0.6]);
+    fn image_top_k_verified_and_unverified() {
+        let mut p = Plan::new(Kind::Noul, &Settings { k: 1, list: 1, verify: 2.0, understand: false }, true, vec![0.9, 0.3, 0.6]);
         p.images = vec![4, 0, 2];
         let mut entry = json!({"images": [{"type": "noul", "noul": 0.9}, Value::Null,
                                           {"type": "noul", "noul": 0.2}, Value::Null,
                                           {"type": "noul", "noul": 0.8}]});
         finish_images(&p, &mut entry);
         // Verified: images 4 and 2 (the reranker's two best); 0 was reranked but not verified.
-        assert_eq!(entry["images"][0], json!({"type": "noul", "noul": null, "rerank": 0.3}));
+        assert_eq!(entry["images"][0], json!({"type": "noul", "noul": null, "verified": false, "rerank": 0.3}));
+        assert_eq!(entry["images"][4]["verified"], true);
         assert_eq!(entry["pipeline"]["top"], json!([4]));
         assert_eq!(entry["pipeline"]["relevant"], 1);
-        // An exclusion: the chat model's P is of the positive form.
-        let mut p = Plan::new(Kind::Noul, &s, &Class::Exclude("people".into()), vec![0.9, 0.3]);
-        p.images = vec![0, 1];
-        let mut entry = json!({"images": [{"type": "noul", "noul": 0.1}, {"type": "noul", "noul": 0.95}]});
+        // Retrieve: the reranker's order, nothing verified.
+        let mut p = Plan::new(Kind::Noul, &Settings { k: 2, list: 2, verify: 1.5, understand: false }, false, vec![0.2, 0.8, 0.5]);
+        p.images = vec![0, 1, 2];
+        let mut entry = json!({"images": [Value::Null, Value::Null, Value::Null]});
         finish_images(&p, &mut entry);
-        assert_eq!(entry["images"][0]["noul"], 0.9);
-        assert_eq!(entry["pipeline"]["top"], json!([0]));
+        assert_eq!(entry["pipeline"]["top"], json!([1, 2]));
+        assert!(entry["images"].as_array().unwrap().iter().all(|a| a["noul"].is_null() && a["verified"] == false));
     }
 }
