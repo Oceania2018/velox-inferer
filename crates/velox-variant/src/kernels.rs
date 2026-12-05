@@ -1384,8 +1384,8 @@ const MOE_VERIFY_MAX_K: usize = 64;
 
 /// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
 /// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
-/// 4096 and width 512 or 1024. NVFP4 activations under `AllowA4` (its divisor for x and for the
-/// SwiGLU product), exact f32 activations otherwise.
+/// 4096 and width 512 or 1024. NVFP4 activations when gate/up and down both allow A4 (x and the SwiGLU
+/// product each with its own divisor), exact f32 activations otherwise.
 fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant> {
     let (h, w) = (bank.hidden(), bank.width());
     let covered = (2..=MOE_NVFP4_DECODE_MAX).contains(&rows)
@@ -1397,8 +1397,10 @@ fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant
     if !covered {
         return None;
     }
-    Some(match bank.act {
-        ActPolicy::AllowA4 { divisor } => ActQuant::Nvfp4 { divisor },
+    // NVFP4 needs both inputs allowed: x's divisor is reported, down's comes from bank.down_act
+    // (ExpertBank::down_quant).
+    Some(match (bank.act, bank.down_act) {
+        (ActPolicy::AllowA4 { divisor }, ActPolicy::AllowA4 { .. }) => ActQuant::Nvfp4 { divisor },
         _ => ActQuant::Exact,
     })
 }
@@ -1567,9 +1569,9 @@ impl CudaKernels for Rtx5090Kernels {
                 // rounding moe_experts_act reports.
                 return portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k);
             }
-            let (a4, divisor) = match act {
-                ActQuant::Nvfp4 { divisor } => (1, divisor),
-                _ => (0, 0.0),
+            let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+                (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+                _ => (0, 0.0, 0.0),
             };
             // SAFETY: CudaBackend validated the bank and extents (check::moe_experts); the scratch
             // holds moe_scratch_len slots for this row count; expert ids past the bank are skipped.
@@ -1593,10 +1595,8 @@ impl CudaKernels for Rtx5090Kernels {
                         to_i32("k", k)?,
                         to_i32("experts", bank.experts)?,
                         a4,
-                        // The bank carries one divisor (ActQuant::Nvfp4 rounds x and the product
-                        // with it); the kernel takes NInfer's two.
                         divisor,
-                        divisor,
+                        down_divisor,
                         y.as_mut_ptr(),
                         scratch.as_mut_ptr(),
                     )
