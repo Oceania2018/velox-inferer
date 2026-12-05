@@ -620,7 +620,15 @@ fn a16_fp8(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_A16FP8").is_none())
         && w.format == WeightFormat::Fp8RowBf16
         && (2..=A16_FP8_MAX_M).contains(&m)
-        && w.k % 256 == 0
+        && w.k % a16_fp8_bk(m) == 0
+}
+
+/// K per stage of the tile rtx5090_a16_fp8.cu launches for `m` rows (KS x kWarpK = 64): the
+/// m <= 16 tiles take 8 warps along K (512), the wider ones 2 (128). The kernel refuses any k
+/// that is not a multiple of it, so a small-k matrix (Qwen4's hyper-connection up, k = 256)
+/// must go elsewhere at m <= 16. The entry guard also wants k % 256.
+fn a16_fp8_bk(m: usize) -> usize {
+    if m <= 16 { 512 } else { 256 }
 }
 
 /// Batched speculative verify (up to 6 sequences x 16 rows) keeps the bf16-activation path: one
