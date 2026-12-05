@@ -12,7 +12,7 @@ use velox_core::quant::quantize_activations;
 use velox_core::{graph_kv_index, KvFormat, Op, Result, WeightFormat};
 use velox_cpu::CpuBackend;
 
-use crate::{fetch, random_weight, Suite};
+use crate::{fetch, max_err, random_weight, Suite};
 
 /// The Qwen4-35B-A3B op cases.
 pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
@@ -271,8 +271,9 @@ impl<B: Backend> Suite<'_, B> {
         let mut xnd = self.b.alloc(rows * wide)?;
         let mut lod = self.b.alloc(rows * rank)?;
         let mut injd = self.b.alloc(rows * inj_n.max(1))?;
-        // Past the fused kernel's widths the projections go through the backend's own `linear`,
-        // which may round xn (linear_act): the oracle rounds it the same way.
+        // A fused kernel keeps xn exact; otherwise the projections go through the backend's own
+        // `linear`, which may round xn (linear_act). Either is correct: the oracle for a rounded
+        // projection is the closer of the exact one and one with xn rounded the same way.
         let rounded = |act: ActQuant| -> Option<Vec<f32>> {
             (act != ActQuant::Exact).then(|| {
                 let mut q = xn_w.clone();
@@ -280,15 +281,26 @@ impl<B: Backend> Suite<'_, B> {
                 q
             })
         };
-        if let Some(xq) = rounded(self.b.linear_act(&dview, rows)) {
-            CpuBackend.linear(&xq, &dview_c, &mut lo_w, rows)?;
-            CpuBackend.silu(&mut lo_w, rows * rank)?;
-        }
-        if let (Some(v), Some(vc)) = (iview.as_ref(), iview_c.as_ref()) {
-            if let Some(xq) = rounded(self.b.linear_act(v, rows)) {
-                CpuBackend.linear(&xq, vc, &mut inj_w, rows)?;
+        let lo_r = match rounded(self.b.linear_act(&dview, rows)) {
+            Some(xq) => {
+                let mut lo = vec![0.0; rows * rank];
+                CpuBackend.linear(&xq, &dview_c, &mut lo, rows)?;
+                CpuBackend.silu(&mut lo, rows * rank)?;
+                Some(lo)
             }
-        }
+            None => None,
+        };
+        let inj_r = match (iview.as_ref(), iview_c.as_ref()) {
+            (Some(v), Some(vc)) => match rounded(self.b.linear_act(v, rows)) {
+                Some(xq) => {
+                    let mut inj = vec![0.0; rows * inj_n];
+                    CpuBackend.linear(&xq, vc, &mut inj, rows)?;
+                    Some(inj)
+                }
+                None => None,
+            },
+            _ => None,
+        };
         self.b.hc_lo(
             &rd,
             &nd,
@@ -307,20 +319,28 @@ impl<B: Backend> Suite<'_, B> {
             &xn_w,
             1e-5,
         );
+        let closer = |got: &[f32], exact: &[f32], round: Option<Vec<f32>>| -> Vec<f32> {
+            match round {
+                Some(r) if max_err(got, &r) < max_err(got, exact) => r,
+                _ => exact.to_vec(),
+            }
+        };
+        let lo_want = closer(&lo_g, &lo_w, lo_r);
         self.record(
             format!("hc_lo lo {tag}"),
             Some(Op::HcLo),
             &lo_g,
-            &lo_w,
+            &lo_want,
             2e-4,
         );
         if inj_n > 0 {
             let inj_g = fetch(self.b, &injd, rows * inj_n)?;
+            let inj_want = closer(&inj_g, &inj_w[..rows * inj_n], inj_r);
             self.record(
                 format!("hc_lo inj {tag}"),
                 Some(Op::HcLo),
                 &inj_g,
-                &inj_w[..rows * inj_n],
+                &inj_want,
                 2e-4,
             );
         }
