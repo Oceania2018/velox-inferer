@@ -130,18 +130,21 @@ pub enum Judge {
 }
 
 /// Where an each_image prompt puts its image (`"each_image_layout"`, extension; choice and score
-/// questions). `noul` questions always use [`EachImageLayout::Legacy`].
+/// questions). Defaults, measured on production against the plain single-image question at 512 px
+/// (30 COCO images each): choice [`EachImageLayout::ImageFirst`] (29/30; question_first 27,
+/// legacy 23), score [`EachImageLayout::Legacy`] (27/30, mean |d score| 0.21; question_first 25 /
+/// 0.28, image_first 25 / 0.32). `noul` questions always use [`EachImageLayout::Legacy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EachImageLayout {
     /// The state and the question, then the image, then the options or scale and the answer
-    /// format (the default for choice and score): the image comes before what it is to be
-    /// matched against, and the state and question stay a prefix every image shares.
+    /// format: the state and question stay a prefix every image shares.
     QuestionFirst,
-    /// The image, then the whole text: the plain single-image prompt (no shared prefix).
+    /// The image, then the whole text: the plain single-image prompt (no shared prefix; the
+    /// choice default).
     ImageFirst,
     /// Everything but the answer format (state, question, options or scale), then the image,
-    /// then the answer format: the layout before 2026-12-05. Choice answers then leaned on the
-    /// option order (a polar bear read as "dog", the first option, 0.77).
+    /// then the answer format (the score default). Choice answers lean on the option order this
+    /// way (a polar bear read as "dog", the first option, 0.77).
     Legacy,
 }
 
@@ -990,16 +993,16 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
                     "each_image questions times images must be at most {MAX_EACH_IMAGE_PROMPTS}"
                 )));
             }
-            // One prompt per image (see [`EachImageLayout`]): a noul question's text up to its
-            // answer format, then the image, then the format (a shared prefix the engine feeds
-            // once); choice and score by default the state and the question, then the image, then
-            // the options or scale and the format.
+            // One prompt per image (see [`EachImageLayout`]): noul and (by default) score the text
+            // up to the answer format, then the image, then the format (a shared prefix the engine
+            // feeds once); choice by default the image, then the whole text.
             let text = q.request["messages"][1]["content"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
             let layout = match kind {
-                Kind::Choice | Kind::Score => layout.unwrap_or(EachImageLayout::QuestionFirst),
+                Kind::Choice => layout.unwrap_or(EachImageLayout::ImageFirst),
+                Kind::Score => layout.unwrap_or(EachImageLayout::Legacy),
                 _ => EachImageLayout::Legacy,
             };
             let question = format!("{state}\n\nQuestion: {instructions}");
@@ -1696,33 +1699,30 @@ mod tests {
             let q = parse(&b).unwrap().questions.remove(0);
             q.request["messages"][1]["content"].as_array().unwrap().clone()
         };
-        // Default: state and question, the image, then the options / scale and the format.
+        // question_first: state and question, the image, then the options / scale and the format.
         for (kind, list) in [("choice", "Options:"), ("score", "Scale (lowest first):")] {
-            let p = parts(body(kind, Value::Null));
-            assert_eq!(p[0]["text"], "Photos.
-
-Question: Which animal?
-
-", "{kind}");
+            let p = parts(body(kind, "question_first".into()));
+            assert_eq!(p[0]["text"], "Photos.\n\nQuestion: Which animal?\n\n", "{kind}");
             assert!(p[1]["image_url"].is_object());
             let tail = p[2]["text"].as_str().unwrap();
-            assert!(tail.starts_with(&format!("
-{list}")) && tail.contains("Answer with"), "{tail}");
+            assert!(tail.starts_with(&format!("\n{list}")) && tail.contains("Answer with"), "{tail}");
         }
-        // image_first: the image, then the whole text, as a plain single-image question.
-        let p = parts(body("choice", "image_first".into()));
-        assert_eq!(p.len(), 2);
-        assert!(p[0]["image_url"].is_object());
-        assert!(p[1]["text"].as_str().unwrap().starts_with("Photos.
-
-Question: Which animal?
-
-Options:"));
-        // legacy: the options before the image.
-        let p = parts(body("choice", "legacy".into()));
-        assert!(p[0]["text"].as_str().unwrap().contains("Options:"));
-        assert_eq!(p[2]["text"], "
-Answer with the letter of the single best option.");
+        // Choice defaults to image_first: the image, then the whole text, as a plain single-image
+        // question.
+        for layout in [Value::Null, "image_first".into()] {
+            let p = parts(body("choice", layout));
+            assert_eq!(p.len(), 2);
+            assert!(p[0]["image_url"].is_object());
+            assert!(p[1]["text"].as_str().unwrap().starts_with("Photos.\n\nQuestion: Which animal?\n\nOptions:"));
+        }
+        // Score defaults to legacy: the scale before the image, the format after it.
+        for (kind, layout) in [("choice", Value::from("legacy")), ("score", Value::Null)] {
+            let p = parts(body(kind, layout));
+            let head = p[0]["text"].as_str().unwrap();
+            assert!(head.contains("Options:") || head.contains("Scale (lowest first):"), "{kind}: {head}");
+            assert!(p[1]["image_url"].is_object());
+            assert!(p[2]["text"].as_str().unwrap().starts_with("\nAnswer with"), "{kind}");
+        }
         // noul keeps its layout and takes no layout field; the field needs each_image.
         let mut noul = body("choice", "image_first".into());
         noul["questions"]["q"]["type"] = "noul".into();

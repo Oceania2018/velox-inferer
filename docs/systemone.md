@@ -40,20 +40,26 @@ probe tells a build with the endpoint from one without (404).
 `"each_image": true` asks a choice, noul or score question of every image on its own, one prompt
 per image. Where the image sits in that prompt (`"each_image_layout"`, choice and score only):
 
-- `question_first` (default for choice and score): the state and the question, the image, then
-  the options or scale and the answer format. The image comes before what it is matched against,
-  and the state and question stay a prefix every image's prompt shares.
-- `image_first`: the image, then the whole text, as a plain question with that one image (no
-  shared prefix).
-- `legacy`: state, question and options, then the image, then the answer format: the layout
-  before 2026-12-05, kept for comparison.
+- `image_first` (the choice default): the image, then the whole text, as a plain question with
+  that one image (no shared prefix).
+- `legacy` (the score default): state, question and options or scale, then the image, then the
+  answer format (state, question and scale are a prefix every image's prompt shares).
+- `question_first`: the state and the question, the image, then the options or scale and the
+  answer format.
 
 noul questions always put the image just before the answer format (their text up to it is
-short). Measured on production 2026-12-05 (Qwen3.8-27B, 30 COCO animal images, "Which animal is
-in this image?" with 11 options, reference = the plain single-image question at 512 px): the legacy
-layout agreed on 23/30 and answered from the option order (a polar bear as "dog", the first
-option, 0.77; reordering the options flipped it), the plain prompt at 256 px on 29/30. Per 16
-images: legacy 1,437 uncached prompt tokens in one request (144 ms), the plain prompt 2,816.
+short). Measured on production 2026-12-05 (Qwen3.8-27B, judge chat, 256 px, 30 COCO images each,
+reference = the same question asked plainly with the single image at 512 px):
+
+| layout | choice ("Which animal is in this image?", 11 options) | score ("How appetizing does the food look?", 4 levels) |
+|---|---|---|
+| legacy | 23/30 | 27/30, mean abs(d score) 0.21 |
+| question_first | 27/30 | 25/30, 0.28 |
+| image_first | 29/30 | 25/30, 0.32 |
+
+With the options before the image, choice answers leaned on the option order (a polar bear read
+as "dog", the first option, 0.77; reordering the options flipped it). Per 16 images, uncached
+prompt tokens: legacy 1,437 (choice, one request, 144 ms), image_first 2,816 (no shared prefix).
 
 ## Prefilter (extension)
 
