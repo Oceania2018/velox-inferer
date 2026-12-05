@@ -10,7 +10,7 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, LinearDst, NormKind, VitLayer, VitShape, WeightView,
+    GeluKind, HcCombineIn, HcPreShape, LinearDst, NormKind, VitLayer, VitShape, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -492,6 +492,40 @@ extern "C" {
         pos0: i32,
         scale: f32,
         fp8_pv: i32,
+    ) -> i32;
+    fn velox_5090_hc_lo(
+        r: *mut f32,
+        norm: *const f32,
+        down: *const u8,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_5090_hc_mix_up(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
     ) -> i32;
     fn velox_5090_attention_sparse_fp8(
         q: *const f32,
@@ -1638,6 +1672,128 @@ impl CudaKernels for Rtx5090Kernels {
         } else {
             AttnPrecision::Exact
         }
+    }
+
+    /// [`velox_core::Backend::hc_lo`]: the tensor-core kernels (write-back folded in) for FP8-row
+    /// down and bf16 inject rows at decode / verify widths; otherwise the portable path.
+    fn hc_lo(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let inject_ok = inject
+            .as_ref()
+            .is_none_or(|(w, _)| w.format == WeightFormat::Bf16);
+        if down.format == WeightFormat::Fp8RowBf16 && inject_ok {
+            let (injw, irow0, irows, inj) = match inject.as_mut() {
+                Some((w, inj)) => (
+                    w.buf.as_ptr().cast::<u8>(),
+                    w.row_begin as i64,
+                    to_i32("inject rows", w.rows)?,
+                    inj.as_mut_ptr(),
+                ),
+                None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            };
+            let (y, injp, ld, col) = match combine {
+                Some(c) => (
+                    c.y.as_ptr(),
+                    c.inject.as_ptr(),
+                    to_i32("inject_ld", c.inject_ld)?,
+                    to_i32("inject_col", c.inject_col)?,
+                ),
+                None => (std::ptr::null(), std::ptr::null(), 0, 0),
+            };
+            // SAFETY: extents validated by CudaBackend (check::hc_lo); the kernel reads the
+            // weight views' rows only.
+            let code = unsafe {
+                velox_5090_hc_lo(
+                    r.as_mut_ptr(),
+                    norm.as_ptr(),
+                    down.buf.as_ptr().cast(),
+                    down.parent_rows as i64,
+                    down.row_begin as i64,
+                    to_i32("down rows", down.rows)?,
+                    injw,
+                    irow0,
+                    irows,
+                    y,
+                    injp,
+                    ld,
+                    col,
+                    xn.as_mut_ptr(),
+                    lo.as_mut_ptr(),
+                    inj,
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    shape.eps,
+                )
+            };
+            match status(code, "rtx5090 hc_lo") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        if let Some(c) = combine {
+            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
+        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
+            return Ok(());
+        }
+        let t = shape.rows;
+        portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        portable::linear(xn, down, lo, t)?;
+        portable::silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            portable::linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+
+    /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
+    /// verify widths (`gate` untouched); otherwise the portable path.
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if up.format == WeightFormat::Fp8RowBf16 {
+            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
+            let code = unsafe {
+                velox_5090_hc_mix_up(
+                    xn.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                )
+            };
+            match status(code, "rtx5090 hc_mix_up") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
+            return Ok(());
+        }
+        portable::linear(lo, up, gate, shape.rows)?;
+        portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
     fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
