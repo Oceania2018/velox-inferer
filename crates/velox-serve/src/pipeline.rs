@@ -739,6 +739,46 @@ pub fn classify_text(engine: &dyn ChatEngine, description: &str) -> Class {
     })
 }
 
+/// How the chat model grades a text-route question's judged candidates (`VELOX_TEXT_JUDGE_FORM`):
+/// `each` (default) one yes / no question per candidate ([`each_questions`]), `rank` the rank
+/// question restricted to them (one prompt, the rating scale).
+pub fn text_judge_each() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("VELOX_TEXT_JUDGE_FORM").as_deref() != Ok("rank"))
+}
+
+/// The question every candidate gets in the `each` form.
+pub const EACH_QUESTION: &str = "Does this record match the request, as the task above defines it?";
+
+/// The name of the `each` form's question `k` of rank question `name` (never a request's: it holds
+/// a control character).
+pub fn each_name(name: &str, k: usize) -> String {
+    format!("{name}\u{1}{k}")
+}
+
+/// The `each` form: one noul question per text of `texts` (the judged candidates, in order), named
+/// [`each_name`]. Every prompt is the rank question's system and state, then "Question:" with its
+/// instructions (a prefix all of them share, fed once), then "Candidate record: <text>" and
+/// [`EACH_QUESTION`]; the similarity is P(true).
+pub fn each_questions(name: &str, src: &systemone::RankSource, texts: &[&str]) -> Result<Vec<Question>, ApiError> {
+    let mut out = Vec::with_capacity(texts.len());
+    // At most 64 questions per parsed request.
+    for (c, chunk) in texts.chunks(32).enumerate() {
+        let mut qs = Map::new();
+        for (j, t) in chunk.iter().enumerate() {
+            let instructions = format!("{}\n\nCandidate record: {}\n\n{EACH_QUESTION}", src.instructions, t.replace('\n', " "));
+            qs.insert(format!("j{:04}", c * 32 + j), json!({"type": "noul", "judge": "chat", "instructions": instructions}));
+        }
+        let body = json!({"state": src.state, "system": src.system, "questions": qs});
+        for mut q in systemone::parse(&body)?.questions {
+            let k: usize = q.name[1..].parse().map_err(|_| ApiError::internal("each form: question name"))?;
+            q.name = each_name(name, k);
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
 /// The logit of a reranker probability (clamped away from 0 and 1).
 pub fn logit(p: f32) -> f32 {
     let p = f64::from(p).clamp(1e-7, 1.0 - 1e-7);
@@ -787,6 +827,8 @@ pub struct TextPlan {
     pub rerank_ms: f64,
     /// The request's `prefilter`, not used on this route.
     pub prefilter_ignored: bool,
+    /// The judged candidates were graded one question each ([`each_questions`]).
+    pub each: bool,
 }
 
 impl TextPlan {
@@ -810,6 +852,7 @@ impl TextPlan {
             stage0: None,
             rerank_ms: 0.0,
             prefilter_ignored: false,
+            each: false,
         }
     }
 }
@@ -875,6 +918,7 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
                        "judged": plan.judged.iter().map(|&i| plan.keys[i].clone()).collect::<Vec<_>>(),
                        "relevant": relevant, "rerank_ms": (plan.rerank_ms * 10.0).round() / 10.0});
     if let Some(b) = offset {
+        p["judge_form"] = (if plan.each { "each" } else { "rank" }).into();
         p["calibrated"] = (plan.keys.len() - plan.judged.len()).into();
         p["fit"] = json!({"slope": plan.slope, "offset": round4(b)});
     }
@@ -1040,6 +1084,32 @@ mod tests {
         // No example requests in the prompt: only the class definitions.
         let q = classify_text_question("x").unwrap();
         assert!(!q.request.to_string().contains("toilet"));
+    }
+
+    #[test]
+    fn each_form_asks_one_question_per_candidate_after_a_shared_prefix() {
+        let src = systemone::RankSource {
+            state: "New request: the pump leaks".into(),
+            instructions: "Rate each past record.".into(),
+            system: "sys".into(),
+            candidates: Vec::new(),
+            images: Vec::new(),
+        };
+        let qs = each_questions("r", &src, &["pump seal\nleaking", "valve stuck"]).unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[1].name, each_name("r", 1));
+        let user = |q: &Question| q.request["messages"][1]["content"].as_str().unwrap().to_string();
+        let (a, b) = (user(&qs[0]), user(&qs[1]));
+        let prefix = "New request: the pump leaks\n\nQuestion: Rate each past record.\n\nCandidate record: ";
+        assert!(a.starts_with(prefix) && b.starts_with(prefix), "{a}");
+        assert!(a.contains("Candidate record: pump seal leaking\n\n") && a.contains(EACH_QUESTION));
+        assert_eq!(qs[0].request["messages"][0]["content"], "sys");
+        assert_eq!(qs[0].kind, Kind::Noul);
+        // More than one parse's worth.
+        let many: Vec<&str> = vec!["x"; 70];
+        let qs = each_questions("r", &src, &many).unwrap();
+        assert_eq!(qs.len(), 70);
+        assert_eq!(qs[69].name, each_name("r", 69));
     }
 
     #[test]

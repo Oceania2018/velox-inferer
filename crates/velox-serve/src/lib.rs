@@ -1233,6 +1233,18 @@ impl Server {
             pipeline::finish_clip(plan, entry);
         }
         for (name, plan) in &text_plans {
+            // The each form: the judged candidates' P(true) become the similarities.
+            if plan.each {
+                let mut sims = Map::new();
+                for (k, &j) in plan.judged.iter().enumerate() {
+                    if let Some(a) = answers.remove(&pipeline::each_name(name, k)) {
+                        sims.insert(plan.keys[j].clone(), a["noul"].clone());
+                    }
+                }
+                if let Some(a) = answers.get_mut(name) {
+                    a["similarities"] = sims.into();
+                }
+            }
             if let Some(a) = answers.get_mut(name) {
                 *a = pipeline::finish_text(plan, a);
             }
@@ -1719,6 +1731,7 @@ impl Server {
         let understood = stage0.resolve();
         let mut plans = Vec::with_capacity(idx.len());
         let mut done = Vec::new();
+        let mut extra = Vec::new();
         for (scores, &i) in o.scores.into_iter().zip(&idx) {
             let q = &req.questions[i];
             // Without stage 0 (or past its timeout) the chat model grades the reranker's top.
@@ -1732,7 +1745,16 @@ impl Server {
             plan.stage0 = (!info.is_null()).then_some(info);
             plan.rerank_ms = ms;
             plan.prefilter_ignored = prefilter_ignored.contains(&q.name);
-            if plan.verifying {
+            if plan.verifying && pipeline::text_judge_each() {
+                // One yes / no question per judged candidate; the rank question leaves `req`
+                // and its empty answer collects their P(true) (see `systemone_value`).
+                let texts: Vec<&str> = plan.judged.iter().map(|&j| src[j].1.as_str()).collect();
+                let src_q = q.rank.as_ref().expect("a rank question");
+                extra.extend(pipeline::each_questions(&q.name, src_q, &texts)?);
+                answers.insert(q.name.clone(), systemone::rank_answer(q, &vec![0.0; q.keys.len()]));
+                plan.each = true;
+                done.push(i);
+            } else if plan.verifying {
                 // The plan's keys are the source's, in its order.
                 let keep = plan.judged.clone();
                 systemone::restrict_rank(&mut req.questions[i], &keep);
@@ -1745,6 +1767,7 @@ impl Server {
         for i in done.into_iter().rev() {
             req.questions.remove(i);
         }
+        req.questions.extend(extra);
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             eprintln!("[systemone] text reranker: {} questions, {positions} pairs, {} tokens in {ms:.1} ms", plans.len(), o.tokens);
         }

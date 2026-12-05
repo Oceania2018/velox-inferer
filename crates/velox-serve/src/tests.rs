@@ -1484,6 +1484,11 @@ fn text_route_by_stage0_class() {
     assert_eq!(a["pipeline"]["stage0"]["class"], "exclude", "{v}");
     assert_eq!(a["pipeline"]["judged"].as_array().unwrap().len(), 32);
     assert_eq!(a["pipeline"]["calibrated"], 8);
+    // One yes / no question per judged candidate (Scoring: P(true) ~ 0.906 each).
+    assert_eq!(a["pipeline"]["judge_form"], "each");
+    let s0 = a["similarities"]["c000"].as_f64().unwrap();
+    assert!((s0 - 0.906).abs() < 0.01, "{a}");
+    assert_eq!(v["answers"].as_object().unwrap().len(), 1, "the per-candidate answers stay internal: {v}");
     assert!(a["pipeline"]["fit"]["offset"].is_number());
     assert_eq!(a["pipeline"]["fit"]["slope"], pipeline::text_anchor_slope());
     assert_eq!(v["usage"]["output_tokens"], 72);
