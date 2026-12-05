@@ -179,7 +179,8 @@ The 8 is an operator setting only: a request's prefilter `top_k`, `min_score` an
 `pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
 used); no request field changes how many images the chat model judges. The sampled cutoff needs
 the reranker and is not used. Answers carry `pipeline: {"mode": "clip27", "candidates",
-"verified", "k", "relevant"?, "stage0"?, "top"}` and the prefilter's `coarse` / `prefilter` fields
+"verified", "k", "relevant"?, "judged_ranks"?, "stage0"?, "top"}` (`judged_ranks`: the coarse
+ranks of the images the chat model judged) and the prefilter's `coarse` / `prefilter` fields
 as usual. The each_image limit counts 8 prompts per `exclude` / `reason` question and none per
 `retrieve` question.
 

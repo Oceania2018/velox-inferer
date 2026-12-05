@@ -1202,6 +1202,7 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     assert_eq!(q["pipeline"]["verified"], 8);
     assert_eq!(v["usage"]["output_tokens"], 8);
     assert_eq!(q["pipeline"]["top"], json!(top8));
+    assert_eq!(q["pipeline"]["judged_ranks"], json!(top8));
     assert_eq!(q["images"][7]["verified"], true);
     // A request cannot change the 8: its top_k, floor and verify are not used; reasoning_top_k
     // only sets the list length.
@@ -1217,7 +1218,11 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     let q = &v["answers"]["q"];
     assert_eq!(q["pipeline"]["stage0"]["retrieval"], "least like excluded", "{v}");
     assert_eq!(v["usage"]["output_tokens"], 8);
+    assert_eq!(q["pipeline"]["judged_ranks"], json!(top8));
     assert_eq!(q["pipeline"]["top"][0], 39);
+    // ... a request cannot change it.
+    let v = ask(body("no dogs", json!({"pipeline": {"verify": 3}, "prefilter": {"query": "no dogs", "top_k": 30}})));
+    assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
     assert_eq!(q["images"][39]["coarse"]["rank"], 0);
     // An explicit "rerank" takes this route too; "chat" keeps the chat model on every image.
     let v = ask(body("a cat", json!({"judge": "rerank"})));

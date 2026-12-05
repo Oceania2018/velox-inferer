@@ -106,6 +106,19 @@ pub struct ClipPlan {
     pub stage0: Option<Value>,
 }
 
+impl ClipPlan {
+    /// The coarse ranks (0 = FG-CLIP's first) of the images the chat model judges, ascending.
+    pub fn judged_ranks(&self) -> Vec<usize> {
+        if !self.verifying {
+            return Vec::new();
+        }
+        let rank: HashMap<usize, usize> = self.order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+        let mut r: Vec<usize> = self.kept.iter().filter_map(|i| rank.get(i).copied()).collect();
+        r.sort_unstable();
+        r
+    }
+}
+
 /// A FG-CLIP + chat model answer (`entry`: the chat model's verdicts at their images when it
 /// judged): judged images keep its `noul` and say `"verified": true`; on the retrieve route the
 /// kept images answer `{"type": "noul", "noul": null, "verified": false}`. `pipeline.top`:
@@ -139,6 +152,7 @@ pub fn finish_clip(plan: &ClipPlan, entry: &mut Value) {
                        "verified": if plan.verifying { plan.kept.len() } else { 0 }, "k": plan.list, "top": top});
     if let Some(r) = relevant {
         p["relevant"] = r.into();
+        p["judged_ranks"] = plan.judged_ranks().into();
     }
     if let Some(s) = &plan.stage0 {
         p["stage0"] = s.clone();
@@ -504,6 +518,8 @@ mod tests {
         // Equal P: FG-CLIP's rank (3 before 0); image 1 failed.
         assert_eq!(entry["pipeline"]["top"], json!([3, 0]));
         assert_eq!(entry["pipeline"]["relevant"], 2);
+        // Images 3, 1, 0 are coarse ranks 0, 1, 2.
+        assert_eq!(entry["pipeline"]["judged_ranks"], json!([0, 1, 2]));
         assert_eq!(entry["images"][1]["verified"], true);
         let plan = ClipPlan { verifying: false, ..plan };
         let mut entry = json!({"images": [Value::Null, Value::Null, Value::Null, Value::Null]});
@@ -511,6 +527,7 @@ mod tests {
         assert_eq!(entry["pipeline"]["top"], json!([3, 1]));
         assert_eq!(entry["images"][0], json!({"type": "noul", "noul": null, "verified": false}));
         assert!(entry["images"][2].is_null());
+        assert!(entry["pipeline"].get("judged_ranks").is_none());
     }
 
     #[test]
