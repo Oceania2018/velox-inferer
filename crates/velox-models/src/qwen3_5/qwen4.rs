@@ -13,7 +13,7 @@
 //! history and n-gram context are two more entries of `Session::conv`.
 
 use velox_core::backend::{
-    DilatedConvShape, HcCombineShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    DilatedConvShape, HcCombineShape, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
 };
 
 use super::weights::{HcWeights, PleWeights, QsaWeights};
@@ -150,17 +150,41 @@ impl<B: Backend> Qwen35Text<B> {
 
     /// `ws.h = mix(R)` and `inj` (when the mixer has inject gates) for rows `0 .. t` of `r`.
     fn hc_pre(&self, b: &B, hc: &HcWeights, q4: &mut Q4Bufs<B>, h: &mut B::Buffer, t: usize) -> Result<()> {
+        let Q4Bufs { r, xn, lo, gate, inj, .. } = q4;
+        self.hc_premix(b, hc, r, xn, lo, gate, hc.inject.as_ref().map(|_| inj), h, t)
+    }
+
+    /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
+    /// `xn`, down + SiLU into `lo`, the inject gates into `inj` (when the mixer has them), up into
+    /// `gate` (scratch), mix. Two fused ops (`hc_lo`, `hc_mix_up`); backends without them run the
+    /// six-op sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        b: &B,
+        hc: &HcWeights,
+        r: &B::Buffer,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        inj: Option<&mut B::Buffer>,
+        out: &mut B::Buffer,
+        t: usize,
+    ) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
-        let q = self.q4();
-        b.rms_norm_groups(&q4.r, w.param(hc.norm), &mut q4.xn, t, q.streams, c.hidden, c.eps)?;
-        b.linear(&q4.xn, &w.view(&hc.down), &mut q4.lo, t)?;
-        b.silu(&mut q4.lo, t * q.hc_rank)?;
-        b.linear(&q4.lo, &w.view(&hc.up), &mut q4.gate, t)?;
-        b.hc_mix(&q4.xn, &q4.gate, h, t, q.streams, c.hidden)?;
-        if let Some(inj) = &hc.inject {
-            b.linear(&q4.xn, &w.view(inj), &mut q4.inj, t)?;
-        }
-        Ok(())
+        let shape = HcPreShape {
+            rows: t,
+            streams: self.q4().streams,
+            dim: c.hidden,
+            eps: c.eps,
+        };
+        let inject_view = hc.inject.as_ref().map(|d| w.view(d));
+        let inject = match (&inject_view, inj) {
+            (Some(v), Some(buf)) => Some((v, buf)),
+            _ => None,
+        };
+        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, xn, lo, shape)?;
+        b.hc_mix_up(xn, lo, &w.view(&hc.up), gate, out, shape)
     }
 
     /// `R += y · 2 sigmoid(inj)` per stream.
@@ -188,14 +212,11 @@ impl<B: Backend> Qwen35Text<B> {
         let Workspace { q4, last, last_n, .. } = ws;
         let q4 = q4.as_mut().expect("Qwen4 workspace");
         let q = self.q4();
-        // The last row goes to row 0 of `gate` (free between chunks), then through the mixer.
-        b.copy(&q4.r, row * wide, &mut q4.gate, 0, wide)?;
-        b.rms_norm_groups(&q4.gate, w.param(hc.norm), &mut q4.xn, 1, q.streams, c.hidden, c.eps)?;
-        b.linear(&q4.xn, &w.view(&hc.down), &mut q4.lo, 1)?;
-        b.silu(&mut q4.lo, q.hc_rank)?;
-        b.linear(&q4.lo, &w.view(&hc.up), &mut q4.gate, 1)?;
-        let _ = last;
-        b.hc_mix(&q4.xn, &q4.gate, last_n, 1, q.streams, c.hidden)
+        // The last row goes to row 0 of `ple_gv` (free between chunks), then through the mixer.
+        b.copy(&q4.r, row * wide, &mut q4.ple_gv, 0, wide)?;
+        let _ = (last, q);
+        let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
+        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, last_n, 1)
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -889,11 +910,9 @@ impl<B: Backend> Qwen35Text<B> {
         let (c, w) = (&self.cfg, &self.w);
         let q = self.q4();
         let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
-        b.rms_norm_groups(&q4.r, w.param(hc.norm), &mut q4.xn, t, q.streams, c.hidden, c.eps)?;
-        b.linear(&q4.xn, &w.view(&hc.down), &mut q4.lo, t)?;
-        b.silu(&mut q4.lo, t * q.hc_rank)?;
-        b.linear(&q4.lo, &w.view(&hc.up), &mut q4.gate, t)?;
-        b.hc_mix(&q4.xn, &q4.gate, out, t, q.streams, c.hidden)
+        let _ = (c, q);
+        let Q4Bufs { r, xn, lo, gate, .. } = q4;
+        self.hc_premix(b, hc, r, xn, lo, gate, None, out, t)
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
