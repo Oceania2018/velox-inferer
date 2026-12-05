@@ -379,6 +379,28 @@ impl PoolShape {
     }
 }
 
+/// Sequences packed back to back for [`Backend::attention_causal_seqs`]: `tokens` rows of q
+/// (`[tokens, heads, head_dim]`) and of K / V (`[tokens, kv_heads, head_dim]`, F32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeqsAttnShape {
+    pub tokens: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+}
+
+/// The `(start, length)` key range of every row of [`Backend::attention_causal_seqs`]: row `r` of
+/// the sequence starting at `starts[s]` attends to rows `starts[s] ..= r`.
+pub fn causal_seqs_ranges(starts: &[u32]) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(starts.last().copied().unwrap_or(0) as usize);
+    for w in starts.windows(2) {
+        for r in w[0]..w[1] {
+            out.push((w[0], r - w[0] + 1));
+        }
+    }
+    out
+}
+
 /// Host reference of [`Backend::attention_ranges`]: query row `r` (`[rows, heads, head_dim]`)
 /// attends, causally complete, to pool rows `ranges[r].0 .. ranges[r].0 + ranges[r].1`; query head
 /// `h` reads kv head `h / (heads / kv_heads)`. Scale `1 / sqrt(head_dim)`.
@@ -555,6 +577,176 @@ pub struct FullAttnShape {
     pub tokens: usize,
     pub heads: usize,
     pub head_dim: usize,
+}
+
+/// [`Backend::probe_pool`]: `tokens` rows of `width` values in all (equal sequences), pooled by
+/// `heads` probe vectors of `width`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbePoolShape {
+    pub tokens: usize,
+    pub heads: usize,
+    pub width: usize,
+}
+
+/// A stack of pre-norm transformer encoder layers over `seqs` equal-length sequences of
+/// `tokens / seqs` rows (SigLIP / FG-CLIP towers): per layer
+/// `x += out(attn(ln1(x)))`, then `x += fc2(gelu(fc1(ln2(x))))`, non-causal attention within each
+/// sequence, no position rotation. See [`Backend::vit_layers`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VitShape {
+    /// Rows of all sequences together.
+    pub tokens: usize,
+    pub seqs: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub intermediate: usize,
+    /// Layer-norm epsilon.
+    pub eps: f32,
+    pub gelu: GeluKind,
+    /// Rotary positions on q and k ([`Backend::vit_layers_rope`]); `false`: none
+    /// ([`Backend::vit_layers`]).
+    pub rope: bool,
+}
+
+/// The rotary positions of [`Backend::vit_layers_rope`]: `table` from [`Backend::rope_table`] of
+/// `positions` for `shape` (whose tokens, heads and head_dim are the stack's).
+pub struct VitRope<'a, Buf> {
+    pub table: &'a Buf,
+    pub positions: &'a [u32],
+    pub shape: RopePosShape,
+}
+
+impl<Buf> Clone for VitRope<'_, Buf> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Buf> Copy for VitRope<'_, Buf> {}
+
+impl VitShape {
+    pub fn head_dim(&self) -> usize {
+        self.hidden / self.heads
+    }
+}
+
+/// One layer's parameters for [`Backend::vit_layers`]: layer norms as (weight, bias), each
+/// projection as a weight view (`[out, in]`) and an f32 bias. `q`, `k` and `v` are usually
+/// adjacent rows of one parent, which a backend may run as one GEMM.
+pub struct VitLayer<'a, Buf> {
+    pub norm1: (&'a Buf, &'a Buf),
+    pub q: WeightView<'a, Buf>,
+    pub k: WeightView<'a, Buf>,
+    pub v: WeightView<'a, Buf>,
+    pub q_bias: &'a Buf,
+    pub k_bias: &'a Buf,
+    pub v_bias: &'a Buf,
+    pub out: WeightView<'a, Buf>,
+    pub out_bias: &'a Buf,
+    pub norm2: (&'a Buf, &'a Buf),
+    pub fc1: WeightView<'a, Buf>,
+    pub fc1_bias: &'a Buf,
+    pub fc2: WeightView<'a, Buf>,
+    pub fc2_bias: &'a Buf,
+}
+
+/// Scratch [`vit_layers_composed`] needs: f32 lengths of `h`, `q`, `k`, `v`, `attn`, `o`
+/// (`[tokens, hidden]` each) and `f` (`[tokens, intermediate]`).
+pub fn vit_scratch_composed(s: VitShape) -> Vec<usize> {
+    let hn = s.tokens * s.hidden;
+    vec![hn, hn, hn, hn, hn, hn, s.tokens * s.intermediate]
+}
+
+/// [`Backend::vit_layers`] from the backend's other ops (the default, and the reference a fused
+/// implementation is checked against).
+pub fn vit_layers_composed<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
+    crate::check::vit_layers(b.len(x), s)?;
+    composed_layers(b, x, layers, s, None, scratch)
+}
+
+/// [`Backend::vit_layers_rope`] from existing ops (the trait's default): [`vit_layers_composed`]
+/// with q and k rotated after their biases ([`Backend::add_bias_rope`]).
+pub fn vit_layers_rope_composed<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    rope: VitRope<'_, B::Buffer>,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
+    crate::check::vit_layers_rope(b.len(x), s, &rope.shape, rope.positions.len())?;
+    composed_layers(b, x, layers, s, Some(rope), scratch)
+}
+
+fn composed_layers<B: Backend + ?Sized>(
+    b: &B,
+    x: &mut B::Buffer,
+    layers: &[VitLayer<'_, B::Buffer>],
+    s: VitShape,
+    rope: Option<VitRope<'_, B::Buffer>>,
+    scratch: &mut [B::Buffer],
+) -> Result<()> {
+    let [h, q, k, v, attn, o, f] = scratch else {
+        return Err(crate::Error::Shape(format!(
+            "vit_layers: {} scratch buffers, the composition needs 7",
+            scratch.len()
+        )));
+    };
+    let (n, hd) = (s.tokens, s.hidden);
+    let attn_shape = FullAttnShape {
+        tokens: n,
+        heads: s.heads,
+        head_dim: s.head_dim(),
+    };
+    for (i, l) in layers.iter().enumerate() {
+        if i == 0 {
+            b.layer_norm(x, l.norm1.0, l.norm1.1, h, n, hd, s.eps)?;
+        }
+        b.linear(h, &l.q, q, n)?;
+        b.linear(h, &l.k, k, n)?;
+        b.linear(h, &l.v, v, n)?;
+        match rope {
+            Some(r) => {
+                b.add_bias_rope(q, Some(l.q_bias), r.positions, r.table, r.shape)?;
+                b.add_bias_rope(k, Some(l.k_bias), r.positions, r.table, r.shape)?;
+            }
+            None => {
+                b.add_bias(q, l.q_bias, n, hd)?;
+                b.add_bias(k, l.k_bias, n, hd)?;
+            }
+        }
+        b.add_bias(v, l.v_bias, n, hd)?;
+        b.attention_full_seqs(q, k, v, attn, attn_shape, s.seqs)?;
+        b.linear(attn, &l.out, o, n)?;
+        b.add_bias_add_layer_norm(x, o, l.out_bias, l.norm2.0, l.norm2.1, h, n, hd, s.eps)?;
+        b.linear(h, &l.fc1, f, n)?;
+        b.add_bias_gelu(f, l.fc1_bias, n, s.intermediate, s.gelu)?;
+        b.linear(f, &l.fc2, o, n)?;
+        match layers.get(i + 1) {
+            // The residual add with the next layer's first norm.
+            Some(next) => b.add_bias_add_layer_norm(
+                x,
+                o,
+                l.fc2_bias,
+                next.norm1.0,
+                next.norm1.1,
+                h,
+                n,
+                hd,
+                s.eps,
+            )?,
+            None => {
+                b.add_bias(o, l.fc2_bias, n, hd)?;
+                b.add(x, o, n * hd)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1155,6 +1347,27 @@ pub trait Backend {
             None => self.linear_act(gate, m),
         }
     }
+    /// A whole SwiGLU FFN: `y = down(silu(x . gate^T) * (x . up^T))` for `m` rows, `mid`
+    /// (`[m, gate.rows]`) holding the activations in between. The default runs
+    /// [`Self::linear_swiglu`] into `mid` (with `scratch` as it takes it), then [`Self::linear`] of
+    /// `down`. Backends may run the two GEMMs fused (the first writing its output already in the
+    /// second's activation format, say); the result must equal the default's bit for bit, and
+    /// `mid` is then left with unspecified contents.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        x: &Self::Buffer,
+        gate: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        down: &WeightView<'_, Self::Buffer>,
+        mid: &mut Self::Buffer,
+        y: &mut Self::Buffer,
+        m: usize,
+        scratch: &mut Self::Buffer,
+    ) -> Result<()> {
+        self.linear_swiglu(x, gate, up, mid, m, scratch)?;
+        self.linear(mid, down, y, m)
+    }
     /// Embedding lookup: `out[t, :] = W[ids[t], :]` decoded, for a `[vocab, k]` table view.
     fn embed(
         &self,
@@ -1632,6 +1845,48 @@ pub trait Backend {
         v: &mut Self::Buffer,
         shape: KvStoreShape,
     ) -> Result<()>;
+    /// Whether [`Self::attention_cached`] at `shape` reads the cache directly and leaves `kf` /
+    /// `vf` untouched: callers may then pass empty buffers (`alloc(0)`) instead of sizing f32 rows
+    /// for every visible position.
+    fn attention_cached_direct(&self, _shape: AttnShape) -> bool {
+        false
+    }
+    /// Causal attention of a prefill chunk over a quantized cache (`shape.kv` not `F32`): the
+    /// default decodes every visible row (`kv_load` of `0 .. pos0 + tokens` into `kf` / `vf`, each
+    /// holding at least that many `kv_heads * head_dim` rows) and runs [`Self::attention`] over
+    /// them as an f32 cache. Backends may instead turn the cache rows straight into the operands
+    /// their attention kernel reads; the output must equal the default's bit for bit (`kf` / `vf`
+    /// are then left with unspecified contents).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        q: &Self::Buffer,
+        k_cache: &Self::Buffer,
+        v_cache: &Self::Buffer,
+        kf: &mut Self::Buffer,
+        vf: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        let all = KvStoreShape {
+            tokens: shape.pos0 + shape.tokens,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pos0: 0,
+            format: shape.kv,
+        };
+        self.kv_load(k_cache, v_cache, kf, vf, all)?;
+        self.attention(
+            q,
+            kf,
+            vf,
+            out,
+            AttnShape {
+                kv: KvFormat::F32,
+                ..shape
+            },
+        )
+    }
     /// Encodes `n` values of the f32 recurrent state `src` into `dst` in `fmt`'s packed layout
     /// (see [`crate::StateFormat`]; bit-exact with `velox_core::state::pack`). `dst` may be
     /// storage from [`Self::alloc_host`]: a checkpoint is written straight to system RAM.
@@ -1682,6 +1937,103 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: FullAttnShape,
     ) -> Result<()>;
+    /// [`Self::attention_full`] over `seqs` equal-length sequences stored back to back
+    /// (`shape.tokens` rows in all): each attends only to its own rows, so several images go
+    /// through the vision tower in one call. Backends that cannot address part of a buffer keep
+    /// this default, which takes one sequence.
+    fn attention_full_seqs(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        if seqs == 1 {
+            return self.attention_full(q, k, v, out, shape);
+        }
+        Err(crate::Error::Unsupported(format!(
+            "attention_full over {seqs} sequences"
+        )))
+    }
+    /// Attention pooling: one query vector `q` (`[heads, head_dim]`, shared by every sequence)
+    /// attends to each of `seqs` equal-length sequences of `k` / `v` (`[shape.tokens, heads,
+    /// head_dim]` all together); `out` is `[seqs, heads, head_dim]`. Softmax scale
+    /// `1 / sqrt(head_dim)`. The SigLIP pooling head's attention.
+    fn attention_pool(
+        &self,
+        _q: &Self::Buffer,
+        _k: &Self::Buffer,
+        _v: &Self::Buffer,
+        _out: &mut Self::Buffer,
+        _shape: FullAttnShape,
+        _seqs: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("attention_pool".into()))
+    }
+    /// Pooling by fixed probe vectors over whole rows: for each of `seqs` equal-length sequences
+    /// of `x` (`[shape.tokens, width]` all together) and each head `h`,
+    /// `p = softmax_t(u[h] . x[t])` and `out[s][h] = sum_t p[t] x[t]`; `u` is `[heads, width]`
+    /// (scores as given: fold any scale into it), `out` `[seqs, heads, width]`.
+    ///
+    /// Attention pooling with one fixed query, rewritten: `q . (Wk x + bk)` is `(Wk^T q) . x` plus
+    /// a constant the softmax drops, and `sum_t p[t] (Wv x[t] + bv)` is `Wv (sum_t p[t] x[t]) + bv`,
+    /// so the key and value projections of every row reduce to one per pooled vector.
+    fn probe_pool(
+        &self,
+        _u: &Self::Buffer,
+        _x: &Self::Buffer,
+        _out: &mut Self::Buffer,
+        _shape: ProbePoolShape,
+        _seqs: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("probe_pool".into()))
+    }
+    /// `dst[i] = lut[src byte i]` for `len` bytes of `src` (a buffer written as bytes, e.g. by
+    /// [`Self::upload_bytes`] or [`Self::write_at`] of byte-packed words); `lut` is 256 values.
+    /// Image pixels travel as bytes and become normalized f32 on the device.
+    fn lookup_u8(
+        &self,
+        _src: &Self::Buffer,
+        _lut: &Self::Buffer,
+        _dst: &mut Self::Buffer,
+        _len: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("lookup_u8".into()))
+    }
+    /// f32 lengths of the scratch buffers [`Self::vit_layers`] needs for `shape` (callers may
+    /// allocate them for the largest shape they run and reuse them for smaller ones).
+    fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {
+        vit_scratch_composed(shape)
+    }
+    /// Runs `layers` (see [`VitShape`]) over `x` (`[shape.tokens, shape.hidden]`, the embeddings
+    /// in, the last layer's output out) in place, with `scratch` as [`Self::vit_scratch`] sized
+    /// it. The default composes the backend's other ops ([`vit_layers_composed`]); a backend may
+    /// run the whole stack in its own fused kernels and formats.
+    fn vit_layers(
+        &self,
+        x: &mut Self::Buffer,
+        layers: &[VitLayer<'_, Self::Buffer>],
+        shape: VitShape,
+        scratch: &mut [Self::Buffer],
+    ) -> Result<()> {
+        vit_layers_composed(self, x, layers, shape, scratch)
+    }
+    /// [`Self::vit_layers`] for a tower with rotary positions (`shape.rope`, the Qwen3.5 vision
+    /// tower's 2D RoPE): after their projections and biases, q and k rotate by `rope` before
+    /// attention ([`Self::add_bias_rope`]'s rotation). Scratch from [`Self::vit_scratch`] of the
+    /// same shape.
+    fn vit_layers_rope(
+        &self,
+        x: &mut Self::Buffer,
+        layers: &[VitLayer<'_, Self::Buffer>],
+        shape: VitShape,
+        rope: VitRope<'_, Self::Buffer>,
+        scratch: &mut [Self::Buffer],
+    ) -> Result<()> {
+        vit_layers_rope_composed(self, x, layers, shape, rope, scratch)
+    }
     /// `y = (x - mean) / sqrt(var + eps) * w + b` per row (population variance).
     #[allow(clippy::too_many_arguments)]
     fn layer_norm(
@@ -2036,6 +2388,39 @@ pub trait Backend {
         let o = attention_ranges_host(&qh, &kh, &vh, ranges, shape);
         let tmp = self.upload(&o)?;
         self.copy(&tmp, 0, out, 0, o.len())
+    }
+    /// Causal self-attention of several sequences packed back to back, nothing cached (a prefill
+    /// of many independent texts, e.g. an embedding model's batch): sequence `s` is rows
+    /// `starts[s] .. starts[s + 1]` (`starts` ascending from 0 to `shape.tokens`), and its row `r`
+    /// attends to the sequence's rows `starts[s] ..= r` of `k` / `v`. Softmax scale
+    /// `1 / sqrt(head_dim)`. The default runs [`Self::attention_ranges`] with the call's own K / V
+    /// rows as the pool ([`causal_seqs_ranges`]).
+    fn attention_causal_seqs(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        out: &mut Self::Buffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        crate::check::attention_causal_seqs(
+            self.len(q),
+            self.len(k),
+            self.len(v),
+            self.len(out),
+            starts,
+            &shape,
+        )?;
+        let pool = PoolShape {
+            rows: shape.tokens,
+            heads: shape.heads,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pool_rows: shape.tokens,
+            kv: KvFormat::F32,
+        };
+        self.attention_ranges(q, k, v, out, &causal_seqs_ranges(starts), pool)
     }
     /// Convolution patches; see [`Im2colShape`]. The default runs on the host through a download
     /// and an upload (the CPU backend's implementation); device backends override it.

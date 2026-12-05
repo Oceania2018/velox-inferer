@@ -4,7 +4,10 @@ mod args;
 mod asr;
 mod bench;
 mod bench_verify;
+mod clip;
+mod vision_check;
 mod drafter;
+mod embed;
 mod generate;
 mod profile;
 mod prompt_debug;
@@ -90,6 +93,18 @@ COMMANDS:
   import-dspine           DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
+  import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
+                          fgclip2 component (serve --clip-artifact: System One prefilter)
+      --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
+  clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
+  vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
+      --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
+  import-qwen3-embedding  Qwen3-Embedding checkpoint (HF, BF16 safetensors) -> a standalone .vi with
+                          the qwen3_embed component (serve --embed-artifact: /v1/embeddings, rank prefilter)
+      --dir <dir> --output <.vi> [--fp8 all|none] (FP8-row layer matrices; default all) [--name <id>]
+  embed-check             Qwen3-Embedding against a PyTorch reference, retrieval on pools, timings
+      --artifact <.vi> [--ref <ref.json>] [--min-cos 0.99] [--pools <pools.json> --instruction <task>
+      --min-recall32 <x>] [--bench N --bench-pools <pools.json> --bench-tokens 300] [--max-tokens 512]
       --input <path> --output <path> [--to vi|ninfer] [--part-limit <bytes>]
   asr                     Qwen3-ASR on golden clips: stage timings and reference checks
       --gguf <Qwen3-ASR text .gguf> --mmproj <its mmproj .gguf> --golden <dir>
@@ -134,6 +149,11 @@ COMMANDS:
       --dflash-short <n>    short block requests start with (7); = --dflash-drafts: no adaptation
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
+      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
+                                (runs on the engine worker, between chat forward calls)
+      --embed-artifact <.vi>    Qwen3-Embedding (import-qwen3-embedding): POST /v1/embeddings and System
+                                One rank prefilter (embedding top-k before the chat model grades)
+      --embed-model-id <id>     /v1/embeddings model name (default: the embedding artifact's name)
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -206,6 +226,11 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-gguf") => weights::import_gguf(a),
         Some("import-hf") => weights::import_hf(a),
         Some("import-dspine") => weights::import_dspine(a),
+        Some("import-fgclip2") => weights::import_fgclip2(a),
+        Some("clip-check") => clip::run(a),
+        Some("vision-check") => vision_check::run(a),
+        Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
+        Some("embed-check") => embed::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
         Some("serve-asr") => serve_asr::run(a),
