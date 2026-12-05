@@ -1445,59 +1445,67 @@ fn text_route_by_stage0_class() {
         serde_json::from_str(&out).unwrap()
     };
     let rerank = json!({"judge": "rerank"});
-    // Retrieve: the reranker over all 20, the chat model grades its top 2 (c000, c002), the
-    // others are calibrated from the anchor.
-    let v = ask(text_rank("the pump leaks", 20, rerank.clone()));
+    // Retrieve: the reranker alone over all 40; its probabilities are the similarities, the
+    // ranking every one at least 0.5 (the 20 pump candidates), unverified; the chat model is not
+    // asked.
+    let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     let a = &v["answers"]["r"];
     let p = &a["pipeline"];
     assert_eq!(p["mode"], "text27", "{v}");
     assert_eq!(p["stage0"]["class"], "retrieve");
     assert_eq!(p["stage0"]["source"], "model");
-    assert_eq!(p["judged"], json!(["c000", "c002"]));
-    assert_eq!(p["reranked"], 20);
-    assert_eq!(p["anchor"]["key"], "c000");
-    assert_eq!(p["calibrated"].as_array().unwrap().len(), 18);
-    // usage: 20 reranked pairs and 2 graded candidates.
-    assert_eq!(v["usage"]["output_tokens"], 22);
-    assert_eq!(a["rerank"]["c000"], 0.9);
-    assert!(a["similarities"].as_object().unwrap().values().all(Value::is_number), "{a}");
+    assert!(p["stage0"]["wait_ms"].is_number());
+    assert_eq!(p["verified"], false);
+    assert_eq!(p["judged"], json!([]));
+    assert_eq!(p["reranked"], 40);
+    assert_eq!(v["usage"]["output_tokens"], 40);
+    assert_eq!(a["ranking"].as_array().unwrap().len(), 20);
+    assert_eq!(a["ranking"][0], json!({"key": "c000", "similarity": 0.9, "verified": false}));
+    assert_eq!(a["similarities"]["c001"], 0.299);
+    assert!(a.get("prefilter").is_none() && p.get("prefilter_ignored").is_none());
     assert!(v["timings_ms"]["text_rerank"].is_number());
     // The same state again: stage 0 from the cache.
-    let v = ask(text_rank("the pump leaks", 20, rerank.clone()));
+    let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["source"], "cache");
-    // Exclude: the chat model grades the reranker's top 16 with the original question; the rest
-    // is null.
-    let v = ask(text_rank("leaks not from the pump", 20, rerank.clone()));
+    // Exclude: the chat model grades the reranker's top 32 with the original question (the
+    // anchors); the other 8 are calibrated from them.
+    let v = ask(text_rank("leaks not from the pump", 40, rerank.clone()));
     let a = &v["answers"]["r"];
     assert_eq!(a["pipeline"]["stage0"]["class"], "exclude", "{v}");
-    assert!(a["pipeline"]["stage0"].get("base").is_none());
-    assert_eq!(a["pipeline"]["judged"].as_array().unwrap().len(), 16);
-    assert_eq!(v["usage"]["output_tokens"], 36);
-    assert_eq!(a["similarities"].as_object().unwrap().values().filter(|x| x.is_null()).count(), 4);
+    assert_eq!(a["pipeline"]["judged"].as_array().unwrap().len(), 32);
+    assert_eq!(a["pipeline"]["calibrated"], 8);
+    assert!(a["pipeline"]["fit"]["offset"].is_number());
+    assert_eq!(a["pipeline"]["fit"]["slope"], pipeline::text_anchor_slope());
+    assert_eq!(v["usage"]["output_tokens"], 72);
+    assert!(a["similarities"].as_object().unwrap().values().all(Value::is_number), "{a}");
     // Reason too.
-    let v = ask(text_rank("two pump repairs", 20, rerank.clone()));
+    let v = ask(text_rank("two pump repairs", 40, rerank.clone()));
     assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["class"], "reason", "{v}");
-    // reasoning_top_k 0: the reranker alone, no stage 0, the list the question's limit.
-    let v = ask(text_rank("the pump leaks", 20, json!({"judge": "rerank", "limit": 3, "pipeline": {"reasoning_top_k": 0}})));
+    assert_eq!(v["usage"]["output_tokens"], 72);
+    // reasoning_top_k 0: the reranker alone, no stage 0, at most the limit.
+    let v = ask(text_rank("leaks not from the pump", 20, json!({"judge": "rerank", "limit": 3, "pipeline": {"reasoning_top_k": 0}})));
     let a = &v["answers"]["r"];
     assert!(a["pipeline"].get("stage0").is_none(), "{v}");
-    assert_eq!(a["ranking"], json!([{"key": "c000", "rerank": 0.9, "verified": false},
-                                    {"key": "c002", "rerank": 0.898, "verified": false},
-                                    {"key": "c004", "rerank": 0.896, "verified": false}]));
+    assert_eq!(a["ranking"], json!([{"key": "c000", "similarity": 0.9, "verified": false},
+                                    {"key": "c002", "similarity": 0.898, "verified": false},
+                                    {"key": "c004", "similarity": 0.896, "verified": false}]));
     assert_eq!(v["usage"]["output_tokens"], 20);
-    // Above 256 candidates the embedding model keeps 128 for the reranker (the coarse fields
-    // follow); the reranker alone scores up to 256.
+    // No embedding on this route: 300 candidates all go to the reranker, and a request's own
+    // prefilter is ignored (and said so).
     let v = ask(text_rank("the pump leaks", 300, rerank.clone()));
     let a = &v["answers"]["r"];
-    assert_eq!(a["pipeline"]["reranked"], 128, "{a}");
-    assert_eq!(a["pipeline"]["candidates"], 300);
-    assert_eq!(a["prefilter"]["judged"], 128);
-    assert_eq!(a["similarities"].as_object().unwrap().len(), 300);
-    let v = ask(text_rank("the pump leaks", 256, rerank.clone()));
-    assert_eq!(v["answers"]["r"]["pipeline"]["reranked"], 256);
-    // An explicit prefilter wins.
+    assert_eq!(a["pipeline"]["reranked"], 300, "{a}");
+    assert!(a.get("prefilter").is_none() && a.get("coarse").is_none());
     let v = ask(text_rank("the pump leaks", 300, json!({"judge": "rerank", "prefilter": {"top_k": 40}})));
-    assert_eq!(v["answers"]["r"]["pipeline"]["reranked"], 40, "{v}");
+    let a = &v["answers"]["r"];
+    assert_eq!(a["pipeline"]["reranked"], 300, "{v}");
+    assert_eq!(a["pipeline"]["prefilter_ignored"], true);
+    assert!(a.get("coarse").is_none());
+    // At most 1024 candidates.
+    assert_eq!(ask(text_rank("the pump leaks", 1024, rerank.clone()))["answers"]["r"]["pipeline"]["reranked"], 1024);
+    let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("the pump leaks", 1025, rerank.clone()).to_string());
+    assert_eq!(s, 400, "{out}");
+    assert!(out.contains("at most 1024"), "{out}");
 }
 
 #[test]

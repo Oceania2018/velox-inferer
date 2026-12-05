@@ -368,6 +368,47 @@ pub struct CoarseOutcome {
     pub model_ms: f64,
 }
 
+/// Text stage 0 in flight (see `Server::start_text_stage0`): per question its cache key, the
+/// classes already known and the workers still classifying.
+struct TextStage0 {
+    t0: Instant,
+    asks: Vec<(String, String)>,
+    found: std::collections::HashMap<String, (pipeline::Class, &'static str)>,
+    pending: std::collections::HashMap<String, std::sync::mpsc::Receiver<pipeline::Class>>,
+}
+
+impl TextStage0 {
+    /// Per question: its class and the answer's `stage0` (`class`, `source`: model | cache |
+    /// timeout, `ms`: from the request's start until stage 0 was known, `wait_ms`: how long the
+    /// request waited for it after the reranker). Waits for the workers at
+    /// most until [`pipeline::understand_timeout`] after the start; past it a question counts as
+    /// `reason` (the late result still fills the cache).
+    fn resolve(mut self) -> std::collections::HashMap<String, (pipeline::Class, Value)> {
+        let deadline = self.t0 + pipeline::understand_timeout();
+        let waiting = Instant::now();
+        for (key, rx) in std::mem::take(&mut self.pending) {
+            let got = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(c) => (c, "model"),
+                Err(_) => {
+                    eprintln!("[systemone] text stage 0 timed out; grading with the chat model");
+                    (pipeline::Class::Reason, "timeout")
+                }
+            };
+            self.found.insert(key, got);
+        }
+        let ms = (self.t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+        let wait_ms = (waiting.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+        self.asks
+            .into_iter()
+            .map(|(name, key)| {
+                let (class, source) = self.found[&key].clone();
+                let info = json!({"class": class.name(), "source": source, "ms": ms, "wait_ms": wait_ms});
+                (name, (class, info))
+            })
+            .collect()
+    }
+}
+
 /// A prefiltered rank question's coarse stage (see `Server::rank_prefilter`).
 struct RankPrefilterRun {
     /// `None`: no embedding model on this server, every candidate graded.
@@ -1102,6 +1143,7 @@ impl Server {
         let n_images = req.images.len();
         // Stage 0: what each description of a reranker-judged (or FG-CLIP routed) each_image
         // question asks for; then the prompt limit, which depends on it.
+        let text_stage0 = self.start_text_stage0(&req);
         let understood = self.understand(&mut req, slot_token)?;
         self.check_each_image(&req, &understood)?;
         let inverted: std::collections::HashSet<String> = understood
@@ -1109,7 +1151,7 @@ impl Server {
             .filter(|(_, (_, inverted, _))| *inverted)
             .map(|(n, _)| n.clone())
             .collect();
-        self.auto_prefilter(&mut req, &understood);
+        let prefilter_ignored = self.auto_prefilter(&mut req, &understood);
         self.check_rank_sizes(&req)?;
         let mut pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
@@ -1123,7 +1165,7 @@ impl Server {
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
         // Text-route rank questions: the text reranker over the candidates they kept; those the
         // chat model grades come back restricted to its candidates.
-        let (tr_tokens, tr_positions, text_plans) = self.text_route(&mut req, &mut answers, &understood)?;
+        let (tr_tokens, tr_positions, text_plans) = self.text_route(&mut req, &mut answers, text_stage0, &prefilter_ignored)?;
         input += tr_tokens;
         output += tr_positions;
         // FG-CLIP routed questions (no reranker): retrieve answers from FG-CLIP's order, the
@@ -1395,6 +1437,49 @@ impl Server {
         Ok(out)
     }
 
+    /// Classifies `key` (an image description, or a [`pipeline::text_cache_key`]) on a worker
+    /// thread that fills the stage 0 cache; the receiver gets the class.
+    fn stage0_worker(&self, key: String) -> std::sync::mpsc::Receiver<pipeline::Class> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (engine, cache) = (self.engine.clone(), self.stage0.clone());
+        std::thread::spawn(move || {
+            let class = match key.strip_prefix(pipeline::TEXT_KEY) {
+                Some(t) => pipeline::classify_text(engine.as_ref(), t),
+                None => pipeline::classify(engine.as_ref(), &key),
+            };
+            if let Ok(mut m) = cache.lock() {
+                m.insert(key, class.clone());
+            }
+            let _ = tx.send(class);
+        });
+        rx
+    }
+
+    /// Text stage 0 for the text-route questions that understand, started before anything else
+    /// and read after the text reranker ([`TextStage0::resolve`]): it runs beside the reranker
+    /// and the other stages instead of before them.
+    fn start_text_stage0(&self, req: &systemone::Request) -> TextStage0 {
+        let mut s = TextStage0 { t0: Instant::now(), asks: Vec::new(), found: Default::default(), pending: Default::default() };
+        for q in req.questions.iter().filter(|q| self.text_routes(q) && pipeline::text_understands(q)) {
+            if s.asks.iter().any(|(n, _)| *n == q.name) {
+                continue;
+            }
+            let key = pipeline::text_cache_key(&pipeline::text_description(q));
+            if !s.found.contains_key(&key) && !s.pending.contains_key(&key) {
+                match self.stage0.lock().ok().and_then(|mut m| m.get(&key)) {
+                    Some(c) => {
+                        s.found.insert(key.clone(), (c, "cache"));
+                    }
+                    None => {
+                        s.pending.insert(key.clone(), self.stage0_worker(key.clone()));
+                    }
+                }
+            }
+            s.asks.push((q.name.clone(), key));
+        }
+        s
+    }
+
     /// Stage 0 (see [`pipeline`]) for the reranker-judged each_image questions that understand:
     /// each distinct description (the explicit `prefilter.query`, else the instructions) is
     /// classified once, from the cache when it holds it, else on a worker thread the request waits
@@ -1419,8 +1504,6 @@ impl Server {
             }
             if q.image.is_some() && pipeline::Settings::of(q).understand && (self.reranks(q) || self.clip_routes(q)) {
                 asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone()), false));
-            } else if self.text_routes(q) && pipeline::text_understands(q) {
-                asks.push((q.name.clone(), pipeline::text_cache_key(&pipeline::text_description(q)), true));
             }
         }
         if asks.is_empty() {
@@ -1440,19 +1523,7 @@ impl Server {
                 found.insert(desc.clone(), (c, "cache"));
                 continue;
             }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (engine, cache, text) = (self.engine.clone(), self.stage0.clone(), desc.clone());
-            std::thread::spawn(move || {
-                let class = match text.strip_prefix(pipeline::TEXT_KEY) {
-                    Some(t) => pipeline::classify_text(engine.as_ref(), t),
-                    None => pipeline::classify(engine.as_ref(), &text),
-                };
-                if let Ok(mut m) = cache.lock() {
-                    m.insert(text, class.clone());
-                }
-                let _ = tx.send(class);
-            });
-            pending.insert(desc.clone(), rx);
+            pending.insert(desc.clone(), self.stage0_worker(desc.clone()));
         }
         let deadline = t0 + pipeline::understand_timeout();
         for (desc, rx) in pending {
@@ -1581,6 +1652,16 @@ impl Server {
     fn check_rank_sizes(&self, req: &systemone::Request) -> Result<(), ApiError> {
         for q in req.questions.iter().filter(|q| q.kind == systemone::Kind::Rank) {
             let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+            if self.text_routes(q) && n > pipeline::text_max_candidates() {
+                return Err(ApiError {
+                    code: "too_many_candidates",
+                    ..ApiError::invalid(format!(
+                        "questions.{}: {n} candidates; the text reranker judges at most {} per question",
+                        q.name,
+                        pipeline::text_max_candidates()
+                    ))
+                });
+            }
             if n > systemone::MAX_RANK_CANDIDATES && q.prefilter.is_none() && !self.text_routes(q) {
                 return Err(ApiError {
                     code: "too_many_candidates",
@@ -1605,7 +1686,8 @@ impl Server {
         &self,
         req: &mut systemone::Request,
         answers: &mut Map<String, Value>,
-        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+        stage0: TextStage0,
+        prefilter_ignored: &std::collections::HashSet<String>,
     ) -> Result<(u64, u64, Vec<(String, pipeline::TextPlan)>), ApiError> {
         let idx: Vec<usize> = (0..req.questions.len()).filter(|&i| self.text_routes(&req.questions[i])).collect();
         if idx.is_empty() {
@@ -1617,10 +1699,12 @@ impl Server {
             .iter()
             .map(|&i| {
                 let q = &req.questions[i];
+                // Every candidate of the question's source (its prompt lists at most 256).
+                let src = &q.rank.as_ref().expect("a rank question").candidates;
                 RerankGroup {
                     instruction: instruction.unwrap_or(q.instructions.as_str()),
                     query: q.state.as_str(),
-                    docs: systemone::rank_texts(q).into_iter().map(RerankInput::Text).collect(),
+                    docs: src.iter().map(|(_, t)| RerankInput::Text(t.as_str())).collect(),
                 }
             })
             .collect();
@@ -1631,25 +1715,26 @@ impl Server {
         let positions: u64 = groups.iter().map(|g| g.docs.len() as u64).sum();
         drop(groups);
         let ms = t.elapsed().as_secs_f64() * 1e3;
+        // Stage 0 ran beside the reranker: whatever is left of its timeout.
+        let understood = stage0.resolve();
         let mut plans = Vec::with_capacity(idx.len());
         let mut done = Vec::new();
         for (scores, &i) in o.scores.into_iter().zip(&idx) {
             let q = &req.questions[i];
-            // Without stage 0 (or before its answer) the chat model grades the top 16.
-            let (class, _, info) = understood.get(&q.name).cloned().unwrap_or((pipeline::Class::Reason, false, Value::Null));
-            let mut plan = pipeline::TextPlan::new(q.keys.clone(), scores, &class, pipeline::text_verifies(q));
+            // Without stage 0 (or past its timeout) the chat model grades the reranker's top.
+            let (class, info) = understood.get(&q.name).cloned().unwrap_or((pipeline::Class::Reason, Value::Null));
             let src = &q.rank.as_ref().expect("a rank question").candidates;
+            let keys: Vec<String> = src.iter().map(|(k, _)| k.clone()).collect();
+            let mut plan = pipeline::TextPlan::new(keys, scores, &class, pipeline::text_verifies(q));
             plan.threshold = q.threshold;
             plan.limit = q.limit;
             plan.candidates = src.len();
             plan.stage0 = (!info.is_null()).then_some(info);
             plan.rerank_ms = ms;
+            plan.prefilter_ignored = prefilter_ignored.contains(&q.name);
             if plan.verifying {
-                let keep: Vec<usize> = plan
-                    .judged
-                    .iter()
-                    .filter_map(|&j| src.binary_search_by(|(k, _)| k.as_str().cmp(plan.keys[j].as_str())).ok())
-                    .collect();
+                // The plan's keys are the source's, in its order.
+                let keep = plan.judged.clone();
                 systemone::restrict_rank(&mut req.questions[i], &keep);
             } else {
                 answers.insert(q.name.clone(), systemone::rank_answer(q, &vec![0.0; q.keys.len()]));
@@ -1677,7 +1762,8 @@ impl Server {
         &self,
         req: &mut systemone::Request,
         understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
-    ) {
+    ) -> std::collections::HashSet<String> {
+        let mut ignored = std::collections::HashSet::new();
         let n_images = req.images.len();
         for i in 0..req.questions.len() {
             let q = &req.questions[i];
@@ -1702,19 +1788,11 @@ impl Server {
                 continue;
             }
             if self.text_routes(q) {
-                // The text reranker scores every candidate up to a size; above it the embedding
-                // model keeps the best for it, by the original question (the state).
-                let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
-                if q.prefilter.is_none() && n > pipeline::text_prefilter_above() && self.engine.embedder().is_some() {
-                    let p = systemone::Prefilter {
-                        query: q.state.chars().take(2000).collect(),
-                        top_k: pipeline::text_prefilter_keep(),
-                        min_score: None,
-                        max_patches: 256,
-                        instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
-                        probe: None,
-                    };
-                    req.questions[i].prefilter = Some(p);
+                // The text route never uses the embedding model: the text reranker scores every
+                // candidate, and a request's own prefilter is dropped (the answer says so).
+                if q.prefilter.is_some() {
+                    ignored.insert(q.name.clone());
+                    req.questions[i].prefilter = None;
                 }
                 continue;
             }
@@ -1746,6 +1824,7 @@ impl Server {
             };
             req.questions[i].prefilter = p;
         }
+        ignored
     }
 
     /// The FG-CLIP + chat model route (see [`pipeline::ClipPlan`]): per FG-CLIP routed question,
