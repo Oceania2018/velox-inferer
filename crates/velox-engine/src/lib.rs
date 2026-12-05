@@ -1018,6 +1018,9 @@ struct Active<B: Backend> {
     pre: Option<Prefill<B>>,
     /// A scoring request's result (see `Done::scores`).
     scores: Vec<f32>,
+    /// Windows of a scoring job that rode the prompt's last chunk when not all of them fit
+    /// (`scores` holds theirs, in this order); the others are scored after the prompt.
+    rode: Option<Vec<usize>>,
     /// A [`Preamble`] request has committed its `<tool_call>`.
     opened: bool,
     /// A thinking [`Preamble`] request has committed its `</think>`: the output tokens up to
@@ -2819,6 +2822,7 @@ impl<B: Backend> Core<B> {
                 cands: Vec::new(),
                 pre: Some(pre),
                 scores: Vec::new(),
+                rode: None,
                 opened: false,
                 thought: None,
                 held: false,
@@ -2890,7 +2894,42 @@ impl<B: Backend> Core<B> {
             // (`prefill_rest`, `batch_round`); otherwise every window is scored from the prompt's
             // state, which the lane keeps for the next request. Windows that rode the prompt's
             // last chunk (`prefill_rest`) are scored already.
-            if !s.windows.is_empty() && a.scores.is_empty() {
+            if let Some(rode) = a.rode.take() {
+                // Some windows rode the prompt's last chunk: the others now, then every window's
+                // scores in window order.
+                let t0 = Instant::now();
+                let c = s.candidates.len();
+                let rest: Vec<usize> = (0..s.windows.len()).filter(|i| !rode.contains(i)).collect();
+                let refs: Vec<&[u32]> = rest.iter().map(|&i| &s.windows[i][..]).collect();
+                let more = self.model.score_windows(
+                    &self.b,
+                    &mut lane.session,
+                    ws,
+                    sw,
+                    &refs,
+                    &[],
+                    &s.candidates,
+                    self.fe.public_vocab,
+                )?;
+                let mut all = vec![0f32; s.windows.len() * c];
+                for (j, &i) in rode.iter().enumerate() {
+                    all[i * c..(i + 1) * c].copy_from_slice(&a.scores[j * c..(j + 1) * c]);
+                }
+                for (j, &i) in rest.iter().enumerate() {
+                    all[i * c..(i + 1) * c].copy_from_slice(&more[j * c..(j + 1) * c]);
+                }
+                a.scores = all;
+                if debug {
+                    eprintln!(
+                        "[score] lane {} {} windows rode the prompt, {} more (up to {} tokens) in {:.1} ms",
+                        a.lane,
+                        rode.len(),
+                        refs.len(),
+                        refs.iter().map(|w| w.len()).max().unwrap_or(0),
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            } else if !s.windows.is_empty() && a.scores.is_empty() {
                 let t0 = Instant::now();
                 let refs: Vec<&[u32]> = s.windows.iter().map(|w| &w[..]).collect();
                 // Windows that carry an image (System One `each_image`): their vision embeddings,
@@ -2985,13 +3024,39 @@ impl<B: Backend> Core<B> {
                 None => {
                     // A scoring prompt's last chunk takes its windows along when they fit the
                     // pass (`Qwen35Text::advance_score`): no pass of their own afterwards.
-                    let windows: Vec<&[u32]> = a
+                    let mut windows: Vec<&[u32]> = a
                         .job
                         .score
                         .as_ref()
                         .filter(|_| from + n == p.ids.len() && score_ride())
                         .map(|s| s.windows.iter().map(|w| &w[..]).collect())
                         .unwrap_or_default();
+                    // Text windows that do not all fit: the longest that do ride along, the rest
+                    // get one pass after the prompt (a pass fewer than the prompt's chunk alone,
+                    // then every window; the scores are the same).
+                    let text_windows = a.job.score.as_ref().is_some_and(|s| s.media.iter().all(Option::is_none));
+                    if text_windows
+                        && windows.len() > 1
+                        && !self.model.rides_score(&self.b, session, ws, sw, n, &windows)
+                    {
+                        let mut order: Vec<usize> = (0..windows.len()).collect();
+                        order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
+                        let fits = |k: usize| {
+                            let sub: Vec<&[u32]> = order[..k].iter().map(|&i| windows[i]).collect();
+                            self.model.rides_score(&self.b, session, ws, sw, n, &sub)
+                        };
+                        let mut k = 0;
+                        while k < order.len() - 1 && fits(k + 1) {
+                            k += 1;
+                        }
+                        if k > 0 {
+                            order.truncate(k);
+                            windows = order.iter().map(|&i| windows[i]).collect();
+                            a.rode = Some(order);
+                        } else {
+                            windows.clear();
+                        }
+                    }
                     match a.job.score.as_ref().filter(|_| {
                         self.model
                             .rides_score(&self.b, session, ws, sw, n, &windows)
