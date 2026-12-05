@@ -2835,6 +2835,7 @@ pub fn hc_lo(
         down,
         down.buf.len(),
         inject.as_ref().map(|(w, inj)| (*w, w.buf.len(), inj.len())),
+        None,
         xn.len(),
         lo.len(),
         &shape,
