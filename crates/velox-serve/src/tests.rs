@@ -1446,9 +1446,8 @@ fn text_route_by_stage0_class() {
         serde_json::from_str(&out).unwrap()
     };
     let rerank = json!({"judge": "rerank"});
-    // Retrieve: the reranker alone over all 40; its probabilities are the similarities, the
-    // ranking every one at least 0.5 (the 20 pump candidates), unverified; the chat model is not
-    // asked.
+    // Retrieve: the reranker over all 40, the chat model grades its top 24 (one question each,
+    // P(true) ~ 0.906 in this fake), the other 16 are calibrated from them.
     let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     let a = &v["answers"]["r"];
     let p = &a["pipeline"];
@@ -1456,27 +1455,35 @@ fn text_route_by_stage0_class() {
     assert_eq!(p["stage0"]["class"], "retrieve");
     assert_eq!(p["stage0"]["source"], "model");
     assert!(p["stage0"]["wait_ms"].is_number());
-    assert_eq!(p["verified"], false);
-    assert_eq!(p["judged"], json!([]));
+    assert_eq!(p["verified"], true);
+    assert_eq!(p["judged"].as_array().unwrap().len(), 24);
+    assert_eq!(p["calibrated"], 16);
     assert_eq!(p["reranked"], 40);
-    assert_eq!(v["usage"]["output_tokens"], 40);
-    // The text route's default threshold is 0.3: the 20 pump candidates (~0.9), not the valve
-    // ones (~0.27).
+    assert_eq!(v["usage"]["output_tokens"], 64);
+    // The text route's default threshold is 0.3.
     assert_eq!(a["threshold"], 0.3);
-    assert_eq!(a["ranking"].as_array().unwrap().len(), 20);
-    assert_eq!(a["ranking"][0], json!({"key": "c000", "similarity": 0.9, "verified": false}));
-    assert_eq!(a["similarities"]["c001"], 0.299);
+    assert_eq!(a["ranking"][0]["verified"], true);
     assert!(a.get("prefilter").is_none() && p.get("prefilter_ignored").is_none());
     assert!(v["timings_ms"]["text_rerank"].is_number());
-    // The same state again: stage 0 from the cache. A lower default would list the valve
-    // candidates too (0.299 .. 0.261 here): 0.25 as the question's own threshold does.
+    // The same state again: stage 0 from the cache. A question's own threshold is kept.
     let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["source"], "cache");
     let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "threshold": 0.25})));
     assert_eq!(v["answers"]["r"]["threshold"], 0.25);
-    assert_eq!(v["answers"]["r"]["ranking"].as_array().unwrap().len(), 40, "{v}");
-    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "threshold": 0.5})));
-    assert_eq!(v["answers"]["r"]["threshold"], 0.5);
+    // reasoning_top_k 0: the reranker's probabilities against the 0.3 default: the 20 pump
+    // candidates (~0.9), not the valve ones (~0.27); 0.25 lists all 40.
+    let only = |t: Value| {
+        let mut x = json!({"judge": "rerank", "pipeline": {"reasoning_top_k": 0}});
+        if !t.is_null() {
+            x["threshold"] = t;
+        }
+        ask(text_rank("the pump leaks", 40, x))
+    };
+    let v = only(Value::Null);
+    assert_eq!(v["answers"]["r"]["ranking"].as_array().unwrap().len(), 20, "{v}");
+    assert_eq!(v["answers"]["r"]["ranking"][0], json!({"key": "c000", "similarity": 0.9, "verified": false}));
+    assert_eq!(v["answers"]["r"]["similarities"]["c001"], 0.299);
+    assert_eq!(only(json!(0.25))["answers"]["r"]["ranking"].as_array().unwrap().len(), 40);
     // Exclude: the chat model grades the reranker's top 32 with the original question (the
     // anchors); the other 8 are calibrated from them.
     let v = ask(text_rank("leaks not from the pump", 40, rerank.clone()));
