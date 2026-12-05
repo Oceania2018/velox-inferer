@@ -9,14 +9,20 @@
 // scaled back. The down product's activations are r * gain; the inverse norm multiplies the
 // per-stream sums, as in the portable kernel. bf16 inject rows (a few) use f32 FMA.
 //
-// hc5_down (grid: 256-column K slices x 64-row tiles, plus one inject tile): stages the slice's
-//   combined residual (r + y * 2 sigmoid(inject_prev)), writes the slice's sums of squares (tile
-//   0) and each row's partial dot products for every token.
+// hc5_down (grid: 256-column K slices x 64-row tiles, plus one inject tile; split K so ~160 SMs
+//   stream the weights): stages the slice's combined residual (r + y * 2 sigmoid(inject_prev)) a
+//   warp per token, writes the slice's sums of squares (tile 0) and each row's partial dot
+//   products for every token; two warps split each row group's K.
 // hc5_finish: per stream inverse norms; lo = silu(scale * sum_s inv_s * dot_s), inj likewise
 //   without scale; then r (combined) and xn = (r * inv) * gain, each element by one thread. It is
 //   a separate kernel so the in-place residual write cannot race the slices' reads.
-// hc5_mix_up (grid: 16 columns of every stream): gate rows from lo (MMA), then h as hc_mix forms
-//   it, the streams summed in order.
+// hc5_mix_up (grid: 16 columns of every stream, two warps per stream splitting K): gate rows from
+//   lo (MMA), then h as hc_mix forms it, the streams summed in order.
+//
+// Tried and dropped (slower on the 5090): one clustered kernel per stream (32 SMs cannot stream
+// the weights; each DSMEM / cluster-barrier step costs ~1 us) and folding hc5_finish into the
+// down kernel through last-arriver tickets (each tail's single CTA or warp is bound by its own
+// outstanding misses; ~2 us per tail).
 //
 // Fragments: lane (g = lane / 4, q = lane % 4) of an m16n8k16 holds A rows g and g + 8 at k
 // 2q, 2q + 1, 2q + 8, 2q + 9. Inside a product the order of k is free, so k step 4 j + i of a
@@ -30,8 +36,8 @@
 namespace {
 
 constexpr int kH5Slice = 256;    // K columns per down CTA
-constexpr int kH5Rows = 64;      // down rows per CTA (4 warps x 16)
-constexpr int kH5Threads = 128;
+constexpr int kH5Rows = 64;      // down rows per CTA (4 row groups x 16)
+constexpr int kH5Threads = 256;  // 8 warps: each row group's K in two halves
 constexpr int kH5MaxInj = 16;
 constexpr int kH5Tok = 16;       // partial rows hold 16 tokens
 constexpr int kH5MaxSlices = 32;  // streams * dim <= 8192
@@ -87,16 +93,19 @@ __device__ __forceinline__ void h5_put(uint4 (*frag)[16][32], int tok, int p0, f
     frag[tok / 8][4 * j + i][(tok % 8) * 4 + q] = make_uint4(h0, h1, l0, l1);
 }
 
-// A fragment registers of k step 4 j + i from the two rows' uint4 of byte group j.
-// acc gets the hi terms, acc2 the lo terms (two independent MMA chains); the caller adds them.
-__device__ __forceinline__ void h5_mma_slice(float (&acc)[4], float (&acc2)[4], const uint4 (&w0)[4],
-                                             const uint4 (&w1)[4], const uint4 (*frag)[32], int lane,
+// A fragment registers of k steps 4 j + i, j = j0 .. j0 + JN - 1 (stopping at ksteps), from the
+// two rows' uint4 of byte groups j. acc gets the hi terms, acc2 the lo terms (two independent MMA
+// chains); the caller adds them.
+template <int JN>
+__device__ __forceinline__ void h5_mma_slice(float (&acc)[4], float (&acc2)[4], const uint4 (&w0)[JN],
+                                             const uint4 (&w1)[JN], const uint4 (*frag)[32], int lane, int j0,
                                              int ksteps) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int jj = 0; jj < JN; ++jj) {
+        const int j = j0 + jj;
         if (4 * j >= ksteps) break;
-        const uint32_t x0[4] = {w0[j].x, w0[j].y, w0[j].z, w0[j].w};
-        const uint32_t x1[4] = {w1[j].x, w1[j].y, w1[j].z, w1[j].w};
+        const uint32_t x0[4] = {w0[jj].x, w0[jj].y, w0[jj].z, w0[jj].w};
+        const uint32_t x1[4] = {w1[jj].x, w1[jj].y, w1[jj].z, w1[jj].w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t a0 = h5_e4m3x2(x0[i]), a1 = h5_e4m3x2(x1[i]);
@@ -109,121 +118,135 @@ __device__ __forceinline__ void h5_mma_slice(float (&acc)[4], float (&acc2)[4], 
 }
 
 // part: [slices][prow][16] (down rows 0..dpad, inject rows after); ss: [slices][16].
+// Staging is per warp and token (lane l holds columns 8 l .. 8 l + 7 of the slice), so the
+// token's scale, sum of squares and inject dots need warp reductions only: one CTA barrier, before
+// the MMA reads the fragments. Warps w and w + 4 take the two K halves of row group w (two warps
+// per sub-partition hide the conversions and MMAs of each other); the second adds its sums
+// through shared memory.
 template <int NT>
 __global__ void __launch_bounds__(kH5Threads)
 hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
                 long long drow0, int drows, const uint8_t* __restrict__ injw, long long irow0, int irows,
                 const float* __restrict__ y, const float* __restrict__ injp, int ld, int col,
                 float* __restrict__ part, float* __restrict__ ss, int t, int streams, int dim, int prow, int dpad) {
+    constexpr int WARPS = kH5Threads / VELOX_WARP, TPW = NT * 8 / WARPS;  // tokens per warp
     __shared__ uint4 frag[NT][16][32];
-    __shared__ float4 xs4[NT * 8 * kH5Slice / 4];
-    float* xs = reinterpret_cast<float*>(xs4);  // [NT * 8][256]: the combined residual
+    __shared__ float scl[NT * 8];
     const int sl = blockIdx.x, tile = blockIdx.y;
     const int k = streams * dim, c0 = sl * kH5Slice, s = c0 / dim, cs = c0 - s * dim;
     const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP, g = lane / 4, q = lane % 4;
     const bool is_inj = tile * kH5Rows >= dpad;
+    float* out = part + static_cast<size_t>(sl) * prow * kH5Tok;
     // This warp's weights before anything waits.
-    uint4 w0[4], w1[4];
-    const int lr = tile * kH5Rows + warp * 16 + g;
+    const int rg = warp % 4, half = warp / 4;
+    uint4 w0[2], w1[2];
+    const int lr = tile * kH5Rows + rg * 16 + g;
     if (!is_inj) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            w0[j] = lr < drows ? __ldg(reinterpret_cast<const uint4*>(down + (drow0 + lr) * k + c0 + 64 * j + 16 * q))
-                               : make_uint4(0u, 0u, 0u, 0u);
-            w1[j] = lr + 8 < drows
-                        ? __ldg(reinterpret_cast<const uint4*>(down + (drow0 + lr + 8) * k + c0 + 64 * j + 16 * q))
-                        : make_uint4(0u, 0u, 0u, 0u);
+        for (int jj = 0; jj < 2; ++jj) {
+            const int j = 2 * half + jj;
+            w0[jj] = lr < drows ? __ldg(reinterpret_cast<const uint4*>(down + (drow0 + lr) * k + c0 + 64 * j + 16 * q))
+                                : make_uint4(0u, 0u, 0u, 0u);
+            w1[jj] = lr + 8 < drows
+                         ? __ldg(reinterpret_cast<const uint4*>(down + (drow0 + lr + 8) * k + c0 + 64 * j + 16 * q))
+                         : make_uint4(0u, 0u, 0u, 0u);
         }
     }
-    // Stage the slice: combined residual (f32) and the down product's activation fragments.
-    constexpr int QUADS = NT * 8 * kH5Slice / 4, PER = QUADS / kH5Threads;
-    float4 x[PER], yv[PER], gv[PER];
-    float wv[PER];
+    // This warp's tokens: residual, block output, gate logit, gains, all requested at once.
+    const int cl = 8 * lane;
+    float4 x[TPW][2], yv[TPW][2];
+    float wl[TPW];
+    const float4 g0 = __ldg(reinterpret_cast<const float4*>(norm + c0 + cl));
+    const float4 g1 = __ldg(reinterpret_cast<const float4*>(norm + c0 + cl + 4));
 #pragma unroll
-    for (int p = 0; p < PER; ++p) {
-        const int i = tid + p * kH5Threads, tok = i / 64, p0 = 4 * (i % 64);
-        const bool ok = tok < t;
-        x[p] = ok ? __ldg(reinterpret_cast<const float4*>(r + static_cast<size_t>(tok) * k + c0 + p0))
-                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        yv[p] = ok && y != nullptr ? __ldg(reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + cs + p0))
-                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        wv[p] = ok && y != nullptr ? __ldg(injp + static_cast<size_t>(tok) * ld + col + s) : 0.0f;
-        gv[p] = __ldg(reinterpret_cast<const float4*>(norm + c0 + p0));
+    for (int i = 0; i < TPW; ++i) {
+        const int tok = warp + WARPS * i;
+        const bool ok = tok < t, comb = ok && y != nullptr;
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4* rp = reinterpret_cast<const float4*>(r + static_cast<size_t>(tok) * k + c0 + cl);
+        const float4* yp = reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + cs + cl);
+        x[i][0] = ok ? __ldg(rp) : z, x[i][1] = ok ? __ldg(rp + 1) : z;
+        yv[i][0] = comb ? __ldg(yp) : z, yv[i][1] = comb ? __ldg(yp + 1) : z;
+        wl[i] = comb ? __ldg(injp + static_cast<size_t>(tok) * ld + col + s) : 0.0f;
+    }
+    // Inject rows' weights (inject tile): rows ir < irows, the lane's 8 columns.
+    uint4 iw[kH5MaxInj];
+    if (is_inj) {
+#pragma unroll
+        for (int ir = 0; ir < kH5MaxInj; ++ir)
+            iw[ir] = ir < irows ? __ldg(reinterpret_cast<const uint4*>(injw + 2 * ((irow0 + ir) * k + c0 + cl)))
+                                : make_uint4(0u, 0u, 0u, 0u);
     }
 #pragma unroll
-    for (int p = 0; p < PER; ++p) {
-        const int i = tid + p * kH5Threads, tok = i / 64, p0 = 4 * (i % 64);
-        float4 v = x[p];
+    for (int i = 0; i < TPW; ++i) {
+        const int tok = warp + WARPS * i;
+        float v[8] = {x[i][0].x, x[i][0].y, x[i][0].z, x[i][0].w, x[i][1].x, x[i][1].y, x[i][1].z, x[i][1].w};
         if (y != nullptr) {
-            const float w = 2.0f * h5_sigmoid(wv[p]);
-            v.x = fmaf(yv[p].x, w, v.x), v.y = fmaf(yv[p].y, w, v.y);
-            v.z = fmaf(yv[p].z, w, v.z), v.w = fmaf(yv[p].w, w, v.w);
-        }
-        xs4[i] = v;
-        x[p] = make_float4(v.x * gv[p].x, v.y * gv[p].y, v.z * gv[p].z, v.w * gv[p].w);
-    }
-    __syncthreads();
-    // Per token: the slice's sum of squares (tile 0 writes it) and the activations' scale.
-    __shared__ float scl[NT * 8];
-    for (int tok = warp; tok < NT * 8; tok += kH5Threads / VELOX_WARP) {
-        float v = 0.0f, m = 0.0f;
+            const float w = 2.0f * h5_sigmoid(wl[i]);
+            const float yy[8] = {yv[i][0].x, yv[i][0].y, yv[i][0].z, yv[i][0].w,
+                                 yv[i][1].x, yv[i][1].y, yv[i][1].z, yv[i][1].w};
 #pragma unroll
-        for (int c = 0; c < kH5Slice / VELOX_WARP; ++c) {
-            const float e = xs[tok * kH5Slice + lane + c * VELOX_WARP];
-            v = fmaf(e, e, v);
-            m = fmaxf(m, fabsf(e * __ldg(norm + c0 + lane + c * VELOX_WARP)));
+            for (int e = 0; e < 8; ++e) v[e] = fmaf(yy[e], w, v[e]);
         }
-        v = velox_warp_sum(v);
+        const float gg[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        float a[8], sq = 0.0f, m = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            sq = fmaf(v[e], v[e], sq);
+            a[e] = v[e] * gg[e];
+            m = fmaxf(m, fabsf(a[e]));
+        }
+        if (tile == 0) {
+            sq = velox_warp_sum(sq);
+            if (lane == 0 && tok < t) ss[sl * kH5Tok + tok] = sq;
+        }
+        if (is_inj) {
+            // Exact f32 dots with the bf16 inject rows (gain on the weight, as the portable kernel).
+#pragma unroll
+            for (int ir = 0; ir < kH5MaxInj; ++ir) {
+                if (ir >= irows) break;
+                const uint32_t uw[4] = {iw[ir].x, iw[ir].y, iw[ir].z, iw[ir].w};
+                float d = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    d = fmaf(__uint_as_float(e % 2 == 0 ? uw[e / 2] << 16 : uw[e / 2] & 0xffff0000u) * gg[e], v[e], d);
+                d = velox_warp_sum(d);
+                if (lane == 0) out[(dpad + ir) * kH5Tok + tok] = d;
+            }
+            continue;
+        }
 #pragma unroll
         for (int o = VELOX_WARP / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) {
-            if (tile == 0 && tok < t) ss[sl * kH5Tok + tok] = v;
-            scl[tok] = h5_pow2_scale(m);
-        }
+        const float c = h5_pow2_scale(m);
+        if (lane == 0) scl[tok] = c;
+        h5_put(frag, tok, cl, make_float4(a[0] * c, a[1] * c, a[2] * c, a[3] * c));
+        h5_put(frag, tok, cl + 4, make_float4(a[4] * c, a[5] * c, a[6] * c, a[7] * c));
+    }
+    if (is_inj) return;
+    __syncthreads();
+    __shared__ float4 hi_half[4][NT][32];
+    float acc[NT][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        float lo4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[nt][e] = 0.0f;
+        h5_mma_slice<2>(acc[nt], lo4, w0, w1, frag[nt], lane, 2 * half, 16);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[nt][e] += lo4[e];
+        if (half == 1) hi_half[rg][nt][lane] = make_float4(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
     }
     __syncthreads();
-    if (!is_inj) {
+    if (half == 1) return;
 #pragma unroll
-        for (int p = 0; p < PER; ++p) {
-            const int i = tid + p * kH5Threads, tok = i / 64, p0 = 4 * (i % 64);
-            const float c = scl[tok];
-            h5_put(frag, tok, p0, make_float4(x[p].x * c, x[p].y * c, x[p].z * c, x[p].w * c));
-        }
-        __syncthreads();
-    }
-    float* out = part + static_cast<size_t>(sl) * prow * kH5Tok;
-    if (!is_inj) {
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f}, lo4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            h5_mma_slice(acc, lo4, w0, w1, frag[nt], lane, 16);
-#pragma unroll
-            for (int e = 0; e < 4; ++e) acc[e] += lo4[e];
-            const int tok = nt * 8 + 2 * q;
-            const float u0 = 1.0f / scl[tok], u1 = 1.0f / scl[tok + 1];  // powers of two: exact
-            *reinterpret_cast<float2*>(out + lr * kH5Tok + tok) = make_float2(acc[0] * u0, acc[1] * u1);
-            *reinterpret_cast<float2*>(out + (lr + 8) * kH5Tok + tok) = make_float2(acc[2] * u0, acc[3] * u1);
-        }
-        return;
-    }
-    // Inject rows (bf16): a warp per row, 8 columns per lane, exact f32 (no prescale).
-    for (int ir = warp; ir < irows; ir += kH5Threads / VELOX_WARP) {
-        const uint4 u = __ldg(reinterpret_cast<const uint4*>(injw + 2 * ((irow0 + ir) * k + c0 + 8 * lane)));
-        const float4 g0 = __ldg(reinterpret_cast<const float4*>(norm + c0 + 8 * lane));
-        const float4 g1 = __ldg(reinterpret_cast<const float4*>(norm + c0 + 8 * lane + 4));
-        const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
-        const float gg[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
-        float wn[8];
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-            wn[e] = __uint_as_float(e % 2 == 0 ? uw[e / 2] << 16 : uw[e / 2] & 0xffff0000u) * gg[e];
-        for (int tok = 0; tok < t; ++tok) {
-            const float4 a = xs4[(tok * kH5Slice + 8 * lane) / 4], b = xs4[(tok * kH5Slice + 8 * lane) / 4 + 1];
-            float v = wn[0] * a.x + wn[1] * a.y + wn[2] * a.z + wn[3] * a.w;
-            v += wn[4] * b.x + wn[5] * b.y + wn[6] * b.z + wn[7] * b.w;
-            v = velox_warp_sum(v);
-            if (lane == 0) out[(dpad + ir) * kH5Tok + tok] = v;
-        }
+    for (int nt = 0; nt < NT; ++nt) {
+        const float4 o = hi_half[rg][nt][lane];
+        const int tok = nt * 8 + 2 * q;
+        const float u0 = 1.0f / scl[tok], u1 = 1.0f / scl[tok + 1];  // powers of two: exact
+        *reinterpret_cast<float2*>(out + lr * kH5Tok + tok) =
+            make_float2((acc[nt][0] + o.x) * u0, (acc[nt][1] + o.y) * u1);
+        *reinterpret_cast<float2*>(out + (lr + 8) * kH5Tok + tok) =
+            make_float2((acc[nt][2] + o.z) * u0, (acc[nt][3] + o.w) * u1);
     }
 }
 
@@ -249,17 +272,25 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
             w0 = injp[static_cast<size_t>(tok) * ld + col + s];
         }
     }
-    // Row items spread over the CTAs first (item = CTA + grid * thread), partials all in flight.
-    const int items = (drows + irows) * t;
-    const int item = blockIdx.x + gridDim.x * threadIdx.x;
-    float pv[kH5MaxSlices], rsc = 0.0f;
-    if (item < items) {
-        const int tok = item % t, rr = item / t, pr = rr < drows ? rr : dpad + rr - drows;
+    // A warp per row (CTA-major, so the rows spread over the CTAs): lane p holds slice p's
+    // partials for all 16 tokens (64 contiguous bytes).
+    const int warps = blockDim.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int rr = blockIdx.x + gridDim.x * (threadIdx.x / VELOX_WARP);
+    const bool row_ok = rr < drows + irows;
+    float4 pv[kH5Tok / 4];
+    float rsc = 0.0f;
+    if (row_ok) {
+        const int pr = rr < drows ? rr : dpad + rr - drows;
 #pragma unroll
-        for (int p = 0; p < kH5MaxSlices; ++p)
-            pv[p] = p < slices ? __ldcg(part + (static_cast<size_t>(p) * prow + pr) * kH5Tok + tok) : 0.0f;
+        for (int i = 0; i < kH5Tok / 4; ++i)
+            pv[i] = lane < slices
+                        ? __ldcg(reinterpret_cast<const float4*>(part + (static_cast<size_t>(lane) * prow + pr) * kH5Tok) + i)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (rr < drows) rsc = h5_row_scale(down, dn, k, drow0 + rr);
     }
+    (void)warps;
+    for (int x = threadIdx.x; x < kH5Tok * 16; x += blockDim.x) inv[x] = 0.0f;
+    __syncthreads();
     for (int x = threadIdx.x; x < t * streams; x += blockDim.x) {
         const int tok = x / streams, s = x % streams;
         float sv[kH5MaxSlices];
@@ -268,24 +299,33 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
         float v = 0.0f;
 #pragma unroll
         for (int p = 0; p < kH5MaxSlices; ++p) v += sv[p];
-        inv[x] = rsqrtf(v / static_cast<float>(dim) + eps);
+        inv[tok * 16 + s] = rsqrtf(v / static_cast<float>(dim) + eps);
     }
     __syncthreads();
-    if (item < items) {
-        const int tok = item % t, rr = item / t;
-        float v = 0.0f;
-        for (int s = 0; s < streams; ++s) {
-            float d = 0.0f;
+    if (row_ok) {
+        // Each slice's partial times its stream's inverse norm, then one fixed-order warp sum per
+        // token; lane tok keeps token tok's total.
+        const float* pf = reinterpret_cast<const float*>(pv);
+        const int s = lane < slices ? lane / per : 0;
+        // Branch-free over all 16 tokens (past t the partials are zero padding), so the 16
+        // shuffle trees interleave.
+        float v[kH5Tok];
 #pragma unroll
-            for (int p = 0; p < kH5MaxSlices; ++p)
-                if (p >= s * per && p < (s + 1) * per) d += pv[p];
-            v += d * inv[tok * streams + s];
-        }
-        if (rr < drows) {
-            v *= rsc;
-            lo[static_cast<size_t>(tok) * drows + rr] = v * h5_sigmoid(v);
-        } else {
-            inj[static_cast<size_t>(tok) * irows + rr - drows] = v;
+        for (int tok = 0; tok < kH5Tok; ++tok) v[tok] = lane < slices ? pf[tok] * inv[tok * 16 + s] : 0.0f;
+#pragma unroll
+        for (int o = VELOX_WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int tok = 0; tok < kH5Tok; ++tok) v[tok] += __shfl_xor_sync(0xffffffffu, v[tok], o);
+        float mine = 0.0f;
+#pragma unroll
+        for (int tok = 0; tok < kH5Tok; ++tok) mine = lane == tok ? v[tok] : mine;
+        if (lane < t) {
+            if (rr < drows) {
+                const float v = mine * rsc;
+                lo[static_cast<size_t>(lane) * drows + rr] = v * h5_sigmoid(v);
+            } else {
+                inj[static_cast<size_t>(lane) * irows + rr - drows] = mine;
+            }
         }
     }
     for (int i = gtid; i < n4; i += nthreads) {
@@ -305,30 +345,33 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
             v.x = fmaf(yv.x, w, v.x), v.y = fmaf(yv.y, w, v.y), v.z = fmaf(yv.z, w, v.z), v.w = fmaf(yv.w, w, v.w);
             reinterpret_cast<float4*>(r)[i] = v;
         }
-        const float iv = inv[tok * streams + s];
+        const float iv = inv[tok * 16 + s];
         reinterpret_cast<float4*>(xn)[i] =
             make_float4(v.x * iv * gn.x, v.y * iv * gn.y, v.z * iv * gn.z, v.w * iv * gn.w);
     }
 }
 
-// One CTA per 16 columns d0.. of every stream; warp s computes the gate rows s * dim + d0 + 0..15.
+// One CTA per 16 columns d0.. of every stream; warps s and s + streams compute the two K halves of
+// the gate rows s * dim + d0 + 0..15 (the second adds its sums through shared memory).
 template <int NT>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(512)
 hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, const uint8_t* __restrict__ up,
                   long long un, long long urow0, int rank, float* __restrict__ h, int t, int streams, int dim) {
     __shared__ uint4 frag[NT][16][32];
     __shared__ float term[8][kH5Tok * 16];
     const int d0 = blockIdx.x * 16, k = streams * dim;
-    const int tid = threadIdx.x, s = tid / VELOX_WARP, lane = tid % VELOX_WARP, g = lane / 4, q = lane % 4;
+    const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP, g = lane / 4, q = lane % 4;
+    const int s = warp % streams, half = warp / streams, nwarps = 2 * streams;
     const long long row0 = urow0 + static_cast<long long>(s) * dim + d0 + g;
-    uint4 w0[4], w1[4];
+    uint4 w0[2], w1[2];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int jj = 0; jj < 2; ++jj) {
+        const int j = 2 * half + jj;
         const bool ok = 64 * j < rank;
-        w0[j] = ok ? __ldg(reinterpret_cast<const uint4*>(up + row0 * rank + 64 * j + 16 * q))
-                   : make_uint4(0u, 0u, 0u, 0u);
-        w1[j] = ok ? __ldg(reinterpret_cast<const uint4*>(up + (row0 + 8) * rank + 64 * j + 16 * q))
-                   : make_uint4(0u, 0u, 0u, 0u);
+        w0[jj] = ok ? __ldg(reinterpret_cast<const uint4*>(up + row0 * rank + 64 * j + 16 * q))
+                    : make_uint4(0u, 0u, 0u, 0u);
+        w1[jj] = ok ? __ldg(reinterpret_cast<const uint4*>(up + (row0 + 8) * rank + 64 * j + 16 * q))
+                    : make_uint4(0u, 0u, 0u, 0u);
     }
     const float rs0 = h5_row_scale(up, un, rank, row0), rs1 = h5_row_scale(up, un, rank, row0 + 8);
     // The xn values this lane's gates multiply, requested now.
@@ -338,50 +381,59 @@ hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, co
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int tok = nt * 8 + 2 * q + (e & 1), c = g + 8 * (e >> 1);
-            xv[nt][e] = tok < t ? __ldg(xn + static_cast<size_t>(tok) * k + static_cast<size_t>(s) * dim + d0 + c) : 0.0f;
+            xv[nt][e] = tok < t && half == 0 ? __ldg(xn + static_cast<size_t>(tok) * k + static_cast<size_t>(s) * dim + d0 + c) : 0.0f;
         }
-    // lo (all tokens, zero padded): loads batched, then each token's scale, then the fragments.
-    __shared__ float4 los4[NT * 8 * 256 / 4];
+    // lo per warp and token (lane l holds values 8 l .. 8 l + 7): the token's scale by a warp
+    // max, then its fragments; one CTA barrier before the MMA.
     __shared__ float scl[NT * 8];
-    const int quads = NT * 8 * rank / 4;
-    constexpr int PER = NT * 8 * 256 / 4 / 128;  // blockDim >= 128 (streams >= 4) covers it
     {
-        float4 a[PER];
+        constexpr int MAXT = NT;  // NT * 8 tokens over >= 8 warps
+        float4 a[MAXT][2];
+        const bool lane_ok = 8 * lane < rank;
 #pragma unroll
-        for (int p = 0; p < PER; ++p) {
-            const int i = tid + p * 128, tok = i / (rank / 4), p0 = 4 * (i % (rank / 4));
-            a[p] = i < quads && tok < t && tid < 128
-                       ? __ldg(reinterpret_cast<const float4*>(lo + static_cast<size_t>(tok) * rank + p0))
-                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < MAXT; ++i) {
+            const int tok = warp + nwarps * i;
+            const bool ok = tok < t && lane_ok;
+            const float4* lp = reinterpret_cast<const float4*>(lo + static_cast<size_t>(tok) * rank + 8 * lane);
+            a[i][0] = ok ? __ldg(lp) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            a[i][1] = ok ? __ldg(lp + 1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 #pragma unroll
-        for (int p = 0; p < PER; ++p) {
-            const int i = tid + p * 128;
-            if (i < quads && tid < 128) los4[i] = a[p];
+        for (int i = 0; i < MAXT; ++i) {
+            const int tok = warp + nwarps * i;
+            if (tok >= NT * 8) break;
+            float m = fmaxf(fmaxf(fmaxf(fabsf(a[i][0].x), fabsf(a[i][0].y)), fmaxf(fabsf(a[i][0].z), fabsf(a[i][0].w))),
+                            fmaxf(fmaxf(fabsf(a[i][1].x), fabsf(a[i][1].y)), fmaxf(fabsf(a[i][1].z), fabsf(a[i][1].w))));
+#pragma unroll
+            for (int o = VELOX_WARP / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float c = h5_pow2_scale(m);
+            if (lane == 0) scl[tok] = c;
+            if (lane_ok) {
+                h5_put(frag, tok, 8 * lane, make_float4(a[i][0].x * c, a[i][0].y * c, a[i][0].z * c, a[i][0].w * c));
+                h5_put(frag, tok, 8 * lane + 4,
+                       make_float4(a[i][1].x * c, a[i][1].y * c, a[i][1].z * c, a[i][1].w * c));
+            }
         }
     }
     __syncthreads();
-    for (int tok = s; tok < NT * 8; tok += streams) {
-        float m = 0.0f;
-        for (int c = lane; c < rank; c += VELOX_WARP) m = fmaxf(m, fabsf(reinterpret_cast<const float*>(los4)[tok * rank + c]));
+    __shared__ float4 hi_half[8][NT][32];
+    float accs[NT][4];
 #pragma unroll
-        for (int o = VELOX_WARP / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) scl[tok] = h5_pow2_scale(m);
-    }
-    __syncthreads();
-    for (int i = tid; i < quads; i += blockDim.x) {
-        const int tok = i / (rank / 4), p0 = 4 * (i % (rank / 4));
-        const float4 a = los4[i];
-        const float c = scl[tok];
-        h5_put(frag, tok, p0, make_float4(a.x * c, a.y * c, a.z * c, a.w * c));
+    for (int nt = 0; nt < NT; ++nt) {
+        float lo4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) accs[nt][e] = 0.0f;
+        h5_mma_slice<2>(accs[nt], lo4, w0, w1, frag[nt], lane, 2 * half, rank / 16);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) accs[nt][e] += lo4[e];
+        if (half == 1) hi_half[s][nt][lane] = make_float4(accs[nt][0], accs[nt][1], accs[nt][2], accs[nt][3]);
     }
     __syncthreads();
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f}, lo4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        h5_mma_slice(acc, lo4, w0, w1, frag[nt], lane, rank / 16);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) acc[e] += lo4[e];
+        if (half == 1) break;
+        const float4 o = hi_half[s][nt][lane];
+        const float acc[4] = {accs[nt][0] + o.x, accs[nt][1] + o.y, accs[nt][2] + o.z, accs[nt][3] + o.w};
         const float u0 = 1.0f / scl[nt * 8 + 2 * q], u1 = 1.0f / scl[nt * 8 + 2 * q + 1];
         const float gate[4] = {acc[0] * u0 * rs0, acc[1] * u1 * rs0, acc[2] * u0 * rs1, acc[3] * u1 * rs1};
 #pragma unroll
@@ -414,7 +466,7 @@ extern "C" int velox_5090_hc_lo(float* r, const float* norm, const uint8_t* down
     if (t < 1 || t > kH5Tok || streams < 1 || streams * dim > kH5MaxSlices * kH5Slice || dim % kH5Slice != 0 ||
         drows < 1 ||
         irows < 0 || irows > kH5MaxInj || (irows > 0 && injw == nullptr) ||
-        (drows + irows) * t > kH5FinishCtas * 256)
+        drows + irows > kH5FinishCtas * 8)
         return VELOX_ERR_UNSUPPORTED;
     static H5Scratch sc;
     const int slices = streams * dim / kH5Slice;
@@ -442,8 +494,8 @@ extern "C" int velox_5090_hc_mix_up(const float* xn, const float* lo, const uint
     if (t < 1 || t > kH5Tok || streams < 4 || streams > 8 || dim % 16 != 0 || rank % 64 != 0 || rank > 256)
         return VELOX_ERR_UNSUPPORTED;
     if (t <= 8)
-        hc5_mix_up_kernel<1><<<dim / 16, streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+        hc5_mix_up_kernel<1><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
     else
-        hc5_mix_up_kernel<2><<<dim / 16, streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+        hc5_mix_up_kernel<2><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
     return velox_launch_status();
 }
