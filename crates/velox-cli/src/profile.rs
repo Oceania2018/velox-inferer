@@ -544,6 +544,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn attention_precision(&self, s: AttnShape) -> velox_core::AttnPrecision {
         self.inner.attention_precision(s)
     }
+    fn attention_sparse_precision(&self, s: &AttnShape) -> velox_core::AttnPrecision {
+        self.inner.attention_sparse_precision(s)
+    }
     fn attention_replays(&self, s: AttnShape) -> bool {
         self.inner.attention_replays(s)
     }
@@ -988,16 +991,17 @@ impl<B: Backend> Backend for Profiled<B> {
     #[allow(clippy::too_many_arguments)]
     fn hc_lo(
         &self,
-        r: &B::Buffer,
+        r: &mut B::Buffer,
         norm: &B::Buffer,
         down: &WeightView<'_, B::Buffer>,
         inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         s: HcPreShape,
     ) -> Result<()> {
         self.time("hc_lo", || {
-            self.inner.hc_lo(r, norm, down, inject, xn, lo, s)
+            self.inner.hc_lo(r, norm, down, inject, combine, xn, lo, s)
         })
     }
     fn hc_mix_up(

@@ -932,12 +932,16 @@ pub fn hc_lo<B>(
     down: &WeightView<'_, B>,
     down_slots: usize,
     inject: Option<(&WeightView<'_, B>, usize, usize)>,
+    combine: Option<(usize, usize, HcCombineShape)>,
     xn: usize,
     lo: usize,
     s: &HcPreShape,
 ) -> Result<()> {
     let wide = streams("hc_lo", s.rows, s.streams, s.dim)?;
     need("hc_lo r", r, wide)?;
+    if let Some((y, inj, c)) = combine {
+        hc_combine(r, y, inj, &c)?;
+    }
     need("hc_lo norm", norm, s.wide())?;
     for (what, w) in [("down", Some(down)), ("inject", inject.map(|i| i.0))] {
         if let Some(w) = w {

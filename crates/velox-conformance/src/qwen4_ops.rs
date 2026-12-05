@@ -4,8 +4,8 @@
 //! other caches; the fused hyper-connection pre-mix (`hc_lo`, `hc_mix_up`).
 
 use velox_core::backend::{
-    ple_hash_ctl, ActQuant, AttnShape, Backend, HcPreShape, PleEmbedShape, QsaPoolShape,
-    QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
+    ple_hash_ctl, ActQuant, AttnShape, Backend, HcCombineIn, HcPreShape, PleEmbedShape,
+    QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
 use velox_core::quant::quantize_activations;
@@ -77,13 +77,59 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     const F8: WeightFormat = WeightFormat::Fp8RowBf16;
     const B16: WeightFormat = WeightFormat::Bf16;
     for rows in [1, 8, 16] {
-        s.hc_pre(rows, 4, 2048, 256, (F8, 0), Some((B16, 4, 0)), (F8, 0))?;
+        let comb = Some((4, 0));
+        s.hc_pre(
+            rows,
+            4,
+            2048,
+            256,
+            (F8, 0),
+            Some((B16, 4, 0)),
+            (F8, 0),
+            comb,
+        )?;
     }
-    s.hc_pre(3, 2, 128, 24, (B16, 5), Some((F8, 3, 2)), (B16, 7))?;
-    s.hc_pre(5, 3, 256, 40, (F8, 2), None, (F8, 1))?;
-    s.hc_pre(2, 5, 384, 136, (F8, 0), Some((B16, 11, 1)), (F8, 3))?;
-    s.hc_pre(4, 2, 48, 24, (B16, 0), Some((B16, 2, 0)), (B16, 0))?;
-    s.hc_pre(20, 4, 256, 64, (F8, 0), Some((B16, 4, 0)), (F8, 0))?;
+    s.hc_pre(
+        3,
+        2,
+        128,
+        24,
+        (B16, 5),
+        Some((F8, 3, 2)),
+        (B16, 7),
+        Some((5, 1)),
+    )?;
+    s.hc_pre(5, 3, 256, 40, (F8, 2), None, (F8, 1), None)?;
+    s.hc_pre(
+        2,
+        5,
+        384,
+        136,
+        (F8, 0),
+        Some((B16, 11, 1)),
+        (F8, 3),
+        Some((7, 2)),
+    )?;
+    s.hc_pre(
+        4,
+        2,
+        48,
+        24,
+        (B16, 0),
+        Some((B16, 2, 0)),
+        (B16, 0),
+        Some((2, 0)),
+    )?;
+    s.hc_pre(
+        20,
+        4,
+        256,
+        64,
+        (F8, 0),
+        Some((B16, 4, 0)),
+        (F8, 0),
+        Some((4, 0)),
+    )?;
     // attention_sparse at Qwen4-35B-A3B decode and verify widths: selections long enough to split
     // across CTAs and merge, every cache format, plus an odd head size.
     for kv in [
@@ -114,6 +160,19 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
             kv: KvFormat::Bf16,
         },
         515,
+    )?;
+    // A prefill chunk at the full budget, over the production FP8 cache: the width at which
+    // variants may take a tensor-core kernel (and report it via attention_sparse_precision).
+    s.attention_sparse(
+        AttnShape {
+            tokens: 64,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            pos0: 3000,
+            kv: KvFormat::Fp8,
+        },
+        2051,
     )?;
     Ok(())
 }
@@ -203,6 +262,7 @@ impl<B: Backend> Suite<'_, B> {
         down: (WeightFormat, usize),
         inject: Option<(WeightFormat, usize, usize)>,
         up: (WeightFormat, usize),
+        combine: Option<(usize, usize)>,
     ) -> Result<()> {
         let shape = HcPreShape {
             rows,
@@ -216,7 +276,7 @@ impl<B: Backend> Suite<'_, B> {
             down.0.name(),
             up.0.name(),
             inject.map_or("none".into(), |(f, n, _)| format!("{}x{n}", f.name()))
-        );
+        ) + if combine.is_some() { " +combine" } else { "" };
         // Residual rows of varied scale per stream, norm gains near the model's.
         let mut r = self.rng.vec(rows * wide, 2.0);
         for (i, v) in r.iter_mut().enumerate() {
@@ -228,6 +288,9 @@ impl<B: Backend> Suite<'_, B> {
         let ibytes = inject.map(|(f, n, extra)| random_weight(&mut self.rng, f, n + extra, wide));
         let un = wide + up.1;
         let ubytes = random_weight(&mut self.rng, up.0, un, rank);
+        // The previous block's output and injection logits (ld x rows, read at col).
+        let y = self.rng.vec(rows * dim, 1.0);
+        let inj_prev = self.rng.vec(rows * combine.map_or(1, |c| c.0), 2.0);
 
         // hc_lo
         let (dc, ic) = (
@@ -247,11 +310,19 @@ impl<B: Backend> Suite<'_, B> {
             vec![0.0; rows * rank],
             vec![0.0; rows * inj_n.max(1)],
         );
+        let mut r_w = r.clone();
+        let comb_c = combine.map(|(ld, col)| HcCombineIn {
+            y: &y,
+            inject: &inj_prev,
+            inject_ld: ld,
+            inject_col: col,
+        });
         CpuBackend.hc_lo(
-            &r,
+            &mut r_w,
             &norm,
             &dview_c,
             iview_c.as_ref().map(|v| (v, &mut inj_w)),
+            comb_c,
             &mut xn_w,
             &mut lo_w,
             shape,
@@ -267,7 +338,14 @@ impl<B: Backend> Suite<'_, B> {
         let iview = inject
             .zip(id.as_ref())
             .map(|((f, n, extra), b)| WeightView::full(b, f, n + extra, wide).rows(extra, n));
-        let (rd, nd) = (self.b.upload(&r)?, self.b.upload(&norm)?);
+        let (mut rd, nd) = (self.b.upload(&r)?, self.b.upload(&norm)?);
+        let (yd, ipd) = (self.b.upload(&y)?, self.b.upload(&inj_prev)?);
+        let comb_d = combine.map(|(ld, col)| HcCombineIn {
+            y: &yd,
+            inject: &ipd,
+            inject_ld: ld,
+            inject_col: col,
+        });
         let mut xnd = self.b.alloc(rows * wide)?;
         let mut lod = self.b.alloc(rows * rank)?;
         let mut injd = self.b.alloc(rows * inj_n.max(1))?;
@@ -302,14 +380,19 @@ impl<B: Backend> Suite<'_, B> {
             _ => None,
         };
         self.b.hc_lo(
-            &rd,
+            &mut rd,
             &nd,
             &dview,
             iview.as_ref().map(|v| (v, &mut injd)),
+            comb_d,
             &mut xnd,
             &mut lod,
             shape,
         )?;
+        if combine.is_some() {
+            let r_g = fetch(self.b, &rd, rows * wide)?;
+            self.record(format!("hc_lo r {tag}"), Some(Op::HcLo), &r_g, &r_w, 1e-6);
+        }
         let xn_g = fetch(self.b, &xnd, rows * wide)?;
         let lo_g = fetch(self.b, &lod, rows * rank)?;
         self.record(

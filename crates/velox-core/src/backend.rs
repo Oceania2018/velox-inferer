@@ -857,6 +857,38 @@ impl HcPreShape {
     }
 }
 
+/// The previous block's hyper-connection write-back, folded into [`Backend::hc_lo`]: before
+/// anything else `r[t][s][d] += y[t][d] · 2 sigmoid(inject[t·inject_ld + inject_col + s])`, as
+/// [`Backend::hc_combine`] does. `inject` holds the previous mixer's logits; it is a separate
+/// buffer from the `inj` the call writes.
+pub struct HcCombineIn<'a, Buf> {
+    pub y: &'a Buf,
+    pub inject: &'a Buf,
+    pub inject_ld: usize,
+    pub inject_col: usize,
+}
+
+impl<Buf> Clone for HcCombineIn<'_, Buf> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Buf> Copy for HcCombineIn<'_, Buf> {}
+
+impl<Buf> HcCombineIn<'_, Buf> {
+    /// The [`HcCombineShape`] of this write-back over `s`'s rows.
+    pub fn shape(&self, s: &HcPreShape) -> HcCombineShape {
+        HcCombineShape {
+            rows: s.rows,
+            streams: s.streams,
+            dim: s.dim,
+            inject_ld: self.inject_ld,
+            inject_col: self.inject_col,
+        }
+    }
+}
+
 /// `x[r][..dim] *= sigmoid(gate[gate_offset + r * gate_stride])` for `rows` rows of `x`
 /// (`[rows, dim]`): one scalar gate per row, e.g. a column of a wider projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2127,6 +2159,11 @@ pub trait Backend {
     fn attention_precision(&self, _shape: AttnShape) -> AttnPrecision {
         AttnPrecision::Exact
     }
+    /// The operand precision `attention_sparse` uses for this shape, as
+    /// [`Self::attention_precision`] reports it for `attention`.
+    fn attention_sparse_precision(&self, _shape: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
     /// Whether `attention` of this shape may run inside a replayed graph step (its kernel reads
     /// the per-call position and caches from staged values). Batched speculative windows stay
     /// within the widths this allows.
@@ -2701,17 +2738,20 @@ pub trait Backend {
         inject: &Self::Buffer,
         shape: HcCombineShape,
     ) -> Result<()>;
-    /// Hyper-connection pre-mix, first half: `xn = rms_norm_groups(r, norm)` (`[rows, wide]`, one
-    /// norm per stream), `lo = silu(linear(xn, down))` (`[rows, down.rows]`) and, with `inject`,
-    /// `inj = linear(xn, inject)` (`[rows, inject.rows]`). The default runs those ops in sequence
-    /// (activations rounded as `linear` rounds them); fused kernels keep activations exact.
+    /// Hyper-connection pre-mix, first half: with `combine`, first the previous block's
+    /// write-back into `r` ([`HcCombineIn`]); then `xn = rms_norm_groups(r, norm)` (`[rows, wide]`,
+    /// one norm per stream), `lo = silu(linear(xn, down))` (`[rows, down.rows]`) and, with
+    /// `inject`, `inj = linear(xn, inject)` (`[rows, inject.rows]`). The default runs those ops in
+    /// sequence (activations rounded as `linear` rounds them); fused kernels keep activations
+    /// exact.
     #[allow(clippy::too_many_arguments)]
     fn hc_lo(
         &self,
-        r: &Self::Buffer,
+        r: &mut Self::Buffer,
         norm: &Self::Buffer,
         down: &WeightView<'_, Self::Buffer>,
         inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
         xn: &mut Self::Buffer,
         lo: &mut Self::Buffer,
         shape: HcPreShape,
@@ -2724,11 +2764,15 @@ pub trait Backend {
             inject
                 .as_ref()
                 .map(|(w, inj)| (*w, self.len(w.buf), self.len(inj))),
+            combine.map(|c| (self.len(c.y), self.len(c.inject), c.shape(&shape))),
             self.len(xn),
             self.len(lo),
             &shape,
         )?;
         let t = shape.rows;
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
         self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
         self.linear(xn, down, lo, t)?;
         self.silu(lo, t * down.rows)?;
@@ -2884,7 +2928,8 @@ pub trait Backend {
     ) -> Result<()>;
     /// [`Self::attention`] in which token `t` attends only to the cache positions listed in
     /// `sel[t·sel_len ..][.. sel_len]` (i32 bits; negative entries are skipped), each below
-    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_precision`] reports for `shape`.
+    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_sparse_precision`] reports for
+    /// `shape`.
     #[allow(clippy::too_many_arguments)]
     fn attention_sparse(
         &self,

@@ -14,10 +14,10 @@ use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
-    GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape, Im2colShape, KvStoreShape,
-    LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, WeightView,
-    GRAPH_STATIC,
+    GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape, HcPreShape, Im2colShape,
+    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
+    QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape,
+    WeightView, GRAPH_STATIC,
 };
 use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
@@ -948,6 +948,11 @@ pub trait CudaKernels: Send + Sync {
         AttnPrecision::Exact
     }
 
+    /// The operand precision of `attention_sparse`; see [`Backend::attention_sparse_precision`].
+    fn attention_sparse_precision(&self, _s: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
+
     /// Whether `attention` of this shape may run in a replayed graph step; see
     /// [`Backend::attention_replays`]. The portable kernels stage their position and caches for
     /// any shape, but a variant that routes some shapes to kernels taking them by value must
@@ -1466,14 +1471,19 @@ pub trait CudaKernels: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn hc_lo(
         &self,
-        r: &CudaBuffer,
+        r: &mut CudaBuffer,
         norm: &CudaBuffer,
         down: &WeightView<'_, CudaBuffer>,
         mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
         xn: &mut CudaBuffer,
         lo: &mut CudaBuffer,
         shape: HcPreShape,
     ) -> Result<()> {
+        // The portable fused kernel reads r from every CTA, so the write-back runs first.
+        if let Some(c) = combine {
+            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
         let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
         if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
             return Ok(());
@@ -2789,10 +2799,11 @@ impl Backend for CudaBackend {
     #[allow(clippy::too_many_arguments)]
     fn hc_lo(
         &self,
-        r: &CudaBuffer,
+        r: &mut CudaBuffer,
         norm: &CudaBuffer,
         down: &WeightView<'_, CudaBuffer>,
         inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
         xn: &mut CudaBuffer,
         lo: &mut CudaBuffer,
         shape: HcPreShape,
@@ -2803,12 +2814,14 @@ impl Backend for CudaBackend {
             down,
             down.buf.len,
             inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
             xn.len,
             lo.len,
             &shape,
         )?;
         self.timed("hc_lo", || {
-            self.kernels.hc_lo(r, norm, down, inject, xn, lo, shape)
+            self.kernels
+                .hc_lo(r, norm, down, inject, combine, xn, lo, shape)
         })
     }
 
@@ -3510,6 +3523,10 @@ impl Backend for CudaBackend {
 
     fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
         self.kernels.attention_precision(s)
+    }
+
+    fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
+        self.kernels.attention_sparse_precision(s)
     }
 
     fn attention_replays(&self, s: AttnShape) -> bool {

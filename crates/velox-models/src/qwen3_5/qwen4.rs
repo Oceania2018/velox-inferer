@@ -13,7 +13,7 @@
 //! history and n-gram context are two more entries of `Session::conv`.
 
 use velox_core::backend::{
-    DilatedConvShape, HcCombineShape, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
 };
 
 use super::weights::{HcWeights, PleWeights, QsaWeights};
@@ -26,9 +26,11 @@ pub(super) struct Q4Bufs<B: Backend> {
     /// Per-stream normalised residual and mixer gates `[t, wide]`.
     xn: B::Buffer,
     gate: B::Buffer,
-    /// `[t, rank]`, `[t, streams]`.
+    /// `[t, rank]`; the inject logits `[t, streams]` of the attention mixer and of the FFN mixer
+    /// (each read by the write-back the next mixer's `hc_lo` folds in, so never the one it writes).
     lo: B::Buffer,
     inj: B::Buffer,
+    inj_ffn: B::Buffer,
     /// Token ids (u32 bits) of the chunk, the PLE n-gram context after it, and the PLE rows.
     ids: B::Buffer,
     hist: B::Buffer,
@@ -86,6 +88,7 @@ impl<B: Backend> Qwen35Text<B> {
             gate: a(t * wide)?,
             lo: a(t * q.hc_rank)?,
             inj: a(t * q.streams)?,
+            inj_ffn: a(t * q.streams)?,
             ids: a(t)?,
             hist: a(2)?,
             ple_e: a(t * embed)?,
@@ -148,10 +151,32 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
-    /// `ws.h = mix(R)` and `inj` (when the mixer has inject gates) for rows `0 .. t` of `r`.
-    fn hc_pre(&self, b: &B, hc: &HcWeights, q4: &mut Q4Bufs<B>, h: &mut B::Buffer, t: usize) -> Result<()> {
-        let Q4Bufs { r, xn, lo, gate, inj, .. } = q4;
-        self.hc_premix(b, hc, r, xn, lo, gate, hc.inject.as_ref().map(|_| inj), h, t)
+    /// `ws.h = mix(R)` and the mixer's inject logits for rows `0 .. t` of `r`: the attention
+    /// mixer's into `inj`, the FFN mixer's into `inj_ffn`. With `combine`, the previous block's
+    /// write-back `R += y · 2 sigmoid(logits)` (the other mixer's logits) runs first, inside
+    /// `hc_lo`.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_pre(
+        &self,
+        b: &B,
+        hc: &HcWeights,
+        q4: &mut Q4Bufs<B>,
+        h: &mut B::Buffer,
+        y: &B::Buffer,
+        ffn: bool,
+        combine: bool,
+        t: usize,
+    ) -> Result<()> {
+        let Q4Bufs { r, xn, lo, gate, inj, inj_ffn, .. } = q4;
+        let (out, prev) = if ffn { (inj_ffn, &*inj) } else { (inj, &*inj_ffn) };
+        let combine = combine.then(|| HcCombineIn {
+            y,
+            inject: prev,
+            inject_ld: self.q4().streams,
+            inject_col: 0,
+        });
+        let inj = hc.inject.as_ref().map(|_| out);
+        self.hc_premix(b, hc, r, xn, lo, gate, inj, combine, h, t)
     }
 
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
@@ -163,11 +188,12 @@ impl<B: Backend> Qwen35Text<B> {
         &self,
         b: &B,
         hc: &HcWeights,
-        r: &B::Buffer,
+        r: &mut B::Buffer,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         gate: &mut B::Buffer,
         inj: Option<&mut B::Buffer>,
+        combine: Option<HcCombineIn<'_, B::Buffer>>,
         out: &mut B::Buffer,
         t: usize,
     ) -> Result<()> {
@@ -183,17 +209,18 @@ impl<B: Backend> Qwen35Text<B> {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
-        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, xn, lo, shape)?;
+        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, combine, xn, lo, shape)?;
         b.hc_mix_up(xn, lo, &w.view(&hc.up), gate, out, shape)
     }
 
-    /// `R += y · 2 sigmoid(inj)` per stream.
+    /// The FFN block's write-back `R += y · 2 sigmoid(inj_ffn)` per stream on its own, for a
+    /// reader of `R` other than the next layer's `hc_lo` (the PLE layer, the final mixer).
     fn hc_post(&self, b: &B, q4: &mut Q4Bufs<B>, y: &B::Buffer, t: usize) -> Result<()> {
         let q = self.q4();
         b.hc_combine(
             &mut q4.r,
             y,
-            &q4.inj,
+            &q4.inj_ffn,
             HcCombineShape {
                 rows: t,
                 streams: q.streams,
@@ -216,7 +243,7 @@ impl<B: Backend> Qwen35Text<B> {
         b.copy(&q4.r, row * wide, &mut q4.ple_gv, 0, wide)?;
         let _ = (last, q);
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, last_n, 1)
+        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, None, last_n, 1)
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -302,12 +329,21 @@ impl<B: Backend> Qwen35Text<B> {
                 b.graph_break()?;
             }
             let hc = l.hc.as_ref().expect("Qwen4 layer has hyper-connections");
+            // The previous layer's FFN write-back is folded into this layer's first hc_lo, unless
+            // the PLE block reads R before it.
+            let mut pending = li > 0;
             if let (Some(pw), Some(pc)) = (&hc.ple, &q.ple) {
+                if pending {
+                    let Workspace { q4, y, .. } = &mut *ws;
+                    self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
+                    pending = false;
+                }
                 self.ple_block(b, s, ws, pw, pc, ids, pos0, t, &cuts, snaps, n_gdn)?;
             }
             {
-                let Workspace { q4, h, .. } = &mut *ws;
-                self.hc_pre(b, &hc.attn, q4.as_mut().expect("Qwen4 workspace"), h, t)?;
+                let Workspace { q4, h, y, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?;
             }
             if li > 0 {
                 self.capture_features_from_h(b, ws, li - 1, t)?;
@@ -413,14 +449,14 @@ impl<B: Backend> Qwen35Text<B> {
             {
                 let Workspace { q4, h, y, .. } = &mut *ws;
                 let q4 = q4.as_mut().expect("Qwen4 workspace");
-                self.hc_post(b, q4, y, t)?;
-                self.hc_pre(b, &hc.ffn, q4, h, t)?;
+                self.hc_pre(b, &hc.ffn, q4, h, y, true, true, t)?;
             }
             self.mlp(b, ws, l, t, HTwin::NONE)?;
-            {
-                let Workspace { q4, y, .. } = &mut *ws;
-                self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
-            }
+        }
+        if !w.layers.is_empty() {
+            // The last FFN write-back: the final mixer reads R.
+            let Workspace { q4, y, .. } = &mut *ws;
+            self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
         }
         // The draft conditioning after the last layer is the final mixer's input mix; DFlash2 on
         // Qwen4 captures layers whose L + 1 exists, so nothing more to capture here.
@@ -912,7 +948,7 @@ impl<B: Backend> Qwen35Text<B> {
         let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
         let _ = (c, q);
         let Q4Bufs { r, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, r, xn, lo, gate, None, out, t)
+        self.hc_premix(b, hc, r, xn, lo, gate, None, None, out, t)
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
