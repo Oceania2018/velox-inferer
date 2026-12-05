@@ -15,11 +15,13 @@ An each_image question the reranker judges is first understood by the chat model
 text across requests, bounded by `VELOX_PIPELINE_UNDERSTAND_MS`). `retrieve`: the reranker alone, its
 top K unverified (production Flickr: gold top-1 0.887 vs 0.767 with the chat model verifying).
 `exclude` / `reason`: retrieval by the base (or the images least like what is excluded), and the chat
-model verifies the original description on the reranker's top ceil(1.5 K); only verified relevant
-items reach the top K (weak set precision@8 0.95 vs 0.56 reranker alone). Rank questions: the
+model verifies the original description on exactly the reranker's top K (no backfill); only
+verified relevant items reach the top K (weak set precision@8 0.95 vs 0.56 reranker alone). Rank questions: the
 reranker alone unless `reasoning_top_k` > 0. `"pipeline": {"reasoning_top_k", "verify",
-"understand"}`; `VELOX_PIPELINE_K` (8), `_VERIFY` (1.5), `_UNDERSTAND`, `_UNDERSTAND_MS` (800). The
-automatic image prefilter keeps FG-CLIP's top 16 above 32 images (`VELOX_RERANK_AUTO_IMAGES_KEEP`).
+"understand"}`; `VELOX_PIPELINE_K` (8), `_VERIFY` (1), `_UNDERSTAND`, `_UNDERSTAND_MS` (800). Above
+32 images the automatic image prefilter is a sampled cutoff: FG-CLIP's ranking in 10 segments, the
+reranker scores each head, segments kept until two consecutive heads score below 0.3 (at most 64
+images; `VELOX_RERANK_PROBE_SEGMENTS` / `_MIN` / `_MAX_KEEP`, request `prefilter.probe`).
 
 ## 2026-12-05 · #TBD · feat: Qwen3-VL-Reranker judges System One rank and each_image noul (`--rerank-artifact`)
 `velox import-qwen3-vl-reranker` makes a standalone .vi of Qwen3-VL-Reranker-2B (FP8 rows, MLP down

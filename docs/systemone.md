@@ -100,11 +100,12 @@ threshold. The chat model understands an each_image description once, and the ro
    - `retrieve` (and rank questions by default): the reranker alone. The top K are the
      reranker's top K, marked unverified: `noul` / similarity `null`, `"verified": false`.
    - `exclude`, `reason` (and rank questions with `reasoning_top_k` > 0): the chat model judges
-     the ORIGINAL description (it reads negations and counts) on the reranker's top
-     `ceil(verify * K)` in one scoring pass. The top K are the verified items it judges relevant
+     the ORIGINAL description (it reads negations and counts) on exactly the reranker's top K
+     (`verify` x K, 1 by default) in one scoring pass. The top K are those it judges relevant
      (noul P >= 0.5; rank similarity >= the question's `threshold`), by its value with the
-     reranker's order breaking ties; fewer than K pass: fewer are returned, never unverified
-     ones. Only retrieval uses `base` / `excluded`; the chat model's prompt is the original.
+     reranker's order breaking ties; when some fail, fewer are returned, never backfilled or
+     padded with unverified ones. Only retrieval uses `base` / `excluded`; the chat model's prompt
+     is the original. A stage 0 timeout counts as `reason` and so also verifies only the top K.
 
 Without stage 0 (`understand: false`, K > 0) the chat model verifies. On production (Qwen3.8-27B,
 the 150 Flickr queries) the chat model's verification of ordinary descriptions lowered gold top-1
@@ -119,7 +120,7 @@ exclusion split is short, and the timeout bounds what remains.
 Per question, `"pipeline": {"reasoning_top_k": 0..256, "verify": <factor 1..16>, "understand":
 bool}` (`k` is accepted for `reasoning_top_k`; `"verify": false` means `reasoning_top_k` 0).
 K defaults to `VELOX_PIPELINE_K` (8) for each_image and 0 for rank; 0 never runs the chat model
-(nor stage 0). `VELOX_PIPELINE_VERIFY` (1.5) and `VELOX_PIPELINE_UNDERSTAND` (on) are the other
+(nor stage 0). `VELOX_PIPELINE_VERIFY` (1) and `VELOX_PIPELINE_UNDERSTAND` (on) are the other
 defaults. An unverified top list is K long, or for K = 0 the question's `limit` / 8.
 
 Answers keep the chat model's format with these additions:
@@ -153,10 +154,27 @@ verification take one as any chat request does.
 reranker-judged question without one gets an automatic prefilter when it has many items: a rank
 question with more than `VELOX_RERANK_AUTO_TEXT` (64) candidates keeps the 64 best by the
 embedding model (query: the state, the default instruction), an each_image question over more
-than `VELOX_RERANK_AUTO_IMAGES` (32) images FG-CLIP 2's best `VELOX_RERANK_AUTO_IMAGES_KEEP` (16;
-query: the retrieval text, then the state). A score floor is not used by default: FG-CLIP scores
-are so peaked that over 60 Flickr queries a 0.3 floor passed a median of one image (0-4) and kept
-the gold image 82% of the time, while the top 16 kept it 99.3%. The answer then carries the usual
+than `VELOX_RERANK_AUTO_IMAGES` (32) images the sampled cutoff:
+
+- FG-CLIP 2 ranks every image (query: the retrieval text, then the state); the ranked list is
+  cut into `VELOX_RERANK_PROBE_SEGMENTS` (10) equal segments;
+- the reranker scores each segment's first image, in the same call as the first segment's images
+  (no pass of its own);
+- segments are kept from the top while their head scores at least `VELOX_RERANK_PROBE_MIN`
+  (0.3); one low head alone does not cut, the cut falls before the first of two consecutive low
+  heads; the first segment is always kept, at most `VELOX_RERANK_PROBE_MAX_KEEP` (64) images;
+- the reranker then scores the kept images it has not scored yet (a second call when there are
+  any); the probe scores are reused.
+
+A request asks for it with `"prefilter": {"query"?, "probe": {"segments"?, "min"?, "max_keep"?}}`
+(each_image; exclusive with `top_k`, which keeps the fixed cut); the answer's `prefilter.probe`
+reports `segments`, `segment_len`, the `heads`' scores and `kept_segments`, and `judged` counts the
+kept images. An exclusion retrieved by what it excludes (no base) does not probe: it keeps the
+`VELOX_RERANK_AUTO_IMAGES_KEEP` (16) images least like it. The cut reads the reranker's scores of
+a few heads, coarse decisions, never an item's answer. On production the FP8 reranker scored the
+correct Flickr image p10 0.47 / p50 0.71 / p90 0.83; a fixed FG-CLIP floor does not work (scores
+are so peaked that over 60 Flickr queries a 0.3 floor passed a median of one image), and a fixed
+top 16 misses relevant images when many match. The answer then carries the usual
 prefilter fields (`coarse`, `prefilter`, skipped items), or `"prefilter": "unavailable"` without
 the coarse model (every item judged). Up to the threshold every item is judged (no recall loss).
 The thresholds come from the
