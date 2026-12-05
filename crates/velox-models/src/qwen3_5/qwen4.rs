@@ -404,9 +404,9 @@ impl<B: Backend> Qwen35Text<B> {
         // The draft conditioning after the last layer is the final mixer's input mix; DFlash2 on
         // Qwen4 captures layers whose L + 1 exists, so nothing more to capture here.
         if ws.keep_rows && ws.rows {
-            return Err(Error::Unsupported(
-                "Qwen4: final hidden rows (MTP drafting) are not wired".into(),
-            ));
+            // The rows the head reads: the final mixer's output (no norm after it).
+            let Workspace { q4, rows_hidden, .. } = &mut *ws;
+            self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), rows_hidden, t)?;
         }
         // The open block's first rotary position, for pooling it once it completes.
         let end = pos0 + t;
