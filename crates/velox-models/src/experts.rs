@@ -20,6 +20,9 @@ pub struct ExpertRecords<B: Backend> {
     pub down: ExpertMatrix,
     /// `records` is device memory (every expert resident): no slots are needed.
     pub on_device: bool,
+    /// Activation policies of gate/up's input and of down's ([`ExpertBank::act`], `down_act`).
+    pub act: ActPolicy,
+    pub down_act: ActPolicy,
 }
 
 const UNMAPPED: i32 = -1;
@@ -104,7 +107,8 @@ impl<B: Backend> ExpertCache<B> {
             gate: rec.gate,
             up: rec.up,
             down: rec.down,
-            act: ActPolicy::AllowA8,
+            act: rec.act,
+            down_act: rec.down_act,
         }
     }
 

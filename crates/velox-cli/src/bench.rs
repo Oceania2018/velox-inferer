@@ -234,6 +234,7 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
         up: m(c.gate, gb, c.width, c.hidden),
         down: m(c.down, 2 * gb, c.hidden, c.width),
         act: ActPolicy::AllowA8,
+        down_act: ActPolicy::AllowA8,
     };
     println!(
         "moe_experts {}/{} {} experts [{}, {}] k={}  {:.2} MB per expert  on {}",

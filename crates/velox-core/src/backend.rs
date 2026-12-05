@@ -910,7 +910,10 @@ pub struct ExpertBank<'a, Buf> {
     pub gate: ExpertMatrix,
     pub up: ExpertMatrix,
     pub down: ExpertMatrix,
+    /// Policy of gate and up's input (`x`).
     pub act: ActPolicy,
+    /// Policy of down's input (the SwiGLU product): an `AllowA4` here carries its own divisor.
+    pub down_act: ActPolicy,
 }
 
 impl<Buf> ExpertBank<'_, Buf> {
@@ -922,6 +925,15 @@ impl<Buf> ExpertBank<'_, Buf> {
     /// Model width (`gate.k`).
     pub fn hidden(&self) -> usize {
         self.gate.k
+    }
+
+    /// How down's input is rounded when [`Backend::moe_experts_act`] reports `act` (the rounding
+    /// of `x`): NVFP4 takes down's own divisor; every other rounding applies to both inputs.
+    pub fn down_quant(&self, act: ActQuant) -> ActQuant {
+        match (act, self.down_act) {
+            (ActQuant::Nvfp4 { .. }, ActPolicy::AllowA4 { divisor }) => ActQuant::Nvfp4 { divisor },
+            _ => act,
+        }
     }
 }
 

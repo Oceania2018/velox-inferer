@@ -589,6 +589,8 @@ impl<'a, B: Backend> Loader<'a, B> {
             up: mat(up.0, offsets[1], wi, h),
             down: mat(down.0, offsets[2], h, wi),
             on_device: false,
+            act: ActPolicy::AllowA8,
+            down_act: ActPolicy::AllowA8,
         });
         Ok(self.experts.len() - 1)
     }

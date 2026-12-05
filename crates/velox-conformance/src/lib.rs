@@ -2846,6 +2846,7 @@ impl<B: Backend> Suite<'_, B> {
         rows: usize,
         k: usize,
         policy: ActPolicy,
+        down_policy: ActPolicy,
     ) -> Result<()> {
         let gb = gate_fmt.payload_bytes(width, hidden);
         let db = down_fmt.payload_bytes(hidden, width);
@@ -2914,8 +2915,10 @@ impl<B: Backend> Suite<'_, B> {
             up,
             down,
             act: policy,
+            down_act: down_policy,
         };
         let act = self.b.moe_experts_act(&bank, rows);
+        let down_act = bank.down_quant(act);
         let want = moe_reference(
             &records,
             record_bytes,
@@ -2924,7 +2927,7 @@ impl<B: Backend> Suite<'_, B> {
             &weights,
             &x,
             k,
-            act,
+            (act, down_act),
         )?;
         let (xd, idd, wd) = (
             self.b.upload(&x)?,
@@ -3633,7 +3636,7 @@ fn moe_reference(
     weights: &[f32],
     x: &[f32],
     k: usize,
-    act: ActQuant,
+    (act, down_act): (ActQuant, ActQuant),
 ) -> Result<Vec<f32>> {
     let (hidden, width) = (gate.k, gate.rows);
     let rows = x.len() / hidden;
@@ -3660,7 +3663,7 @@ fn moe_reference(
                     (a / (1.0 + (-a).exp()) * dot(&xq, &u[i * hidden..(i + 1) * hidden])) as f32
                 })
                 .collect();
-            quantize_activations(&mut h, width, act);
+            quantize_activations(&mut h, width, down_act);
             let w = f64::from(weights[r * k + j]);
             for (c, a) in acc.iter_mut().enumerate() {
                 *a += w * dot(&h, &dn[c * width..(c + 1) * width]);
@@ -4621,35 +4624,45 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     {
         use velox_core::ggml::GgmlType::{Iq2S, Iq2Xxs, Q4K};
         use WeightFormat::{Bf16, Ggml, Nvfp4};
-        let a8 = ActPolicy::AllowA8;
+        let (a8, a16) = (ActPolicy::AllowA8, ActPolicy::A16Only);
         // Decode, a verify window and a prefill chunk where experts take several 64-row tiles.
-        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 24, 512, 256, 1, 10, a8)?;
-        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q4K), 24, 512, 256, 8, 6, a8)?;
-        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 12, 256, 512, 130, 4, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 24, 512, 256, 1, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q4K), 24, 512, 256, 8, 6, a8, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 12, 256, 512, 130, 4, a8, a8)?;
         // Odd widths (partial tiles everywhere) and bf16 records.
-        s.moe_experts(Bf16, Bf16, 7, 40, 70, 5, 3, ActPolicy::A16Only)?;
+        s.moe_experts(Bf16, Bf16, 7, 40, 70, 5, 3, a16, a16)?;
         // Qwen3.8-Flash-Next IQ2_XS geometry: IQ2_S / IQ2_XXS / IQ1_M gate and up, Q2_0 down,
         // at decode, verify and prefill widths.
         use velox_core::ggml::GgmlType::{Iq1M, Q2_0};
-        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 1, 10, a8)?;
-        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q2_0), 24, 640, 2560, 8, 10, a8)?;
-        s.moe_experts(Ggml(Iq1M), Ggml(Q2_0), 24, 640, 2560, 3, 10, a8)?;
-        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 40, 10, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 1, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q2_0), 24, 640, 2560, 8, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq1M), Ggml(Q2_0), 24, 640, 2560, 3, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 40, 10, a8, a8)?;
         // Qwen3.6-35B-A3B: NVFP4 experts (width 512, hidden 2048, top-8) and its MTP head's
         // bf16 experts, at decode, verify and prefill widths.
         for rows in [1, 3, 40] {
-            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, ActPolicy::A16Only)?;
+            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a16, a16)?;
         }
-        s.moe_experts(Bf16, Bf16, 16, 512, 2048, 2, 8, ActPolicy::A16Only)?;
-        // TEMP (local only): NVFP4 experts under AllowA8, as ExpertCache::bank hands them.
+        s.moe_experts(Bf16, Bf16, 16, 512, 2048, 2, 8, a16, a16)?;
+        // NVFP4 experts under AllowA8 (the default ExpertCache::bank policy).
         for rows in [1, 2, 3, 4, 16, 17, 40, 130] {
-            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a8)?;
+            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a8, a8)?;
         }
-        s.moe_experts(Nvfp4, Nvfp4, 300, 256, 512, 70, 10, a8)?;
+        s.moe_experts(Nvfp4, Nvfp4, 300, 256, 512, 70, 10, a8, a8)?;
+        // Qwen4-35B-A3B: NVFP4 experts under AllowA4 with the artifact's two calibrated divisors
+        // (x for gate and up, the SwiGLU product for down), at verify widths and around them.
+        let (a4x, a4h) = (
+            ActPolicy::AllowA4 { divisor: 3.25 },
+            ActPolicy::AllowA4 { divisor: 0.75 },
+        );
+        for rows in [1, 2, 5, 8, 16, 17, 40] {
+            s.moe_experts(Nvfp4, Nvfp4, 41, 512, 2048, rows, 8, a4x, a4h)?;
+        }
+        s.moe_experts(Nvfp4, Nvfp4, 41, 1024, 1024, 7, 10, a4x, a4h)?;
         // The MTP head's IQ4_NL experts at decode, verify and prefill widths.
         use velox_core::ggml::GgmlType::Iq4Nl;
         for rows in [1, 2, 4, 16, 40] {
-            s.moe_experts(Ggml(Iq4Nl), Ggml(Iq4Nl), 24, 640, 2560, rows, 10, a8)?;
+            s.moe_experts(Ggml(Iq4Nl), Ggml(Iq4Nl), 24, 640, 2560, rows, 10, a8, a8)?;
         }
     }
     for (block0, blocks, ratio, dim, rot) in

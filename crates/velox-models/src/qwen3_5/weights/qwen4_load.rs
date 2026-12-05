@@ -7,7 +7,7 @@
 
 use velox_core::backend::Backend;
 use velox_core::format::{align256, WeightFormat};
-use velox_core::{Error, ExpertMatrix, Result};
+use velox_core::{ActPolicy, Error, ExpertMatrix, Result};
 use velox_weights::{Artifact, ObjectKind};
 
 use super::super::config::{MoeConfig, PleConfig, TextConfig};
@@ -141,6 +141,17 @@ impl<B: Backend> Loader<'_, B> {
         let gu = self.batched_parts(&p("moe/experts/gate"), &p("moe/experts/up"), e, 2 * wi, h)?;
         let (did, _) = self.binding(&p("moe/experts/down"))?;
         let down = BatchedNvfp4::read(self.art, &did, e, h, wi)?;
+        // The artifact's calibrated policies (gate and up share x's divisor, down has its own);
+        // VELOX_MOE_NO_A4 holds the experts' activations to A8 or better.
+        let (mut act, mut down_act) = (
+            self.policy(&p("moe/experts/gate"))
+                .meet(self.policy(&p("moe/experts/up"))),
+            self.policy(&p("moe/experts/down")),
+        );
+        if std::env::var_os("VELOX_MOE_NO_A4").is_some() {
+            act = act.meet(ActPolicy::AllowA8);
+            down_act = down_act.meet(ActPolicy::AllowA8);
+        }
         // Each matrix 256-aligned in its record, records a multiple of 16 bytes (as
         // `expert_records`).
         let al = |x: usize| x.div_ceil(256) * 256;
@@ -177,6 +188,8 @@ impl<B: Backend> Loader<'_, B> {
             up: mat(offsets[1], wi, h),
             down: mat(offsets[2], h, wi),
             on_device: device,
+            act,
+            down_act,
         });
         Ok(self.experts.len() - 1)
     }

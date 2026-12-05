@@ -516,6 +516,8 @@ impl<B: Backend> Loader<'_, B> {
             up: m(up.2, offsets[1], w, h),
             down: m(down.2, offsets[2], h, w),
             on_device: false,
+            act: ActPolicy::AllowA8,
+            down_act: ActPolicy::AllowA8,
         })
     }
 
