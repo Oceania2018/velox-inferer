@@ -213,14 +213,29 @@ is loaded (see "Text route" below).
    FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (16) images in one scoring pass. `pipeline.top` lists
    the ones it judges relevant (P >= 0.5) by P (coarse rank breaks ties), at most K, never padded.
 
-The 16, the 2 and the slope are operator settings only: a request's prefilter `top_k`, `min_score` and `probe`, and
-`pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
-used); no request field changes how many images the chat model judges. The sampled cutoff needs
+The slope is an operator setting. How many images the chat model judges is the server's (2 and 16)
+unless the question sets `pipeline.retrieve_top` / `pipeline.reason_top` (see the table below); a
+request's prefilter `top_k`, `min_score` and `probe`, and `pipeline.verify`, are ignored on this route
+(its prefilter `query` and `max_num_patches` are used). The sampled cutoff needs
 the reranker and is not used. Answers carry `pipeline: {"mode": "clip27", "candidates",
 "verified", "k", "relevant"?, "judged_ranks"?, "anchor"? (retrieve), "stage0"?, "top"}` (`judged_ranks`: the coarse
 ranks of the images the chat model judged) and the prefilter's `coarse` / `prefilter` fields
 as usual. The each_image limit counts 16 prompts per `exclude` / `reason` question and 2 per `retrieve`
 question (none with `reasoning_top_k` 0).
+
+### Per-question knobs (`"pipeline"` of a question)
+
+Absent fields keep the server's defaults, so existing callers behave as before. The values used are
+echoed in the answer's `pipeline`. Out of range is a 400 that names the range, and the request's cap
+of 256 chat-model prompts still applies (a 400 naming it, never a silent clamp). choice and score
+each_image questions keep using `prefilter.top_k`.
+
+| field | FG-CLIP route (each_image noul) | text route (rank, `"judge": "rerank"`) |
+|---|---|---|
+| `retrieve_top` | FG-CLIP's top images the chat model scores as anchors when stage 0 says `retrieve`; 0..16, default `VELOX_PIPELINE_ANCHOR_TOP` (2); 0: no chat model, FG-CLIP's top K (`limit` / 8) answer unverified with only their FG-CLIP `coarse` scores (uncalibrated) | the reranker's top candidates the chat model grades when stage 0 says `retrieve`; 0..64, default `VELOX_TEXT_RETRIEVE_TOP` (32); 0: the reranker's probability, unverified |
+| `reason_top` | FG-CLIP's top images the chat model judges for `exclude` / `reason`; 0..64, default `VELOX_PIPELINE_REASON_TOP` (16); 0: no chat model, so exclusions and conditions go unchecked (FG-CLIP's top K, unverified) | not used (`VELOX_TEXT_EXCLUDE_TOP` / `VELOX_TEXT_REASON_TOP`, 32) |
+| `reasoning_top_k` | 0: no stage 0, no chat model; other values set the top list's length | 0: no stage 0, no chat model (the reranker alone for every class); other values change nothing |
+| `understand` | false: no stage 0 (counts as `reason`) | false: no stage 0 (counts as `reason`) |
 
 ### Text route: the text reranker and the chat model
 

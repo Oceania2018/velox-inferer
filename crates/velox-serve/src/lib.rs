@@ -1603,10 +1603,9 @@ impl Server {
                 // The chat model judges reason_top images unless stage 0 says retrieve.
                 if pipeline::Settings::of(q).k == 0 {
                     0
-                } else if understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve) {
-                    pipeline::anchor_top().min(n)
                 } else {
-                    pipeline::reason_top().min(n)
+                    let retrieve = understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
+                    clip_top(q, retrieve).min(n)
                 }
             } else if self.reranks(q) {
                 pipeline::Settings::of(q).k.min(n)
@@ -1805,7 +1804,11 @@ impl Server {
                 });
                 // retrieve: FG-CLIP's top anchor_top() for the chat model to anchor on.
                 let retrieve = understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
-                p.top_k = if retrieve { pipeline::anchor_top() } else { pipeline::reason_top() };
+                // 0 (FG-CLIP alone): its top K still answer, unverified.
+                p.top_k = match clip_top(q, retrieve) {
+                    0 => pipeline::default_k(),
+                    n => n,
+                };
                 p.min_score = None;
                 p.probe = None;
                 req.questions[i].prefilter = Some(p);
@@ -1878,15 +1881,19 @@ impl Server {
             // retrieve: the chat model judges FG-CLIP's top anchor_top() and the rest is calibrated
             // from the anchor; exclude / reason: it judges the top reason_top().
             let retrieve = class == pipeline::Class::Retrieve;
+            // A question's retrieve_top / reason_top of 0: FG-CLIP alone (no chat model).
+            let verifying = s.k > 0 && clip_top(q, retrieve) > 0;
             plans.push((q.name.clone(), pipeline::ClipPlan {
                 list: if s.k > 0 { s.k } else { pipeline::default_k() },
-                verifying: s.k > 0,
+                verifying,
                 kept: Vec::new(),
                 order,
                 candidates: n_images,
                 stage0: (!info.is_null()).then_some(info),
-                anchor_slope: (s.k > 0 && retrieve).then(pipeline::anchor_slope),
+                anchor_slope: (verifying && retrieve).then(pipeline::anchor_slope),
                 z: ranked.logits.clone(),
+                retrieve_top: clip_top(q, true),
+                reason_top: clip_top(q, false),
             }));
         }
         for (name, plan) in plans.iter_mut() {
@@ -2472,6 +2479,18 @@ pub fn image_query(q: &systemone::Question) -> (&str, &str) {
         "instructions" => (IMAGE_INSTRUCTION, q.instructions.as_str()),
         "prefilter" => (IMAGE_INSTRUCTION, q.prefilter.as_ref().map_or(q.instructions.as_str(), |p| p.query.as_str())),
         _ => (q.instructions.as_str(), q.state.as_str()),
+    }
+}
+
+/// Images of FG-CLIP's order the chat model judges for an each_image question on the FG-CLIP route:
+/// a `retrieve` description's anchors (the question's `pipeline.retrieve_top`, else
+/// [`pipeline::anchor_top`]) or an `exclude` / `reason` one's (`pipeline.reason_top`, else
+/// [`pipeline::reason_top`]).
+fn clip_top(q: &systemone::Question, retrieve: bool) -> usize {
+    if retrieve {
+        q.pipeline.retrieve_top.unwrap_or_else(pipeline::anchor_top)
+    } else {
+        q.pipeline.reason_top.unwrap_or_else(pipeline::reason_top)
     }
 }
 

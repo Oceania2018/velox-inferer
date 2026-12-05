@@ -159,14 +159,24 @@ pub struct PipelineOpts {
     pub verify: Option<f64>,
     /// Whether the description is classified first (stage 0).
     pub understand: Option<bool>,
-    /// Text route (see `crate::pipeline::TextPlan`): candidates the chat model grades when stage 0
-    /// says `retrieve` (0..=[`MAX_RETRIEVE_TOP`]; 0: the reranker alone); `None`: the server's
-    /// `VELOX_TEXT_RETRIEVE_TOP`.
+    /// Candidates the chat model grades when stage 0 says `retrieve`. Text route (see
+    /// `crate::pipeline::TextPlan`): 0..=[`MAX_RETRIEVE_TOP`], 0 the reranker alone, `None` the
+    /// server's `VELOX_TEXT_RETRIEVE_TOP`. FG-CLIP route (each_image noul): FG-CLIP's top images
+    /// the chat model anchors on, 0..=[`MAX_IMAGE_RETRIEVE_TOP`], 0 FG-CLIP alone, `None` the
+    /// server's `VELOX_PIPELINE_ANCHOR_TOP`.
     pub retrieve_top: Option<usize>,
+    /// FG-CLIP route only: FG-CLIP's top images the chat model judges for `exclude` / `reason`
+    /// (0..=[`MAX_REASON_TOP`]; 0: FG-CLIP alone, exclusions unchecked); `None`: the server's
+    /// `VELOX_PIPELINE_REASON_TOP`. The text route ignores it.
+    pub reason_top: Option<usize>,
 }
 
-/// The largest `pipeline.retrieve_top` a request may ask for.
+/// The largest `pipeline.retrieve_top` a request may ask for (text route).
 pub const MAX_RETRIEVE_TOP: usize = 64;
+/// The largest `pipeline.retrieve_top` of an each_image question.
+pub const MAX_IMAGE_RETRIEVE_TOP: usize = 16;
+/// The largest `pipeline.reason_top`.
+pub const MAX_REASON_TOP: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -976,6 +986,11 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
                 }
             },
         };
+        if each_image && q.pipeline.retrieve_top.is_some_and(|n| n > MAX_IMAGE_RETRIEVE_TOP) {
+            return Err(bad_request(format!(
+                "{param}.pipeline.retrieve_top must be an integer in [0, {MAX_IMAGE_RETRIEVE_TOP}] for each_image questions"
+            )));
+        }
         if layout.is_some() && !each_image {
             return Err(bad_request(format!("{param}.each_image_layout needs each_image")));
         }
@@ -1112,6 +1127,18 @@ fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiErr
                     .filter(|n| *n <= MAX_RETRIEVE_TOP as u64)
                     .ok_or_else(|| {
                         bad_request(format!("{param}.pipeline.retrieve_top must be an integer in [0, {MAX_RETRIEVE_TOP}]"))
+                    })? as usize,
+            )
+        }
+    }
+    match p.get("reason_top") {
+        None | Some(Value::Null) => {}
+        Some(n) => {
+            o.reason_top = Some(
+                n.as_u64()
+                    .filter(|n| *n <= MAX_REASON_TOP as u64)
+                    .ok_or_else(|| {
+                        bad_request(format!("{param}.pipeline.reason_top must be an integer in [0, {MAX_REASON_TOP}]"))
                     })? as usize,
             )
         }

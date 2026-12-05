@@ -145,6 +145,10 @@ pub struct ClipPlan {
     pub anchor_slope: Option<f64>,
     /// FG-CLIP's raw logit per image (before the sigmoid).
     pub z: Vec<f32>,
+    /// The anchors (`retrieve`) and the judged images (`exclude` / `reason`) in use: the question's
+    /// `pipeline.retrieve_top` / `reason_top`, else [`anchor_top`] / [`reason_top`]; echoed.
+    pub retrieve_top: usize,
+    pub reason_top: usize,
 }
 
 impl ClipPlan {
@@ -194,6 +198,7 @@ pub fn finish_clip(plan: &ClipPlan, entry: &mut Value) {
         (plan.order.iter().copied().take(plan.list).collect(), None)
     };
     let mut p = json!({"mode": "clip27", "candidates": plan.candidates,
+                       "retrieve_top": plan.retrieve_top, "reason_top": plan.reason_top,
                        "verified": if plan.verifying { plan.kept.len() } else { 0 }, "k": plan.list, "top": top});
     if let Some(r) = relevant {
         p["relevant"] = r.into();
@@ -573,6 +578,7 @@ pub fn finish_anchored(plan: &ClipPlan, entry: &mut Value) -> bool {
     let relevant = top.len();
     top.sort_by(|x, y| y.1.total_cmp(&x.1).then(r(&x.0).cmp(&r(&y.0))));
     let mut p = json!({"mode": "clip27", "candidates": plan.candidates, "verified": judged.len(), "k": plan.list,
+                       "retrieve_top": plan.retrieve_top, "reason_top": plan.reason_top,
                        "relevant": relevant, "judged_ranks": plan.judged_ranks(),
                        "anchor": {"rank": r(&a), "p": pa, "slope": slope},
                        "top": top.into_iter().take(plan.list).map(|t| t.0).collect::<Vec<_>>()});
@@ -1039,7 +1045,7 @@ mod tests {
 
     #[test]
     fn clip_answers_judged_and_unjudged() {
-        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None, anchor_slope: None, z: Vec::new() };
+        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None, anchor_slope: None, z: Vec::new(), retrieve_top: 2, reason_top: 16 };
         let mut entry = json!({"images": [{"type": "noul", "noul": 0.9}, {"type": "noul", "noul": 0.2},
                                           Value::Null, {"type": "noul", "noul": 0.9}]});
         finish_clip(&plan, &mut entry);

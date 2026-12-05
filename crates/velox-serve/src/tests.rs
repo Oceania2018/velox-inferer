@@ -1560,3 +1560,62 @@ fn many_rank_candidates_need_a_prefilter_off_the_text_route() {
                         &text_rank("pump", 300, json!({"judge": "rerank", "prefilter": {"top_k": 10}})).to_string());
     assert_eq!(s, 200, "{out}");
 }
+
+#[test]
+fn image_route_per_question_judged_counts() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(NoReranker(Reranking { calls }, 0)));
+    let images: Vec<String> = (0..40).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let body = |instructions: &str, pipeline: Value| {
+        json!({"state": "photos", "images": images, "questions": {"q": {"type": "noul", "instructions": instructions,
+               "each_image": true, "pipeline": pipeline}}})
+    };
+    let ask = |b: Value| -> Value {
+        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    // Defaults (no fields): 2 anchors for retrieve, 16 for reason, both echoed.
+    let v = ask(body("a dog", json!({})));
+    assert_eq!(v["usage"]["output_tokens"], 2, "{v}");
+    assert_eq!(v["answers"]["q"]["pipeline"]["retrieve_top"], 2);
+    assert_eq!(v["answers"]["q"]["pipeline"]["reason_top"], 16);
+    // retrieve_top 4: four anchors.
+    let v = ask(body("a dog", json!({"retrieve_top": 4})));
+    assert_eq!(v["usage"]["output_tokens"], 4, "{v}");
+    assert_eq!(v["answers"]["q"]["pipeline"]["judged_ranks"], json!([0, 1, 2, 3]));
+    assert_eq!(v["answers"]["q"]["pipeline"]["retrieve_top"], 4);
+    // retrieve_top 0: no chat model, FG-CLIP's own order (its top K).
+    let v = ask(body("a dog", json!({"retrieve_top": 0})));
+    assert_eq!(v["usage"]["output_tokens"], 0, "{v}");
+    assert_eq!(v["answers"]["q"]["pipeline"]["top"], json!([0, 1, 2, 3, 4, 5, 6, 7]), "{v}");
+    assert!(v["answers"]["q"]["images"][0]["coarse"]["score"].is_number());
+    // reason_top 8 for a reasoning description; retrieve_top does not apply to it.
+    let v = ask(body("two dogs", json!({"reason_top": 8, "retrieve_top": 1})));
+    assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
+    assert_eq!(v["answers"]["q"]["pipeline"]["verified"], 8);
+    assert_eq!(v["answers"]["q"]["pipeline"]["reason_top"], 8);
+    // reason_top 0: no chat model.
+    let v = ask(body("two dogs", json!({"reason_top": 0})));
+    assert_eq!(v["usage"]["output_tokens"], 0, "{v}");
+    // Out of range: 400s that name the range.
+    for (p, msg) in [(json!({"retrieve_top": 17}), "pipeline.retrieve_top must be an integer in [0, 16] for each_image"),
+                     (json!({"reason_top": 65}), "pipeline.reason_top must be an integer in [0, 64]"),
+                     (json!({"reason_top": -1}), "pipeline.reason_top must be an integer in [0, 64]")] {
+        let (s, out) = http(port, "POST", "/v1/systemone", &body("two dogs", p).to_string());
+        assert_eq!(s, 400, "{out}");
+        assert!(out.contains(msg), "{out}");
+    }
+    // The request's chat-model prompt cap still holds: 5 questions x 64 judged images > 256.
+    let mut qs = serde_json::Map::new();
+    for i in 0..5 {
+        qs.insert(format!("q{i}"), json!({"type": "noul", "instructions": format!("two dogs {i}"), "each_image": true,
+                                          "pipeline": {"reason_top": 64}}));
+    }
+    let images64: Vec<String> = (0..64).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let (s, out) = http(port, "POST", "/v1/systemone",
+                        &json!({"state": "photos", "images": images64, "questions": qs}).to_string());
+    assert_eq!(s, 400, "{out}");
+    assert!(out.contains("at most 256"), "{out}");
+}

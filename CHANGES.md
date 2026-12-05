@@ -37,7 +37,10 @@ reranker-alone accuracy on the fresh label set 0.610 -> 0.772, and the reranker 
 new scores `retrieve` questions grade the reranker's top 48 (`VELOX_TEXT_RETRIEVE_TOP`, was 24): live, 5
 paired tags, fresh overall 0.827 -> 0.839 (retrieve 0.845 -> 0.874), ~+120 ms; since rerank19 the default is 32
 (fresh 0.831, ~80 ms less than 48) and a question may set its own with `"pipeline": {"retrieve_top": N}` (0..64,
-0 = the reranker alone; applies when stage 0 says retrieve; echoed in `pipeline.retrieve_top`). Offline vs the chat model over every candidate,
+0 = the reranker alone; applies when stage 0 says retrieve; echoed in `pipeline.retrieve_top`). each_image noul
+questions on the FG-CLIP route take `"pipeline": {"retrieve_top": 0..16, "reason_top": 0..64}` too (FG-CLIP's top
+images the 27B anchors on for retrieve, default 2; judges for exclude / reason, default 16; 0 = FG-CLIP alone),
+echoed in the answer; absent fields keep the defaults and the 256-prompt cap still applies. Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 
