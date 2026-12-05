@@ -114,6 +114,19 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         },
         515,
     )?;
+    // A prefill chunk at the full budget, over the production FP8 cache: the width at which
+    // variants may take a tensor-core kernel (and report it via attention_sparse_precision).
+    s.attention_sparse(
+        AttnShape {
+            tokens: 64,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            pos0: 3000,
+            kv: KvFormat::Fp8,
+        },
+        2051,
+    )?;
     Ok(())
 }
 
