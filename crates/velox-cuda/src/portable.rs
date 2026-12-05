@@ -2,7 +2,9 @@
 //! tuned kernels do not cover. Each wrapper re-validates, so it is safe to call directly.
 
 use velox_core::backend::PoolShape;
+use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
+use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape,
@@ -1175,6 +1177,26 @@ extern "C" {
         heads: i32,
         head_dim: i32,
     ) -> i32;
+    fn velox_portable_lookup_u8(src: *const u8, lut: *const f32, dst: *mut f32, len: i64) -> i32;
+    fn velox_portable_probe_pool(
+        u: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        width: i32,
+        seqs: i32,
+    ) -> i32;
+    fn velox_portable_attention_pool(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        seqs: i32,
+    ) -> i32;
     fn velox_portable_layer_norm(
         x: *const f32,
         w: *const f32,
@@ -1257,6 +1279,113 @@ pub fn attention_full(
             )
         },
         "portable attention_full",
+    )
+}
+
+/// [`attention_full`] over `seqs` equal-length sequences back to back: one launch per sequence
+/// over its own rows.
+pub fn attention_full_seqs(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    check::attention_full_seqs(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+    let n = s.tokens / seqs;
+    let stride = n * s.heads * s.head_dim;
+    for i in 0..seqs {
+        let off = i * stride;
+        // SAFETY: buffer extents validated above; sequence i's rows lie inside them.
+        status(
+            unsafe {
+                velox_portable_attention_full(
+                    q.as_ptr().add(off),
+                    k.as_ptr().add(off),
+                    v.as_ptr().add(off),
+                    out.as_mut_ptr().add(off),
+                    to_i32("tokens", n)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                )
+            },
+            "portable attention_full",
+        )?;
+    }
+    Ok(())
+}
+
+/// `dst[i] = lut[src byte i]` (see [`velox_core::Backend::lookup_u8`]).
+pub fn lookup_u8(src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+    check::lookup_u8(src.len(), lut.len(), dst.len(), len)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_lookup_u8(
+                src.as_ptr().cast::<u8>(),
+                lut.as_ptr(),
+                dst.as_mut_ptr(),
+                len as i64,
+            )
+        },
+        "portable lookup_u8",
+    )
+}
+
+/// Fixed probes pooling whole rows of each of `seqs` sequences (see
+/// [`velox_core::Backend::probe_pool`]).
+pub fn probe_pool(
+    u: &CudaBuffer,
+    x: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: ProbePoolShape,
+    seqs: usize,
+) -> Result<()> {
+    check::probe_pool(u.len(), x.len(), out.len(), &s, seqs)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_probe_pool(
+                u.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                to_i32("tokens", s.tokens / seqs)?,
+                to_i32("heads", s.heads)?,
+                to_i32("width", s.width)?,
+                to_i32("seqs", seqs)?,
+            )
+        },
+        "portable probe_pool",
+    )
+}
+
+/// One shared query per head pooled over each of `seqs` sequences (see
+/// [`velox_core::Backend::attention_pool`]).
+pub fn attention_pool(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    check::attention_pool(q.len(), k.len(), v.len(), out.len(), &s, seqs)?;
+    // SAFETY: extents validated above.
+    status(
+        unsafe {
+            velox_portable_attention_pool(
+                q.as_ptr(),
+                k.as_ptr(),
+                v.as_ptr(),
+                out.as_mut_ptr(),
+                to_i32("tokens", s.tokens / seqs)?,
+                to_i32("heads", s.heads)?,
+                to_i32("head_dim", s.head_dim)?,
+                to_i32("seqs", seqs)?,
+            )
+        },
+        "portable attention_pool",
     )
 }
 
@@ -2124,6 +2253,84 @@ pub fn attention_ranges(
         },
         "portable attention_ranges",
     )
+}
+
+extern "C" {
+    fn velox_portable_attention_seqs_tile_rows() -> i32;
+    fn velox_portable_attention_seqs(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        tiles: *const u32,
+        n_tiles: i32,
+        heads: i32,
+        kv_heads: i32,
+        d: i32,
+    ) -> i32;
+}
+
+/// `(first row, end row, sequence start)` of every query tile of `rows` rows: tiles cover each
+/// sequence's rows and never cross a sequence.
+pub fn seqs_tiles(starts: &[u32], rows: u32) -> Vec<u32> {
+    let mut t = Vec::new();
+    for w in starts.windows(2) {
+        let mut a = w[0];
+        while a < w[1] {
+            let e = (a + rows).min(w[1]);
+            t.extend([a, e, w[0]]);
+            a = e;
+        }
+    }
+    t
+}
+
+/// Causal attention of sequences packed back to back (see
+/// [`velox_core::Backend::attention_causal_seqs`]): tiled FP32 kernel for head_dim 64 and 128,
+/// [`attention_ranges`] over the call's own rows otherwise.
+pub fn attention_causal_seqs(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    starts: &[u32],
+    s: SeqsAttnShape,
+) -> Result<()> {
+    check::attention_causal_seqs(q.len(), k.len(), v.len(), out.len(), starts, &s)?;
+    // SAFETY: a constant.
+    let rows = unsafe { velox_portable_attention_seqs_tile_rows() } as u32;
+    let tiles = seqs_tiles(starts, rows);
+    let bytes: Vec<u8> = tiles.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let t = stage(&bytes)?;
+    if graph_mode() == GraphMode::Replay {
+        return Ok(());
+    }
+    // SAFETY: extents and starts validated above; t holds the tiles, each inside one sequence.
+    let r = unsafe {
+        velox_portable_attention_seqs(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_mut_ptr(),
+            t.cast(),
+            to_i32("tiles", tiles.len() / 3)?,
+            to_i32("heads", s.heads)?,
+            to_i32("kv_heads", s.kv_heads)?,
+            to_i32("head_dim", s.head_dim)?,
+        )
+    };
+    if r != -1 {
+        return status(r, "portable attention_causal_seqs");
+    }
+    let pool = PoolShape {
+        rows: s.tokens,
+        heads: s.heads,
+        kv_heads: s.kv_heads,
+        head_dim: s.head_dim,
+        pool_rows: s.tokens,
+        kv: KvFormat::F32,
+    };
+    attention_ranges(q, k, v, out, &velox_core::backend::causal_seqs_ranges(starts), pool)
 }
 
 pub fn im2col_3x3s2(x: &CudaBuffer, y: &mut CudaBuffer, s: Im2colShape) -> Result<()> {
