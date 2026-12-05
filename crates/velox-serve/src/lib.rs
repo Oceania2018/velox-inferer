@@ -1098,7 +1098,7 @@ impl Server {
             .filter(|(_, (_, inverted, _))| *inverted)
             .map(|(n, _)| n.clone())
             .collect();
-        self.auto_prefilter(&mut req, &understood);
+        self.auto_prefilter(&mut req);
         let mut pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
@@ -1327,10 +1327,6 @@ impl Server {
             let (order, mut picked) = systemone::candidates(by, top_k, floor);
             // The sampled cutoff: the first `max_keep` images and every segment's head go on;
             // the reranker decides the cut (`rerank_questions`).
-            // An exclusion on the FG-CLIP + chat model route: the server's sections of the order.
-            if let Some(ranks) = &p.ranks {
-                picked = ranks.iter().filter_map(|&r| order.get(r).copied()).collect();
-            }
             let probe = p.probe.filter(|_| !inv).map(|pr| {
                 let n = order.len();
                 let seg_len = n.div_ceil(pr.segments).max(1);
@@ -1485,14 +1481,9 @@ impl Server {
             }
             prompts += if self.clip_routes(q) {
                 // The chat model judges reason_top images unless stage 0 says retrieve.
-                match understood.get(&q.name).map(|(c, _, _)| c) {
-                    _ if pipeline::Settings::of(q).k == 0 => 0,
-                    Some(pipeline::Class::Retrieve) => 0,
-                    Some(pipeline::Class::Exclude { .. }) => {
-                        pipeline::section_ranks(n, pipeline::exclude_sections()).concat().len()
-                    }
-                    _ => pipeline::reason_top().min(n),
-                }
+                let retrieve = pipeline::Settings::of(q).k == 0
+                    || understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
+                if retrieve { 0 } else { pipeline::reason_top().min(n) }
             } else if self.reranks(q) {
                 pipeline::Settings::of(q).k.min(n)
             } else {
@@ -1535,11 +1526,7 @@ impl Server {
     /// state). The coarse
     /// stages then run as for an explicit `prefilter` (and say `"unavailable"` without their
     /// model).
-    fn auto_prefilter(
-        &self,
-        req: &mut systemone::Request,
-        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
-    ) {
+    fn auto_prefilter(&self, req: &mut systemone::Request) {
         let n_images = req.images.len();
         for i in 0..req.questions.len() {
             let q = &req.questions[i];
@@ -1554,18 +1541,10 @@ impl Server {
                     max_patches: 256,
                     instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
                     probe: None,
-                    ranks: None,
                 });
                 p.top_k = pipeline::reason_top();
                 p.min_score = None;
                 p.probe = None;
-                p.ranks = None;
-                // An exclusion judges the top, the middle and the tail of FG-CLIP's order.
-                if understood.get(&q.name).is_some_and(|(c, _, _)| matches!(c, pipeline::Class::Exclude { .. })) {
-                    let r: Vec<usize> = pipeline::section_ranks(n_images, pipeline::exclude_sections()).concat();
-                    p.top_k = r.len().max(1);
-                    p.ranks = Some(r);
-                }
                 req.questions[i].prefilter = Some(p);
                 continue;
             }
@@ -1582,7 +1561,6 @@ impl Server {
                         max_patches: 256,
                         instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
                         probe: None,
-                        ranks: None,
                     })
                 }
                 _ => (n_images > auto_images()).then(|| systemone::Prefilter {
@@ -1594,7 +1572,6 @@ impl Server {
                     max_patches: 256,
                     instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
                     probe: Some(systemone::default_probe()),
-                    ranks: None,
                 }),
             };
             req.questions[i].prefilter = p;
@@ -1632,24 +1609,10 @@ impl Server {
                 order,
                 candidates: n_images,
                 stage0: (!info.is_null()).then_some(info),
-                judged_ranks: None,
             }));
         }
         for (name, plan) in plans.iter_mut() {
             plan.kept = req.questions.iter().filter(|q| q.name == *name).filter_map(|q| q.image).collect();
-            if plan.verifying {
-                let rank_of: std::collections::HashMap<usize, usize> =
-                    plan.order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
-                let mut ranks: Vec<usize> = plan.kept.iter().filter_map(|i| rank_of.get(i).copied()).collect();
-                ranks.sort_unstable();
-                let n = plan.order.len();
-                let mut j = json!({"judged_ranks": ranks});
-                if req.questions.iter().any(|q| q.name == *name && q.prefilter.as_ref().is_some_and(|p| p.ranks.is_some())) {
-                    // The segments' judged ranks, first to last.
-                    j["sections"] = pipeline::section_ranks(n, pipeline::exclude_sections()).into();
-                }
-                plan.judged_ranks = Some(j);
-            }
             if !plan.verifying {
                 req.questions.retain(|q| q.name != *name);
             }

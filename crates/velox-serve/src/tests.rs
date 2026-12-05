@@ -1211,24 +1211,14 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
     assert_eq!(q["pipeline"]["verified"], 8);
     assert_eq!(q["pipeline"]["top"], json!([0, 1, 2]));
-    // An exclusion: FG-CLIP's order (here of the images least like what it excludes: rank 0 is
-    // image 39) in 4 segments of 10, the first 4 of each judged for the original: 16 images.
+    // An exclusion without a base: the 8 images least like what it excludes, judged for the
+    // original (rank 0 = the least like it, image 39).
     let v = ask(body("no dogs", json!({})));
     let q = &v["answers"]["q"];
     assert_eq!(q["pipeline"]["stage0"]["retrieval"], "least like excluded", "{v}");
-    assert_eq!(v["usage"]["output_tokens"], 16);
-    assert_eq!(q["pipeline"]["judged_ranks"], json!([0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]));
-    assert_eq!(q["pipeline"]["sections"], json!([[0, 1, 2, 3], [10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]]));
+    assert_eq!(v["usage"]["output_tokens"], 8);
+    assert_eq!(q["pipeline"]["top"][0], 39);
     assert_eq!(q["images"][39]["coarse"]["rank"], 0);
-    assert_eq!(q["images"][29]["verified"], true, "rank 10: {q}");
-    assert!(q["images"][34]["skipped"] == "prefilter", "rank 5: {q}");
-    // Every judged image passes (P ~ 0.95): the top is the first K by FG-CLIP rank.
-    assert_eq!(q["pipeline"]["top"], json!([39, 38, 37, 36, 29, 28, 27, 26]));
-    // A request cannot change the sampling.
-    let v = ask(body("no dogs", json!({"pipeline": {"verify": 3, "reasoning_top_k": 2},
-                                       "prefilter": {"query": "no dogs", "top_k": 3, "min_score": 0.9}})));
-    assert_eq!(v["usage"]["output_tokens"], 16, "{v}");
-    assert_eq!(v["answers"]["q"]["pipeline"]["top"], json!([39, 38]));
     // An explicit "rerank" takes this route too; "chat" keeps the chat model on every image.
     let v = ask(body("a cat", json!({"judge": "rerank"})));
     assert_eq!(v["answers"]["q"]["pipeline"]["mode"], "clip27", "{v}");
@@ -1242,30 +1232,4 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert!(v["answers"]["r"]["similarities"]["a"].is_number(), "{out}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
-fn exclusion_segments_follow_the_number_of_images() {
-    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let port = start(Box::new(NoReranker(Reranking { calls })));
-    let ask = |n: usize| -> Value {
-        let images: Vec<String> = (0..n).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
-        let b = json!({"state": "photos", "images": images, "questions": {"q": {"type": "noul",
-            "instructions": "a street without cars", "each_image": true}}});
-        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
-        assert_eq!(s, 200, "{out}");
-        serde_json::from_str(&out).unwrap()
-    };
-    // 30 images: segments of 8, the last one short; retrieval by the base keeps FG-CLIP's order.
-    let v = ask(30);
-    let q = &v["answers"]["q"];
-    assert_eq!(q["pipeline"]["stage0"]["retrieval"], "base", "{v}");
-    assert_eq!(q["pipeline"]["judged_ranks"], json!([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]));
-    assert_eq!(v["usage"]["output_tokens"], 16);
-    // At most 16 images: every one.
-    let v = ask(12);
-    assert_eq!(v["usage"]["output_tokens"], 12, "{v}");
-    assert_eq!(v["answers"]["q"]["pipeline"]["judged_ranks"], json!((0..12).collect::<Vec<_>>()));
-    assert_eq!(v["answers"]["q"]["pipeline"]["sections"], json!([(0..12).collect::<Vec<_>>()]));
 }

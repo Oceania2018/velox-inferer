@@ -84,9 +84,6 @@ pub struct Prefilter {
     /// each_image with the reranker: the sampled cutoff instead of a fixed `top_k` (which is then
     /// `max_keep`); see [`Probe`].
     pub probe: Option<Probe>,
-    /// The server's own pick (never a request's): these coarse ranks instead of the top `top_k`
-    /// (an exclusion on the FG-CLIP + chat model route, `pipeline::section_ranks`).
-    pub ranks: Option<Vec<usize>>,
 }
 
 /// The sampled cutoff of an each_image prefilter (extension; reranker-judged questions): the
@@ -1144,7 +1141,6 @@ fn parse_prefilter(
         max_patches,
         instruction,
         probe,
-        ranks: None,
     }))
 }
 
