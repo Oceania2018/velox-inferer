@@ -1,0 +1,603 @@
+// RTX 5090 routed experts (Backend::moe_experts) at speculative-verify widths (2..16 rows) for
+// NVFP4 expert banks. Records as rtx5060_moe_nvfp4.cu reads them: [gate | up | down], each an
+// NVFP4 matrix [n, K] = E2M1 codes [n, K / 2] (low nibble = even column) padded to 256 bytes, the
+// E4M3 per-16 scales in the BlockScaleK16M128x4 swizzle, then the f32 tensor divisor.
+//
+// Design ported from NInfer's RTX 5090 h2048 small-batch MoE path (Apache-2.0;
+// src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_small_batch.cuh, h2048_shared.cu):
+//  1. mv_route_kernel compacts the routes into one record per routed expert (a token bitmask and
+//     each token's route slot): no sort, no global atomics. Under A4 its other blocks quantize x.
+//  2. mv_gate_kernel runs tiles of (routed expert, 16 rows): a warp holds two gate rows and the
+//     matching up rows in registers and reuses them for every token routed to the expert, SwiGLU
+//     fused (under A4 the product is re-quantized to NVFP4 in the tile's epilogue).
+//  3. mv_down_kernel runs tiles of output rows: warps over the routed experts, each pair's
+//     contribution (times its routing weight) kept in shared memory, summed per token in route
+//     order in the epilogue, which writes y. Deterministic: every sum has a fixed order.
+// The kernels chain with programmatic dependent launch (each waits on its predecessor before it
+// reads its outputs). Each selected expert's weights are read once per call.
+//
+// Precision: under ActPolicy::AllowA4 { divisor } (ActQuant::Nvfp4) x and the SwiGLU product are
+// quantized per 16 values with the static divisor (s = e4m3(divisor * amax / 6), codes
+// e2m1(v * divisor / s): velox_core::quant's single-precision operations in the same order), and
+// every dot product is a block-scaled FP4 MMA (mma.m16n8k64 kind::mxf4nvf4, scales applied by the
+// tensor core) of which only the diagonal is used: A rows g and g + 8 hold K segment g of two
+// weight rows, B column g segment g of the activation, so C[g][g] and C[g + 8][g] are partial dots
+// that three xor-shuffles over the diagonal lanes sum (NInfer's PackedRowPair). Otherwise
+// activations and the product stay f32 (ActQuant::Exact): codes x scales expand in registers and
+// multiply on the FP32 pipes, same tiling, same weight stream.
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <stdint.h>
+
+#include <utility>
+
+#include "velox_common.cuh"
+
+namespace {
+
+constexpr int kMvThreads = 256;  // 8 warps
+constexpr int kMvMaxRows = 16;   // tokens per call: one bit each in a routed expert's mask
+constexpr int kMvMaxK = 64;      // route slots per token
+constexpr int kMvMaxExperts = 4096;
+constexpr int kMvDownRows = 8;   // output rows per down block
+
+struct MvDesc {
+    const uint8_t* records;
+    const uint8_t* slots;
+    const float* map;  // i32 bits: slot of expert e, or -1
+    long long record_bytes, slot_bytes;
+    long long off[3];  // gate, up, down matrix offsets inside a record
+    int width, hidden, experts;
+};
+
+// One routed expert: the tokens that chose it (bit t) and each one's route slot j (pair t k + j).
+struct alignas(8) MvGroup {
+    int expert;
+    unsigned tokens;
+    uint8_t slot[kMvMaxRows];
+};
+
+__device__ __forceinline__ const uint8_t* mv_record(const MvDesc& d, int e) {
+    const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
+    return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
+                     : d.records + static_cast<long long>(e) * d.record_bytes;
+}
+
+__host__ __device__ __forceinline__ long long mv_align256(long long x) { return (x + 255) / 256 * 256; }
+__host__ __forceinline__ long long mv_round(long long bytes) { return (bytes + 63) / 64 * 64; }
+
+// Byte offset of the scale of (row, 16-group grp) in the BlockScaleK16M128x4 plane of a [n, K]
+// matrix: 512-byte tiles of 128 rows x 4 groups, row r % 32 owns 16 bytes, quarter (r % 128) / 32
+// four of them, one per group.
+__device__ __forceinline__ long long mv_sb(int row, int grp, int K) {
+    return (static_cast<long long>(row >> 7) * (K >> 6) + (grp >> 2)) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4 +
+           (grp & 3);
+}
+
+struct MvMat {
+    const uint8_t* codes;
+    const uint8_t* scales;
+    float div;
+    bool al16;  // codes 16-byte aligned (records place matrices 4-byte aligned in general)
+};
+
+__device__ __forceinline__ MvMat mv_mat(const uint8_t* base, int n, int K) {
+    MvMat m;
+    m.codes = base;
+    m.scales = base + mv_align256(static_cast<long long>(n) * (K / 2));
+    m.div = *reinterpret_cast<const float*>(m.scales + static_cast<long long>(n) * K / 16);
+    m.al16 = (reinterpret_cast<uintptr_t>(base) & 15) == 0;
+    return m;
+}
+
+__device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+
+__device__ __forceinline__ uint4 ld16(const uint8_t* p, bool al16) {
+    if (al16) return *reinterpret_cast<const uint4*>(p);
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+    return make_uint4(q[0], q[1], q[2], q[3]);
+}
+
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
+__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory"); }
+
+__device__ __forceinline__ uint8_t mv_e4m3(float v) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ float mv_from_e4m3(uint32_t b) {
+    const __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
+    return __half2float(__half(h));
+}
+
+// Two E2M1 codes in one byte: `lo` in bits 0-3, `hi` in bits 4-7 (RNE, saturating).
+__device__ __forceinline__ uint32_t mv_e2m1x2(float lo, float hi) {
+    uint32_t r;
+    asm("{\n.reg .b8 b;\ncvt.rn.satfinite.e2m1x2.f32 b, %1, %2;\ncvt.u32.u8 %0, b;\n}" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+// NVFP4 scale of a 16-group with maximum magnitude `amax` under `divisor`, and a code pair:
+// velox_core::quant::quantize_activations (ActQuant::Nvfp4) in the same f32 operations.
+__device__ __forceinline__ uint8_t mv_a4_scale(float amax, float divisor) {
+    return mv_e4m3(__fdiv_rn(__fmul_rn(divisor, amax), 6.0f));
+}
+__device__ __forceinline__ uint32_t mv_a4_pair(float a, float b, float divisor, float ds) {
+    return mv_e2m1x2(__fdiv_rn(__fmul_rn(a, divisor), ds), __fdiv_rn(__fmul_rn(b, divisor), ds));
+}
+
+__device__ __forceinline__ void mma_fp4(float (&c)[4], const uint4& a, uint32_t b0, uint32_t b1, uint32_t sfa,
+                                        uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+          "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+// ---- A4: diagonal block-scaled FP4 MMAs ---------------------------------------------------------
+
+// Two weight rows (ra of a, rb of b) for the diagonal MMA, C k64-chunks of 8 segments: lane quad
+// g = lane / 4 holds segment i * 8 + g of both rows (A rows g and g + 8), and the A scale lanes
+// (4 g for row g, 4 g + 1 for row g + 8) hold that segment's four E4M3 scales.
+template <int C>
+struct Fp4Pair {
+    uint4 codes[C];
+    uint32_t scales[C];
+
+    __device__ __forceinline__ void load(const MvMat& a, int ra, const MvMat& b, int rb, int K, int lane) {
+        const uint8_t* pa = a.codes + static_cast<long long>(ra) * (K / 2) + (lane % 4) * 4;
+        const uint8_t* pb = b.codes + static_cast<long long>(rb) * (K / 2) + (lane % 4) * 4;
+#pragma unroll
+        for (int i = 0; i < C; ++i) {
+            const int seg = i * 8 + lane / 4;
+            codes[i] = make_uint4(ld32(pa + seg * 32), ld32(pb + seg * 32), ld32(pa + seg * 32 + 16), ld32(pb + seg * 32 + 16));
+            scales[i] = (lane & 1) ? ld32(b.scales + mv_sb(rb, seg * 4, K)) : ld32(a.scales + mv_sb(ra, seg * 4, K));
+        }
+    }
+
+    // (row a, row b) . activation (codes [K / 2], scales [K / 16]), unscaled by the divisors;
+    // valid in lane 0 (every diagonal lane).
+    __device__ __forceinline__ float2 dot(const uint8_t* xc, const uint8_t* xs, int lane) const {
+        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int g = lane / 4;
+#pragma unroll
+        for (int i = 0; i < C; ++i) {
+            const int seg = i * 8 + g;
+            const uint8_t* b = xc + seg * 32 + (lane % 4) * 4;
+            mma_fp4(c, codes[i], ld32(b), ld32(b + 16), scales[i], ld32(xs + seg * 4));
+        }
+        // C[g][g] sits in lane 4 g + g / 2, element g % 2: lanes 0, 4, 9, 13, 18, 22, 27, 31, a set
+        // closed under xor with 4, 9 and 18.
+        float lo = (g & 1) ? c[1] : c[0], hi = (g & 1) ? c[3] : c[2];
+        lo += __shfl_xor_sync(0xffffffffu, lo, 4);
+        hi += __shfl_xor_sync(0xffffffffu, hi, 4);
+        lo += __shfl_xor_sync(0xffffffffu, lo, 9);
+        hi += __shfl_xor_sync(0xffffffffu, hi, 9);
+        lo += __shfl_xor_sync(0xffffffffu, lo, 18);
+        hi += __shfl_xor_sync(0xffffffffu, hi, 18);
+        return make_float2(lo, hi);
+    }
+};
+
+// v / (input divisor * weight divisor), as NInfer's rescale: one reciprocal when it is finite.
+__device__ __forceinline__ float mv_rescale(float v, float factor, float wdiv, float idiv) {
+    return isfinite(factor) && factor != 0.0f ? v * factor : static_cast<float>(static_cast<double>(v) / wdiv / idiv);
+}
+
+// ---- Exact: f32 activations -----------------------------------------------------------------------
+
+// Four E2M1 codes (code i in bits 4i..4i+3) -> bf16 pairs (codes 0,1) and (2,3), exact.
+__device__ __forceinline__ void mv_e2m1x4_bf16(uint32_t c, uint32_t& p01, uint32_t& p23) {
+    const uint32_t sel = c & 0x7777;
+    const uint32_t hi = __byte_perm(0x3F3F3F00u, 0x40404040u, sel);
+    const uint32_t lo = __byte_perm(0xC0800000u, 0xC0804000u, sel);
+    p01 = __byte_perm(lo, hi, 0x5140) | ((c & 0x8u) << 12) | ((c & 0x80u) << 24);
+    p23 = __byte_perm(lo, hi, 0x7362) | ((c & 0x800u) << 4) | ((c & 0x8000u) << 16);
+}
+
+// s + sum_i code_i * x_i over 8 codes (code i in bits 4i..) and x0 = x[0..3], x1 = x[4..7].
+__device__ __forceinline__ float mv_dot8(uint32_t w, const float4& x0, const float4& x1, float s) {
+    uint32_t a, b, c, e;
+    mv_e2m1x4_bf16(w & 0xffff, a, b);
+    mv_e2m1x4_bf16(w >> 16, c, e);
+    s = fmaf(__uint_as_float(a << 16), x0.x, s);
+    s = fmaf(__uint_as_float(a & 0xffff0000u), x0.y, s);
+    s = fmaf(__uint_as_float(b << 16), x0.z, s);
+    s = fmaf(__uint_as_float(b & 0xffff0000u), x0.w, s);
+    s = fmaf(__uint_as_float(c << 16), x1.x, s);
+    s = fmaf(__uint_as_float(c & 0xffff0000u), x1.y, s);
+    s = fmaf(__uint_as_float(e << 16), x1.z, s);
+    return fmaf(__uint_as_float(e & 0xffff0000u), x1.w, s);
+}
+
+// 32 values (two 16-groups) of one row: codes, and the two scales in the low 16 bits.
+struct F32Chunk {
+    uint4 codes;
+    uint32_t scales;
+};
+
+__device__ __forceinline__ F32Chunk f32_chunk(const MvMat& m, int row, int c, int K) {
+    F32Chunk r;
+    r.codes = ld16(m.codes + static_cast<long long>(row) * (K / 2) + c * 16, m.al16);
+    r.scales = *reinterpret_cast<const uint16_t*>(m.scales + mv_sb(row, 2 * c, K));  // groups 2c, 2c + 1
+    return r;
+}
+
+// acc[r] += w[r] . x over the 32 values of each row's chunk, x (f32, 32 values) at xp; one
+// 16-group of x is live at a time.
+template <int NR>
+__device__ __forceinline__ void f32_dots(const F32Chunk* w, const float* xp, float* acc) {
+#pragma unroll
+    for (int gq = 0; gq < 2; ++gq) {
+        float4 xv[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) xv[q] = __ldg(reinterpret_cast<const float4*>(xp) + gq * 4 + q);
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            uint32_t w0 = gq ? w[r].codes.z : w[r].codes.x, w1 = gq ? w[r].codes.w : w[r].codes.y;
+            // Opaque per call: keeps the code expansion inside the token loop instead of hoisting
+            // every expanded weight into registers (which spills).
+            asm volatile("" : "+r"(w0), "+r"(w1));
+            const float s = mv_dot8(w1, xv[2], xv[3], mv_dot8(w0, xv[0], xv[1], 0.0f));
+            acc[r] = fmaf(s, mv_from_e4m3((w[r].scales >> (8 * gq)) & 0xff), acc[r]);
+        }
+    }
+}
+
+__device__ __forceinline__ float mv_silu_mul(float g, float u) { return g / (1.0f + __expf(-g)) * u; }
+
+// ---- Kernels ----------------------------------------------------------------------------------------
+
+// Block 0: groups[i] for the routed experts in ascending id order, *count of them. Pairs whose id
+// is not an expert are skipped (as the portable kernel does). Ids of one row must be distinct
+// (moe_route's top-k are). Blocks 1..: under A4, x quantized to codes [rows, H / 2] and scales
+// [rows, H / 16], one thread per 16-group.
+template <bool A4>
+__global__ void __launch_bounds__(kMvThreads)
+    mv_route_kernel(const float* __restrict__ ids, int pairs, int k, int experts, MvGroup* __restrict__ groups,
+                    int* __restrict__ count, const float* __restrict__ x, int rows, int H, float divisor,
+                    uint8_t* __restrict__ xc, uint8_t* __restrict__ xs) {
+    pdl_trigger();
+    pdl_wait();
+    if (A4 && blockIdx.x > 0) {
+        const int gpr = H / 16, g = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        if (g >= rows * gpr) return;
+        const int row = g / gpr, grp = g % gpr;
+        const float4* src = reinterpret_cast<const float4*>(x + static_cast<long long>(row) * H + grp * 16);
+        float v[16];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float4 t = src[q];
+            v[4 * q] = t.x, v[4 * q + 1] = t.y, v[4 * q + 2] = t.z, v[4 * q + 3] = t.w;
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        const uint8_t s = mv_a4_scale(amax, divisor);
+        uint32_t w[2] = {0, 0};
+        if (s != 0) {
+            const float ds = mv_from_e4m3(s);
+#pragma unroll
+            for (int i = 0; i < 16; i += 2) w[i / 8] |= mv_a4_pair(v[i], v[i + 1], divisor, ds) << (8 * ((i / 2) % 4));
+        }
+        *reinterpret_cast<uint2*>(xc + static_cast<long long>(row) * (H / 2) + grp * 8) = make_uint2(w[0], w[1]);
+        xs[static_cast<long long>(row) * (H / 16) + grp] = s;
+        return;
+    }
+    if (blockIdx.x > 0) return;
+    extern __shared__ unsigned mv_smem[];
+    unsigned* mask = mv_smem;                                // [experts] token bitmasks
+    int* index = reinterpret_cast<int*>(mv_smem + experts);  // [experts] list position
+    __shared__ int wsum[kMvThreads / VELOX_WARP];
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) mask[e] = 0;
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const unsigned e = __float_as_uint(ids[p]);
+        if (e < static_cast<unsigned>(experts)) atomicOr(mask + e, 1u << (p / k));
+    }
+    __syncthreads();
+    // Thread t takes a contiguous run of experts; a block scan of the run counts orders the list.
+    const int per = (experts + blockDim.x - 1) / blockDim.x, e0 = threadIdx.x * per;
+    int n = 0;
+    for (int i = 0; i < per && e0 + i < experts; ++i) n += mask[e0 + i] != 0;
+    const int lane = threadIdx.x % VELOX_WARP, warp = threadIdx.x / VELOX_WARP;
+    int incl = n;
+#pragma unroll
+    for (int o = 1; o < VELOX_WARP; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += v;
+    }
+    if (lane == VELOX_WARP - 1) wsum[warp] = incl;
+    __syncthreads();
+    int base = 0;
+    for (int w = 0; w < warp; ++w) base += wsum[w];
+    int at = base + incl - n;
+    for (int i = 0; i < per && e0 + i < experts; ++i) {
+        const unsigned m = mask[e0 + i];
+        if (m) {
+            index[e0 + i] = at;
+            groups[at].expert = e0 + i;
+            groups[at].tokens = m;
+            ++at;
+        }
+    }
+    if (threadIdx.x == blockDim.x - 1) *count = at;
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const unsigned e = __float_as_uint(ids[p]);
+        if (e < static_cast<unsigned>(experts)) groups[index[e]].slot[p / k] = static_cast<uint8_t>(p % k);
+    }
+}
+
+// Gate and up of tiles (routed expert, rows first .. first + 15): warp w owns rows first + w and
+// first + 8 + w of both matrices. Exact: h[pair][row] = silu(g) * u, f32. A4: the tile's 16
+// products of each routed token become one NVFP4 group of the product (codes hc [pairs, W / 2],
+// scales hs [pairs, W / 16], divisor dn).
+template <bool A4, int CH>
+__global__ void __launch_bounds__(kMvThreads, 2)
+    mv_gate_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int k,
+                   const float* __restrict__ x, const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xs, float gu,
+                   float dn, float* __restrict__ h, uint8_t* __restrict__ hc, uint8_t* __restrict__ hs) {
+    constexpr int H = CH * 1024;
+    const int W = d.width, tpe = W / 16;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    __shared__ float vals[A4 ? kMvMaxRows : 1][16];
+    pdl_trigger();
+    pdl_wait();
+    const int tiles = *count * tpe;
+    for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+        const MvGroup grp = groups[tile / tpe];
+        const int first = (tile % tpe) * 16;
+        const uint8_t* rec = mv_record(d, grp.expert);
+        const MvMat mg = mv_mat(rec + d.off[0], W, H), mu = mv_mat(rec + d.off[1], W, H);
+        if constexpr (A4) {
+            Fp4Pair<2 * CH> pr[2];
+#pragma unroll
+            for (int p = 0; p < 2; ++p) pr[p].load(mg, first + p * 8 + warp, mu, first + p * 8 + warp, H, lane);
+            const float fg = 1.0f / (gu * mg.div), fu = 1.0f / (gu * mu.div);
+            for (unsigned live = grp.tokens; live; live &= live - 1) {
+                const int t = __ffs(live) - 1;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const float2 v = pr[p].dot(xc + static_cast<long long>(t) * (H / 2), xs + static_cast<long long>(t) * (H / 16), lane);
+                    if (lane == 0)
+                        vals[t][p * 8 + warp] =
+                            mv_silu_mul(mv_rescale(v.x, fg, mg.div, gu), mv_rescale(v.y, fu, mu.div, gu));
+                }
+            }
+            __syncthreads();
+            // Thread (t, q): values 2q, 2q + 1 of token t; eight lanes share the group's maximum.
+            const int t = threadIdx.x / 8, q = threadIdx.x % 8;
+            const bool live = t < kMvMaxRows && ((grp.tokens >> t) & 1);
+            const unsigned peers = __ballot_sync(0xffffffffu, live);
+            if (live) {
+                const float a = vals[t][2 * q], b = vals[t][2 * q + 1];
+                float m = fmaxf(fabsf(a), fabsf(b));
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) m = fmaxf(m, __shfl_xor_sync(peers, m, o, 8));
+                const uint8_t s = mv_a4_scale(m, dn);
+                const long long pa = static_cast<long long>(t) * k + grp.slot[t];
+                hc[pa * (W / 2) + first / 2 + q] = s ? static_cast<uint8_t>(mv_a4_pair(a, b, dn, mv_from_e4m3(s))) : 0;
+                if (q == 0) hs[pa * (W / 16) + first / 16] = s;
+            }
+            __syncthreads();
+        } else {
+            // w[i][r]: chunk i of rows (gate p0, up p0, gate p1, up p1).
+            F32Chunk w[CH][4];
+#pragma unroll
+            for (int i = 0; i < CH; ++i)
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    w[i][r] = f32_chunk(r & 1 ? mu : mg, first + (r >> 1) * 8 + warp, lane + 32 * i, H);
+            for (unsigned live = grp.tokens; live; live &= live - 1) {
+                const int t = __ffs(live) - 1;
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int i = 0; i < CH; ++i) f32_dots<4>(w[i], x + static_cast<long long>(t) * H + (lane + 32 * i) * 32, acc);
+                const long long pa = static_cast<long long>(t) * k + grp.slot[t];
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const float gv = velox_warp_sum(acc[2 * p]) / mg.div, uv = velox_warp_sum(acc[2 * p + 1]) / mu.div;
+                    if (lane == 0) h[pa * W + first + p * 8 + warp] = mv_silu_mul(gv, uv);
+                }
+            }
+        }
+    }
+}
+
+// Down of output rows first .. first + R - 1 (R = kMvDownRows): warp w takes routed experts w,
+// w + 8, ...; part[pair][r] = weight * (down_r . h[pair]); y[t][r] = sum over j of part[t k + j][r]
+// in route order. Exact: half-warp per row (rows first + 2 q + lane / 16). A4: diagonal MMAs over
+// row pairs (first + 2 q, first + 2 q + 1).
+template <bool A4, int CD>
+__global__ void __launch_bounds__(kMvThreads, 2)
+    mv_down_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int rows, int k,
+                   const float* __restrict__ wts, float dn, const float* __restrict__ h, const uint8_t* __restrict__ hc,
+                   const uint8_t* __restrict__ hs, float* __restrict__ y) {
+    constexpr int W = CD * 512, R = kMvDownRows;
+    extern __shared__ float part[];  // [rows * k][R]
+    const int H = d.hidden, first = blockIdx.x * R;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    for (int i = threadIdx.x; i < rows * k * R; i += blockDim.x) part[i] = 0.0f;
+    pdl_wait();
+    __syncthreads();
+    const int n = *count;
+    for (int gi = warp; gi < n; gi += kMvThreads / VELOX_WARP) {
+        const MvGroup grp = groups[gi];
+        const MvMat m = mv_mat(mv_record(d, grp.expert) + d.off[2], H, W);
+        if constexpr (A4) {
+            Fp4Pair<CD> pr[R / 2];
+#pragma unroll
+            for (int q = 0; q < R / 2; ++q) pr[q].load(m, first + 2 * q, m, first + 2 * q + 1, W, lane);
+            for (unsigned live = grp.tokens; live; live &= live - 1) {
+                const int t = __ffs(live) - 1;
+                const long long pa = static_cast<long long>(t) * k + grp.slot[t];
+                const float coef = __ldg(wts + pa), factor = coef / (m.div * dn);
+#pragma unroll
+                for (int q = 0; q < R / 2; ++q) {
+                    const float2 v = pr[q].dot(hc + pa * (W / 2), hs + pa * (W / 16), lane);
+                    if (lane == 0) {
+                        // NInfer's rescale with the routing weight folded into the factor.
+                        const bool ok = isfinite(factor) && (factor != 0.0f || coef == 0.0f);
+                        part[pa * R + 2 * q] = ok ? v.x * factor : static_cast<float>(static_cast<double>(v.x) * coef / m.div / dn);
+                        part[pa * R + 2 * q + 1] = ok ? v.y * factor : static_cast<float>(static_cast<double>(v.y) * coef / m.div / dn);
+                    }
+                }
+            }
+        } else {
+            F32Chunk w[CD][R / 2];
+#pragma unroll
+            for (int i = 0; i < CD; ++i)
+#pragma unroll
+                for (int q = 0; q < R / 2; ++q) w[i][q] = f32_chunk(m, first + 2 * q + lane / 16, lane % 16 + 16 * i, W);
+            for (unsigned live = grp.tokens; live; live &= live - 1) {
+                const int t = __ffs(live) - 1;
+                const long long pa = static_cast<long long>(t) * k + grp.slot[t];
+                float acc[R / 2];
+#pragma unroll
+                for (int q = 0; q < R / 2; ++q) acc[q] = 0.0f;
+#pragma unroll
+                for (int i = 0; i < CD; ++i) f32_dots<R / 2>(w[i], h + pa * W + (lane % 16 + 16 * i) * 32, acc);
+                const float coef = __ldg(wts + pa);
+#pragma unroll
+                for (int q = 0; q < R / 2; ++q) {
+                    float v = acc[q];
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    if (lane % 16 == 0) part[pa * R + 2 * q + lane / 16] = v / m.div * coef;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < rows * R; i += blockDim.x) {
+        const int t = i / R, r = i % R;
+        float v = 0.0f;
+        for (int j = 0; j < k; ++j) v += part[(t * k + j) * R + r];
+        y[static_cast<long long>(t) * H + first + r] = v;
+    }
+}
+
+// Launches `kernel` on the per-thread stream; `pdl` lets it start while its predecessor drains (it
+// waits in-kernel before reading the predecessor's outputs).
+template <class... P, class... A>
+cudaError_t mv_launch(void (*kernel)(P...), unsigned grid, size_t smem, bool pdl, A&&... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(grid);
+    cfg.blockDim = dim3(kMvThreads);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = cudaStreamPerThread;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...);
+}
+
+// Scratch: count, groups, A4 x codes / scales, the product (f32, or A4 codes / scales).
+struct MvScratch {
+    long long count, groups, xc, xs, h, hc, hs, total;
+    MvScratch(int rows, int k, int width, int hidden, int experts, bool a4) {
+        const long long pairs = static_cast<long long>(rows) * k;
+        const long long ng = pairs < experts ? pairs : experts;
+        count = 0;
+        groups = 64;
+        xc = groups + mv_round(ng * static_cast<long long>(sizeof(MvGroup)));
+        xs = xc + (a4 ? mv_round(static_cast<long long>(rows) * hidden / 2) : 0);
+        h = xs + (a4 ? mv_round(static_cast<long long>(rows) * hidden / 16) : 0);
+        hc = h + (a4 ? 0 : mv_round(4 * pairs * width));
+        hs = hc + (a4 ? mv_round(pairs * width / 2) : 0);
+        total = hs + (a4 ? mv_round(pairs * width / 16) : 0);
+    }
+};
+
+bool mv_supported(int rows, int k, int width, int hidden, int experts) {
+    return rows >= 1 && rows <= kMvMaxRows && k >= 1 && k <= kMvMaxK && experts >= 1 && experts <= kMvMaxExperts &&
+           hidden % 1024 == 0 && hidden / 1024 >= 1 && hidden / 1024 <= 4 && width % 512 == 0 && width / 512 >= 1 &&
+           width / 512 <= 2;
+}
+
+template <bool A4, int CH, int CD>
+int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu, float dn,
+           float* y, uint8_t* p) {
+    const int W = d.width, H = d.hidden, E = d.experts, pairs = rows * k;
+    const MvScratch s(rows, k, W, H, E, A4);
+    auto* count = reinterpret_cast<int*>(p + s.count);
+    auto* groups = reinterpret_cast<MvGroup*>(p + s.groups);
+    uint8_t *xc = p + s.xc, *xs = p + s.xs, *hc = p + s.hc, *hs = p + s.hs;
+    float* h = reinterpret_cast<float*>(p + s.h);
+    auto* kr = mv_route_kernel<A4>;
+    auto* kg = mv_gate_kernel<A4, CH>;
+    auto* kd = mv_down_kernel<A4, CD>;
+    static const int gate_grid = [&] {
+        int sms = 0, per = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) return 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kg, kMvThreads, 0) != cudaSuccess) return 0;
+        return sms * per;
+    }();
+    if (gate_grid <= 0) return VELOX_ERR_UNSUPPORTED;
+    const int qblocks = A4 ? (rows * (H / 16) + kMvThreads - 1) / kMvThreads : 0;
+    const int max_tiles = (pairs < E ? pairs : E) * (W / 16);
+    const size_t route_smem = 2 * sizeof(int) * E, down_smem = sizeof(float) * pairs * kMvDownRows;
+    if (cudaError_t e = mv_launch(kr, 1 + qblocks, route_smem, true, ids, pairs, k, E, groups, count, x, rows, H, gu, xc, xs))
+        return static_cast<int>(e);
+    if (cudaError_t e = mv_launch(kg, max_tiles < gate_grid ? max_tiles : gate_grid, 0, true, d,
+                                  static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
+                                  static_cast<const uint8_t*>(xc), static_cast<const uint8_t*>(xs), gu, dn, h, hc, hs))
+        return static_cast<int>(e);
+    if (cudaError_t e = mv_launch(kd, H / kMvDownRows, down_smem, true, d, static_cast<const MvGroup*>(groups),
+                                  static_cast<const int*>(count), rows, k, wts, dn, static_cast<const float*>(h),
+                                  static_cast<const uint8_t*>(hc), static_cast<const uint8_t*>(hs), y))
+        return static_cast<int>(e);
+    return velox_launch_status();
+}
+
+template <bool A4, int CD>
+int mv_dispatch_h(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu,
+                  float dn, float* y, uint8_t* p) {
+    switch (d.hidden / 1024) {
+        case 1: return mv_run<A4, 1, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
+        case 2: return mv_run<A4, 2, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
+        case 3: return mv_run<A4, 3, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
+        case 4: return mv_run<A4, 4, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
+}
+
+template <bool A4>
+int mv_dispatch(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu, float dn,
+                float* y, uint8_t* p) {
+    return d.width == 512 ? mv_dispatch_h<A4, 1>(d, x, ids, wts, rows, k, gu, dn, y, p)
+                          : mv_dispatch_h<A4, 2>(d, x, ids, wts, rows, k, gu, dn, y, p);
+}
+
+}  // namespace
+
+// Bytes of scratch velox_5090_moe_verify needs (see there); 0 when it does not cover the shape.
+VELOX_API long long velox_5090_moe_verify_scratch(int rows, int k, int width, int hidden, int experts, int a4) {
+    if (!mv_supported(rows, k, width, hidden, experts)) return 0;
+    return MvScratch(rows, k, width, hidden, experts, a4 != 0).total;
+}
+
+// moe_experts at verify widths for NVFP4 gate, up and down at the given record offsets: hidden a
+// multiple of 1024 up to 4096, width 512 or 1024, rows <= 16, k <= 64, experts <= 4096. a4: x and
+// the SwiGLU product quantized to NVFP4 with divisors gate_up_divisor and down_divisor
+// (ActQuant::Nvfp4); otherwise exact f32 activations. VELOX_ERR_UNSUPPORTED for anything else.
+VELOX_API int velox_5090_moe_verify(const float* x, const float* ids, const float* wts, const uint8_t* records,
+                                    const uint8_t* slots, const float* map, long long record_bytes, long long slot_bytes,
+                                    long long gate_off, long long up_off, long long down_off, int width, int hidden,
+                                    int rows, int k, int experts, int a4, float gate_up_divisor, float down_divisor,
+                                    float* y, void* scratch) {
+    if (!mv_supported(rows, k, width, hidden, experts) || (gate_off | up_off | down_off) % 4 != 0 ||
+        (record_bytes | slot_bytes) % 16 != 0 || reinterpret_cast<uintptr_t>(scratch) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(records) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(slots) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
+    auto* p = static_cast<uint8_t*>(scratch);
+    return a4 ? mv_dispatch<true>(d, x, ids, wts, rows, k, gate_up_divisor, down_divisor, y, p)
+              : mv_dispatch<false>(d, x, ids, wts, rows, k, 0.0f, 0.0f, y, p);
+}

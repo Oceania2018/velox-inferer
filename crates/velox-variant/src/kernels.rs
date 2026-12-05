@@ -1344,6 +1344,65 @@ fn moe_nvfp4_mode(rows: usize) -> i32 {
     }
 }
 
+extern "C" {
+    fn velox_5090_moe_verify_scratch(
+        rows: i32,
+        k: i32,
+        width: i32,
+        hidden: i32,
+        experts: i32,
+        a4: i32,
+    ) -> i64;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_5090_moe_verify(
+        x: *const f32,
+        ids: *const f32,
+        wts: *const f32,
+        records: *const u8,
+        slots: *const u8,
+        map: *const f32,
+        record_bytes: i64,
+        slot_bytes: i64,
+        gate_off: i64,
+        up_off: i64,
+        down_off: i64,
+        width: i32,
+        hidden: i32,
+        rows: i32,
+        k: i32,
+        experts: i32,
+        a4: i32,
+        gate_up_divisor: f32,
+        down_divisor: f32,
+        y: *mut f32,
+        scratch: *mut f32,
+    ) -> i32;
+}
+
+/// Most route slots per row rtx5090_moe_verify.cu takes.
+const MOE_VERIFY_MAX_K: usize = 64;
+
+/// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
+/// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
+/// 4096 and width 512 or 1024. NVFP4 activations under `AllowA4` (its divisor for x and for the
+/// SwiGLU product), exact f32 activations otherwise.
+fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant> {
+    let (h, w) = (bank.hidden(), bank.width());
+    let covered = (2..=MOE_NVFP4_DECODE_MAX).contains(&rows)
+        && moe_nvfp4(bank, rows)
+        && bank.experts <= 4096
+        && h % 1024 == 0
+        && (1024..=4096).contains(&h)
+        && (w == 512 || w == 1024);
+    if !covered {
+        return None;
+    }
+    Some(match bank.act {
+        ActPolicy::AllowA4 { divisor } => ActQuant::Nvfp4 { divisor },
+        _ => ActQuant::Exact,
+    })
+}
+
 /// Whether rtx5060_moe_nvfp4.cu covers `bank`: NVFP4 gate, up and down (any activation policy:
 /// the kernels keep activations exact or round them to bf16), within the launcher's limits so
 /// moe_experts_act never reports a rounding the portable fallback would not apply.
@@ -1427,6 +1486,23 @@ impl CudaKernels for Rtx5090Kernels {
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
         let portable = portable::moe_scratch_len(bank, rows, k);
+        if let Some(act) = moe_verify(bank, rows) {
+            if k > MOE_VERIFY_MAX_K {
+                return portable; // moe_experts runs the portable kernel (see there)
+            }
+            // SAFETY: a pure size computation.
+            let bytes = unsafe {
+                velox_5090_moe_verify_scratch(
+                    rows as i32,
+                    k as i32,
+                    bank.width() as i32,
+                    bank.hidden() as i32,
+                    bank.experts as i32,
+                    matches!(act, ActQuant::Nvfp4 { .. }) as i32,
+                )
+            };
+            return portable.max((bytes as usize).div_ceil(4));
+        }
         if moe_nvfp4(bank, rows) {
             // SAFETY: a pure size computation.
             let bytes = unsafe {
@@ -1464,6 +1540,8 @@ impl CudaKernels for Rtx5090Kernels {
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
         if moe_types(bank, rows).is_some() {
             ActQuant::Int8G32
+        } else if let Some(act) = moe_verify(bank, rows) {
+            act
         } else if moe_nvfp4(bank, rows) && moe_nvfp4_mode(rows) >= 2 {
             ActQuant::Bf16
         } else {
@@ -1483,6 +1561,52 @@ impl CudaKernels for Rtx5090Kernels {
         rows: usize,
         k: usize,
     ) -> Result<()> {
+        if let Some(act) = moe_verify(bank, rows) {
+            if k > MOE_VERIFY_MAX_K {
+                // Past the kernel's route slots: the exact portable kernel, no coarser than the
+                // rounding moe_experts_act reports.
+                return portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k);
+            }
+            let (a4, divisor) = match act {
+                ActQuant::Nvfp4 { divisor } => (1, divisor),
+                _ => (0, 0.0),
+            };
+            // SAFETY: CudaBackend validated the bank and extents (check::moe_experts); the scratch
+            // holds moe_scratch_len slots for this row count; expert ids past the bank are skipped.
+            let r = status(
+                unsafe {
+                    velox_5090_moe_verify(
+                        x.as_ptr(),
+                        ids.as_ptr(),
+                        weights.as_ptr(),
+                        bank.records.as_ptr().cast(),
+                        bank.slots.as_ptr().cast(),
+                        bank.map.as_ptr(),
+                        bank.record_bytes as i64,
+                        bank.slot_bytes as i64,
+                        bank.gate.offset as i64,
+                        bank.up.offset as i64,
+                        bank.down.offset as i64,
+                        to_i32("width", bank.width())?,
+                        to_i32("hidden", bank.hidden())?,
+                        to_i32("rows", rows)?,
+                        to_i32("k", k)?,
+                        to_i32("experts", bank.experts)?,
+                        a4,
+                        // The bank carries one divisor (ActQuant::Nvfp4 rounds x and the product
+                        // with it); the kernel takes NInfer's two.
+                        divisor,
+                        divisor,
+                        y.as_mut_ptr(),
+                        scratch.as_mut_ptr(),
+                    )
+                },
+                "rtx5090 moe_experts (verify)",
+            );
+            return or_fallback(r, || {
+                portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
+            });
+        }
         if moe_nvfp4(bank, rows) {
             // SAFETY: CudaBackend validated the bank and extents (check::moe_experts); the scratch
             // holds moe_scratch_len slots for this row count; expert ids past the bank are skipped.
