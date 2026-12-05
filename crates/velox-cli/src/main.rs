@@ -597,6 +597,8 @@ fn bench_qsa(a: &Args) -> Result<ExitCode> {
         kv_heads: a.parse("kv-heads", 2)?,
         head_dim: a.parse("head-dim", 256)?,
         kv: velox_core::KvFormat::parse(a.get("kv-format").unwrap_or("fp8"))?,
+        conv_width: a.parse("conv-width", 4)?,
+        conv_dilation: a.parse("conv-dilation", 4)?,
         iters: a.parse("iters", 10)?,
     };
     let sel = select::backend(a)?;

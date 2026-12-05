@@ -700,6 +700,8 @@ pub struct QsaBenchConfig {
     pub kv_heads: usize,
     pub head_dim: usize,
     pub kv: velox_core::KvFormat,
+    pub conv_width: usize,
+    pub conv_dilation: usize,
     pub iters: usize,
 }
 
@@ -766,7 +768,27 @@ pub fn run_qsa<B: Backend>(b: &B, c: &QsaBenchConfig) -> Result<()> {
         let qa = b.upload(&rng.vec(t * c.heads * c.head_dim, 1.0))?;
         let mut out = b.alloc(t * c.heads * c.head_dim)?;
         let ms_att = time(&mut || b.attention_sparse(&qa, &k, &v, &sel, s.sel_len(), &mut out, a))?;
-        println!("  t={t:>5}  qsa_select {ms_sel:>9.3} ms   attention_sparse {ms_att:>9.3} ms");
+        // PLE gate (streams 4 x 2048) and its dilated convolution (8192 channels).
+        let (st, hd, wide) = (4, 2048, 8192);
+        let key = b.upload(&rng.vec(t * st * hd, 1.0))?;
+        let qg = b.upload(&rng.vec(t * st * hd, 1.0))?;
+        let val = b.upload(&rng.vec(t * hd, 1.0))?;
+        let mut gv = b.alloc(t * st * hd)?;
+        let ms_gate = time(&mut || b.ple_gate(&key, &qg, &val, &mut gv, t, st, hd))?;
+        let ds = velox_core::DilatedConvShape {
+            tokens: t,
+            channels: wide,
+            width: c.conv_width,
+            dilation: c.conv_dilation,
+        };
+        let xc = b.upload(&rng.vec(t * wide, 1.0))?;
+        let wc = b.upload(&rng.vec(c.conv_width * wide, 0.5))?;
+        let mut state = b.upload(&rng.vec((c.conv_width - 1) * c.conv_dilation * wide, 1.0))?;
+        let mut yc = b.alloc(t * wide)?;
+        let ms_conv = time(&mut || b.conv1d_dilated_silu(&xc, &wc, &mut state, &mut yc, ds))?;
+        println!(
+            "  t={t:>5}  qsa_select {ms_sel:>8.3} ms  attention_sparse {ms_att:>8.3} ms               ple_gate {ms_gate:>7.3} ms  conv1d_dilated {ms_conv:>7.3} ms"
+        );
     }
     Ok(())
 }
