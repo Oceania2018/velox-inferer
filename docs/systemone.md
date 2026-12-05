@@ -302,15 +302,20 @@ request without what it rules out (at most 16 tokens) for the reranker to rank b
 own verdict, not the depth: of 52 labelled relevant exclusion pairs 35 were graded and 18 of those
 got P(true) < 0.3 (luna gives 29 of the 52 >= 0.3); lower cuts lower every class's accuracy.
 
-**Wording** (`VELOX_TEXT_JUDGE_WORDING`): `a` (default) is the question alone; `f` adds generic rules
+**Wording** (`VELOX_TEXT_JUDGE_WORDING`): `f` (default since rerank16) adds generic rules
 to the shared prefix, before the candidates: judge each record on its own; a match needs the same item
 or system AND the same kind of problem (the same item with a different kind of problem does not
 match); apply the request's conditions and exclusions literally, judging by what was actually found.
 The per-candidate part and the latency do not change. On the 332 sure blind-labelled pairs (dev /
 held-out split by description, `image-relevance/pipeline_eval/wording_probe.py`), accuracy all /
 retrieve / exclude / reason: `a` 0.780 / 0.889 / 0.667 / 0.759, `f` 0.828 / 0.948 / 0.746 / 0.747
-(held-out 0.778 -> 0.816), luna 0.837 / 0.970 / 0.825 / 0.639. `f` was not the dev half's pick, so it
-stays opt-in until a fresh description set confirms it.
+(held-out 0.778 -> 0.816), luna 0.837 / 0.970 / 0.825 / 0.639; `a` (`VELOX_TEXT_JUDGE_WORDING=a`) is
+the question alone. `f` was not the dev half's pick, so it was confirmed on a fresh set of 20
+descriptions never used for tuning (`eval_luna.FRESH`, 254 sure blind-labelled pairs,
+`fresh_wording.py`; rule fixed beforehand: beat `a` overall, lose at most 0.03 on any class):
+all / retrieve / exclude / reason `a` 0.815 / 0.816 / 0.831 / 0.797, `f` 0.846 / 0.825 / 0.870 /
+0.851, luna 0.846 / 0.942 / 0.857 / 0.703 (B 0.827, D 0.807 overall). Grading 32 candidates p50: `a`
+165 ms, `f` 170 ms. The slope (0.45) was fitted on `a`'s P(true) and is kept.
 
 **Grading speed.** On production a 32-candidate each-form grading took: preparing 32 prompts 9 ms;
 the shared prefix (~217 tokens) 31 ms in a pass of its own; the 32 windows (~51-67 tokens each,

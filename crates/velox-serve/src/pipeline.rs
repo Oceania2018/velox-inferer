@@ -783,13 +783,13 @@ pub const EACH_RULES_F: &str = "Judge each candidate record below on its own aga
     request; the same item with a different kind of problem does not match. Apply every condition and exclusion \
     the request states literally, judging the record by what was actually found when it names the cause.";
 
-/// The `each` form's wording (`VELOX_TEXT_JUDGE_WORDING`): `a` (default) the question alone, `f`
-/// [`EACH_RULES_F`] before the candidates as well. On 332 blind-labelled pairs `f` raised accuracy
-/// 0.780 -> 0.828 (retrieve 0.889 -> 0.948, exclude 0.667 -> 0.746, reason 0.759 -> 0.747) but was
-/// not the dev split's pick; it waits for a fresh description set (docs/systemone.md).
+/// The `each` form's wording (`VELOX_TEXT_JUDGE_WORDING`): `f` (default) [`EACH_RULES_F`] before
+/// the candidates, `a` the question alone (the wording before rerank16). On a fresh set of 20
+/// descriptions never used for tuning (254 sure blind-labelled pairs) `f` beat `a` overall 0.815 ->
+/// 0.846 and on every class (docs/systemone.md).
 pub fn text_judge_rules() -> Option<&'static str> {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    W.get_or_init(|| std::env::var("VELOX_TEXT_JUDGE_WORDING").is_ok_and(|v| v.eq_ignore_ascii_case("f")))
+    (!*W.get_or_init(|| std::env::var("VELOX_TEXT_JUDGE_WORDING").is_ok_and(|v| v.eq_ignore_ascii_case("a"))))
         .then_some(EACH_RULES_F)
 }
 
@@ -1157,7 +1157,8 @@ mod tests {
             candidates: Vec::new(),
             images: Vec::new(),
         };
-        let qs = each_questions("r", &src, &["pump seal\nleaking", "valve stuck"]).unwrap();
+        // Wording a (the plain question).
+        let qs = each_questions_with("r", &src, &["pump seal\nleaking", "valve stuck"], None).unwrap();
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[1].name, each_name("r", 1));
         let user = |q: &Question| q.request["messages"][1]["content"].as_str().unwrap().to_string();
@@ -1173,8 +1174,8 @@ mod tests {
         let fprefix = format!("New request: the pump leaks\n\nQuestion: Rate each past record.\n\n{EACH_RULES_F}\n\nCandidate record: ");
         assert!(fa.starts_with(&fprefix) && fb.starts_with(&fprefix), "{fa}");
         assert_eq!(fa.split("Candidate record: ").nth(1), a.split("Candidate record: ").nth(1));
-        // The default is wording a.
-        assert!(text_judge_rules().is_none());
+        // The default is wording f.
+        assert_eq!(text_judge_rules(), Some(EACH_RULES_F));
         // More than one parse's worth.
         let many: Vec<&str> = vec!["x"; 70];
         let qs = each_questions("r", &src, &many).unwrap();
