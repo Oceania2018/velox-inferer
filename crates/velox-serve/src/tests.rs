@@ -1184,6 +1184,7 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
         serde_json::from_str(&out).unwrap()
     };
     let top8: Vec<usize> = (0..8).collect();
+    let top16: Vec<usize> = (0..16).collect();
     // Retrieve: FG-CLIP's top K, unverified; the chat model judges nothing.
     let v = ask(body("a dog", json!({})));
     let q = &v["answers"]["q"];
@@ -1195,34 +1196,35 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     assert!(q["images"][0]["noul"].is_null() && q["images"][0]["verified"] == false, "{q}");
     assert_eq!(q["images"][0]["coarse"]["rank"], 0);
     assert_eq!(q["images"][20]["skipped"], "prefilter");
-    // Reason: the chat model judges exactly FG-CLIP's top 8; all pass (P ~ 0.95).
+    // Reason: the chat model judges exactly FG-CLIP's top 16; all pass (P ~ 0.95), the top lists
+    // the first K = 8 of them.
     let v = ask(body("two dogs", json!({})));
     let q = &v["answers"]["q"];
     assert_eq!(q["pipeline"]["stage0"]["class"], "reason", "{v}");
-    assert_eq!(q["pipeline"]["verified"], 8);
-    assert_eq!(v["usage"]["output_tokens"], 8);
+    assert_eq!(q["pipeline"]["verified"], 16);
+    assert_eq!(v["usage"]["output_tokens"], 16);
     assert_eq!(q["pipeline"]["top"], json!(top8));
-    assert_eq!(q["pipeline"]["judged_ranks"], json!(top8));
-    assert_eq!(q["images"][7]["verified"], true);
-    // A request cannot change the 8: its top_k, floor and verify are not used; reasoning_top_k
+    assert_eq!(q["pipeline"]["judged_ranks"], json!(top16));
+    assert_eq!(q["images"][15]["verified"], true);
+    // A request cannot change the 16: its top_k, floor and verify are not used; reasoning_top_k
     // only sets the list length.
     let v = ask(body("two dogs", json!({"pipeline": {"reasoning_top_k": 3, "verify": 4},
                                         "prefilter": {"query": "two dogs", "top_k": 30, "min_score": 0.9}})));
     let q = &v["answers"]["q"];
-    assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
-    assert_eq!(q["pipeline"]["verified"], 8);
+    assert_eq!(v["usage"]["output_tokens"], 16, "{v}");
+    assert_eq!(q["pipeline"]["verified"], 16);
     assert_eq!(q["pipeline"]["top"], json!([0, 1, 2]));
-    // An exclusion without a base: the 8 images least like what it excludes, judged for the
+    // An exclusion without a base: the 16 images least like what it excludes, judged for the
     // original (rank 0 = the least like it, image 39).
     let v = ask(body("no dogs", json!({})));
     let q = &v["answers"]["q"];
     assert_eq!(q["pipeline"]["stage0"]["retrieval"], "least like excluded", "{v}");
-    assert_eq!(v["usage"]["output_tokens"], 8);
-    assert_eq!(q["pipeline"]["judged_ranks"], json!(top8));
+    assert_eq!(v["usage"]["output_tokens"], 16);
+    assert_eq!(q["pipeline"]["judged_ranks"], json!(top16));
     assert_eq!(q["pipeline"]["top"][0], 39);
     // ... a request cannot change it.
     let v = ask(body("no dogs", json!({"pipeline": {"verify": 3}, "prefilter": {"query": "no dogs", "top_k": 30}})));
-    assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 16, "{v}");
     assert_eq!(q["images"][39]["coarse"]["rank"], 0);
     // An explicit "rerank" takes this route too; "chat" keeps the chat model on every image.
     let v = ask(body("a cat", json!({"judge": "rerank"})));

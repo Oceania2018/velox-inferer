@@ -172,16 +172,16 @@ model judges every image as before). Rank questions asking for the reranker go t
    8: it sets only the list length here); the kept images answer `{"type": "noul", "noul": null,
    "verified": false}` with their `coarse`; nothing compares a score with a threshold.
 4. `exclude`, `reason` (and `understand: false`): the chat model judges the ORIGINAL description on
-   FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (8) images in one scoring pass. `pipeline.top` lists
+   FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (16) images in one scoring pass. `pipeline.top` lists
    the ones it judges relevant (P >= 0.5) by P (coarse rank breaks ties), at most K, never padded.
 
-The 8 is an operator setting only: a request's prefilter `top_k`, `min_score` and `probe`, and
+The 16 is an operator setting only: a request's prefilter `top_k`, `min_score` and `probe`, and
 `pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
 used); no request field changes how many images the chat model judges. The sampled cutoff needs
 the reranker and is not used. Answers carry `pipeline: {"mode": "clip27", "candidates",
 "verified", "k", "relevant"?, "judged_ranks"?, "stage0"?, "top"}` (`judged_ranks`: the coarse
 ranks of the images the chat model judged) and the prefilter's `coarse` / `prefilter` fields
-as usual. The each_image limit counts 8 prompts per `exclude` / `reason` question and none per
+as usual. The each_image limit counts 16 prompts per `exclude` / `reason` question and none per
 `retrieve` question.
 
 **Prefilters.** An explicit `prefilter` runs as before and the reranker judges what it keeps. A

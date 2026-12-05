@@ -79,10 +79,10 @@ fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
 }
 
 /// Images the chat model judges for an each_image question in the FG-CLIP + chat model mode
-/// (`VELOX_PIPELINE_REASON_TOP`, default 8): an operator setting, never a request's.
+/// (`VELOX_PIPELINE_REASON_TOP`, default 16): an operator setting, never a request's.
 pub fn reason_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_TOP").filter(|n: &usize| (1..=256).contains(n)).unwrap_or(8))
+    *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_TOP").filter(|n: &usize| (1..=256).contains(n)).unwrap_or(16))
 }
 
 /// Whether each_image questions take the FG-CLIP + chat model route even with a reranker loaded
