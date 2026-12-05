@@ -16,7 +16,14 @@ use crate::{fetch, Suite};
 /// The Qwen4-35B-A3B op cases.
 pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     // QSA selection over a bf16 pooled cache inside a paged buffer, and a strided f32 one.
-    for (tokens, pos0, budget) in [(5, 0, 64), (1, 900, 256), (40, 230, 128), (3, 2100, 2048)] {
+    // The last is a prefill chunk past the budget (tiled scoring, ragged tiles).
+    for (tokens, pos0, budget) in [
+        (5, 0, 64),
+        (1, 900, 256),
+        (40, 230, 128),
+        (3, 2100, 2048),
+        (301, 3001, 2048),
+    ] {
         s.qsa_select_cache(QsaSelectShape {
             pooled_offset: 24,
             pooled_stride: 200,
@@ -35,7 +42,7 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         for (block0, blocks, layout, pos) in [
             (0, 1, (0, 128, 0, 128), PoolPos::Delta(0)),
             (5, 70, (16, 160, 8, 136), PoolPos::Delta(0)),
-            (3, 40, (7, 131, 5, 129), PoolPos::Delta(-37)),
+            (12, 40, (7, 131, 5, 129), PoolPos::Delta(-37)),
             (9, 33, (16, 160, 8, 136), PoolPos::Axes(3)),
             (2000, 3, (0, 256, 64, 256), PoolPos::Delta(1234)),
         ] {
@@ -62,6 +69,37 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     s.ple_embed(9, 160, 2, 130, 3, true)?;
     s.ple_embed(300, 128, 4, 1000, 8, true)?;
     s.qsa_graph_replay()?;
+    // attention_sparse at Qwen4-35B-A3B decode and verify widths: selections long enough to split
+    // across CTAs and merge, every cache format, plus an odd head size.
+    for kv in [
+        KvFormat::F32,
+        KvFormat::Bf16,
+        KvFormat::Fp8,
+        KvFormat::Nvfp4,
+    ] {
+        for (tokens, pos0, sel_len) in [(1, 3000, 2051), (3, 700, 300), (33, 100, 40)] {
+            let sh = AttnShape {
+                tokens,
+                heads: 16,
+                kv_heads: 2,
+                head_dim: 256,
+                pos0,
+                kv,
+            };
+            s.attention_sparse(sh, sel_len)?;
+        }
+    }
+    s.attention_sparse(
+        AttnShape {
+            tokens: 2,
+            heads: 9,
+            kv_heads: 3,
+            head_dim: 40,
+            pos0: 900,
+            kv: KvFormat::Bf16,
+        },
+        515,
+    )?;
     Ok(())
 }
 
@@ -465,7 +503,7 @@ impl<B: Backend> Suite<'_, B> {
         let iq = self.rng.vec(qheads * dim, 1.0);
         let q = self.rng.vec(heads * head_dim, 1.0);
         let w = self.rng.vec(dim, 1.5);
-        let ids = id_slots(&[11, ple.eos, 12345]);
+        let ids = id_slots(&[11, ple.eos, 12345, 4, ple.eos, 77]);
         // Two sessions' caches (identical initial contents, distinct buffers).
         let raw0 = bf16_slots(&mut self.rng, raw_elems, 2.0);
         let pooled0 = bf16_slots(&mut self.rng, pooled_elems, 1.0);
@@ -521,9 +559,10 @@ impl<B: Backend> Suite<'_, B> {
         let mut scratch = b.alloc(cap / ratio)?;
         let mut att = b.alloc(heads * head_dim)?;
         let mut pout = b.alloc(ple.width())?;
+        // Blocks a one-token step at pos0 completes: 0 or 1.
         let pool_shape = |pos0: usize| QsaPoolShape {
             block0: pos0 / ratio,
-            blocks: 1,
+            blocks: (pos0 + 1) / ratio - pos0 / ratio,
             ratio,
             dim,
             rotary_dim: 64,
@@ -552,8 +591,15 @@ impl<B: Backend> Suite<'_, B> {
             pos0,
             kv: KvFormat::F32,
         };
-        // Positions completing a block, all in one KV bucket: eager, record, replay.
-        let runs = [(99usize, 0usize, 0usize), (103, 1, 1), (111, 0, 2)];
+        // One KV bucket: eager, recorded completing no block, then replays that complete one,
+        // none, and one again (on the first session's caches).
+        let runs = [
+            (97usize, 0usize, 0usize),
+            (98, 1, 1),
+            (103, 0, 2),
+            (106, 0, 3),
+            (111, 0, 4),
+        ];
         let key = GRAPH_STATIC | 0x51 << 8 | graph_kv_index(112) << 24;
         for &(pos0, si, ids_off) in &runs {
             let s = &mut sess[si];
@@ -575,10 +621,10 @@ impl<B: Backend> Suite<'_, B> {
                 )
             })?;
         }
-        // Oracle of session 0 after its two steps (99, then 111).
+        // Oracle of session 0 after its steps.
         let cpu = CpuBackend;
         let (mut raw_w, mut pooled_w) = (raw0.clone(), pooled0.clone());
-        for pos0 in [99, 111] {
+        for pos0 in [97, 103, 106, 111] {
             cpu.store_rows_bf16(&ik, &mut raw_w, store_shape(pos0))?;
             cpu.qsa_pool(&raw_w, &w, None, &mut pooled_w, pool_shape(pos0))?;
         }
@@ -602,13 +648,13 @@ impl<B: Backend> Suite<'_, B> {
             &f.lut,
             &f.ctl,
             &ids,
-            2,
+            4,
             &hist0,
             &mut hist_w,
             &mut pout_w,
             ple,
         )?;
-        let name = "graph replay (pos 99 eager, 103 recorded, 111 replayed)";
+        let name = "graph replay (97 eager, 98 recorded, 103/106/111 replayed)";
         self.record(
             format!("{name}: store_rows_bf16"),
             Some(Op::StoreRowsBf16),

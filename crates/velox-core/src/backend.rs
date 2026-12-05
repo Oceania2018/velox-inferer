@@ -924,6 +924,10 @@ impl<Buf> ExpertBank<'_, Buf> {
 /// `i` uses axis `i % axes` (interleaved MRoPE, as [`RopeLayout::Interleaved`]) and `pos_delta`
 /// is ignored. Positions must be non-negative.
 ///
+/// `blocks` may be 0 (a no-op). In a recorded graph step `block0`, `blocks`, `pos_delta` and the
+/// buffers are staged per call, so a recording serves any of them (a replay may pool 0, 1 or more
+/// blocks than the recording did); every other field is the step's shape.
+///
 /// `bf16` mirrors NInfer's indexer exactly up to the f32 rounding of its rotation: the f32 mean
 /// (`acc += x · (1/ratio)` over the rows in order) is rounded to bf16, normalised in f32
 /// (`(x · rsqrt(mean(x²) + eps)) · weight`), rotated with `(sin, cos)` of the f64 phase reduced

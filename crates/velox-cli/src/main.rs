@@ -45,6 +45,8 @@ COMMANDS:
       --sequences <n>       concurrent sequences             (default 1)
   selftest                Conformance suite against the CPU reference
                           [--suite qwen4-ops] (only the Qwen4 QSA cache / PLE op cases)
+  bench-qsa               qsa_select + attention_sparse at prefill/decode widths
+      --tokens 1,2048 --pos0 12288 --budget 2048 --kv-format fp8
   bench                   Synthetic decoder-stack benchmark
       --model <name>        shape preset (default llama-3.1-8b)
       --layers <n>          layers to instantiate (default 2)
@@ -219,6 +221,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("bench-gdn") => bench_gdn(a),
         Some("bench-moe") => bench_moe(a),
         Some("bench-attn") => bench_attn(a),
+        Some("bench-qsa") => bench_qsa(a),
         Some("bench-pool-attn") => bench_pool_attn(a),
         Some("bench-verify") => bench_verify::run(a),
         Some("inspect") => weights::inspect(a),
@@ -572,6 +575,35 @@ fn bench_pool_attn(a: &Args) -> Result<ExitCode> {
         Selected::Cpu(b) => bench::run_pool_attn(b, &cfg)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => bench::run_pool_attn(b, &cfg)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_qsa(a: &Args) -> Result<ExitCode> {
+    let tokens = a
+        .get("tokens")
+        .unwrap_or("1,2048")
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| velox_core::Error::Config("--tokens takes comma-separated integers".into()))?;
+    let cfg = bench::QsaBenchConfig {
+        tokens,
+        pos0: a.parse("pos0", 12288)?,
+        qsa_heads: a.parse("qsa-heads", 4)?,
+        dim: a.parse("dim", 128)?,
+        budget: a.parse("budget", 2048)?,
+        heads: a.parse("heads", 16)?,
+        kv_heads: a.parse("kv-heads", 2)?,
+        head_dim: a.parse("head-dim", 256)?,
+        kv: velox_core::KvFormat::parse(a.get("kv-format").unwrap_or("fp8"))?,
+        iters: a.parse("iters", 10)?,
+    };
+    let sel = select::backend(a)?;
+    match &sel {
+        Selected::Cpu(b) => bench::run_qsa(b, &cfg)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => bench::run_qsa(b, &cfg)?,
     }
     Ok(ExitCode::SUCCESS)
 }

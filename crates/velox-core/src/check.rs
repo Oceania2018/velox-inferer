@@ -1130,10 +1130,14 @@ pub fn qsa_pool(
     pooled: usize,
     s: &QsaPoolShape,
 ) -> Result<()> {
-    if s.blocks == 0 || s.ratio == 0 || s.dim == 0 {
+    if s.ratio == 0 || s.dim == 0 {
         return Err(Error::Shape(format!(
             "qsa_pool dims must be non-zero: {s:?}"
         )));
+    }
+    if s.blocks == 0 {
+        // Nothing to pool (a graph step that completes no block this time).
+        return need("qsa_pool weight", weight, s.dim);
     }
     if s.rotary_dim > s.dim || !s.rotary_dim.is_multiple_of(2) {
         return Err(Error::Shape(format!(

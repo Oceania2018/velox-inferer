@@ -3000,7 +3000,7 @@ impl<B: Backend> Suite<'_, B> {
         let got = fetch(self.b, &pd, end * dim)?;
         let name =
             format!("qsa_pool blocks {block0}+{blocks} ratio={ratio} dim={dim} rot={rotary_dim}");
-        // Normalised values of a few units rotated by f32 angles of up to ~300 rad.
+        // Normalised values of a few units; the rotation uses the f64-reduced phase.
         self.record(name, Some(Op::QsaPool), &got, &want, 5e-5);
         Ok(())
     }
