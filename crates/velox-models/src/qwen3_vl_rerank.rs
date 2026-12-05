@@ -40,6 +40,30 @@ pub fn batch_rows() -> usize {
 /// Pairs share their group's prefix when it is at least this long (shorter: each runs whole).
 const MIN_SHARED: usize = 16;
 
+/// Patches one vision call encodes at most (a single larger image goes alone): the tower's
+/// activations live in the chat model's workspace (~66 KB per patch for the 2B's tower).
+const VISION_PATCHES: usize = 4096;
+
+/// Image tokens a call keeps encoded at most across its passes (their merger and DeepStack rows,
+/// ~32 KB per token in all for the 2B): an image several questions score is encoded once.
+const CACHED_TOKENS: usize = 8192;
+
+/// A distinct image of a call: pairs that score the same image hold the same patches.
+type ImageKey = (usize, usize);
+
+fn image_key(im: &RerankImage<'_>) -> ImageKey {
+    (im.data.as_ptr() as usize, im.data.len())
+}
+
+/// A call's encoded images: vision batches (merger rows, DeepStack rows) and where each image's
+/// rows are.
+struct ImageCache<B: Backend> {
+    batches: Vec<Option<(B::Buffer, Vec<B::Buffer>)>>,
+    /// Image -> (batch, first row, tokens).
+    at: std::collections::HashMap<ImageKey, (usize, usize, usize)>,
+    encodes: usize,
+}
+
 /// The `rerank` settings of the component.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RerankConfig {
@@ -205,6 +229,7 @@ impl<B: Backend> Qwen3VlRerank<B> {
         let t0 = std::time::Instant::now();
         let groups = self.groups(pairs);
         let mut out = vec![0f32; pairs.len()];
+        let mut cache = ImageCache::<B> { batches: Vec::new(), at: Default::default(), encodes: 0 };
         // Passes: each group's prefix (once per pass it appears in) and as many of its pairs'
         // rests as fit.
         let mut pass: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -217,7 +242,7 @@ impl<B: Backend> Qwen3VlRerank<B> {
                 let need = rest + if opens { grp.prefix } else { 0 };
                 let full = pass.iter().map(|(_, v)| v.len()).sum::<usize>() >= crate::qwen3_embed::MAX_SEQS;
                 if used + need > rows || full {
-                    self.run_pass(b, pairs, &groups, &pass, &mut out, shared)?;
+                    self.run_pass(b, pairs, &groups, &pass, &mut out, shared, &mut cache)?;
                     passes += 1;
                     pass.clear();
                     used = 0;
@@ -233,16 +258,17 @@ impl<B: Backend> Qwen3VlRerank<B> {
             }
         }
         if !pass.is_empty() {
-            self.run_pass(b, pairs, &groups, &pass, &mut out, shared)?;
+            self.run_pass(b, pairs, &groups, &pass, &mut out, shared, &mut cache)?;
             passes += 1;
         }
         if dbg {
             let tokens: usize = pairs.iter().map(|p| p.ids.len()).sum();
             let prefixes: usize = groups.iter().map(|g| g.prefix * g.pairs.len()).sum();
             eprintln!(
-                "[rerank] {} pairs, {tokens} tokens ({prefixes} in shared prefixes, {} groups), {passes} passes: {:.1} ms",
+                "[rerank] {} pairs, {tokens} tokens ({prefixes} in shared prefixes, {} groups), {passes} passes, {} images encoded: {:.1} ms",
                 pairs.len(),
                 groups.len(),
+                cache.encodes,
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -276,8 +302,62 @@ impl<B: Backend> Qwen3VlRerank<B> {
         groups
     }
 
+    /// Encodes the images of `need` the cache does not hold (by grid, at most [`VISION_PATCHES`]
+    /// patches per call), first dropping batches no image of `need` uses when the cache would
+    /// pass [`CACHED_TOKENS`].
+    fn encode_missing(&self, b: &B, need: &[RerankImage<'_>], cache: &mut ImageCache<B>, shared: &[B::Chunk]) -> Result<()> {
+        let Some(v) = &self.vision else { return Ok(()) };
+        let mut missing: Vec<RerankImage<'_>> = Vec::new();
+        for im in need {
+            let k = image_key(im);
+            if !cache.at.contains_key(&k) && !missing.iter().any(|m| image_key(m) == k) {
+                missing.push(*im);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let held: usize = cache.at.values().map(|x| x.2).sum();
+        let adding: usize = missing.iter().map(RerankImage::tokens).sum();
+        if held + adding > CACHED_TOKENS {
+            let keep: std::collections::HashSet<usize> =
+                need.iter().filter_map(|im| cache.at.get(&image_key(im)).map(|x| x.0)).collect();
+            cache.at.retain(|_, x| keep.contains(&x.0));
+            for (i, batch) in cache.batches.iter_mut().enumerate() {
+                if !keep.contains(&i) {
+                    *batch = None;
+                }
+            }
+        }
+        missing.sort_by_key(|im| (im.gh, im.gw));
+        let mut i = 0;
+        while i < missing.len() {
+            let (gh, gw) = (missing[i].gh, missing[i].gw);
+            let mut j = i + 1;
+            while j < missing.len() && (missing[j].gh, missing[j].gw) == (gh, gw) && (j + 1 - i) * gh * gw <= VISION_PATCHES {
+                j += 1;
+            }
+            let mut data = Vec::with_capacity(missing[i..j].iter().map(|im| im.data.len()).sum());
+            for im in &missing[i..j] {
+                data.extend_from_slice(im.data);
+            }
+            let (main, deep) = v.encode_deep(b, &data, gh, gw, j - i, shared)?;
+            let batch = cache.batches.len();
+            cache.batches.push(Some((main, deep)));
+            let mut row = 0;
+            for im in &missing[i..j] {
+                cache.at.insert(image_key(im), (batch, row, im.tokens()));
+                row += im.tokens();
+            }
+            cache.encodes += j - i;
+            i = j;
+        }
+        Ok(())
+    }
+
     /// One pass: per group, its prefix as a sequence, then each pair's rest continuing it (a
     /// group of one runs whole).
+    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &self,
         b: &B,
@@ -286,6 +366,7 @@ impl<B: Backend> Qwen3VlRerank<B> {
         pass: &[(usize, Vec<usize>)],
         out: &mut [f32],
         shared: &[B::Chunk],
+        cache: &mut ImageCache<B>,
     ) -> Result<()> {
         let tc = &self.text.cfg;
         let hd = tc.head_dim;
@@ -341,30 +422,14 @@ impl<B: Backend> Qwen3VlRerank<B> {
                 order.push(p);
             }
         }
-        // The pass's images, encoded by grid (several per call).
-        let mut encoded: Vec<(B::Buffer, Vec<B::Buffer>, Vec<usize>)> = Vec::new();
-        if let Some(v) = &self.vision {
-            let mut grids: Vec<(usize, usize)> = images.iter().map(|(_, im)| (im.gh, im.gw)).collect();
-            grids.sort_unstable();
-            grids.dedup();
-            for (gh, gw) in grids {
-                let which: Vec<usize> = (0..images.len()).filter(|&i| (images[i].1.gh, images[i].1.gw) == (gh, gw)).collect();
-                let mut data = Vec::with_capacity(which.iter().map(|&i| images[i].1.data.len()).sum());
-                for &i in &which {
-                    data.extend_from_slice(images[i].1.data);
-                }
-                let (main, deep) = v.encode_deep(b, &data, gh, gw, which.len(), shared)?;
-                encoded.push((main, deep, which));
-            }
-        }
+        // The pass's images: encoded once per call (see [`ImageCache`]).
+        let need: Vec<RerankImage<'_>> = images.iter().map(|(_, im)| *im).collect();
+        self.encode_missing(b, &need, cache, shared)?;
         let mut visual = Vec::with_capacity(images.len());
-        for (main, deep, which) in &encoded {
-            let mut src = 0;
-            for &i in which {
-                let (row, im) = images[i];
-                visual.push(VisualSpan { row, len: im.tokens(), embeds: main, deepstack: deep, src });
-                src += im.tokens();
-            }
+        for (row, im) in &images {
+            let (batch, src, len) = cache.at[&image_key(im)];
+            let (main, deep) = cache.batches[batch].as_ref().expect("held for this pass");
+            visual.push(VisualSpan { row: *row, len, embeds: main, deepstack: deep, src });
         }
         let f = Forward {
             ids: &ids,
