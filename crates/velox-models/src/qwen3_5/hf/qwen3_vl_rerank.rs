@@ -181,3 +181,104 @@ pub fn import_qwen3_vl_reranker(
         mtp: false,
     })
 }
+
+/// Imports a text-only Qwen3-Reranker checkpoint directory (`Qwen/Qwen3-Reranker-*`, HF
+/// `Qwen3ForCausalLM`: `config.json`, `model.safetensors`, `tokenizer.json`) as a standalone
+/// `.vi` the same loader reads (`velox serve --text-rerank-artifact`): the `qwen3_vl_rerank`
+/// component without `vision`, its config plain RoPE (no `rope_scaling`) and `rerank.template`
+/// `"text"` (the model card's prompt, see `velox_frontend::rerank::Template`). The decoder is laid
+/// out as the VL reranker's (`rerank/`); `rerank/score` is `lm_head[yes] - lm_head[no]` (the head
+/// tied to the token embedding unless the checkpoint has its own). `fp8`: the decoder's matrices
+/// as FP8 rows; `fp8_down`: the MLP down projections too.
+pub fn import_qwen3_reranker(
+    dir: &Path,
+    out: &Path,
+    fp8: bool,
+    fp8_down: bool,
+    name: Option<&str>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<ImportReport> {
+    let v = read_json(&dir.join("config.json"))?;
+    if v["model_type"].as_str() != Some("qwen3") {
+        return Err(Error::Config(format!(
+            "{}: model_type is not qwen3 (a Qwen3-Reranker checkpoint)",
+            dir.display()
+        )));
+    }
+    if !v["rope_scaling"].is_null() {
+        return Err(Error::Unsupported(format!("qwen3 reranker rope_scaling {}", v["rope_scaling"])));
+    }
+    let h = v["hidden_size"]
+        .as_u64()
+        .ok_or_else(|| Error::Config("config.json: hidden_size missing".into()))?;
+    let tok_path = dir.join("tokenizer.json");
+    let tok_bytes = std::fs::read(&tok_path).map_err(|e| Error::Config(format!("{}: {e}", tok_path.display())))?;
+    let tok: Value =
+        serde_json::from_slice(&tok_bytes).map_err(|e| Error::Config(format!("{}: {e}", tok_path.display())))?;
+    let (yes, no) = (vocab_id(&tok, "yes")?, vocab_id(&tok, "no")?);
+
+    let st = SafeTensors::open_dir(dir)?;
+    let mut b = Builder::new(&st);
+    decoder(&mut b, "model.", "rerank", &v, fp8, fp8_down, progress)?;
+    let head = if b.has("lm_head.weight") { "lm_head.weight" } else { "model.embed_tokens.weight" };
+    let (wy, k) = read_rows(&b, head, yes, 1)?;
+    let (wn, _) = read_rows(&b, head, no, 1)?;
+    if k != h {
+        return Err(Error::Config(format!("{head}: {k} columns, hidden {h}")));
+    }
+    let score: Vec<u8> = wy
+        .iter()
+        .zip(&wn)
+        .flat_map(|(a, c)| bf16_to_f32(f32_to_bf16(a - c)).to_le_bytes())
+        .collect();
+    let sid = b.push(
+        "rerank/score".into(),
+        tensor_entry(json!([h]), "fp32", "contiguous_le_v1"),
+        vec![Piece::Data(score)],
+    );
+    b.bindings.insert("rerank/score".into(), json!({ "object": sid }));
+
+    let mut e = Map::new();
+    e.insert("kind".into(), "resource".into());
+    e.insert("encoding".into(), "raw_bytes_v1".into());
+    let tok_id = b.push(format!("resource/{COMPONENT}/tokenizer.json"), e, vec![Piece::Data(tok_bytes)]);
+    let name = name.map(String::from).unwrap_or_else(|| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    });
+    // The vision token ids and pixel bounds are the VL reranker's settings; a text artifact
+    // never uses them (no vision component), but the loader reads them.
+    let rerank = json!({
+        "template": "text",
+        "yes_id": yes,
+        "no_id": no,
+        "image_token_id": vocab_id(&tok, "<|image_pad|>")?,
+        "vision_start_token_id": vocab_id(&tok, "<|vision_start|>")?,
+        "vision_end_token_id": vocab_id(&tok, "<|vision_end|>")?,
+        "min_pixels": MIN_PIXELS,
+        "max_pixels": MAX_PIXELS,
+        "max_length": MAX_LENGTH,
+    });
+    let mut components = Map::new();
+    components.insert(
+        COMPONENT.into(),
+        json!({ "config": v, "rerank": rerank, "resources": { "tokenizer.json": tok_id } }),
+    );
+    let provenance = json!({
+        "converter": "velox import-qwen3-reranker",
+        "hf": { "dir": name, "architectures": v.get("architectures") },
+        "fp8": fp8,
+        "fp8_down": fp8 && fp8_down,
+    });
+    let w = write_artifact(&st, b, components, json!({ "name": name }), provenance, out, progress)?;
+    Ok(ImportReport {
+        formats: w.formats,
+        objects: w.objects,
+        bindings: w.bindings,
+        uses: w.uses,
+        payload_bytes: w.payload,
+        mtp: false,
+    })
+}

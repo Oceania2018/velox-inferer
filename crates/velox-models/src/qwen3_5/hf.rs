@@ -1485,7 +1485,7 @@ mod tests;
 pub use dspine::{import_dspine, DSpineQuant};
 pub use fgclip2::{import_fgclip2, ClipQuant};
 pub use qwen3_embed::import_qwen3_embedding;
-pub use qwen3_vl_rerank::{import_qwen3_vl_reranker, RerankQuant};
+pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections
