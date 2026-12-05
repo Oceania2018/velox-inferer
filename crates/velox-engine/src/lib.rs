@@ -846,6 +846,17 @@ fn thinking_budget(req: &Value) -> Option<usize> {
 }
 
 /// The request's `tool_preamble` (see [`Preamble`]): `Some(max)` for a number or `true`.
+/// Whether the request's OpenAI `tool_choice` demands a call: `"required"`, or an object naming a
+/// function. Either forces the opening tag like `--force-tool-call` (a thinking request still
+/// thinks first, and `tool_preamble` still overrides it).
+fn tool_choice_forces(req: &Value) -> bool {
+    match req.get("tool_choice") {
+        Some(Value::String(s)) => s == "required",
+        Some(Value::Object(o)) => o.get("type").and_then(Value::as_str) == Some("function"),
+        _ => false,
+    }
+}
+
 fn preamble_tokens(req: &Value) -> Option<usize> {
     match req.get("tool_preamble")? {
         Value::Bool(true) => Some(DEFAULT_PREAMBLE_TOKENS),
@@ -4124,7 +4135,7 @@ impl<B: Backend> Core<B> {
             ToolRequest {
                 offers_tools,
                 thinking,
-                force: self.cfg.force_tool_call,
+                force: self.cfg.force_tool_call || tool_choice_forces(req),
                 preamble: preamble_tokens(req),
                 budget: thinking_budget(req),
             },
@@ -5487,6 +5498,17 @@ Click it.",
             ..tool_request(true, true, Some(64))
         };
         assert_eq!(tool_steering(&s, no_tools), (None, false));
+    }
+
+    #[test]
+    fn tool_choice_required_or_named_forces_a_call() {
+        assert!(!tool_choice_forces(&json!({})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "auto"})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "none"})));
+        assert!(tool_choice_forces(&json!({"tool_choice": "required"})));
+        assert!(tool_choice_forces(&json!({
+            "tool_choice": {"type": "function", "function": {"name": "click"}}
+        })));
     }
 
     #[test]
