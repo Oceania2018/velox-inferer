@@ -44,6 +44,11 @@ pub(super) struct Q4Bufs<B: Backend> {
     iqn: B::Buffer,
     sel: B::Buffer,
     scratch: Option<B::Buffer>,
+    /// `qsa_select`'s scratch inside recorded verify steps: sized once for the longest context
+    /// (a recording binds its address, so it never moves), and set while such a step runs, when
+    /// every QSA call takes the same path whatever the position (see [`Self::verify_qwen4`]).
+    vscratch: Option<B::Buffer>,
+    graph_step: bool,
     /// Axis-major `[3, blocks]` rotary positions of the blocks a chunk pools.
     block_pos: B::Buffer,
     /// DFlash features of a batch being assembled (`verify_batch`, `mixed_step`).
@@ -92,6 +97,8 @@ impl<B: Backend> Qwen35Text<B> {
             iqn: a(t * q.qsa.heads * q.qsa.dim)?,
             sel: a(t * sel_len)?,
             scratch: None,
+            vscratch: None,
+            graph_step: false,
             block_pos: a(3 * t.div_ceil(q.qsa.ratio) + 3)?,
             feat_tmp: None,
         }))
@@ -693,7 +700,27 @@ impl<B: Backend> Qwen35Text<B> {
                 },
             )?;
             let (b0, b1) = (pos0 / ratio, (pos0 + t) / ratio);
-            if b1 > b0 {
+            if q4.graph_step {
+                // One recording serves every position: always pool (0 blocks included), at
+                // cache position + rope_delta (verify_qwen4 records only when that is right).
+                let shape = QsaPoolShape {
+                    block0: b0,
+                    blocks: b1 - b0,
+                    ratio,
+                    dim: q.qsa.dim,
+                    rotary_dim: c.rotary_dim,
+                    theta: c.rope_theta,
+                    eps: c.eps,
+                    raw_offset: 0,
+                    raw_stride,
+                    pooled_offset: pooled_off,
+                    pooled_stride,
+                    bf16: true,
+                    pos_delta: s.rope_delta,
+                    axes: 3,
+                };
+                b.qsa_pool(raw, w.param(qw.index_key_norm), None, pooled, shape)?;
+            } else if b1 > b0 {
                 let blocks = b1 - b0;
                 // Each block rotates at its first token's position: explicit ones (MRoPE) when the
                 // chunk has them, else cache position + rope_delta.
@@ -766,12 +793,16 @@ impl<B: Backend> Qwen35Text<B> {
             let (kc, vc) = &mut s.kv[ai];
             self.attend_cached(b, ws, kc, vc, kv_format, t, shape)?;
         } else {
-            let blocks = (pos0 + t) / ratio + 1;
-            let need = t * blocks;
-            if q4.scratch.as_ref().is_none_or(|x| b.len(x) < need) {
-                q4.scratch = Some(b.alloc(need.next_power_of_two())?);
-            }
-            let scratch = q4.scratch.as_mut().expect("allocated above");
+            let scratch = if q4.graph_step {
+                q4.vscratch.as_mut().expect("verify_qwen4 allocates it")
+            } else {
+                let blocks = (pos0 + t) / ratio + 1;
+                let need = t * blocks;
+                if q4.scratch.as_ref().is_none_or(|x| b.len(x) < need) {
+                    q4.scratch = Some(b.alloc(need.next_power_of_two())?);
+                }
+                q4.scratch.as_mut().expect("allocated above")
+            };
             let (_, pooled) = &s.kv[n_attn + ai];
             b.qsa_select(&q4.iqn, pooled, &mut q4.sel, scratch, sel)?;
             let (kc, vc) = &s.kv[ai];
@@ -865,8 +896,10 @@ impl<B: Backend> Qwen35Text<B> {
         b.hc_mix(&q4.xn, &q4.gate, out, t, q.streams, c.hidden)
     }
 
-    /// [`Self::verify`] of a Qwen4 model (eager; the window's GDN rows go to the session's own
-    /// record).
+    /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
+    /// Windows of up to [`STATIC_MAX_TOKENS`] are one recorded step per window length, capture,
+    /// dense or sparse attention, KV bucket and session: every per-call value of the step
+    /// (positions, ids, caches) is staged, and the QSA ops take one path at every position.
     pub(super) fn verify_qwen4(
         &self,
         b: &B,
@@ -876,15 +909,64 @@ impl<B: Backend> Qwen35Text<B> {
         k: usize,
         limit: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.verify_rows_qwen4(b, s, ws, ids)?;
         let c = &self.cfg;
         let t = ids.len();
-        b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)?;
+        if !self.q4_graphable(b, s, ws, t)? {
+            self.verify_rows_qwen4(b, s, ws, ids)?;
+            b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)?;
+            return b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k);
+        }
+        self.verify_prep_qwen4(b, s, ws, ids)?;
+        let qsa = self.q4().qsa;
+        let dense = (s.pos + t) / qsa.ratio <= qsa.budget / qsa.ratio;
+        let shape = t as u64 | u64::from(!ws.capture.is_empty()) << 9 | u64::from(dense) << 10;
+        let key = graph_key(GRAPH_VERIFY, shape, s, Some(s.pos + t));
+        ws.q4.as_mut().expect("Qwen4 workspace").graph_step = true;
+        let r = b.graph(key, &mut || {
+            self.verify_body_qwen4(b, s, ws, ids)?;
+            b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)
+        });
+        ws.q4.as_mut().expect("Qwen4 workspace").graph_step = false;
+        r?;
         b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k)
+    }
+
+    /// Whether a `t`-token verify of `s` can be a recorded step (allocating the step's fixed
+    /// `qsa_select` scratch on first use). Not when the open QSA block's first token came with
+    /// an MRoPE position other than cache position + rope_delta (pooled in the eager path), nor
+    /// for windows past the static attention path. `VELOX_Q4_NO_GRAPH` turns it off.
+    fn q4_graphable(&self, b: &B, s: &Session<B>, ws: &mut Workspace<B>, t: usize) -> Result<bool> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VELOX_Q4_NO_GRAPH").is_some()) || t > STATIC_MAX_TOKENS {
+            return Ok(false);
+        }
+        let qsa = self.q4().qsa;
+        if let Some((blk, r)) = s.q4.open_rope {
+            let p = (blk * qsa.ratio) as i64 + s.rope_delta;
+            if p < 0 || r != [p as u32; 3] {
+                return Ok(false);
+            }
+        }
+        // The recorded select grid covers the step's KV bucket (velox_cuda::portable::kv_grid).
+        let need = VERIFY_MAX * (velox_core::graph_kv_keys(s.capacity + VERIFY_MAX) / qsa.ratio + 1);
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        match &q4.vscratch {
+            Some(x) => Ok(b.len(x) >= need),
+            None => {
+                q4.vscratch = Some(b.alloc(need)?);
+                Ok(true)
+            }
+        }
     }
 
     /// The forward pass of a verify window: final-mixed rows in `ws.hidden`.
     fn verify_rows_qwen4(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>, ids: &[u32]) -> Result<()> {
+        self.verify_prep_qwen4(b, s, ws, ids)?;
+        self.verify_body_qwen4(b, s, ws, ids)
+    }
+
+    /// What a verify window needs before its forward pass (checks, the record, KV pages).
+    fn verify_prep_qwen4(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>, ids: &[u32]) -> Result<()> {
         let t = ids.len();
         if t == 0 || t > VERIFY_MAX || t > ws.max_tokens {
             return Err(Error::Shape(format!("verify takes 1..={VERIFY_MAX} tokens, got {t}")));
@@ -898,7 +980,13 @@ impl<B: Backend> Qwen35Text<B> {
         self.ensure_spec(s)?;
         self.ensure_spec_state(b, ws)?;
         self.q4_ensure_spec(b, s)?;
-        s.prepare_kv(b, s.pos, s.pos + t)?;
+        s.prepare_kv(b, s.pos, s.pos + t)
+    }
+
+    /// The forward pass proper (inside a recorded step when graphed): final-mixed rows in
+    /// `ws.hidden`.
+    fn verify_body_qwen4(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>, ids: &[u32]) -> Result<()> {
+        let t = ids.len();
         {
             let Session { spec, pos, q4_spec, .. } = &mut *s;
             let sp = spec.as_mut().expect("allocated above");
