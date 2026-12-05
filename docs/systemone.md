@@ -250,10 +250,12 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
    `VELOX_PIPELINE_UNDERSTAND_MS` (800 from the request's start; past it `reason`).
    `reasoning_top_k` 0 or `understand: false` skip it (`understand: false` counts as `reason`).
 3. **Route**:
-   - `retrieve` (and `reasoning_top_k` 0): the reranker alone; the chat model is not asked.
-     Similarity = the reranker's probability, unverified.
-   - `exclude`, `reason`: the chat model grades the reranker's top `VELOX_TEXT_REASON_TOP` (32)
-     with the original question, one yes / no question per candidate (`VELOX_TEXT_JUDGE_FORM=each`,
+   - `reasoning_top_k` 0: the reranker alone; the chat model is not asked. Similarity = the
+     reranker's probability, unverified.
+   - The chat model grades the reranker's top `VELOX_TEXT_RETRIEVE_TOP` (24; 0: the reranker
+     alone, as before) for `retrieve`, `VELOX_TEXT_EXCLUDE_TOP` (32) for `exclude` and
+     `VELOX_TEXT_REASON_TOP` (32) for `reason`, with the original question, one yes / no
+     question per candidate (`VELOX_TEXT_JUDGE_FORM=each`,
      the default): the rank question's system and state, "Question: " and its instructions (a
      prefix the 32 share, fed once), then "Candidate record: <text>" and "Does this record match
      the request, as the task above defines it?"; the similarity is P(true). They run in the
@@ -277,6 +279,38 @@ Answers keep the rank format plus `rerank` (every candidate's probability) and `
 "ms" (from the request's start), "wait_ms" (waited after the reranker)}, "rerank_ms",
 "prefilter_ignored"?}`; `timings_ms.text_rerank`. `usage` counts the reranker's tokens and pairs
 and the chat model's grading.
+
+**rerank15 options** (simulated from read-only production probes on the 332 sure blind-labelled
+work-order pairs, real orders excluded; decision >= 0.3; `image-relevance/pipeline_eval/
+route_v3_sim.py`; latency = reranker p50 181 ms + the measured grading time of N, HTTP; luna 0.837
+overall, retrieve 0.970, exclude 0.825, reason 0.639 at 458 / 427 / 433 ms):
+
+| option | all | retrieve | exclude | reason | est. ms retrieve / exclude |
+|---|---|---|---|---|---|
+| rerank14 (retrieve: reranker alone; exclude 32) | 0.780 | 0.867 | 0.693 | 0.759 | 181 / 344 |
+| retrieve 24 (default), exclude 32 | 0.792 | 0.896 | 0.693 | 0.759 | 304 / 344 |
+| retrieve 24, exclude 48 | 0.798 | 0.896 | 0.711 | 0.759 | 304 / 423 |
+| retrieve 24, exclude 64 | 0.798 | 0.896 | 0.711 | 0.759 | 304 / 475 |
+| retrieve 24, exclude 48, reranked by the wanted part | 0.807 | 0.896 | 0.728 | 0.771 | 304 / 517 |
+| retrieve 24, exclude 64, reranked by the wanted part | 0.810 | 0.896 | 0.737 | 0.771 | 304 / 568 |
+
+Grading N candidates (one request, HTTP): 16 83 ms, 24 124, 32 164, 48 243, 64 294. Retrieve 32
+equals 24. Exclusions stay at 32 by default: 48 adds ~80 ms and passes luna's 427 ms as measured on
+production (rerank14's exclusions took 394 ms end to end). "Wanted part": stage 0 also generating the
+request without what it rules out (at most 16 tokens) for the reranker to rank by; p50 93 ms but p90
+4.2 s (the decode stalls beside other lanes), so it is not used. The exclusion gap is the chat model's
+own verdict, not the depth: of 52 labelled relevant exclusion pairs 35 were graded and 18 of those
+got P(true) < 0.3 (luna gives 29 of the 52 >= 0.3); lower cuts lower every class's accuracy.
+
+**Grading speed.** On production a 32-candidate each-form grading took: preparing 32 prompts 9 ms;
+the shared prefix (~217 tokens) 31 ms in a pass of its own; the 32 windows (~51-67 tokens each,
+padded to the longest of a pass) 120-145 ms. With a 2048-row prefill chunk the windows rode the
+prefix's pass only when the longest was at most ~57 tokens; otherwise the prefix took a pass and the
+windows two. Now the longest windows that fit ride the prefix's pass and the rest take one more
+(`VELOX_SCORE_RIDE=0` turns all riding off): a pass fewer, the same scores. Shorter per-candidate
+layouts (the question moved into the prefix: 185 -> 132 ms) and early exit at 52 layers (185 -> 165
+ms) both lowered agreement with luna or recall (0.852 -> 0.817-0.834; recall 0.79 -> 0.71), so
+neither is used.
 
 **Judge form** (production rerank13, read-only: the reranker's top 32 of the 500 work orders for each
 of the 50 labelled descriptions, both forms sent as the server builds them;

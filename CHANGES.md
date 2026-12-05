@@ -24,7 +24,10 @@ only and answers `retrieve` only at P >= 0.8 (`VELOX_TEXT_STAGE0_RETRIEVE_MIN`):
 descriptions reasoning requests sent to the reranker alone 10/14 -> 0/14, real requests sent to the
 27B 0/61 -> 1/61. The 27B grades the 32 with one yes / no question each (`VELOX_TEXT_JUDGE_FORM=each`;
 `rank` keeps the rank question): agreement with luna on the top 32 0.69 -> 0.86, 94 -> 190 ms;
-slope 0.45 for this form. Offline vs the chat model over every candidate,
+slope 0.45 for this form. `retrieve` questions are graded too: the 27B judges the reranker's top
+24 (`VELOX_TEXT_RETRIEVE_TOP`; blind labels 0.867 -> 0.896 for retrieve, ~+120 ms); exclusions keep
+32 (`VELOX_TEXT_EXCLUDE_TOP`). Scoring windows that do not all fit a pass ride the prompt's last chunk
+in part (one pass fewer for the 32-candidate grading). Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 
