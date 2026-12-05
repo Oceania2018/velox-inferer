@@ -1446,8 +1446,8 @@ fn text_route_by_stage0_class() {
         serde_json::from_str(&out).unwrap()
     };
     let rerank = json!({"judge": "rerank"});
-    // Retrieve: the reranker over all 40, the chat model grades its top 24 (one question each,
-    // P(true) ~ 0.906 in this fake), the other 16 are calibrated from them.
+    // Retrieve: the reranker over all 40, the chat model grades its top 48, so all 40 (one question each,
+    // P(true) ~ 0.906 in this fake); none is calibrated.
     let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     let a = &v["answers"]["r"];
     let p = &a["pipeline"];
@@ -1456,10 +1456,10 @@ fn text_route_by_stage0_class() {
     assert_eq!(p["stage0"]["source"], "model");
     assert!(p["stage0"]["wait_ms"].is_number());
     assert_eq!(p["verified"], true);
-    assert_eq!(p["judged"].as_array().unwrap().len(), 24);
-    assert_eq!(p["calibrated"], 16);
+    assert_eq!(p["judged"].as_array().unwrap().len(), 40);
+    assert_eq!(p["calibrated"], 0);
     assert_eq!(p["reranked"], 40);
-    assert_eq!(v["usage"]["output_tokens"], 64);
+    assert_eq!(v["usage"]["output_tokens"], 80);
     // The text route's default threshold is 0.3.
     assert_eq!(a["threshold"], 0.3);
     assert_eq!(a["ranking"][0]["verified"], true);

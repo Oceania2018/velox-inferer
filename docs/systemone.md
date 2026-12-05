@@ -254,7 +254,7 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
 3. **Route**:
    - `reasoning_top_k` 0: the reranker alone; the chat model is not asked. Similarity = the
      reranker's probability, unverified.
-   - The chat model grades the reranker's top `VELOX_TEXT_RETRIEVE_TOP` (24; 0: the reranker
+   - The chat model grades the reranker's top `VELOX_TEXT_RETRIEVE_TOP` (48 since rerank18; 0: the reranker
      alone, as before) for `retrieve`, `VELOX_TEXT_EXCLUDE_TOP` (32) for `exclude` and
      `VELOX_TEXT_REASON_TOP` (32) for `reason`, with the original question, one yes / no
      question per candidate (`VELOX_TEXT_JUDGE_FORM=each`,
@@ -316,6 +316,21 @@ with the short task vs velox with the rubric): fresh 0.610 -> 0.772 (retrieve 0.
 the default since rerank17 (also a shorter shared prefix: 500 pairs 161 -> 116 ms standalone). The
 anchor slope, top N and stage-0 margin were fitted on the old scores; the route is re-evaluated with
 the new ones.
+
+**rerank17 re-evaluation** (live, 5 paired state tags, sure blind-labelled pairs; mean over tags,
+SD 0.006-0.024; `image-relevance/pipeline_eval/route17_eval.py`). Live reranker-only scores vs the
+PyTorch BF16 reference: mean |d| 0.0095 over 3,600 pairs (p90 0.02; 84 over 0.1, max 0.45, the FP8
+tail). Route accuracy, rerank17 vs rerank16 (luna): fresh all 0.825 vs 0.827 (0.846), retrieve 0.845 vs
+0.835, exclude 0.792 vs 0.826, reason 0.832 vs 0.816; old all 0.817 vs 0.816 (0.837), retrieve 0.920 vs
+0.945, exclude 0.753 vs 0.716, reason 0.737 vs 0.745; tuning 0.912 vs 0.920 (0.972). Refit search
+(tuned on old + tuning, confirmed on fresh; adopted only if fresh overall gains >= 0.01 in >= 4 of 5
+tags with no class mean down > 0.02): retrieve top N 24 -> 48 passed (fresh overall +0.008..+0.016
+per tag, retrieve 0.845 -> 0.874; old 0.822 -> 0.844) and is the default since rerank18; 32 did not
+pass. Slope (0.3-1.0), the cut (0.25-0.4), exclude top N 48 and the stage-0 margin (0.6-0.9) did not
+beat it. The question's own instructions for exclusions only (the reranker before rerank17) raised
+fresh exclude 0.797 -> 0.826 but lowered old exclude 0.767 -> 0.716 and old overall in 5 of 5 tags, so
+it was not adopted: the two label sets disagree on exclusions. Grading 48 instead of 24 adds ~120 ms
+(measured standalone: 243 vs 124 ms).
 
 **Wording** (`VELOX_TEXT_JUDGE_WORDING`): `f` (default since rerank16) adds generic rules
 to the shared prefix, before the candidates: judge each record on its own; a match needs the same item

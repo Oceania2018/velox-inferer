@@ -33,7 +33,9 @@ description set never used for tuning, blind-label accuracy 0.815 -> 0.846 (retr
 0.831 -> 0.870, reason 0.797 -> 0.851), equal to luna overall, no latency cost. The text reranker reads the short generic task as its Instruct
 instead of the question's long instructions (`VELOX_TEXT_RERANK_INSTRUCTION=question` restores them): its
 scores now match the official PyTorch Qwen3-Reranker within FP8 noise (they differed by mean 0.18-0.24),
-reranker-alone accuracy on the fresh label set 0.610 -> 0.772, and the reranker pass is shorter. Offline vs the chat model over every candidate,
+reranker-alone accuracy on the fresh label set 0.610 -> 0.772, and the reranker pass is shorter. Under the
+new scores `retrieve` questions grade the reranker's top 48 (`VELOX_TEXT_RETRIEVE_TOP`, was 24): live, 5
+paired tags, fresh overall 0.827 -> 0.839 (retrieve 0.845 -> 0.874), ~+120 ms. Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 

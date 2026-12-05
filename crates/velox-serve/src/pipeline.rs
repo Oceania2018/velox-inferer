@@ -612,13 +612,14 @@ pub const DEFAULT_TEXT_ANCHOR_SLOPE_EACH: f64 = 0.45;
 pub const DEFAULT_TEXT_ANCHOR_SLOPE_RANK: f64 = 0.40;
 
 /// Candidates the chat model grades for a `retrieve` question on the text route: the text
-/// reranker's best (`VELOX_TEXT_RETRIEVE_TOP`, default 24, at most 256; 0: the reranker alone;
-/// operators only). On the blind-labelled work-order pairs 24 and 32 gave the same accuracy
-/// (0.867 -> 0.896 against the reranker alone; docs/systemone.md).
+/// reranker's best (`VELOX_TEXT_RETRIEVE_TOP`, default 48, at most 256; 0: the reranker alone;
+/// operators only). Refitted for rerank18 under the short-task reranker scores (5 paired tags,
+/// tuned on the old + tuning label sets, confirmed on the fresh set): 24 -> 48 raised fresh overall
+/// 0.827 -> 0.839 (retrieve 0.845 -> 0.874), old 0.822 -> 0.844; 32 did not pass (docs/systemone.md).
 pub fn text_retrieve_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        env_parse("VELOX_TEXT_RETRIEVE_TOP").filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES).unwrap_or(24)
+        env_parse("VELOX_TEXT_RETRIEVE_TOP").filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES).unwrap_or(48)
     })
 }
 
@@ -1227,7 +1228,7 @@ mod tests {
 
     #[test]
     fn text_plans_grade_only_exclusions_and_reasoning() {
-        // text_retrieve_top (24) of 5: all.
+        // text_retrieve_top (48) of 5: all.
         let p = text_plan(&Class::Retrieve, true);
         assert_eq!(p.judged, vec![1, 3, 0, 4, 2]);
         assert!(p.verifying);
