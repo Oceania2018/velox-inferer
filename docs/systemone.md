@@ -81,55 +81,64 @@ model.
 
 ### Pipeline (`velox_serve::pipeline`)
 
-Callers read the top K, so the top K must not be wrong; and no stage compares a score with a
-threshold except the chat model's own verdict.
+Callers read the top K, so the top K must not be wrong; no stage compares a reranker score with a
+threshold. The chat model understands an each_image description once, and the route follows:
 
-0. **Understand** (each_image only): one short chat-model generation (greedy, at most 40 tokens,
-   thinking off, on a lane) over the description alone classifies it: `retrieve` (it names what
-   the image shows), `exclude` with the positive form ("no people" -> "people", "not contains
-   letter BNM" -> "letters B, N, M") or `reason` (counts, comparisons, conditions). The
-   description is the question's explicit `prefilter.query`, else its `instructions`; each
-   distinct description is classified once per request; an unreadable reply is `retrieve`.
-1. **Prefilter**: as below (automatic above a size, or the request's own `prefilter`).
-2. **Rerank**: the reranker scores every item the prefilter kept. Its score only orders them.
-3. **Verify**: the chat model judges the reranker's top `ceil(verify * K)` items in one scoring
-   pass (the question restricted to them: a rank prompt listing only them, each_image prompts of
-   only those images). The top K are the verified items it judges relevant (rank: similarity at
-   least the question's `threshold`; noul: P >= 0.5), ordered by its value with the reranker's
-   order breaking ties. Verified-irrelevant items drop out and later verified ones fill in
-   (hence the 1.5 x K); fewer than K pass: fewer are returned, never unverified ones.
+0. **Understand** (each_image, unless `reasoning_top_k` is 0 or `understand` is false): a choice
+   question to the chat model, one scoring pass (`retrieve` / `exclude` / `reason`, no
+   generation; 36-96 ms on the RTX 5090). For `exclude` a bounded generation (24 tokens, greedy,
+   thinking off; 112-134 ms) splits the description into `base` (what the photo must show, may
+   be empty) and `excluded`. The description is the explicit `prefilter.query`, else the
+   instructions. Results are cached by text across requests (1024, least recently used out). A
+   request waits at most `VELOX_PIPELINE_UNDERSTAND_MS` (800) for it; past that the description
+   counts as `reason` (the chat model verifies, always correct) and the late result still fills
+   the cache. A failure also counts as `reason`.
+1. **Prefilter**: below; the retrieval text is the description, an exclusion's `base`, or with
+   no base `excluded`, read inverted (the images least like it; no `min_score`).
+2. **Rerank**: the reranker scores every item kept; its score only orders them.
+3. **Route**:
+   - `retrieve` (and rank questions by default): the reranker alone. The top K are the
+     reranker's top K, marked unverified: `noul` / similarity `null`, `"verified": false`.
+   - `exclude`, `reason` (and rank questions with `reasoning_top_k` > 0): the chat model judges
+     the ORIGINAL description (it reads negations and counts) on the reranker's top
+     `ceil(verify * K)` in one scoring pass. The top K are the verified items it judges relevant
+     (noul P >= 0.5; rank similarity >= the question's `threshold`), by its value with the
+     reranker's order breaking ties; fewer than K pass: fewer are returned, never unverified
+     ones. Only retrieval uses `base` / `excluded`; the chat model's prompt is the original.
 
-- `exclude`: the description is replaced by the positive form wherever the question shows it
-  (instructions, state, prefilter query, the chat model's prompt; instructions that were the
-  description itself become "Does the image show {positive}?"). The prefilter keeps the images
-  *least* like the positive form (coarse rank 0 = least like it), the reranker scores them for
-  it, the chat model verifies the ones the reranker finds least like it, and the matches are the
-  verified images it judges *not* relevant to it: `noul` = 1 - P(positive), `rerank` = 1 -
-  score(positive), and `pipeline.stage0.inverted` says so.
-- `reason`: the chat model verifies everything the reranker kept, at most
-  `VELOX_PIPELINE_REASON_CAP` (32) or K if larger: relevance order is weak evidence for counts
-  and conditions.
+Without stage 0 (`understand: false`, K > 0) the chat model verifies. On production (Qwen3.8-27B,
+the 150 Flickr queries) the chat model's verification of ordinary descriptions lowered gold top-1
+from 0.887 (reranker alone) to 0.767 and took 353 ms instead of 128 ms, while on negations and
+counts it raised precision@8 from 0.56 to 0.95: hence the routing.
 
-K is the question's `pipeline.k`, else a rank question's `limit`, else `VELOX_PIPELINE_K` (8).
-Per question, `"pipeline": {"k": 1..256, "verify": <factor 1..16> | false, "understand": bool}`;
-server defaults `VELOX_PIPELINE_VERIFY` (1.5; `false`: none) and `VELOX_PIPELINE_UNDERSTAND`
-(on; `0`: off). `"verify": false` stops after the reranker: its scores are the answers
-(`similarities` / `noul`), as before the pipeline, and no stage 0 runs.
+The 11.5 s stage 0 seen once in production was not the prompt: it prefilled in 97 ms, then one
+2-token decode round took 11,463 ms beside another lane (the decode stalls the production log
+shows elsewhere too, e.g. 4 tokens in 19.5 s). Classifying by a scoring pass avoids decode, the
+exclusion split is short, and the timeout bounds what remains.
+
+Per question, `"pipeline": {"reasoning_top_k": 0..256, "verify": <factor 1..16>, "understand":
+bool}` (`k` is accepted for `reasoning_top_k`; `"verify": false` means `reasoning_top_k` 0).
+K defaults to `VELOX_PIPELINE_K` (8) for each_image and 0 for rank; 0 never runs the chat model
+(nor stage 0). `VELOX_PIPELINE_VERIFY` (1.5) and `VELOX_PIPELINE_UNDERSTAND` (on) are the other
+defaults. An unverified top list is K long, or for K = 0 the question's `limit` / 8.
 
 Answers keep the chat model's format with these additions:
 
-- rank: `similarities` holds the chat model's similarity for verified candidates (most similar
-  first), `null` for reranked-but-unverified ones (in reranker order) and for prefilter-skipped
-  ones; `ranking` lists only verified candidates at least `threshold`, at most K; `rerank` maps
-  every reranked candidate to its score; `coarse` / `prefilter` as with a prefilter;
-- each_image: a verified image's answer is the chat model's `{"type": "noul", "noul": p}`, an
-  unverified reranked image's `{"type": "noul", "noul": null}`; both carry `rerank`; skipped
-  images answer `{"skipped": "prefilter"}`; every image has `coarse` when a prefilter ran;
-- both: `pipeline: {"candidates", "reranked", "verified", "relevant", "k", "stage0"?: {"class",
-  "ms", "positive"?, "inverted"?}}`, and for each_image `top`: the image indexes of the top K.
+- rank: verified candidates carry the chat model's similarity (most similar first), all others
+  `null` (reranker order, then prefilter-skipped); `ranking` lists verified candidates at least
+  `threshold`, at most K, or unverified the reranker's top K as `{"key", "rerank", "verified":
+  false}`; `rerank` maps every reranked candidate to its score;
+- each_image: a verified image answers the chat model's `{"type": "noul", "noul": p}` plus
+  `"verified": true`, any other reranked image `{"type": "noul", "noul": null, "verified":
+  false}`; both carry `rerank` (for an exclusion read inverted: 1 - the score for `excluded`);
+  skipped images answer `{"skipped": "prefilter"}`; every image has `coarse` when a prefilter ran;
+- both: `pipeline: {"candidates", "reranked", "verified", "k", "relevant"? (when verified),
+  "stage0"?: {"class", "source": model | cache | timeout, "ms", "base"?, "excluded"?,
+  "retrieval"?: base | least like excluded | description}}`, and for each_image `top`: the image
+  indexes of the top K.
 
 `usage` counts the reranker's prompt tokens and pairs and the chat model's verification as
-usual (stage 0's generation is not counted).
+usual (stage 0 is not counted).
 
 `"judge"` on a question picks the judge: `"chat"` keeps the chat model (it behaves exactly as
 without the reranker: no automatic prefilter, no stages), `"rerank"` (or `"reranker"`) asks for the
@@ -144,10 +153,13 @@ verification take one as any chat request does.
 reranker-judged question without one gets an automatic prefilter when it has many items: a rank
 question with more than `VELOX_RERANK_AUTO_TEXT` (64) candidates keeps the 64 best by the
 embedding model (query: the state, the default instruction), an each_image question over more
-than `VELOX_RERANK_AUTO_IMAGES` (32) images the 32 best by FG-CLIP 2 (query: the question's
-instructions, then the state). The answer then carries the usual prefilter fields (`coarse`,
-`prefilter`, skipped items), or `"prefilter": "unavailable"` without the coarse model (every item
-judged). Up to the threshold every item is judged (no recall loss). The thresholds come from the
+than `VELOX_RERANK_AUTO_IMAGES` (32) images FG-CLIP 2's best `VELOX_RERANK_AUTO_IMAGES_KEEP` (16;
+query: the retrieval text, then the state). A score floor is not used by default: FG-CLIP scores
+are so peaked that over 60 Flickr queries a 0.3 floor passed a median of one image (0-4) and kept
+the gold image 82% of the time, while the top 16 kept it 99.3%. The answer then carries the usual
+prefilter fields (`coarse`, `prefilter`, skipped items), or `"prefilter": "unavailable"` without
+the coarse model (every item judged). Up to the threshold every item is judged (no recall loss).
+The thresholds come from the
 crossover of "reranker on all N" and "coarse stage + reranker on the top K" end to end (RTX 5090,
 production flags, FP8 reranker, medians of 10):
 
@@ -163,7 +175,8 @@ production flags, FP8 reranker, medians of 10):
 The coarse stage costs ~8-10 ms (text) and ~35 ms (images) up front, a pair ~0.55 ms (text, ~250
 tokens with a shared ~190-token prefix) and ~2.4 ms (a 256x256 image); "all" stops being faster at
 N ~ 1.5 x K. The defaults keep K large for recall where the coarse path is no slower than scoring
-everything (text 64: at most ~4 ms slower between 65 and ~110 candidates; images 32).
+everything (text 64: at most ~4 ms slower between 65 and ~110 candidates). Images keep 16 (the
+prefilter recall above).
 
 **Instruct / Query for images.** On eval_systemone's 150 Flickr queries ("question" layout: a
 generic state, the description inside the question; FG-CLIP top 16 judged), FP8 reranker vs the
