@@ -85,6 +85,30 @@ pub fn reason_top() -> usize {
     *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_TOP").filter(|n: &usize| (1..=256).contains(n)).unwrap_or(16))
 }
 
+/// Images the chat model judges for a `retrieve` question on the FG-CLIP + chat model route
+/// (`VELOX_PIPELINE_ANCHOR_TOP`, default 2; operators only): FG-CLIP's best, the anchor of the
+/// calibration (see [`ClipPlan::anchor_slope`]).
+pub fn anchor_top() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_parse("VELOX_PIPELINE_ANCHOR_TOP").filter(|n: &usize| (1..=16).contains(n)).unwrap_or(2))
+}
+
+/// How far a FG-CLIP logit step moves the calibrated score (`VELOX_PIPELINE_ANCHOR_SLOPE`,
+/// default 1.2; operators only): fitted leave-one-out on 40 COCO descriptions against the chat
+/// model on all 256 images.
+pub fn anchor_slope() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| env_parse::<f64>("VELOX_PIPELINE_ANCHOR_SLOPE").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.2))
+}
+
+/// A calibrated score: the anchor's P moved along FG-CLIP's logit by `slope * (z - z_anchor)`,
+/// `sigmoid(logit(clamp(p_anchor)) + slope * (z - z_anchor))`.
+pub fn calibrate(p_anchor: f64, z_anchor: f32, z: f32, slope: f64) -> f64 {
+    let p = p_anchor.clamp(1e-4, 1.0 - 1e-4);
+    let x = (p / (1.0 - p)).ln() + slope * f64::from(z - z_anchor);
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// Whether each_image questions take the FG-CLIP + chat model route even with a reranker loaded
 /// (`VELOX_PIPELINE_IMAGES=clip27`; default: only without a reranker).
 pub fn force_clip27() -> bool {
@@ -104,6 +128,12 @@ pub struct ClipPlan {
     pub order: Vec<usize>,
     pub candidates: usize,
     pub stage0: Option<Value>,
+    /// `retrieve`: the calibration's slope; the chat model judged FG-CLIP's top
+    /// [`anchor_top`], the judged image with the higher P (better coarse rank on a tie) is the
+    /// anchor, and every other image gets [`calibrate`] from its raw FG-CLIP logit (`z`).
+    pub anchor_slope: Option<f64>,
+    /// FG-CLIP's raw logit per image (before the sigmoid).
+    pub z: Vec<f32>,
 }
 
 impl ClipPlan {
@@ -120,11 +150,15 @@ impl ClipPlan {
 }
 
 /// A FG-CLIP + chat model answer (`entry`: the chat model's verdicts at their images when it
-/// judged): judged images keep its `noul` and say `"verified": true`; on the retrieve route the
-/// kept images answer `{"type": "noul", "noul": null, "verified": false}`. `pipeline.top`:
-/// judged, the images with `noul >= 0.5` by `noul` (coarse rank breaks ties), never padded;
-/// retrieve, FG-CLIP's top K. Every image's `coarse` comes from the prefilter as usual.
+/// judged): judged images keep its `noul` and say `"verified": true`; unjudged (K = 0) the kept
+/// images answer `{"type": "noul", "noul": null, "verified": false}`. `pipeline.top`: judged, the
+/// images with `noul >= 0.5` by `noul` (coarse rank breaks ties), never padded; unjudged,
+/// FG-CLIP's top K. A `retrieve` question's answer is anchored (see [`finish_anchored`]). Every
+/// image's `coarse` comes from the prefilter as usual.
 pub fn finish_clip(plan: &ClipPlan, entry: &mut Value) {
+    if plan.verifying && plan.anchor_slope.is_some() && finish_anchored(plan, entry) {
+        return;
+    }
     let rank: HashMap<usize, usize> = plan.order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
     let mut top: Vec<(usize, f64)> = Vec::new();
     let Some(list) = entry["images"].as_array_mut() else { return };
@@ -492,6 +526,52 @@ pub fn finish_images(plan: &Plan, entry: &mut Value) {
     entry["pipeline"] = summary;
 }
 
+/// A `retrieve` answer: the judged images keep the chat model's P (`"verified": true`); the
+/// anchor is the one with the higher P (better coarse rank on a tie); every other image answers
+/// `{"type": "noul", "noul": Q, "verified": false, "calibrated": true}` with Q = [`calibrate`] of
+/// its FG-CLIP logit (4 decimals). `pipeline.top` lists the images whose score is at least 0.5,
+/// by score (coarse rank breaks ties), at most K, never padded; `pipeline.anchor` = `{"rank",
+/// "p", "slope"}`. `false` when the chat model judged nothing (the plain answer then).
+pub fn finish_anchored(plan: &ClipPlan, entry: &mut Value) -> bool {
+    let slope = plan.anchor_slope.unwrap_or_else(anchor_slope);
+    let rank: HashMap<usize, usize> = plan.order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+    let r = |i: &usize| rank.get(i).copied().unwrap_or(usize::MAX);
+    let Some(list) = entry["images"].as_array_mut() else { return false };
+    let judged: Vec<(usize, f64)> = plan
+        .kept
+        .iter()
+        .filter_map(|&i| list.get(i).and_then(|s| s["noul"].as_f64()).map(|p| (i, p)))
+        .collect();
+    let Some(&(a, pa)) = judged.iter().max_by(|x, y| x.1.total_cmp(&y.1).then(r(&y.0).cmp(&r(&x.0)))) else {
+        return false;
+    };
+    let za = plan.z.get(a).copied().unwrap_or(0.0);
+    let mut scores: Vec<(usize, f64)> = Vec::with_capacity(list.len());
+    for (i, slot) in list.iter_mut().enumerate() {
+        if let Some(&(_, p)) = judged.iter().find(|(j, _)| *j == i) {
+            slot["verified"] = true.into();
+            scores.push((i, p));
+            continue;
+        }
+        let Some(&z) = plan.z.get(i) else { continue };
+        let q = calibrate(pa, za, z, slope);
+        *slot = json!({"type": "noul", "noul": round4(q), "verified": false, "calibrated": true});
+        scores.push((i, q));
+    }
+    let mut top: Vec<(usize, f64)> = scores.into_iter().filter(|s| s.1 >= 0.5).collect();
+    let relevant = top.len();
+    top.sort_by(|x, y| y.1.total_cmp(&x.1).then(r(&x.0).cmp(&r(&y.0))));
+    let mut p = json!({"mode": "clip27", "candidates": plan.candidates, "verified": judged.len(), "k": plan.list,
+                       "relevant": relevant, "judged_ranks": plan.judged_ranks(),
+                       "anchor": {"rank": r(&a), "p": pa, "slope": slope},
+                       "top": top.into_iter().take(plan.list).map(|t| t.0).collect::<Vec<_>>()});
+    if let Some(s) = &plan.stage0 {
+        p["stage0"] = s.clone();
+    }
+    entry["pipeline"] = p;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,7 +591,7 @@ mod tests {
 
     #[test]
     fn clip_answers_judged_and_unjudged() {
-        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None };
+        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None, anchor_slope: None, z: Vec::new() };
         let mut entry = json!({"images": [{"type": "noul", "noul": 0.9}, {"type": "noul", "noul": 0.2},
                                           Value::Null, {"type": "noul", "noul": 0.9}]});
         finish_clip(&plan, &mut entry);

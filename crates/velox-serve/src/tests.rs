@@ -1125,7 +1125,9 @@ fn reranker_judged_images_count_what_the_chat_model_is_asked() {
 
 /// [`Reranking`] without its reranker: FG-CLIP (image `i`'s logit `-i`), stage 0 and the chat
 /// model ([`Scoring`]: P(true) ~ 0.95 for every image).
-struct NoReranker(Reranking);
+/// The second field picks the chat model's each_image verdicts: 0 as [`Scoring`] (P ~ 0.906),
+/// 1 image 1 ("...001A=") at P ~ 0.998 and the rest as 0, 2 every image at P ~ 0.009.
+struct NoReranker(Reranking, u8);
 
 impl ChatEngine for NoReranker {
     fn architecture(&self) -> &str {
@@ -1141,7 +1143,18 @@ impl ChatEngine for NoReranker {
     }
 
     fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
-        self.0.score(queries)
+        let mut out = self.0.score(queries)?;
+        for (q, o) in queries.iter().zip(out.iter_mut()) {
+            if q.candidates.first().map(String::as_str) != Some(" true") {
+                continue;
+            }
+            match self.1 {
+                1 if q.request.to_string().contains("iVBORw0KGgo001A=") => o.logprobs = vec![-0.01, -6.0, -6.0, -6.0],
+                2 => o.logprobs = vec![-5.0, -6.0, -0.01, -6.0],
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     fn relevance(&self) -> bool {
@@ -1169,7 +1182,7 @@ impl ChatEngine for NoReranker {
 fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let port = start(Box::new(NoReranker(Reranking { calls: calls.clone() })));
+    let port = start(Box::new(NoReranker(Reranking { calls: calls.clone() }, 0)));
     let images: Vec<String> = (0..40).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
     let body = |instructions: &str, extra: Value| {
         let mut q = json!({"type": "noul", "instructions": instructions, "each_image": true});
@@ -1185,17 +1198,21 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     };
     let top8: Vec<usize> = (0..8).collect();
     let top16: Vec<usize> = (0..16).collect();
-    // Retrieve: FG-CLIP's top K, unverified; the chat model judges nothing.
+    // Retrieve: the chat model judges FG-CLIP's top 2 (P ~ 0.906 each: the anchor is rank 0), the
+    // rest is calibrated from FG-CLIP's logits (image i's is -i): rank 2 already falls below 0.5.
     let v = ask(body("a dog", json!({})));
     let q = &v["answers"]["q"];
     assert_eq!(q["pipeline"]["mode"], "clip27", "{v}");
     assert_eq!(q["pipeline"]["stage0"]["class"], "retrieve");
-    assert_eq!(q["pipeline"]["top"], json!(top8));
-    assert_eq!(q["pipeline"]["verified"], 0);
-    assert_eq!(v["usage"]["output_tokens"], 0);
-    assert!(q["images"][0]["noul"].is_null() && q["images"][0]["verified"] == false, "{q}");
+    assert_eq!(v["usage"]["output_tokens"], 2);
+    assert_eq!(q["pipeline"]["judged_ranks"], json!([0, 1]));
+    assert_eq!(q["pipeline"]["anchor"]["rank"], 0);
+    assert_eq!(q["pipeline"]["top"], json!([0, 1]));
+    assert_eq!(q["images"][1]["verified"], true);
+    assert_eq!(q["images"][2]["calibrated"], true, "{q}");
+    assert!(q["images"][2]["noul"].as_f64().unwrap() < 0.5);
     assert_eq!(q["images"][0]["coarse"]["rank"], 0);
-    assert_eq!(q["images"][20]["skipped"], "prefilter");
+    assert!(q["images"][20]["noul"].is_number(), "every image is scored: {q}");
     // Reason: the chat model judges exactly FG-CLIP's top 16; all pass (P ~ 0.95), the top lists
     // the first K = 8 of them.
     let v = ask(body("two dogs", json!({})));
@@ -1239,4 +1256,53 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert!(v["answers"]["r"]["similarities"]["a"].is_number(), "{out}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn retrieve_is_anchored_on_the_better_of_two_judged_images() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let images: Vec<String> = (0..40).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let body = |extra: Value| {
+        let mut q = json!({"type": "noul", "instructions": "a dog", "each_image": true});
+        for (k, v) in extra.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        json!({"state": "photos", "images": images, "questions": {"q": q}})
+    };
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(NoReranker(Reranking { calls: calls.clone() }, 1)));
+    let ask = |port: u16, b: Value| -> Value {
+        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str::<Value>(&out).unwrap()["answers"]["q"].clone()
+    };
+    // Image 1 (rank 1) has the higher P: it is the anchor; image 0 keeps its own P.
+    let q = ask(port, body(json!({})));
+    let p0 = q["images"][0]["noul"].as_f64().unwrap();
+    let p1 = q["images"][1]["noul"].as_f64().unwrap();
+    assert!(p1 > p0, "{q}");
+    assert_eq!(q["pipeline"]["anchor"], json!({"rank": 1, "p": p1, "slope": 1.2}));
+    assert_eq!(q["images"][0]["verified"], true);
+    // Q_5 = sigmoid(logit(p1) + 1.2 * (z_5 - z_1)), z_i = -i, rounded to 4 decimals.
+    let x = (p1 / (1.0 - p1)).ln() + 1.2 * (-5.0 - -1.0);
+    let q5 = ((1.0 / (1.0 + (-x).exp())) * 1e4).round() / 1e4;
+    assert_eq!(q["images"][5]["noul"], q5, "{q}");
+    assert_eq!(q["images"][5], json!({"type": "noul", "noul": q5, "verified": false, "calibrated": true,
+                                       "coarse": q["images"][5]["coarse"].clone()}));
+    // The top: every image at least 0.5, by score, at most K = 8, the anchor first.
+    let top: Vec<u64> = q["pipeline"]["top"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(top[0], 1);
+    assert!(top.len() <= 8 && top.contains(&0));
+    let scores: Vec<f64> = top.iter().map(|&i| q["images"][i as usize]["noul"].as_f64().unwrap()).collect();
+    assert!(scores.windows(2).all(|w| w[0] >= w[1]) && scores.iter().all(|&x| x >= 0.5), "{q}");
+    // A request changes neither the 2 nor the slope.
+    let q = ask(port, body(json!({"pipeline": {"verify": 4, "slope": 5},
+                                  "prefilter": {"query": "a dog", "top_k": 30, "min_score": 0.9}})));
+    assert_eq!(q["pipeline"]["judged_ranks"], json!([0, 1]), "{q}");
+    assert_eq!(q["pipeline"]["anchor"]["slope"], 1.2);
+    // No match: both judged low, so nothing reaches 0.5 and the top is empty.
+    let low = start(Box::new(NoReranker(Reranking { calls }, 2)));
+    let q = ask(low, body(json!({})));
+    assert_eq!(q["pipeline"]["top"], json!([]), "{q}");
+    assert!(q["images"][0]["noul"].as_f64().unwrap() < 0.05);
 }

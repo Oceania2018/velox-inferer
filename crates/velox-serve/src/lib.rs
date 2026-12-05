@@ -399,6 +399,8 @@ struct ProbeRun {
 struct Ranked {
     /// Per image: sigmoid of the coarse logit, and rank (0 = best).
     score: Vec<f32>,
+    /// The raw coarse logits (the FG-CLIP route's calibration reads them).
+    logits: Vec<f32>,
     rank: Vec<usize>,
     judged: usize,
     query_tokens: usize,
@@ -1098,7 +1100,7 @@ impl Server {
             .filter(|(_, (_, inverted, _))| *inverted)
             .map(|(n, _)| n.clone())
             .collect();
-        self.auto_prefilter(&mut req);
+        self.auto_prefilter(&mut req, &understood);
         let mut pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
@@ -1352,6 +1354,7 @@ impl Server {
                 kind,
                 ranked: Some(Ranked {
                     score: logits.iter().map(|&l| systemone::sigmoid(l)).collect(),
+                    logits: logits.clone(),
                     rank,
                     judged: picked.len(),
                     query_tokens: coarse.query_tokens[k],
@@ -1481,9 +1484,13 @@ impl Server {
             }
             prompts += if self.clip_routes(q) {
                 // The chat model judges reason_top images unless stage 0 says retrieve.
-                let retrieve = pipeline::Settings::of(q).k == 0
-                    || understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
-                if retrieve { 0 } else { pipeline::reason_top().min(n) }
+                if pipeline::Settings::of(q).k == 0 {
+                    0
+                } else if understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve) {
+                    pipeline::anchor_top().min(n)
+                } else {
+                    pipeline::reason_top().min(n)
+                }
             } else if self.reranks(q) {
                 pipeline::Settings::of(q).k.min(n)
             } else {
@@ -1526,7 +1533,11 @@ impl Server {
     /// state). The coarse
     /// stages then run as for an explicit `prefilter` (and say `"unavailable"` without their
     /// model).
-    fn auto_prefilter(&self, req: &mut systemone::Request) {
+    fn auto_prefilter(
+        &self,
+        req: &mut systemone::Request,
+        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+    ) {
         let n_images = req.images.len();
         for i in 0..req.questions.len() {
             let q = &req.questions[i];
@@ -1542,7 +1553,9 @@ impl Server {
                     instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
                     probe: None,
                 });
-                p.top_k = pipeline::reason_top();
+                // retrieve: FG-CLIP's top anchor_top() for the chat model to anchor on.
+                let retrieve = understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
+                p.top_k = if retrieve { pipeline::anchor_top() } else { pipeline::reason_top() };
                 p.min_score = None;
                 p.probe = None;
                 req.questions[i].prefilter = Some(p);
@@ -1602,13 +1615,18 @@ impl Server {
             ));
             let mut order: Vec<usize> = (0..ranked.rank.len()).collect();
             order.sort_by_key(|&i| ranked.rank[i]);
+            // retrieve: the chat model judges FG-CLIP's top anchor_top() and the rest is calibrated
+            // from the anchor; exclude / reason: it judges the top reason_top().
+            let retrieve = class == pipeline::Class::Retrieve;
             plans.push((q.name.clone(), pipeline::ClipPlan {
                 list: if s.k > 0 { s.k } else { pipeline::default_k() },
-                verifying: s.k > 0 && class.verifies(),
+                verifying: s.k > 0,
                 kept: Vec::new(),
                 order,
                 candidates: n_images,
                 stage0: (!info.is_null()).then_some(info),
+                anchor_slope: (s.k > 0 && retrieve).then(pipeline::anchor_slope),
+                z: ranked.logits.clone(),
             }));
         }
         for (name, plan) in plans.iter_mut() {
