@@ -210,10 +210,16 @@ fn reference<B: Backend>(cx: &Ctx<'_, B>, a: &Args, dir: &Path) -> Result<bool> 
     let t = Instant::now();
     let batched = cx.score(&items, &ids)?;
     let batch_ms = t.elapsed().as_secs_f64() * 1e3;
-    let mut alone = Vec::with_capacity(items.len());
-    for (it, id) in items.iter().zip(&ids) {
-        alone.extend(cx.score(std::slice::from_ref(it), std::slice::from_ref(id))?);
-    }
+    // --batched-only: skip scoring every pair alone (large reference sets).
+    let alone = if a.get("batched-only").is_some() {
+        batched.clone()
+    } else {
+        let mut alone = Vec::with_capacity(items.len());
+        for (it, id) in items.iter().zip(&ids) {
+            alone.extend(cx.score(std::slice::from_ref(it), std::slice::from_ref(id))?);
+        }
+        alone
+    };
     let mut ok = true;
     for k in ["text", "image"] {
         let idx: Vec<usize> = (0..items.len()).filter(|&i| kind[i] == k).collect();
@@ -452,7 +458,10 @@ fn bench<B: Backend>(cx: &Ctx<'_, B>, a: &Args, dir: &Path) -> Result<()> {
         .map(|(_, v)| v.as_str().unwrap_or_default().to_string())
         .collect();
     for (label, instr) in [("full instructions", set["instructions"].as_str().unwrap_or_default()), ("short task", TEXT_SHORT)] {
-        for n in [32, docs.len()] {
+        let mut sizes = vec![32, 50, 256, docs.len()];
+        sizes.retain(|&n| n <= docs.len());
+        sizes.dedup();
+        for n in sizes {
             let items: Vec<Item> = docs[..n.min(docs.len())]
                 .iter()
                 .map(|d| Item {

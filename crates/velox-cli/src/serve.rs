@@ -315,7 +315,30 @@ where
         }
         None => None,
     };
-    let side = velox_engine::SideModels { clip, embed, rerank };
+    // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), System One's text
+    // route for rank questions. "none" or empty: none.
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+        Some(p) => {
+            let t6 = Instant::now();
+            let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            if model.vision.is_some() {
+                return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
+            }
+            let tokenizer = velox_frontend::rerank::RerankTokenizer::from_artifact(&ra)?;
+            let id = ra.name().map(String::from).unwrap_or_else(|| "text-reranker".into());
+            eprintln!(
+                "{id} loaded ({:.2} GB on the device, {:.2} GB in system RAM) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                model.host_bytes as f64 / 1e9,
+                t6.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(velox_engine::Reranker { model, tokenizer, id })
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, embed, rerank, text_rerank };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))

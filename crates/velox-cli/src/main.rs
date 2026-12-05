@@ -111,7 +111,11 @@ COMMANDS:
       --dir <dir> --output <.vi> [--fp8 none|text|all] (FP8-row matrices: none, the text decoder,
       or decoder and vision tower; default all; the decoder's MLP down projections stay BF16
       unless --fp8-down) [--name <id>]
-  rerank-check            Qwen3-VL-Reranker against a PyTorch reference (scores and token ids), timings
+  import-qwen3-reranker   Qwen3-Reranker checkpoint (HF Qwen3ForCausalLM, BF16) -> a standalone .vi with the
+                          qwen3_vl_rerank component, text only (serve --text-rerank-artifact)
+      --dir <dir> --output <.vi> [--fp8 all|none] (FP8-row decoder matrices; default all; the MLP
+      down projections stay BF16 unless --fp8-down) [--name <id>]
+  rerank-check            Qwen3-VL-Reranker (or a text Qwen3-Reranker artifact) against a PyTorch reference (scores and token ids), timings
       --artifact <.vi> [--ref <dir with ref.json and img/> --ref-json ref_fp32.json] [--max-delta 0.01] [--bench-pairs <ref dir>
       --reps 10] [--eval-images <rr_ref_images.jsonl> --images-dir <dir> --instruction <text>]
       [--eval-text <rr_ref_text.json>] [--out <scores.json>]
@@ -168,6 +172,9 @@ COMMANDS:
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
                                 \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:
                                 rerank); runs on the engine worker (docs/systemone.md)
+      --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): System One's text route
+                                for rank questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
+                                also those without \"judge\"); see docs/systemone.md
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -246,6 +253,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
         Some("embed-check") => embed::run(a),
         Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),
+        Some("import-qwen3-reranker") => weights::import_qwen3_reranker(a),
         Some("rerank-check") => rerank::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
