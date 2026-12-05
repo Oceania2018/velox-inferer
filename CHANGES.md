@@ -27,7 +27,9 @@ descriptions reasoning requests sent to the reranker alone 10/14 -> 0/14, real r
 slope 0.45 for this form. `retrieve` questions are graded too: the 27B judges the reranker's top
 24 (`VELOX_TEXT_RETRIEVE_TOP`; blind labels 0.867 -> 0.896 for retrieve, ~+120 ms); exclusions keep
 32 (`VELOX_TEXT_EXCLUDE_TOP`). Scoring windows that do not all fit a pass ride the prompt's last chunk
-in part (one pass fewer for the 32-candidate grading). Offline vs the chat model over every candidate,
+in part (one pass fewer for the 32-candidate grading). `VELOX_TEXT_JUDGE_WORDING=f` (opt-in) adds generic
+matching rules to the shared prefix of the per-candidate questions (blind labels 0.780 -> 0.828, no latency
+cost). Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 

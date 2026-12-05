@@ -775,6 +775,24 @@ pub fn text_judge_each() -> bool {
 /// The question every candidate gets in the `each` form.
 pub const EACH_QUESTION: &str = "Does this record match the request, as the task above defines it?";
 
+/// Wording `f` of the `each` form: rules added to the shared prefix, before the candidates (the
+/// per-candidate part does not change, nor the latency). Generic: a match needs the same item or
+/// system and the same kind of problem; conditions and exclusions apply literally.
+pub const EACH_RULES_F: &str = "Judge each candidate record below on its own against the request and the task \
+    above. A record matches only when it is about the same item or system AND the same kind of problem as the \
+    request; the same item with a different kind of problem does not match. Apply every condition and exclusion \
+    the request states literally, judging the record by what was actually found when it names the cause.";
+
+/// The `each` form's wording (`VELOX_TEXT_JUDGE_WORDING`): `a` (default) the question alone, `f`
+/// [`EACH_RULES_F`] before the candidates as well. On 332 blind-labelled pairs `f` raised accuracy
+/// 0.780 -> 0.828 (retrieve 0.889 -> 0.948, exclude 0.667 -> 0.746, reason 0.759 -> 0.747) but was
+/// not the dev split's pick; it waits for a fresh description set (docs/systemone.md).
+pub fn text_judge_rules() -> Option<&'static str> {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    W.get_or_init(|| std::env::var("VELOX_TEXT_JUDGE_WORDING").is_ok_and(|v| v.eq_ignore_ascii_case("f")))
+        .then_some(EACH_RULES_F)
+}
+
 /// The name of the `each` form's question `k` of rank question `name` (never a request's: it holds
 /// a control character).
 pub fn each_name(name: &str, k: usize) -> String {
@@ -786,12 +804,27 @@ pub fn each_name(name: &str, k: usize) -> String {
 /// instructions (a prefix all of them share, fed once), then "Candidate record: <text>" and
 /// [`EACH_QUESTION`]; the similarity is P(true).
 pub fn each_questions(name: &str, src: &systemone::RankSource, texts: &[&str]) -> Result<Vec<Question>, ApiError> {
+    each_questions_with(name, src, texts, text_judge_rules())
+}
+
+/// [`each_questions`] with `rules` (see [`text_judge_rules`]) between the instructions and the
+/// candidate, part of the prefix every candidate shares.
+pub fn each_questions_with(
+    name: &str,
+    src: &systemone::RankSource,
+    texts: &[&str],
+    rules: Option<&str>,
+) -> Result<Vec<Question>, ApiError> {
+    let head = match rules {
+        Some(r) => format!("{}\n\n{r}", src.instructions),
+        None => src.instructions.clone(),
+    };
     let mut out = Vec::with_capacity(texts.len());
     // At most 64 questions per parsed request.
     for (c, chunk) in texts.chunks(32).enumerate() {
         let mut qs = Map::new();
         for (j, t) in chunk.iter().enumerate() {
-            let instructions = format!("{}\n\nCandidate record: {}\n\n{EACH_QUESTION}", src.instructions, t.replace('\n', " "));
+            let instructions = format!("{head}\n\nCandidate record: {}\n\n{EACH_QUESTION}", t.replace('\n', " "));
             qs.insert(format!("j{:04}", c * 32 + j), json!({"type": "noul", "judge": "chat", "instructions": instructions}));
         }
         let body = json!({"state": src.state, "system": src.system, "questions": qs});
@@ -1134,6 +1167,14 @@ mod tests {
         assert!(a.contains("Candidate record: pump seal leaking\n\n") && a.contains(EACH_QUESTION));
         assert_eq!(qs[0].request["messages"][0]["content"], "sys");
         assert_eq!(qs[0].kind, Kind::Noul);
+        // Wording f: the rules sit in the shared prefix, the per-candidate part is the same.
+        let f = each_questions_with("r", &src, &["pump seal\nleaking", "valve stuck"], Some(EACH_RULES_F)).unwrap();
+        let (fa, fb) = (user(&f[0]), user(&f[1]));
+        let fprefix = format!("New request: the pump leaks\n\nQuestion: Rate each past record.\n\n{EACH_RULES_F}\n\nCandidate record: ");
+        assert!(fa.starts_with(&fprefix) && fb.starts_with(&fprefix), "{fa}");
+        assert_eq!(fa.split("Candidate record: ").nth(1), a.split("Candidate record: ").nth(1));
+        // The default is wording a.
+        assert!(text_judge_rules().is_none());
         // More than one parse's worth.
         let many: Vec<&str> = vec!["x"; 70];
         let qs = each_questions("r", &src, &many).unwrap();
