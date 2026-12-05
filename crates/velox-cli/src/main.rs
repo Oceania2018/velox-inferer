@@ -165,8 +165,9 @@ COMMANDS:
                                 One rank prefilter (embedding top-k before the chat model grades)
       --embed-model-id <id>     /v1/embeddings model name (default: the embedding artifact's name)
       --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
-                                questions and each_image noul questions with it (\"judge\": \"chat\"
-                                on a question keeps the chat model); runs on the engine worker
+                                questions and each_image noul questions with it (\"judge\": \"chat\" |
+                                \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:
+                                rerank); runs on the engine worker (docs/systemone.md)
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or

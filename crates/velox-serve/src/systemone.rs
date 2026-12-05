@@ -103,6 +103,18 @@ pub struct RankSource {
     pub images: Vec<Value>,
 }
 
+/// Who judges a question (`"judge"`: `"chat"` or `"rerank"` / `"reranker"`, extension). Without
+/// the field: the server's default (`VELOX_SYSTEMONE_JUDGE`; unset, the reranker when the server
+/// has one) for a question the reranker judges ([`Question::rerankable`]), else the chat model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judge {
+    /// The chat model, always (A/B against the reranker).
+    Chat,
+    /// The reranker (`--rerank-artifact`); a 400 on a server without one or for a question it
+    /// does not judge.
+    Reranker,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Choice,
@@ -152,6 +164,24 @@ pub struct Question {
     pub prefilter: Option<Prefilter>,
     /// rank: the inputs of the prompt, to rebuild it over fewer candidates.
     pub rank: Option<RankSource>,
+    /// The `judge` field (`None`: the server's default, see [`Judge`]).
+    pub judge: Option<Judge>,
+    /// The question's `instructions` as given (rendered), and the request's state: what a
+    /// reranker reads.
+    pub instructions: String,
+    pub state: String,
+}
+
+impl Question {
+    /// Whether a reranker can judge this question: a `rank` question of a request without images
+    /// (one score per candidate text), or an `each_image` `noul` question (one score per image).
+    pub fn rerankable(&self) -> bool {
+        match self.kind {
+            Kind::Rank => self.rank.as_ref().is_some_and(|r| r.images.is_empty()),
+            Kind::Noul => self.image.is_some(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -817,6 +847,16 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             image: None,
             prefilter: None,
             rank: None,
+            judge: match item.get("judge") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some("chat") => Some(Judge::Chat),
+                    Some("rerank" | "reranker") => Some(Judge::Reranker),
+                    _ => return Err(bad_request(format!("{param}.judge must be \"chat\" or \"rerank\""))),
+                },
+            },
+            instructions: instructions.clone(),
+            state: state.clone(),
         };
         let (kind, build): (Kind, BuildFn) = match kind.as_str() {
             "choice" => (Kind::Choice, parse_choice),
@@ -849,6 +889,21 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         q.prefilter = parse_prefilter(item, &param, &state, each_image, kind)?;
         q.kind = kind;
         build(item, &param, &state, &instructions, &system, &mut q)?;
+        if q.judge == Some(Judge::Reranker) {
+            if let Some(src) = q.rank.as_mut() {
+                src.images = images.clone();
+            }
+            q.image = each_image.then_some(0);
+            if !q.rerankable() {
+                return Err(bad_request(format!(
+                    "{param}.judge \"rerank\" applies to rank questions without images and each_image noul questions"
+                )));
+            }
+            q.image = None;
+            if let Some(src) = q.rank.as_mut() {
+                src.images.clear();
+            }
+        }
         if each_image {
             // A prefiltered question judges at most top_k images.
             expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
@@ -1134,30 +1189,59 @@ pub fn answer(q: &Question, logprobs: &[f32]) -> Result<Value, ApiError> {
         Kind::Rank => {
             let levels = q.legend.len();
             // Similarity is the expected level over the rating distribution, scaled to [0, 1].
-            let mut scored: Vec<(f64, usize)> = (0..q.keys.len())
+            let similarities: Vec<f64> = (0..q.keys.len())
                 .map(|id| {
                     let p = normalized(&logprobs[id * levels..(id + 1) * levels]);
                     let expected: f64 = p.iter().enumerate().map(|(l, v)| l as f64 * v).sum();
-                    (expected / (levels - 1) as f64, id)
+                    expected / (levels - 1) as f64
                 })
                 .collect();
-            // Most similar first; equal similarities keep the sorted key order.
-            scored.sort_by(|x, y| y.0.total_cmp(&x.0));
-            let mut ranking = Vec::new();
-            let mut similarities = Map::new();
-            for &(similarity, id) in &scored {
-                similarities.insert(q.keys[id].clone(), similarity.into());
-                if similarity >= q.threshold && q.limit.is_none_or(|l| ranking.len() < l) {
-                    ranking.push(json!({"key": q.keys[id], "similarity": similarity}));
-                }
-            }
-            a.insert("ranking".into(), ranking.into());
-            a.insert("similarities".into(), similarities.into());
-            a.insert("legend".into(), legend(q).into());
-            a.insert("threshold".into(), q.threshold.into());
+            return Ok(rank_answer(q, &similarities));
         }
     }
     Ok(Value::Object(a))
+}
+
+/// A rank question's answer from one similarity in [0, 1] per candidate (`q.keys` order):
+/// `ranking` (most similar first, at least `threshold`, at most `limit`), `similarities`,
+/// `legend`, `threshold`. The chat model's similarity is the expected rating level; a reranker's
+/// is its score.
+pub fn rank_answer(q: &Question, similarities: &[f64]) -> Value {
+    let mut scored: Vec<(f64, usize)> = similarities.iter().copied().zip(0..).collect();
+    // Most similar first; equal similarities keep the sorted key order.
+    scored.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let mut ranking = Vec::new();
+    let mut sims = Map::new();
+    for &(similarity, id) in &scored {
+        sims.insert(q.keys[id].clone(), similarity.into());
+        if similarity >= q.threshold && q.limit.is_none_or(|l| ranking.len() < l) {
+            ranking.push(json!({"key": q.keys[id], "similarity": similarity}));
+        }
+    }
+    let legend: Map<String, Value> = q
+        .legend
+        .iter()
+        .enumerate()
+        .map(|(l, d)| (l.to_string(), d.clone().into()))
+        .collect();
+    json!({"type": "rank", "ranking": ranking, "similarities": sims, "legend": legend, "threshold": q.threshold})
+}
+
+/// A `noul` answer from P(true) (a reranker's score).
+pub fn noul_answer(p: f64) -> Value {
+    json!({"type": "noul", "noul": p})
+}
+
+/// The candidate texts of a rank question's prompt (`q.keys` order).
+pub fn rank_texts(q: &Question) -> Vec<&str> {
+    let src = q.rank.as_ref().map(|r| r.candidates.as_slice()).unwrap_or_default();
+    q.keys
+        .iter()
+        .map(|k| {
+            src.binary_search_by(|(key, _)| key.as_str().cmp(k.as_str()))
+                .map_or("", |i| src[i].1.as_str())
+        })
+        .collect()
 }
 
 /// Internal scoring positions a question consumes (`usage.output_tokens`).
@@ -1708,5 +1792,76 @@ mod tests {
         let (order, picked) = top_k_above(&[0.2, 0.9, -0.1, 0.5], 3, |x| x >= 0.3);
         assert_eq!(order, vec![1, 3, 0, 2]);
         assert_eq!(picked, vec![1, 3]);
+    }
+
+    #[test]
+    fn judge_is_parsed_and_checked() {
+        let mut body = rank_body(json!({"b": "tap drips", "a": "door sticks"}));
+        let r = parse(&body).unwrap();
+        let q = &r.questions[0];
+        assert_eq!(q.judge, None);
+        assert!(q.rerankable());
+        assert_eq!(q.instructions, "Rate how similar each past work order is to the new request:");
+        assert_eq!(q.state, "New request: kitchen faucet leaking");
+        // The candidate texts in the prompt's (sorted key) order.
+        assert_eq!(rank_texts(q), vec!["door sticks", "tap drips"]);
+        body["questions"]["similar"]["judge"] = "chat".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Chat));
+        body["questions"]["similar"]["judge"] = "reranker".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
+        body["questions"]["similar"]["judge"] = "rerank".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
+        body["questions"]["similar"]["judge"] = "27b".into();
+        assert!(parse(&body).is_err());
+        // A rank question over images is the chat model's.
+        body["questions"]["similar"]["judge"] = Value::Null;
+        body["images"] = json!(["iVBORw0KGgo="]);
+        assert!(!parse(&body).unwrap().questions[0].rerankable());
+        body["questions"]["similar"]["judge"] = "reranker".into();
+        assert!(parse(&body).is_err());
+    }
+
+    #[test]
+    fn each_image_noul_is_rerankable_and_choice_is_not() {
+        let body = |kind: &str, each: bool, judge: Value| {
+            let mut q = json!({"type": kind, "instructions": "Is it a dog?", "each_image": each, "judge": judge});
+            if kind == "choice" {
+                q["criteria"] = json!({"a": "yes", "b": "no"});
+            }
+            json!({"state": "photos", "images": ["iVBORw0KGgo=", "iVBORw0KGgo="], "questions": {"dog": q}})
+        };
+        let r = parse(&body("noul", true, Value::Null)).unwrap();
+        assert_eq!(r.questions.len(), 2);
+        assert!(r.questions.iter().all(Question::rerankable));
+        assert_eq!(r.questions[1].image, Some(1));
+        assert!(parse(&body("noul", true, "reranker".into())).is_ok());
+        // Plain noul and each_image choice stay on the chat model, and cannot ask for the reranker.
+        assert!(!parse(&body("noul", false, Value::Null)).unwrap().questions[0].rerankable());
+        assert!(parse(&body("noul", false, "reranker".into())).is_err());
+        assert!(!parse(&body("choice", true, Value::Null)).unwrap().questions[0].rerankable());
+        assert!(parse(&body("choice", true, "reranker".into())).is_err());
+    }
+
+    #[test]
+    fn rank_answer_from_similarities_matches_the_chat_format() {
+        let mut body = rank_body(json!({"a": "x", "b": "y", "c": "z"}));
+        body["questions"]["similar"]["threshold"] = 0.4.into();
+        body["questions"]["similar"]["limit"] = 1.into();
+        let q = &parse(&body).unwrap().questions[0];
+        let a = rank_answer(q, &[0.3, 0.9, 0.5]);
+        assert_eq!(a["type"], "rank");
+        assert_eq!(a["ranking"], json!([{"key": "b", "similarity": 0.9}]));
+        assert_eq!(a["similarities"], json!({"b": 0.9, "c": 0.5, "a": 0.3}));
+        assert_eq!(a["threshold"], 0.4);
+        assert_eq!(a["legend"]["4"], DEFAULT_RANK_SCALE[4]);
+        // The chat model's path builds the same object from rating log-probabilities.
+        let levels = q.legend.len();
+        let mut lp = vec![f32::NEG_INFINITY; 3 * levels];
+        lp[0] = 0.0; // a: level 0
+        lp[levels + levels - 1] = 0.0; // b: top level
+        lp[2 * levels + 2] = 0.0; // c: level 2 of 0..4
+        let chat = answer(q, &lp).unwrap();
+        assert_eq!(chat, rank_answer(q, &[0.0, 1.0, 0.5]));
+        assert_eq!(noul_answer(0.25), json!({"type": "noul", "noul": 0.25}));
     }
 }

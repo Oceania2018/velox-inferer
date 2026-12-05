@@ -67,6 +67,93 @@ Query:
 
 Without the model the question is judged whole and its answer says `"prefilter": "unavailable"`.
 
+## Reranker (extension)
+
+With `--rerank-artifact` (Qwen3-VL-Reranker-2B, `velox import-qwen3-vl-reranker`) the server
+judges two kinds of question with the reranker instead of the chat model:
+
+- `rank` questions of a request without images: one (query, document) pair per candidate,
+  Instruct = the question's `instructions`, Query = the state, Document = the candidate text;
+  the candidate's similarity is the pair's score;
+- `each_image` `noul` questions: one pair per image, Instruct = the question's `instructions`,
+  Query = the state, Document = the image; `noul` is the pair's score.
+
+A pair's score is the reranker's P(yes) for "does the Document meet the Query and the Instruct"
+(sigmoid of the yes - no logit after the official prompt, `velox_frontend::rerank`). The answers
+keep the chat model's format exactly (`rank`: `ranking` over `threshold` / `limit`,
+`similarities`, `legend`, `threshold`; each_image: `{"type": "noul", "noul": p}` per image) and
+`usage` counts the reranker's prompt tokens as `input_tokens` and one output position per pair.
+`choice`, `score` and plain `noul` questions, and rank questions over images, stay on the chat
+model.
+
+`"judge"` on a question picks the judge: `"chat"` keeps the chat model (it behaves exactly as
+without the reranker: no automatic prefilter), `"rerank"` (or `"reranker"`) asks for the
+reranker (400 on a server without one or for a question it does not judge). Without the field
+the server's default applies: `VELOX_SYSTEMONE_JUDGE=chat|rerank`, unset = `rerank` when a
+reranker is loaded. Deploying with `VELOX_SYSTEMONE_JUDGE=chat` keeps existing traffic on the
+chat model while callers opt in per question with `"judge": "rerank"`. The reranker runs on the
+engine worker between chat forward calls, before the request takes a lane; a request whose
+questions all go to the reranker takes no lane.
+
+**Prefilters.** An explicit `prefilter` runs as before and the reranker judges what it keeps. A
+reranker-judged question without one gets an automatic prefilter when it has many items: a rank
+question with more than `VELOX_RERANK_AUTO_TEXT` (64) candidates keeps the 64 best by the
+embedding model (query: the state, the default instruction), an each_image question over more
+than `VELOX_RERANK_AUTO_IMAGES` (32) images the 32 best by FG-CLIP 2 (query: the question's
+instructions, then the state). The answer then carries the usual prefilter fields (`coarse`,
+`prefilter`, skipped items), or `"prefilter": "unavailable"` without the coarse model (every item
+judged). Up to the threshold every item is judged (no recall loss). The thresholds come from the
+crossover of "reranker on all N" and "coarse stage + reranker on the top K" end to end (RTX 5090,
+production flags, FP8 reranker, medians of 10):
+
+| text N | all | embed + 32 | embed + 64 | | images N | all | FG-CLIP + 16 | FG-CLIP + 32 |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| 32 | 26.6 | | | | 16 | 48.6 | | |
+| 48 | 37.0 | 35.8 | | | 32 | 82.8 | 61.8 | |
+| 64 | 43.6 | 38.1 | | | 48 | 115.5 | 69.7 | 100.2 |
+| 96 | 55.3 | 42.1 | 59.3 | | 64 | 169.5 | 75.4 | 107.3 |
+| 128 | 72.4 | 47.9 | 64.0 | | 96 | 242.5 | 88.8 | 119.5 |
+| 256 | 138.8 | 70.3 | 83.9 | | 256 | 620.8 | 151.0 | 183.7 |
+
+The coarse stage costs ~8-10 ms (text) and ~35 ms (images) up front, a pair ~0.55 ms (text, ~250
+tokens with a shared ~190-token prefix) and ~2.4 ms (a 256x256 image); "all" stops being faster at
+N ~ 1.5 x K. The defaults keep K large for recall where the coarse path is no slower than scoring
+everything (text 64: at most ~4 ms slower between 65 and ~110 candidates; images 32).
+
+**Instruct / Query for images.** On eval_systemone's 150 Flickr queries ("question" layout: a
+generic state, the description inside the question; FG-CLIP top 16 judged), FP8 reranker vs the
+27B: Instruct = instructions, Query = state (the default, `VELOX_RERANK_IMAGE_QUERY=state`): gold
+top-1 0.900, gold P >= 0.5 0.867, negatives with P >= 0.5 per query 0.39; a generic instruction
+with the instructions as the query (`instructions`): 0.893 / 0.873 / 0.43; the description alone
+as the query (`prefilter`, when the prefilter query is the description): 0.920 / 0.893 / 0.45.
+The 27B: 0.813 / 0.833 / 0.87.
+
+**Model.** `velox_models::qwen3_vl_rerank`: the Qwen3 decoder of `qwen3_embed` (28 layers, 2048,
+interleaved MRoPE) and the Qwen3.5 vision tower with DeepStack (merger rows replace the image
+tokens; three more mergers' rows are added after decoder layers 0..2). Pairs run packed, at most
+`VELOX_RERANK_ROWS` (4096) rows per pass; the pairs of one question share their prompt's start
+(system, instruction, query: ~190 tokens for the work-order rank question), which runs once per
+pass (`Backend::attention_prefix_seqs`), and each distinct image of a request is encoded once.
+Activations map over the chat model's workspace; the token embedding stays in system RAM. The
+artifact's matrices are FP8 rows except the decoder's MLP down projections (BF16; see
+`hf::qwen3_vl_rerank`): 2.81 GB, 2.47 GB on the device, 0.62 GB of system RAM.
+
+**Accuracy** (`velox rerank-check`, against the official script in float32, 63 text and 65 image
+pairs): token ids identical; BF16 artifact max |d score| 0.0078 (mean 0.0024; the script in BF16
+is itself 0.020 away from float32); FP8 artifact max 0.10 (mean 0.022). Evaluations against the
+27B's answers (the PyTorch BF16 run in brackets): images, description as the query, top-1 /
+gold P >= 0.5 / negatives per query: BF16 0.920 / 0.900 / 0.41, FP8 0.920 / 0.893 / 0.45
+[0.933 / 0.873 / 0.43; velox BF16 on the same pixels as PIL decodes them: 0.927 / 0.880 / 0.42,
+so the JPEG decoder accounts for most of the difference]; text agreement at 0.5 with the 27B's similarities on the three rank sets
+(question instructions): BF16 0.94 / 0.94 / 0.952, FP8 0.94 / 0.86 / 0.938 [0.94 / 0.94 / 0.95].
+
+**Memory** (RTX 5090, production flags, `--vram-budget-mib 30720`): loading the FP8 reranker
+takes 2.31 GiB of device memory (weights 2.47 GB) and 0.62 GB of system RAM; its warm-up (a full
+4096-row pass and the largest image) left 449 MB more in use beyond the chat workspace it maps
+over. Under the fixed budget that memory comes out of the attention pool: 18 sets (one full
+context) instead of production's 43. `VELOX_RERANK_ROWS` (pass rows) trades pass count for
+workspace.
+
 ## Engine path
 
 `ChatEngine::score` takes a request's questions: each a chat request, its candidate texts (one

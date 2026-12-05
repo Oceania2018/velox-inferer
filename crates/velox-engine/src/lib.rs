@@ -37,17 +37,19 @@ use velox_frontend::image::{
 };
 use velox_frontend::clip::{decode_image, ClipTokenizer};
 use velox_frontend::embed::EmbedTokenizer;
+use velox_frontend::rerank::{RerankDoc, RerankTokenizer};
 use velox_frontend::{parse_output, Frontend};
 use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
 use velox_models::qwen3_embed::Qwen3Embed;
+use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
     EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
     Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, ScoreOutcome,
-    ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
@@ -372,11 +374,33 @@ pub struct Embedder<B: Backend> {
     pub id: String,
 }
 
+/// A reranker served next to the chat model (System One rank and each_image noul judging):
+/// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Embedder`], it runs on the engine worker
+/// between forward calls, in the chat model's workspace memory.
+pub struct Reranker<B: Backend> {
+    pub model: Qwen3VlRerank<B>,
+    pub tokenizer: RerankTokenizer,
+    pub id: String,
+}
+
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
 pub struct SideModels<B: Backend> {
     pub clip: Option<Clip<B>>,
     pub embed: Option<Embedder<B>>,
+    pub rerank: Option<Reranker<B>>,
 }
+
+/// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
+/// into `images`, each distinct image once, so the model encodes it once).
+struct RerankCall {
+    pairs: Vec<(Vec<u32>, Vec<usize>)>,
+    images: Arc<Vec<ImagePatches>>,
+    reply: mpsc::Sender<Result<Vec<f32>, CoreError>>,
+}
+
+/// Tokens the HTTP side hands the worker per [`RerankCall`] at most (whole groups; a group
+/// larger than this goes alone): chat requests keep running between calls.
+const RERANK_CALL_TOKENS: usize = 32768;
 
 /// Token ids for the worker to embed with [`Embedder`]; the answer is their unit embeddings.
 struct EmbedCall {
@@ -407,6 +431,7 @@ struct Core<B: Backend> {
     dflash: Option<DFlashModel<B>>,
     clip: Option<Clip<B>>,
     embed: Option<Embedder<B>>,
+    rerank: Option<Reranker<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -704,6 +729,7 @@ enum Msg {
     Slot(SlotCall),
     Clip(ClipCall),
     Embed(EmbedCall),
+    Rerank(RerankCall),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -1113,7 +1139,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let side = SideModels { clip, embed: None };
+        let side = SideModels { clip, embed: None, rerank: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
@@ -1129,7 +1155,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, embed } = side;
+        let SideModels { clip, embed, rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
         let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
@@ -1309,6 +1335,7 @@ where
             dflash,
             clip,
             embed,
+            rerank,
             fe,
             cfg,
             special,
@@ -1702,6 +1729,32 @@ impl<B: Backend> Core<B> {
         let _ = c.reply.send(r);
     }
 
+    /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
+    /// reranker's vision activations map over.
+    fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
+        let r = match &self.rerank {
+            None => Err(CoreError::Unsupported("no reranker loaded".into())),
+            Some(rr) => {
+                let pairs: Vec<RerankPair<'_>> = c
+                    .pairs
+                    .iter()
+                    .map(|(ids, images)| RerankPair {
+                        ids: ids.clone(),
+                        images: images
+                            .iter()
+                            .map(|&i| {
+                                let p = &c.images[i];
+                                RerankImage { data: &p.data, gh: p.grid_h, gw: p.grid_w }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                rr.model.score(&self.b, &pairs, shared)
+            }
+        };
+        let _ = c.reply.send(r);
+    }
+
     fn warm_up(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
@@ -1888,6 +1941,48 @@ impl<B: Backend> Core<B> {
                 "warm-up: {} ({:.0} MB of weights, {rows} rows per pass) in {:.1} ms",
                 e.id,
                 e.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let Some(r) = &self.rerank {
+            let t = Instant::now();
+            b.synchronize()?;
+            let before = b.device_in_use();
+            r.model.reserve(b, ws.scratch_chunks())?;
+            // A full pass of text, and the largest image the pixel budget allows (the vision
+            // buffers every later batch reuses, mapped over the workspace).
+            let rows = r.model.max_tokens();
+            let (one, _) = r
+                .tokenizer
+                .encode(&[("warm-up", "warm-up", RerankDoc::Text("warm-up"))], rows)?
+                .remove(0);
+            let long: Vec<u32> = std::iter::repeat_n(one[0], rows - one.len()).chain(one.iter().copied()).collect();
+            r.model.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
+            if r.model.vision.is_some() {
+                let side = (r.model.cfg.max_pixels as f64).sqrt() as usize;
+                let (rh, rw) = smart_resize(side, side, r.model.cfg.min_pixels, r.model.cfg.max_pixels)
+                    .map_err(|e| CoreError::Config(e.to_string()))?;
+                let (gh, gw) = (rh / PATCH, rw / PATCH);
+                let data = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
+                let (mut ids, _) = r
+                    .tokenizer
+                    .encode(&[("warm-up", "warm-up", RerankDoc::Image(gh * gw / 4))], rows)?
+                    .remove(0);
+                ids.truncate(rows);
+                let pair = RerankPair { ids, images: vec![RerankImage { data: &data, gh, gw }] };
+                r.model.score(b, &[pair], ws.scratch_chunks())?;
+            }
+            b.synchronize()?;
+            // Device memory its activations took beyond the chat workspace they map over.
+            let grew = match (before, b.device_in_use()) {
+                (Some(x), Some(y)) => format!(", {:.0} MB more in use after it", (y as f64 - x as f64) / 1e6),
+                _ => String::new(),
+            };
+            eprintln!(
+                "warm-up: {} ({:.0} MB of weights on the device, {:.0} MB in system RAM, {rows} rows per pass{grew}) in {:.1} ms",
+                r.id,
+                r.model.bytes as f64 / 1e6,
+                r.model.host_bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -2141,6 +2236,7 @@ impl<B: Backend> Core<B> {
         let mut active: Vec<Active<B>> = Vec::new();
         let mut clip_calls: Vec<ClipCall> = Vec::new();
         let mut embed_calls: Vec<EmbedCall> = Vec::new();
+        let mut rerank_calls: Vec<RerankCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -2184,6 +2280,7 @@ impl<B: Backend> Core<B> {
                             Msg::Slot(c) => calls.push(c),
                             Msg::Clip(c) => clip_calls.push(c),
                             Msg::Embed(c) => embed_calls.push(c),
+                            Msg::Rerank(c) => rerank_calls.push(c),
                         }
                     }
                     drop(q);
@@ -2194,6 +2291,9 @@ impl<B: Backend> Core<B> {
                     }
                     for c in embed_calls.drain(..) {
                         self.run_embed(c);
+                    }
+                    for c in rerank_calls.drain(..) {
+                        self.run_rerank(c, st.ws.scratch_chunks());
                     }
                     break;
                 }
@@ -4960,6 +5060,138 @@ where
             tokens,
             truncated,
             tokenize_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn reranker(&self) -> Option<&str> {
+        self.core.rerank.as_ref().map(|r| r.id.as_str())
+    }
+
+    fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        let r = self
+            .core
+            .rerank
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
+        let t0 = Instant::now();
+        let cfg = &r.model.cfg;
+        // Each distinct image (several questions may score the same one) decoded and
+        // preprocessed once, on several threads (a 256x256 JPEG is ~1 ms).
+        let mut images: Vec<&[u8]> = Vec::new();
+        let mut index: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let doc_image: Vec<Option<usize>> = groups
+            .iter()
+            .flat_map(|g| g.docs.iter())
+            .map(|d| match d {
+                RerankInput::Image(b) => Some(*index.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
+                    images.push(b);
+                    images.len() - 1
+                })),
+                RerankInput::Text(_) => None,
+            })
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16)
+            .min(images.len().max(1));
+        let per = images.len().div_ceil(threads).max(1);
+        let patches: Vec<ImagePatches> = std::thread::scope(|sc| {
+            let handles: Vec<_> = images
+                .chunks(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    sc.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, bytes)| {
+                                let i = c * per + j;
+                                let (rgb, w, h) =
+                                    decode_image(bytes).map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
+                                preprocess(&rgb, w, h, cfg.min_pixels, cfg.max_pixels)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
+                            })
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("image decoding panicked"))))
+                .collect::<Result<Vec<Vec<_>>, _>>()
+                .map(|v| v.into_iter().flatten().collect())
+        })?;
+        // Prompts, tokenized together.
+        let pairs: Vec<(&str, &str, RerankDoc<'_>)> = groups
+            .iter()
+            .flat_map(|g| g.docs.iter().map(move |d| (g.instruction, g.query, d)))
+            .zip(&doc_image)
+            .map(|((i, q, d), img)| {
+                let doc = match (d, img) {
+                    (RerankInput::Image(_), Some(k)) => RerankDoc::Image(patches[*k].merged_tokens()),
+                    (RerankInput::Text(t), _) => RerankDoc::Text(t),
+                    (RerankInput::Image(_), None) => unreachable!("every image document has an image"),
+                };
+                (i, q, doc)
+            })
+            .collect();
+        let patches = Arc::new(patches);
+        let max = r.model.max_tokens();
+        let encoded = r.tokenizer.encode(&pairs, max).map_err(core)?;
+        let tokens: u64 = encoded.iter().map(|(ids, _)| ids.len() as u64).sum();
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        // Calls of whole groups up to RERANK_CALL_TOKENS tokens; the worker runs chat steps
+        // between them.
+        let mut scores: Vec<f32> = Vec::with_capacity(encoded.len());
+        let mut encoded = encoded.into_iter();
+        let mut call: Vec<(Vec<u32>, Vec<usize>)> = Vec::new();
+        let mut call_tokens = 0usize;
+        let send = |call: Vec<(Vec<u32>, Vec<usize>)>, scores: &mut Vec<f32>| -> Result<(), ApiError> {
+            if call.is_empty() {
+                return Ok(());
+            }
+            let (tx, rx) = mpsc::channel();
+            self.queue
+                .jobs
+                .lock()
+                .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+                .push_back(Msg::Rerank(RerankCall { pairs: call, images: patches.clone(), reply: tx }));
+            self.queue.cv.notify_one();
+            scores.extend(
+                rx.recv()
+                    .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+                    .map_err(core)?,
+            );
+            Ok(())
+        };
+        let mut doc_image = doc_image.into_iter();
+        for g in groups {
+            let mut group = Vec::with_capacity(g.docs.len());
+            let mut n = 0;
+            for _ in &g.docs {
+                let (ids, _) = encoded.next().expect("one encoding per document");
+                n += ids.len();
+                group.push((ids, doc_image.next().flatten().into_iter().collect()));
+            }
+            if !call.is_empty() && call_tokens + n > RERANK_CALL_TOKENS {
+                send(std::mem::take(&mut call), &mut scores)?;
+                call_tokens = 0;
+            }
+            call.extend(group);
+            call_tokens += n;
+        }
+        send(call, &mut scores)?;
+        let mut out = Vec::with_capacity(groups.len());
+        let mut it = scores.into_iter();
+        for g in groups {
+            out.push(it.by_ref().take(g.docs.len()).collect());
+        }
+        Ok(RerankOutcome {
+            scores: out,
+            tokens,
+            prepare_ms,
             model_ms: t1.elapsed().as_secs_f64() * 1e3,
         })
     }

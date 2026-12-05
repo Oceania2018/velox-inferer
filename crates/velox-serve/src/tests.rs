@@ -747,3 +747,144 @@ fn embeddings_follow_openai() {
     // Without an embedding model the route does not exist.
     assert_eq!(http(start(Box::new(Scoring)), "POST", "/v1/embeddings", "{}").0, 404);
 }
+
+/// [`Embedding`] plus a toy reranker: a text document scores 0.9 when it shares "pump" with the
+/// query, else 0.1; an image scores 0.8 when it is the request's first image (bytes `IMG_A`),
+/// else 0.2. Counts its calls.
+struct Reranking {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const IMG_A: &str = "iVBORw0KGgoAAAA=";
+const IMG_B: &str = "iVBORw0KGgoBBBB=";
+
+impl ChatEngine for Reranking {
+    fn architecture(&self) -> &str {
+        "Reranking"
+    }
+
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        Err(ApiError::not_implemented("scoring only"))
+    }
+
+    fn scores(&self) -> bool {
+        true
+    }
+
+    fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
+        Scoring.score(queries)
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        Embedding.embedder()
+    }
+
+    fn embed_max_tokens(&self) -> usize {
+        Embedding.embed_max_tokens()
+    }
+
+    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
+        Embedding.embed(inputs, max_tokens, truncate)
+    }
+
+    fn reranker(&self) -> Option<&str> {
+        Some("toy-rerank")
+    }
+
+    fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let first = systemone::base64_decode(IMG_A).unwrap();
+        let scores = groups
+            .iter()
+            .map(|g| {
+                g.docs
+                    .iter()
+                    .map(|d| match d {
+                        RerankInput::Text(t) if t.contains("pump") && g.query.contains("pump") => 0.9,
+                        RerankInput::Text(_) => 0.1,
+                        RerankInput::Image(b) if *b == first.as_slice() => 0.8,
+                        RerankInput::Image(_) => 0.2,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(RerankOutcome { scores, tokens: 7, ..Default::default() })
+    }
+}
+
+#[test]
+fn the_reranker_judges_rank_and_each_image_noul() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(Reranking { calls: calls.clone() }));
+    let rank = |judge: Value| {
+        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
+            "criteria": {"a": "valve stuck", "b": "pump seal leaking"}, "judge": judge}}})
+    };
+    // Default: the reranker's scores are the similarities, in the chat model's format.
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank(Value::Null).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let a = &v["answers"]["similar"];
+    assert_eq!(a["similarities"], json!({"b": 0.9f32 as f64, "a": 0.1f32 as f64}), "{body}");
+    assert_eq!(a["ranking"], json!([{"key": "b", "similarity": 0.9f32 as f64}]));
+    assert_eq!(a["type"], "rank");
+    assert!(a["legend"].is_object() && a["threshold"] == 0.5);
+    assert_eq!(v["usage"], json!({"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 2}));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // "judge": "chat" keeps the chat model (Scoring rates the first candidate's levels high).
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank("chat".into()).to_string());
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{body}");
+    // each_image noul: one score per image; a choice question beside it stays on the chat model.
+    let req = json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {
+        "dog": {"type": "noul", "instructions": "a dog?", "each_image": true},
+        "pick": {"type": "choice", "instructions": "?", "criteria": {"a": null, "b": null}}}});
+    let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let d = &v["answers"]["dog"];
+    assert_eq!(d["each_image"], true, "{body}");
+    assert_eq!(d["images"][0], json!({"type": "noul", "noul": 0.8f32 as f64}), "{body}");
+    assert_eq!(d["images"][1]["noul"], 0.2f32 as f64);
+    assert_eq!(v["answers"]["pick"]["choice"], "a");
+    // Asking for the reranker where it does not judge is a 400.
+    let mut bad = req.clone();
+    bad["questions"]["pick"]["judge"] = "rerank".into();
+    assert_eq!(http(port, "POST", "/v1/systemone", &bad.to_string()).0, 400);
+    // ... and so is asking for it on a server without one.
+    let plain = start(Box::new(Embedding));
+    assert_eq!(http(plain, "POST", "/v1/systemone", &rank("rerank".into()).to_string()).0, 400);
+}
+
+#[test]
+fn many_candidates_get_the_automatic_prefilter() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(Reranking { calls }));
+    let n = auto_text() + 6;
+    let criteria: Map<String, Value> = (0..n)
+        .map(|i| (format!("k{i:03}"), Value::from(if i % 2 == 0 { "pump seal" } else { "door" })))
+        .collect();
+    let body = |judge: Value, pre: Value| {
+        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
+            "criteria": criteria.clone(), "judge": judge, "prefilter": pre}}})
+    };
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, Value::Null).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let a = &v["answers"]["similar"];
+    // The embedding model kept auto_text() of them; the answer says so.
+    assert_eq!(a["prefilter"]["judged"], auto_text(), "{out}");
+    assert_eq!(a["prefilter"]["candidates"], n);
+    assert_eq!(v["usage"]["output_tokens"], auto_text());
+    let sims = a["similarities"].as_object().unwrap();
+    assert_eq!(sims.len(), n);
+    assert_eq!(sims.values().filter(|x| x.is_null()).count(), 6);
+    // An explicit prefilter wins.
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, json!({"top_k": 3})).to_string());
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["answers"]["similar"]["prefilter"]["judged"], 3);
+    // The chat model gets no automatic prefilter.
+    let (s, out) = http(port, "POST", "/v1/systemone", &body("chat".into(), Value::Null).to_string());
+    assert_eq!(s, 200, "{out}");
+    assert!(serde_json::from_str::<Value>(&out).unwrap()["answers"]["similar"].get("prefilter").is_none(), "{out}");
+}

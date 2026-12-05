@@ -10,6 +10,8 @@
 //! - `--eval-images <rr_ref_images.jsonl> --images-dir <dir>`: per Flickr query the FG-CLIP
 //!   top-16 (`coarse_rank < 16`) judged as (description, image) pairs under `--instruction`:
 //!   gold top-1, gold P >= 0.5, negatives with P >= 0.5 per query, against the 27B's `p27`.
+//!   `--layout instructions|state`: the pairs the server builds from eval_systemone's
+//!   "question" layout instead (see `velox_serve::image_query`; this check builds them itself).
 //! - `--eval-text <rr_ref_text.json>`: each rank set's candidates against its state, under the
 //!   question's instructions and under a short task statement: agreement at 0.5 with the 27B's
 //!   similarities, AUC, top-10 overlap.
@@ -268,11 +270,23 @@ fn eval_images<B: Backend>(cx: &Ctx<'_, B>, a: &Args, path: &Path) -> Result<()>
         let g = pool.iter().position(|&p| p == gold).unwrap_or(usize::MAX);
         let judged: Vec<usize> = (0..pool.len()).filter(|&i| coarse[i] < 16).collect();
         let text = q["text"].as_str().unwrap_or_default();
+        // --layout: the pair as the server builds it for eval_systemone's "question" layout
+        // (`instructions`: a generic instruction, the question as the query; `state`: the
+        // question as the instruction, the state as the query), or the description under
+        // --instruction (default, the PyTorch evaluation's).
+        let question =
+            format!("Is this image relevant to this description: \"{text}\"? Judge only by what is visible in the image.");
+        let state = "An image search: decide whether each image matches a user's description.";
+        let (instr, query) = match a.get("layout") {
+            Some("instructions") => (velox_serve::IMAGE_INSTRUCTION.to_string(), question),
+            Some("state") => (question, state.to_string()),
+            _ => (instruction.to_string(), text.to_string()),
+        };
         let mut items = Vec::with_capacity(judged.len());
         for &i in &judged {
             items.push(Item {
-                instruction: instruction.into(),
-                query: text.into(),
+                instruction: instr.clone(),
+                query: query.clone(),
                 text: None,
                 image: Some(cx.load_image(&dir.join(format!("{}.jpg", pool[i])))?),
             });

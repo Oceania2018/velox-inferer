@@ -280,6 +280,45 @@ pub trait ChatEngine: Send + Sync {
     ) -> Result<EmbedOutcome, ApiError> {
         Err(ApiError::not_implemented("this engine has no text embedding model"))
     }
+    /// The name of the reranker, when one is loaded ([`Self::rerank`]). With it System One judges
+    /// rank and each_image noul questions with the reranker (unless a question asks for the chat
+    /// model).
+    fn reranker(&self) -> Option<&str> {
+        None
+    }
+    /// Scores every document of each group against the group's instruction and query (a
+    /// cross-encoder's probability that the document meets them), in order.
+    fn rerank(&self, _groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        Err(ApiError::not_implemented("this engine has no reranker"))
+    }
+}
+
+/// One query of [`ChatEngine::rerank`] and its documents.
+#[derive(Clone, Debug)]
+pub struct RerankGroup<'a> {
+    pub instruction: &'a str,
+    pub query: &'a str,
+    pub docs: Vec<RerankInput<'a>>,
+}
+
+/// A document of [`RerankGroup`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RerankInput<'a> {
+    Text(&'a str),
+    /// Encoded image bytes (JPEG / PNG).
+    Image(&'a [u8]),
+}
+
+/// [`ChatEngine::rerank`]'s answer.
+#[derive(Clone, Debug, Default)]
+pub struct RerankOutcome {
+    /// Per group, one score in [0, 1] per document.
+    pub scores: Vec<Vec<f32>>,
+    /// Prompt tokens of every pair.
+    pub tokens: u64,
+    /// Tokenizing and preprocessing the images, and the model's time (queue included).
+    pub prepare_ms: f64,
+    pub model_ms: f64,
 }
 
 /// One input of [`ChatEngine::embed`].
@@ -1032,12 +1071,10 @@ impl Server {
         }
         // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
         let n_images = req.images.len();
+        self.auto_prefilter(&mut req);
         let pre = self.prefilter(&mut req, attachments)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
-        let t_lane = Instant::now();
-        let _lane = self.lane_permit(slot_token);
-        let t0 = Instant::now();
         let mut answers = Map::new();
         // each_image answers by image index: a prefilter leaves gaps (filled in below).
         for (name, p) in &pre {
@@ -1045,6 +1082,13 @@ impl Server {
         }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
+        // The reranker's questions, answered before (and without) a lane.
+        let reranked = self.rerank_questions(&mut req, attachments, &mut answers, n_images)?;
+        input += reranked.0;
+        output += reranked.1;
+        let t_lane = Instant::now();
+        let _lane = (!req.questions.is_empty()).then(|| self.lane_permit(slot_token));
+        let t0 = Instant::now();
         let queries: Vec<ScoreQuery<'_>> = req
             .questions
             .iter()
@@ -1237,6 +1281,154 @@ impl Server {
             _ => true,
         });
         Ok(out)
+    }
+
+    /// Whether the reranker judges `q`: one is loaded, the reranker can judge it
+    /// ([`systemone::Question::rerankable`]), and the question asks for it, or leaves the judge to
+    /// the server's default ([`default_judge`]) and that is the reranker.
+    fn reranks(&self, q: &systemone::Question) -> bool {
+        let wants = match q.judge {
+            Some(j) => j == systemone::Judge::Reranker,
+            None => default_judge() == systemone::Judge::Reranker,
+        };
+        self.engine.reranker().is_some() && q.rerankable() && wants
+    }
+
+    /// The automatic prefilter of reranker-judged questions without one of their own: a rank
+    /// question with more than [`auto_text`] candidates keeps the [`auto_text`] best by the
+    /// embedding model, an each_image question over more than [`auto_images`] images the
+    /// [`auto_images`] best by the image-text model (against the question's instructions and the
+    /// state). The coarse
+    /// stages then run as for an explicit `prefilter` (and say `"unavailable"` without their
+    /// model).
+    fn auto_prefilter(&self, req: &mut systemone::Request) {
+        let n_images = req.images.len();
+        for i in 0..req.questions.len() {
+            let q = &req.questions[i];
+            if q.prefilter.is_some() || !self.reranks(q) {
+                continue;
+            }
+            let p = match q.kind {
+                systemone::Kind::Rank => {
+                    let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+                    (n > auto_text()).then(|| systemone::Prefilter {
+                        query: q.state.clone(),
+                        top_k: auto_text(),
+                        min_score: None,
+                        max_patches: 256,
+                        instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                    })
+                }
+                _ => (n_images > auto_images()).then(|| systemone::Prefilter {
+                    // The description may be in either (the image-text model cuts it to its
+                    // text length): the question first, then the state.
+                    query: format!("{}
+{}", q.instructions, q.state).chars().take(2000).collect(),
+                    top_k: auto_images(),
+                    min_score: None,
+                    max_patches: 256,
+                    instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                }),
+            };
+            req.questions[i].prefilter = p;
+        }
+    }
+
+    /// Judges the request's questions the reranker takes (see [`systemone::Judge`]): each
+    /// `rank` question's candidates against its instructions and state, each `each_image` `noul`
+    /// question's images (those its prefilter kept) against [`image_query`]. Their answers go to
+    /// `answers` in the chat model's format and the questions leave `req`. Returns the prompt
+    /// tokens and the scored positions (candidates, images) for `usage`.
+    fn rerank_questions(
+        &self,
+        req: &mut systemone::Request,
+        attachments: &[&[u8]],
+        answers: &mut Map<String, Value>,
+        n_images: usize,
+    ) -> Result<(u64, u64), ApiError> {
+        let loaded = self.engine.reranker().is_some();
+        if let Some(q) = req.questions.iter().find(|q| q.judge == Some(systemone::Judge::Reranker)) {
+            if !loaded {
+                return Err(ApiError::invalid(format!(
+                    "questions.{}: judge \"rerank\" needs a server with a reranker (--rerank-artifact)",
+                    q.name
+                )));
+            }
+        }
+        let take = |q: &systemone::Question| self.reranks(q);
+        if !req.questions.iter().any(take) {
+            return Ok((0, 0));
+        }
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut req.questions).into_iter().partition(take);
+        req.questions = rest;
+        let refs: Vec<String> = attachments.iter().map(|a| systemone::attachment_ref(a)).collect();
+        let bytes = req
+            .images
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                systemone::image_bytes(p, attachments, &refs)
+                    .ok_or_else(|| ApiError::invalid(format!("images[{i}]: not readable as image data")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // One group per rank question; one per each_image question (its kept images).
+        let mut groups: Vec<RerankGroup<'_>> = Vec::new();
+        let mut owners: Vec<Vec<usize>> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut by_name: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (qi, q) in mine.iter().enumerate() {
+            if q.kind == systemone::Kind::Rank {
+                let docs = systemone::rank_texts(q).into_iter().map(RerankInput::Text).collect();
+                groups.push(RerankGroup { instruction: &q.instructions, query: &q.state, docs });
+                owners.push(vec![qi]);
+                names.push(q.name.clone());
+                continue;
+            }
+            let g = *by_name.entry(q.name.as_str()).or_insert_with(|| {
+                let (instruction, query) = image_query(q);
+                groups.push(RerankGroup { instruction, query, docs: Vec::new() });
+                owners.push(Vec::new());
+                names.push(q.name.clone());
+                groups.len() - 1
+            });
+            let i = q.image.unwrap_or(0);
+            groups[g].docs.push(RerankInput::Image(bytes[i].as_ref()));
+            owners[g].push(qi);
+        }
+        let t = Instant::now();
+        let out = self.engine.rerank(&groups)?;
+        if out.scores.len() != groups.len() || out.scores.iter().zip(&groups).any(|(s, g)| s.len() != g.docs.len()) {
+            return Err(ApiError::internal("reranker: scores do not match the request"));
+        }
+        let mut positions = 0u64;
+        for ((g, owned), name) in out.scores.iter().zip(&owners).zip(&names) {
+            let first = &mine[owned[0]];
+            positions += g.len() as u64;
+            if first.kind == systemone::Kind::Rank {
+                let sims: Vec<f64> = g.iter().map(|&x| f64::from(x)).collect();
+                answers.insert(name.clone(), systemone::rank_answer(first, &sims));
+                continue;
+            }
+            let entry = answers.entry(name.clone()).or_insert_with(|| {
+                json!({"type": first.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
+            });
+            for (&qi, &score) in owned.iter().zip(g) {
+                if let Some(slot) = entry["images"].get_mut(mine[qi].image.unwrap_or(0)) {
+                    *slot = systemone::noul_answer(f64::from(score));
+                }
+            }
+        }
+        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            eprintln!(
+                "[systemone] reranker: {} questions, {positions} pairs, {} tokens: prepare {:.1} ms, model {:.1} ms, total {:.1} ms",
+                groups.len(),
+                out.tokens,
+                out.prepare_ms,
+                out.model_ms,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok((out.tokens, positions))
     }
 
     /// Runs the request's rank `prefilter`s (see [`systemone::Prefilter`]): every query and
@@ -1584,6 +1776,64 @@ impl Server {
 }
 
 /// The response of a slot call that was not granted.
+/// The reranker's instruction and query for an each_image question (`VELOX_RERANK_IMAGE_QUERY`):
+/// `state` (default): the question's instructions as the instruction and the state as the
+/// query; `instructions`: a generic instruction ([`IMAGE_INSTRUCTION`]) and the question's
+/// instructions as the query; `prefilter`: the generic instruction and the prefilter's query
+/// (the instructions without one). On the 150-query Flickr set (docs/systemone.md) `state` and
+/// `instructions` were within noise of each other (top-1 0.900 / 0.893, gold P >= 0.5 0.867 /
+/// 0.873, negatives per query 0.39 / 0.43).
+pub fn image_query(q: &systemone::Question) -> (&str, &str) {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VELOX_RERANK_IMAGE_QUERY").unwrap_or_default());
+    match mode.as_str() {
+        "instructions" => (IMAGE_INSTRUCTION, q.instructions.as_str()),
+        "prefilter" => (IMAGE_INSTRUCTION, q.prefilter.as_ref().map_or(q.instructions.as_str(), |p| p.query.as_str())),
+        _ => (q.instructions.as_str(), q.state.as_str()),
+    }
+}
+
+/// The judge of a question without `"judge"` (`VELOX_SYSTEMONE_JUDGE=chat|rerank`; unset: the
+/// reranker, when the server has one). `chat` keeps every such question on the chat model, so only
+/// questions asking for `"rerank"` reach the reranker.
+pub fn default_judge() -> systemone::Judge {
+    static J: std::sync::OnceLock<systemone::Judge> = std::sync::OnceLock::new();
+    *J.get_or_init(|| match std::env::var("VELOX_SYSTEMONE_JUDGE").as_deref() {
+        Ok("chat") => systemone::Judge::Chat,
+        Ok("" | "rerank" | "reranker") | Err(_) => systemone::Judge::Reranker,
+        Ok(other) => {
+            eprintln!("VELOX_SYSTEMONE_JUDGE={other}: expected chat or rerank; using rerank");
+            systemone::Judge::Reranker
+        }
+    })
+}
+
+/// Candidates a reranker-judged rank question without a `prefilter` is scored on whole
+/// (`VELOX_RERANK_AUTO_TEXT`); above it the embedding model keeps this many (see
+/// `Server::auto_prefilter`).
+pub fn auto_text() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("VELOX_RERANK_AUTO_TEXT", DEFAULT_AUTO_TEXT).min(systemone::MAX_RANK_CANDIDATES))
+}
+
+/// Images a reranker-judged each_image question without a `prefilter` is scored on whole
+/// (`VELOX_RERANK_AUTO_IMAGES`); above it the image-text model keeps this many.
+pub fn auto_images() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("VELOX_RERANK_AUTO_IMAGES", DEFAULT_AUTO_IMAGES).min(systemone::MAX_EACH_IMAGE_PROMPTS))
+}
+
+/// The automatic prefilter's defaults (see docs/systemone.md for the measurements).
+pub const DEFAULT_AUTO_TEXT: usize = 64;
+pub const DEFAULT_AUTO_IMAGES: usize = 32;
+
+fn env_count(key: &str, default: usize) -> usize {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n >= 1).unwrap_or(default)
+}
+
+/// The reranker's instruction for each_image questions (see [`image_query`]).
+pub const IMAGE_INSTRUCTION: &str = "Given a question about an image, judge whether the image satisfies it.";
+
 /// `/v1/embeddings` `input`: each item a text (`Ok`) or token ids (`Err`).
 #[allow(clippy::type_complexity)]
 fn parse_embed_input(v: Option<&Value>) -> Result<Vec<Result<String, Vec<u32>>>, ApiError> {
