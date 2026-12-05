@@ -595,8 +595,9 @@ pub fn text_judge_default() -> bool {
 }
 
 /// How far a text-reranker logit step moves the calibrated similarity of a `retrieve` rank
-/// question (`VELOX_TEXT_ANCHOR_SLOPE`; operators only): fitted leave-one-out against the chat
-/// model's similarities over every candidate (docs/systemone.md).
+/// question (`VELOX_TEXT_ANCHOR_SLOPE`, default 1.05; operators only): fitted leave-one-out (by
+/// cross-entropy against the chat model's similarities over every candidate) on 48 sets: 30
+/// BEIR / C-MTEB queries over 256 passages and 18 work-order sets (docs/systemone.md).
 pub fn text_anchor_slope() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
@@ -605,7 +606,7 @@ pub fn text_anchor_slope() -> f64 {
 }
 
 /// See [`text_anchor_slope`].
-pub const DEFAULT_TEXT_ANCHOR_SLOPE: f64 = 0.35;
+pub const DEFAULT_TEXT_ANCHOR_SLOPE: f64 = 1.05;
 
 /// Candidates the text reranker scores whole (`VELOX_TEXT_PREFILTER_ABOVE`); above it the
 /// embedding model (when loaded) first keeps [`text_prefilter_keep`] for it. A request's own
