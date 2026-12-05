@@ -732,6 +732,43 @@ pub fn attention_causal_seqs(
     need("attention_causal_seqs v", v, kn)
 }
 
+/// `attention_prefix_seqs`: a valid geometry, sequences covering `0 .. tokens` in order, each
+/// prefix ending at or before its sequence's start.
+pub fn attention_prefix_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    seqs: &[crate::backend::PrefixSeq],
+    s: &crate::backend::SeqsAttnShape,
+) -> Result<()> {
+    if s.tokens == 0 || s.kv_heads == 0 || s.head_dim == 0 || s.heads % s.kv_heads != 0 {
+        return Err(Error::Shape(format!("attention_prefix_seqs: {s:?}")));
+    }
+    let mut at = 0u32;
+    for (i, sq) in seqs.iter().enumerate() {
+        let prefix_end = u64::from(sq.prefix_start) + u64::from(sq.prefix_len);
+        if sq.start != at || sq.end <= sq.start || prefix_end > u64::from(sq.start) {
+            return Err(Error::Shape(format!(
+                "attention_prefix_seqs: sequence {i} {sq:?} (expected to start at {at}, after its prefix)"
+            )));
+        }
+        at = sq.end;
+    }
+    if at as usize != s.tokens {
+        return Err(Error::Shape(format!(
+            "attention_prefix_seqs: sequences end at {at}, {} tokens",
+            s.tokens
+        )));
+    }
+    let qn = product(&[s.tokens, s.heads, s.head_dim])?;
+    let kn = product(&[s.tokens, s.kv_heads, s.head_dim])?;
+    need("attention_prefix_seqs q", q, qn)?;
+    need("attention_prefix_seqs out", out, qn)?;
+    need("attention_prefix_seqs k", k, kn)?;
+    need("attention_prefix_seqs v", v, kn)
+}
+
 /// `im2col_3x3s2`: the NHWC input and the patch matrix fit their buffers.
 pub fn im2col_3x3s2(x: usize, y: usize, s: &crate::backend::Im2colShape) -> Result<()> {
     if s.images == 0 || s.h == 0 || s.w == 0 || s.c == 0 {

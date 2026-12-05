@@ -401,6 +401,55 @@ pub fn causal_seqs_ranges(starts: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
+/// A sequence of [`Backend::attention_prefix_seqs`]: rows `start .. end` of the call attend to
+/// rows `prefix_start .. prefix_start + prefix_len` (all of them: a prefix the sequence continues,
+/// packed earlier in the same call), then causally to their own rows `start ..= r`. A sequence
+/// without a prefix has `prefix_len` 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixSeq {
+    pub start: u32,
+    pub end: u32,
+    pub prefix_start: u32,
+    pub prefix_len: u32,
+}
+
+/// Host reference of [`Backend::attention_prefix_seqs`] (f64 accumulation, rounded to f32).
+pub fn attention_prefix_seqs_host(q: &[f32], k: &[f32], v: &[f32], seqs: &[PrefixSeq], s: SeqsAttnShape) -> Vec<f32> {
+    let (h, kvh, d) = (s.heads, s.kv_heads, s.head_dim);
+    let group = h / kvh;
+    let scale = 1.0 / (d as f64).sqrt();
+    let mut out = vec![0f32; s.tokens * h * d];
+    for sq in seqs {
+        let prefix = sq.prefix_start as usize..(sq.prefix_start + sq.prefix_len) as usize;
+        for r in sq.start as usize..sq.end as usize {
+            let keys: Vec<usize> = prefix.clone().chain(sq.start as usize..=r).collect();
+            for hh in 0..h {
+                let kh = hh / group;
+                let qv = &q[(r * h + hh) * d..][..d];
+                let scores: Vec<f64> = keys
+                    .iter()
+                    .map(|&j| {
+                        let kr = &k[(j * kvh + kh) * d..][..d];
+                        qv.iter().zip(kr).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() * scale
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let e: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+                let sum: f64 = e.iter().sum();
+                for c in 0..d {
+                    let acc: f64 = keys
+                        .iter()
+                        .zip(&e)
+                        .map(|(&j, w)| w * f64::from(v[(j * kvh + kh) * d + c]))
+                        .sum();
+                    out[(r * h + hh) * d + c] = (acc / sum) as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Host reference of [`Backend::attention_ranges`]: query row `r` (`[rows, heads, head_dim]`)
 /// attends, causally complete, to pool rows `ranges[r].0 .. ranges[r].0 + ranges[r].1`; query head
 /// `h` reads kv head `h / (heads / kv_heads)`. Scale `1 / sqrt(head_dim)`.
@@ -2421,6 +2470,31 @@ pub trait Backend {
             kv: KvFormat::F32,
         };
         self.attention_ranges(q, k, v, out, &causal_seqs_ranges(starts), pool)
+    }
+    /// [`Self::attention_causal_seqs`] where a sequence may continue a prefix packed earlier in
+    /// the same call (see [`PrefixSeq`]): many texts that share their start (a reranker's
+    /// (query, document) pairs) run that start once. `seqs` cover rows `0 .. shape.tokens` in
+    /// order; a prefix ends at or before its sequence's start. The default runs on the host.
+    fn attention_prefix_seqs(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        out: &mut Self::Buffer,
+        seqs: &[PrefixSeq],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        crate::check::attention_prefix_seqs(self.len(q), self.len(k), self.len(v), self.len(out), seqs, &shape)?;
+        let fetch = |b: &Self::Buffer| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; self.len(b)];
+            self.download(b, &mut h)?;
+            Ok(h)
+        };
+        self.synchronize()?;
+        let (qh, kh, vh) = (fetch(q)?, fetch(k)?, fetch(v)?);
+        let o = attention_prefix_seqs_host(&qh, &kh, &vh, seqs, shape);
+        let tmp = self.upload(&o)?;
+        self.copy(&tmp, 0, out, 0, o.len())
     }
     /// Convolution patches; see [`Im2colShape`]. The default runs on the host through a download
     /// and an upload (the CPU backend's implementation); device backends override it.

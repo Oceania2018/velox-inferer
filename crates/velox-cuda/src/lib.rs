@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
-use velox_core::backend::SeqsAttnShape;
+use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
@@ -1405,6 +1405,20 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_causal_seqs(q, k, v, out, starts, shape)
     }
 
+    /// [`Backend::attention_prefix_seqs`]; the default is the portable tiled kernel. `Ok(false)`:
+    /// no kernel for the shape (the backend then runs the host reference).
+    fn attention_prefix_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        seqs: &[PrefixSeq],
+        shape: SeqsAttnShape,
+    ) -> Result<bool> {
+        portable::attention_prefix_seqs(q, k, v, out, seqs, shape)
+    }
+
     fn dyn_conv(
         &self,
         x: &CudaBuffer,
@@ -2602,6 +2616,33 @@ impl Backend for CudaBackend {
         self.staged("attention_causal_seqs", || {
             self.kernels.attention_causal_seqs(q, k, v, out, starts, shape)
         })
+    }
+
+    fn attention_prefix_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        seqs: &[PrefixSeq],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        check::attention_prefix_seqs(q.len, k.len, v.len, out.len, seqs, &shape)?;
+        if self.staged("attention_prefix_seqs", || {
+            self.kernels.attention_prefix_seqs(q, k, v, out, seqs, shape)
+        })? {
+            return Ok(());
+        }
+        // No kernel for this head size: the host reference.
+        self.synchronize()?;
+        let fetch = |b: &CudaBuffer| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; b.len];
+            self.download(b, &mut h)?;
+            Ok(h)
+        };
+        let (qh, kh, vh) = (fetch(q)?, fetch(k)?, fetch(v)?);
+        let o = velox_core::backend::attention_prefix_seqs_host(&qh, &kh, &vh, seqs, shape);
+        self.write_at(out, 0, &o)
     }
 
     fn dyn_conv(
