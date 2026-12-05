@@ -3,9 +3,9 @@
 
 use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PleEmbedShape,
-    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
-    RowGateShape, StoreRowsShape, VitShape, WeightView,
+    FullAttnShape, GdnShape, HcCombineShape, HcPreShape, KvStoreShape, MoeRouteShape,
+    PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape,
+    RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -921,6 +921,63 @@ pub fn hc_mix(xn: usize, gate: usize, out: usize, rows: usize, s: usize, dim: us
     need("hc_mix xn", xn, wide)?;
     need("hc_mix gate", gate, wide)?;
     need("hc_mix out", out, product(&[rows, dim])?)
+}
+
+/// [`crate::Backend::hc_lo`]: `r`, `xn` of `[rows, wide]`, `norm` of `[wide]`, `down` and `inject`
+/// reading `wide` columns. `inject` is `(view, view slots, inj slots)`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_lo<B>(
+    r: usize,
+    norm: usize,
+    down: &WeightView<'_, B>,
+    down_slots: usize,
+    inject: Option<(&WeightView<'_, B>, usize, usize)>,
+    xn: usize,
+    lo: usize,
+    s: &HcPreShape,
+) -> Result<()> {
+    let wide = streams("hc_lo", s.rows, s.streams, s.dim)?;
+    need("hc_lo r", r, wide)?;
+    need("hc_lo norm", norm, s.wide())?;
+    for (what, w) in [("down", Some(down)), ("inject", inject.map(|i| i.0))] {
+        if let Some(w) = w {
+            if w.k != s.wide() {
+                return Err(Error::Shape(format!(
+                    "hc_lo {what} reads {} columns, the residual has {}",
+                    w.k,
+                    s.wide()
+                )));
+            }
+        }
+    }
+    linear(xn, down, down_slots, lo, s.rows)?;
+    if let Some((w, slots, inj)) = inject {
+        linear(xn, w, slots, inj, s.rows)?;
+    }
+    need("hc_lo xn", xn, wide)
+}
+
+/// [`crate::Backend::hc_mix_up`]: `up` maps a `lo` row to a `wide` gate row.
+pub fn hc_mix_up<B>(
+    xn: usize,
+    lo: usize,
+    up: &WeightView<'_, B>,
+    up_slots: usize,
+    gate: usize,
+    h: usize,
+    s: &HcPreShape,
+) -> Result<()> {
+    let wide = streams("hc_mix_up", s.rows, s.streams, s.dim)?;
+    if up.rows != s.wide() {
+        return Err(Error::Shape(format!(
+            "hc_mix_up: up has {} rows, the residual is {} wide",
+            up.rows,
+            s.wide()
+        )));
+    }
+    linear(lo, up, up_slots, gate, s.rows)?;
+    need("hc_mix_up xn", xn, wide)?;
+    need("hc_mix_up h", h, product(&[s.rows, s.dim])?)
 }
 
 pub fn hc_combine(res: usize, y: usize, inject: usize, s: &HcCombineShape) -> Result<()> {

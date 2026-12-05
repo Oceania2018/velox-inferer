@@ -14,8 +14,8 @@ use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
-    GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape, KvStoreShape, LinearDst,
-    MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
+    GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape, Im2colShape, KvStoreShape,
+    LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
     RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, WeightView,
     GRAPH_STATIC,
 };
@@ -1461,6 +1461,51 @@ pub trait CudaKernels: Send + Sync {
         portable::hc_mix(xn, gate, out, rows, streams, dim)
     }
 
+    /// [`Backend::hc_lo`]: the fused portable kernel for rows <= 16, otherwise the portable ops in
+    /// sequence (exact activations either way).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
+        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
+            return Ok(());
+        }
+        let t = shape.rows;
+        portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        portable::linear(xn, down, lo, t)?;
+        portable::silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            portable::linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::hc_mix_up`]: the fused portable kernel for rows <= 16 (`gate` untouched),
+    /// otherwise portable `linear` into `gate` and `hc_mix`.
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
+            return Ok(());
+        }
+        portable::linear(lo, up, gate, shape.rows)?;
+        portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -2736,6 +2781,47 @@ impl Backend for CudaBackend {
         check::hc_mix(xn.len, gate.len, out.len, rows, streams, dim)?;
         self.timed("hc_mix", || {
             self.kernels.hc_mix(xn, gate, out, rows, streams, dim)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        self.timed("hc_lo", || {
+            self.kernels.hc_lo(r, norm, down, inject, xn, lo, shape)
+        })
+    }
+
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        self.timed("hc_mix_up", || {
+            self.kernels.hc_mix_up(xn, lo, up, gate, h, shape)
         })
     }
 

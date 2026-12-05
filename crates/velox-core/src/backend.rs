@@ -839,6 +839,24 @@ pub struct HcCombineShape {
     pub inject_col: usize,
 }
 
+/// Fused hyper-connection pre-mix ([`Backend::hc_lo`], [`Backend::hc_mix_up`]) over `rows` rows of
+/// `streams` residual streams of `dim` (`[rows, streams * dim]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HcPreShape {
+    pub rows: usize,
+    pub streams: usize,
+    pub dim: usize,
+    /// RMS-norm epsilon of the per-stream norm.
+    pub eps: f32,
+}
+
+impl HcPreShape {
+    /// Width of a residual row, `streams * dim`.
+    pub fn wide(&self) -> usize {
+        self.streams * self.dim
+    }
+}
+
 /// `x[r][..dim] *= sigmoid(gate[gate_offset + r * gate_stride])` for `rows` rows of `x`
 /// (`[rows, dim]`): one scalar gate per row, e.g. a column of a wider projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2671,6 +2689,67 @@ pub trait Backend {
         inject: &Self::Buffer,
         shape: HcCombineShape,
     ) -> Result<()>;
+    /// Hyper-connection pre-mix, first half: `xn = rms_norm_groups(r, norm)` (`[rows, wide]`, one
+    /// norm per stream), `lo = silu(linear(xn, down))` (`[rows, down.rows]`) and, with `inject`,
+    /// `inj = linear(xn, inject)` (`[rows, inject.rows]`). The default runs those ops in sequence
+    /// (activations rounded as `linear` rounds them); fused kernels keep activations exact.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &Self::Buffer,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        crate::check::hc_lo(
+            self.len(r),
+            self.len(norm),
+            down,
+            self.len(down.buf),
+            inject
+                .as_ref()
+                .map(|(w, inj)| (*w, self.len(w.buf), self.len(inj))),
+            self.len(xn),
+            self.len(lo),
+            &shape,
+        )?;
+        let t = shape.rows;
+        self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        self.linear(xn, down, lo, t)?;
+        self.silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            self.linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+    /// Hyper-connection pre-mix, second half: `gate = linear(lo, up)` (`[rows, wide]`), then
+    /// `h = hc_mix(xn, gate)` (`[rows, dim]`). `gate` is scratch the default (the two ops in
+    /// sequence) writes; fused kernels (exact activations) may leave it untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_up(
+        &self,
+        xn: &Self::Buffer,
+        lo: &Self::Buffer,
+        up: &WeightView<'_, Self::Buffer>,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        crate::check::hc_mix_up(
+            self.len(xn),
+            self.len(lo),
+            up,
+            self.len(up.buf),
+            self.len(gate),
+            self.len(h),
+            &shape,
+        )?;
+        self.linear(lo, up, gate, shape.rows)?;
+        self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.

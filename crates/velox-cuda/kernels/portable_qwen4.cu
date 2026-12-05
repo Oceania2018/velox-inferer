@@ -4,6 +4,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <mutex>
+
 #include "velox_common.cuh"
 
 namespace {
@@ -653,6 +655,496 @@ qsa_pick_kernel(const float* __restrict__ scores, float* __restrict__ sel, int t
     for (int i = n + threadIdx.x; i < sel_len; i += kSelThreads) out[i] = __uint_as_float(0xffffffffu);
 }
 
+// ---- fused hyper-connection pre-mix (hc_lo, hc_mix_up) for rows <= 16 ----
+//
+// Weight rows are FP8-row (format 2: E4M3 codes, a bf16 scale per row after the 256-aligned code
+// plane) or bf16 (format 1). Products and sums are f32 like the portable linear kernels; only the
+// order of the partial sums differs from the unfused sequence.
+
+constexpr int kHcThreads = 256, kHcWarps = kHcThreads / VELOX_WARP;
+constexpr int kHcMixCols = 16;    // output columns per hc_mix_up CTA
+constexpr int kHcMixBatch = 8;    // rows per warp with weights in flight together
+constexpr int kHcMixMaxRank = 256;
+
+// E4M3FN code `b` (the low byte of `b`; NaN codes are not decoded): its sign, exponent and mantissa
+// moved into binary32 position, then scaled by 2^120, exact for normal and subnormal codes alike.
+__device__ __forceinline__ float hc_e4m3(unsigned b) {
+    return __uint_as_float(((b & 0x80u) << 24) | ((b & 0x7fu) << 20)) * 0x1p120f;
+}
+
+__device__ __forceinline__ long long hc_align256(long long n) { return (n + 255) / 256 * 256; }
+
+// Row `row` of a [n, k] weight: scale (1 for bf16).
+template <int FMT>
+__device__ __forceinline__ float hc_row_scale(const uint8_t* w, long long n, long long k, long long row) {
+    if (FMT == 1) return 1.0f;
+    const uint8_t* sp = w + hc_align256(n * k) + 2 * row;
+    return bf16_f32_(static_cast<unsigned>(sp[0]) | (static_cast<unsigned>(sp[1]) << 8));
+}
+
+// N (8 or 16) consecutive weights of row `row` from column c0 (16-byte aligned for FP8 N = 16, 8-byte
+// for N = 8; bf16 16-byte aligned), unscaled.
+template <int FMT, int N>
+__device__ __forceinline__ void hc_load_w(const uint8_t* w, long long k, long long row, long long c0, float (&v)[N]) {
+    if (FMT == 2) {
+        const uint8_t* p = w + row * k + c0;
+        unsigned u[N / 4];
+        if (N == 16) {
+            const uint4 q = __ldg(reinterpret_cast<const uint4*>(p));
+            u[0] = q.x, u[1] = q.y, u[2] = q.z, u[3] = q.w;
+        } else {
+            const uint2 q = __ldg(reinterpret_cast<const uint2*>(p));
+            u[0] = q.x, u[1] = q.y;
+        }
+#pragma unroll
+        for (int j = 0; j < N; ++j) v[j] = hc_e4m3(u[j / 4] >> (8 * (j % 4)));
+    } else {
+        const uint4* p = reinterpret_cast<const uint4*>(w + 2 * (row * k + c0));
+#pragma unroll
+        for (int h = 0; h < N / 8; ++h) {
+            const uint4 q = __ldg(p + h);
+            const unsigned u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[h * 8 + 2 * j] = __uint_as_float(u[j] << 16);
+                v[h * 8 + 2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
+            }
+        }
+    }
+}
+
+// Warp sums of N (a power of two <= 32) values at once, halving the set at each exchange (31
+// shuffles for 32 values instead of 160): lane l ends with the sum of v[l >> (5 - log2 N)].
+// Each halving is its own instantiation, so every index is a compile-time constant (registers).
+template <int N, int O>
+__device__ __forceinline__ void hc_warp_halve(float (&v)[32], int lane) {
+    if constexpr (O >= 1) {
+        if constexpr (N > 1) {
+            constexpr int H = N / 2;
+            const bool upper = (lane & O) != 0;
+#pragma unroll
+            for (int i = 0; i < H; ++i) {
+                const float send = upper ? v[i] : v[i + H];
+                const float keep = upper ? v[i + H] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+            }
+            hc_warp_halve<H, O / 2>(v, lane);
+        } else {
+            v[0] += __shfl_xor_sync(0xffffffffu, v[0], O);
+            hc_warp_halve<1, O / 2>(v, lane);
+        }
+    }
+}
+
+template <int N>
+__device__ __forceinline__ float hc_warp_sums(const float (&in)[N]) {
+    float v[32];
+#pragma unroll
+    for (int i = 0; i < N; ++i) v[i] = in[i];
+    hc_warp_halve<N, VELOX_WARP / 2>(v, threadIdx.x % VELOX_WARP);
+    return v[0];
+}
+
+// Copies n float4 from global (src(i) gives the address of the i-th) to shared dst[i], eight loads
+// in flight per thread before the first store (a plain loop waits a round trip per element).
+template <class Src>
+__device__ __forceinline__ void hc_stage4(float4* __restrict__ dst, int n, Src src) {
+    constexpr int B = 8;
+    for (int base = threadIdx.x; base < n; base += B * kHcThreads) {
+        float4 v[B];
+#pragma unroll
+        for (int p = 0; p < B; ++p) {
+            const int i = base + p * kHcThreads;
+            if (i < n) v[p] = __ldg(src(i));
+        }
+#pragma unroll
+        for (int p = 0; p < B; ++p) {
+            const int i = base + p * kHcThreads;
+            if (i < n) dst[i] = v[p];
+        }
+    }
+}
+
+// hc_lo, split over K: one CTA per (group of kHcLoRows weight rows, slice of `slice` columns inside
+// one stream); see hc_lo_slice for the work split. A CTA leaves per row and token the dot product
+// of the weights (times the norm gain: w * gain) with the unnormalised r, and per token the slice's
+// sum of squares, in `part`. The last CTA of a row group to finish (an atomic counter it resets,
+// so the kernel replays from a graph) forms each stream's inverse norm from its slices' sums (slice
+// order), sums inv_s * (sum of stream s's slice dots) in stream order, applies the row scale (and
+// silu for down), and writes its share of xn as rms_norm_groups does, (x * inv) * gain. Every group
+// sees the same sums of squares (same data, same order), so lo, inj and xn agree on inv. Against
+// the unfused ops only rounding moves: the gain multiplies the weight and the inverse norm the
+// sum, and the sums run in another order.
+constexpr int kHcLoRows = kHcWarps;
+constexpr int kHcCols = 8;  // columns per thread
+constexpr int kHcSlice = kHcCols * kHcThreads;
+constexpr int kHcMaxGroups = 4096;  // row groups (counters)
+constexpr int kHcMaxSlices = 64;
+constexpr int kHcMaxStreams = 16;
+
+// part: [groups][slices][kHcLoRows + 1][T]: the rows' dots, then the slice's sums of squares.
+// Thread i owns kHcCols consecutive columns c0 + kHcCols i .. of the slice for all kHcLoRows rows:
+// its weights (times the gain) are requested at once, each residual value is read by one thread
+// only, and per token one 16-way warp reduction leaves the rows' and the sum of squares' warp
+// partials in red[warp * T + tt][0 .. kHcLoRows].
+template <int T, int FMT>
+__device__ __forceinline__ void hc_lo_slice(const float* __restrict__ r, const float* __restrict__ norm,
+                                            const uint8_t* __restrict__ w, long long row0, int nvalid, int t, int k,
+                                            int c0, int slice, float (*red)[kHcLoRows + 1]) {
+    const int tid = threadIdx.x, lane = tid % VELOX_WARP, warp = tid / VELOX_WARP;
+    const bool mine = kHcCols * tid < slice;
+    const long long c = c0 + kHcCols * tid;
+    constexpr int WORDS = FMT == 2 ? 2 : 4;  // 8 FP8 codes or 8 bf16 values
+    unsigned raw[kHcLoRows][WORDS];
+#pragma unroll
+    for (int i = 0; i < kHcLoRows; ++i) {
+#pragma unroll
+        for (int q = 0; q < WORDS; ++q) raw[i][q] = 0u;
+        if (mine && i < nvalid) {
+            const long long row = row0 + i;
+            if (FMT == 2) {
+                const uint2 u = __ldg(reinterpret_cast<const uint2*>(w + row * k + c));
+                raw[i][0] = u.x, raw[i][1] = u.y;
+            } else {
+                const uint4 u = __ldg(reinterpret_cast<const uint4*>(w + 2 * (row * k + c)));
+                raw[i][0] = u.x, raw[i][1 % WORDS] = u.y, raw[i][2 % WORDS] = u.z, raw[i][WORDS - 1] = u.w;
+            }
+        }
+    }
+    float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), g1 = g0;
+    if (mine) {
+        g0 = __ldg(reinterpret_cast<const float4*>(norm + c));
+        g1 = __ldg(reinterpret_cast<const float4*>(norm + c + 4));
+    }
+    const float gain[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    float wn[kHcLoRows][8];
+#pragma unroll
+    for (int i = 0; i < kHcLoRows; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v;
+            if (FMT == 2) {
+                v = hc_e4m3(raw[i][j / 4] >> (8 * (j % 4)));
+            } else {
+                const unsigned u = raw[i][j / 2];
+                v = __uint_as_float(j % 2 == 0 ? u << 16 : u & 0xffff0000u);
+            }
+            wn[i][j] = v * gain[j];
+        }
+#pragma unroll
+    for (int tt = 0; tt < T; ++tt) {
+        if (tt < t) {
+            float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), x1 = x0;
+            if (mine) {
+                const float* xr = r + static_cast<size_t>(tt) * k + c;
+                x0 = __ldg(reinterpret_cast<const float4*>(xr));
+                x1 = __ldg(reinterpret_cast<const float4*>(xr + 4));
+            }
+            const float x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            float p[16];
+#pragma unroll
+            for (int i = 0; i < kHcLoRows; ++i) {
+                float d = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d += wn[i][j] * x[j];
+                p[i] = d;
+            }
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ss += x[j] * x[j];
+            p[kHcLoRows] = ss;
+#pragma unroll
+            for (int i = kHcLoRows + 1; i < 16; ++i) p[i] = 0.0f;
+            const float v = hc_warp_sums<16>(p);  // lane l: entry l / 2
+            if (lane % 2 == 0 && lane / 2 <= kHcLoRows) red[warp * T + tt][lane / 2] = v;
+        }
+    }
+}
+
+template <int T, int DFMT, int IFMT>
+__global__ void __launch_bounds__(kHcThreads)
+hc_lo_kernel(const float* __restrict__ r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
+             long long dn, long long drow0, int drows, const uint8_t* __restrict__ injw, long long in_, long long irow0,
+             int irows, float* __restrict__ xn, float* __restrict__ lo, float* __restrict__ inj, int t, int streams,
+             int dim, int slice, float eps, int down_groups, float* __restrict__ part, int* __restrict__ counters) {
+    __shared__ float ps[kHcMaxSlices * (kHcLoRows + 1) * T];
+    __shared__ float inv[kHcMaxStreams * T];
+    __shared__ bool last;
+    const int g = blockIdx.x, sl = blockIdx.y, slices = gridDim.y, groups = gridDim.x;
+    const int k = streams * dim, c0 = sl * slice;
+    const bool is_down = g < down_groups;
+    const int l0 = (is_down ? g : g - down_groups) * kHcLoRows, nrows = is_down ? drows : irows;
+    __shared__ float red[kHcWarps * T][kHcLoRows + 1];
+    if (is_down)
+        hc_lo_slice<T, DFMT>(r, norm, down, drow0 + l0, nrows - l0, t, k, c0, slice, red);
+    else
+        hc_lo_slice<T, IFMT>(r, norm, injw, irow0 + l0, nrows - l0, t, k, c0, slice, red);
+    __syncthreads();
+    // The warps' partials in warp order.
+    float* mine = part + (static_cast<size_t>(g) * slices + sl) * (kHcLoRows + 1) * T;
+    for (int x = threadIdx.x; x < (kHcLoRows + 1) * T; x += kHcThreads) {
+        const int i = x / T, tt = x % T;
+        if (tt < t) {
+            float v = 0.0f;
+#pragma unroll
+            for (int q = 0; q < kHcWarps; ++q) v += red[q * T + tt][i];
+            mine[x] = v;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&counters[g], 1) == slices - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    {
+        const float* grp = part + static_cast<size_t>(g) * slices * (kHcLoRows + 1) * T;
+        const int n = slices * (kHcLoRows + 1) * T;
+        constexpr int B = 8;
+        for (int base = threadIdx.x; base < n; base += B * kHcThreads) {
+            float v[B];
+#pragma unroll
+            for (int p = 0; p < B; ++p)
+                if (base + p * kHcThreads < n) v[p] = __ldcg(grp + base + p * kHcThreads);
+#pragma unroll
+            for (int p = 0; p < B; ++p)
+                if (base + p * kHcThreads < n) ps[base + p * kHcThreads] = v[p];
+        }
+    }
+    __syncthreads();
+    const int per_stream = dim / slice;
+    for (int x = threadIdx.x; x < streams * T; x += kHcThreads) {
+        const int s = x / T, tt = x % T;
+        float ss = 0.0f;
+        for (int q = 0; q < per_stream; ++q) ss += ps[((s * per_stream + q) * (kHcLoRows + 1) + kHcLoRows) * T + tt];
+        inv[x] = rsqrtf(ss / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    if (threadIdx.x < kHcLoRows * T) {
+        const int i = threadIdx.x / T, tt = threadIdx.x % T, lrow = l0 + i;
+        if (lrow < nrows && tt < t) {
+            float v2 = 0.0f;
+            for (int s = 0; s < streams; ++s) {
+                float d = 0.0f;
+                for (int q = 0; q < per_stream; ++q) d += ps[((s * per_stream + q) * (kHcLoRows + 1) + i) * T + tt];
+                v2 += d * inv[s * T + tt];
+            }
+            if (is_down) {
+                v2 *= hc_row_scale<DFMT>(down, dn, k, drow0 + lrow);
+                lo[static_cast<size_t>(tt) * drows + lrow] = siluf_(v2);
+            } else {
+                v2 *= hc_row_scale<IFMT>(injw, in_, k, irow0 + lrow);
+                inj[static_cast<size_t>(tt) * irows + lrow] = v2;
+            }
+        }
+    }
+    if (threadIdx.x == 0) counters[g] = 0;
+    // This group's share of xn, float4 at a time with the loads batched.
+    {
+        const int n4 = t * k / 4, share = (n4 + groups - 1) / groups;
+        const int b0 = g * share, b1 = min(n4, b0 + share);
+        constexpr int B = 4;
+        for (int base = b0 + threadIdx.x; base < b1; base += B * kHcThreads) {
+            float4 x[B], w4[B];
+#pragma unroll
+            for (int p = 0; p < B; ++p) {
+                const int i = base + p * kHcThreads;
+                if (i < b1) {
+                    x[p] = __ldg(reinterpret_cast<const float4*>(r) + i);
+                    w4[p] = __ldg(reinterpret_cast<const float4*>(norm) + (i % (k / 4)));
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < B; ++p) {
+                const int i = base + p * kHcThreads;
+                if (i < b1) {
+                    const int tt = i / (k / 4), s = (i % (k / 4)) * 4 / dim;
+                    const float iv = inv[s * T + tt];
+                    reinterpret_cast<float4*>(xn)[i] =
+                        make_float4(x[p].x * iv * w4[p].x, x[p].y * iv * w4[p].y, x[p].z * iv * w4[p].z,
+                                    x[p].w * iv * w4[p].w);
+                }
+            }
+        }
+    }
+}
+
+// One CTA per kHcMixCols output columns d: gate rows s * dim + d for every stream (dot products
+// over lo, staged in shared memory), then h exactly as hc_mix forms it.
+template <int T, int FMT>
+__global__ void __launch_bounds__(kHcThreads)
+hc_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, const uint8_t* __restrict__ up,
+                 long long un, long long urow0, int rank, float* __restrict__ h, int t, int streams, int dim) {
+    extern __shared__ float4 hc_sm4[];
+    float* los = reinterpret_cast<float*>(hc_sm4);  // [T][rank]
+    float* gs = los + T * rank;                      // [streams * kHcMixCols][T]
+    float* xs = gs + streams * kHcMixCols * T;       // [T][streams][kHcMixCols]
+    const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP;
+    const int d0 = blockIdx.x * kHcMixCols, nrows = streams * kHcMixCols;
+    // A warp's rows are q = warp + 8 i; batches of kHcMixBatch rows have their weights (raw codes,
+    // lane l holding columns 8 l + 256 c + 0..7) in flight before any is used.
+    constexpr int CH = kHcMixMaxRank / (VELOX_WARP * 8);
+    constexpr int WORDS = FMT == 2 ? 2 : 4;  // 8 FP8 codes or 8 bf16 values
+    unsigned raw[kHcMixBatch][CH][WORDS];
+    auto fetch = [&](int q0) {
+#pragma unroll
+        for (int b = 0; b < kHcMixBatch; ++b) {
+            const int q = q0 + b * kHcWarps;
+            const long long row = urow0 + static_cast<long long>(q / kHcMixCols) * dim + d0 + q % kHcMixCols;
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                const int c0 = lane * 8 + c * VELOX_WARP * 8;
+                if (q < nrows && c0 < rank) {
+                    if (FMT == 2) {
+                        const uint2 u = __ldg(reinterpret_cast<const uint2*>(up + row * rank + c0));
+                        raw[b][c][0] = u.x, raw[b][c][WORDS - 1] = u.y;
+                    } else {
+                        const uint4 u = __ldg(reinterpret_cast<const uint4*>(up + 2 * (row * rank + c0)));
+                        raw[b][c][0] = u.x, raw[b][c][1 % WORDS] = u.y, raw[b][c][2 % WORDS] = u.z;
+                        raw[b][c][WORDS - 1] = u.w;
+                    }
+                }
+            }
+        }
+    };
+    fetch(warp);
+    // lo, and the xn values the mix reads ([t][streams][kHcMixCols]), staged with the weights in flight.
+    hc_stage4(reinterpret_cast<float4*>(los), t * rank / 4,
+              [&](int i) { return reinterpret_cast<const float4*>(lo) + i; });
+    constexpr int C4 = kHcMixCols / 4;
+    hc_stage4(reinterpret_cast<float4*>(xs), t * streams * C4, [&](int i) {
+        return reinterpret_cast<const float4*>(xn + static_cast<size_t>(i / C4) * dim + d0) + i % C4;
+    });
+    __syncthreads();
+    for (int q0 = warp; q0 < nrows; q0 += kHcMixBatch * kHcWarps) {
+        if (q0 != warp) fetch(q0);
+        // Decode the batch's rows once; then per token one pass over lo (shared by the 8 rows) and
+        // one 8-way warp reduction: lane l ends with row b = l / 4's dot product.
+        const int c0 = lane * 8;
+        float wv[kHcMixBatch][8];
+#pragma unroll
+        for (int b = 0; b < kHcMixBatch; ++b) {
+            const bool ok = q0 + b * kHcWarps < nrows && c0 < rank;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float x;
+                if (FMT == 2) {
+                    x = hc_e4m3(raw[b][0][j / 4] >> (8 * (j % 4)));
+                } else {
+                    const unsigned u = raw[b][0][j / 2];
+                    x = __uint_as_float(j % 2 == 0 ? u << 16 : u & 0xffff0000u);
+                }
+                wv[b][j] = ok ? x : 0.0f;
+            }
+        }
+        const int mine = q0 + (lane / 4) * kHcWarps;  // the row this lane reports
+        float scale = 0.0f;
+        if (lane % 4 == 0 && mine < nrows)
+            scale = hc_row_scale<FMT>(up, un, rank,
+                                      urow0 + static_cast<long long>(mine / kHcMixCols) * dim + d0 + mine % kHcMixCols);
+#pragma unroll
+        for (int tt = 0; tt < T; ++tt) {
+            if (tt < t) {
+                float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), x1 = x0;
+                if (c0 < rank) {
+                    x0 = *reinterpret_cast<const float4*>(los + tt * rank + c0);
+                    x1 = *reinterpret_cast<const float4*>(los + tt * rank + c0 + 4);
+                }
+                float p[kHcMixBatch];
+#pragma unroll
+                for (int b = 0; b < kHcMixBatch; ++b) {
+                    float d = 0.0f;
+                    d += wv[b][0] * x0.x;
+                    d += wv[b][1] * x0.y;
+                    d += wv[b][2] * x0.z;
+                    d += wv[b][3] * x0.w;
+                    d += wv[b][4] * x1.x;
+                    d += wv[b][5] * x1.y;
+                    d += wv[b][6] * x1.z;
+                    d += wv[b][7] * x1.w;
+                    p[b] = d;
+                }
+                const float v = hc_warp_sums<kHcMixBatch>(p);
+                if (lane % 4 == 0 && mine < nrows) gs[mine * T + tt] = v * scale;
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < kHcMixCols * t; i += kHcThreads) {
+        const int tt = i / kHcMixCols, d = i % kHcMixCols;
+        float a = 0.0f;
+        for (int s = 0; s < streams; ++s)
+            a += xs[(tt * streams + s) * kHcMixCols + d] * sigmoidf_(gs[(s * kHcMixCols + d) * T + tt]);
+        h[static_cast<size_t>(tt) * dim + d0 + d] = a / static_cast<float>(streams);
+    }
+}
+
+struct HcLoScratch {
+    std::once_flag once;
+    int* counters = nullptr;
+    VeloxScratch part;
+};
+
+template <int T, int DFMT, int IFMT>
+int hc_lo_launch(const float* r, const float* norm, const uint8_t* down, long long dn, long long drow0, int drows,
+                 const uint8_t* injw, long long in_, long long irow0, int irows, float* xn, float* lo, float* inj,
+                 int t, int streams, int dim, float eps) {
+    static HcLoScratch sc;
+    std::call_once(sc.once, [] {
+        if (cudaMalloc(&sc.counters, kHcMaxGroups * sizeof(int)) == cudaSuccess)
+            cudaMemset(sc.counters, 0, kHcMaxGroups * sizeof(int));
+        else
+            sc.counters = nullptr;
+    });
+    int slice = kHcSlice;
+    while (dim % slice != 0) slice /= 2;  // dim % 128 == 0, so this ends at 128 at the latest
+    const int slices = streams * dim / slice;
+    const int down_groups = (drows + kHcLoRows - 1) / kHcLoRows;
+    const int groups = down_groups + (irows + kHcLoRows - 1) / kHcLoRows;
+    if (sc.counters == nullptr || groups > kHcMaxGroups || slices > kHcMaxSlices)
+        return VELOX_ERR_UNSUPPORTED;
+    float* part = static_cast<float*>(
+        sc.part.get(static_cast<size_t>(groups) * slices * (kHcLoRows + 1) * T * sizeof(float)));
+    if (part == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
+    hc_lo_kernel<T, DFMT, IFMT><<<dim3(groups, slices), kHcThreads>>>(r, norm, down, dn, drow0, drows, injw, in_,
+                                                                      irow0, irows, xn, lo, inj, t, streams, dim,
+                                                                      slice, eps, down_groups, part, sc.counters);
+    return velox_launch_status();
+}
+
+template <int DFMT, int IFMT>
+int hc_lo_dispatch(const float* r, const float* norm, const uint8_t* down, long long dn, long long drow0, int drows,
+                   const uint8_t* injw, long long in_, long long irow0, int irows, float* xn, float* lo, float* inj,
+                   int t, int streams, int dim, float eps) {
+#define VELOX_HC_LO(T)                                                                                              \
+    return hc_lo_launch<T, DFMT, IFMT>(r, norm, down, dn, drow0, drows, injw, in_, irow0, irows, xn, lo, inj, t, \
+                                       streams, dim, eps)
+    if (t <= 1) VELOX_HC_LO(1);
+    if (t <= 2) VELOX_HC_LO(2);
+    if (t <= 4) VELOX_HC_LO(4);
+    if (t <= 8) VELOX_HC_LO(8);
+    VELOX_HC_LO(16);
+#undef VELOX_HC_LO
+}
+
+template <int T, int FMT>
+int hc_mix_up_launch(const float* xn, const float* lo, const uint8_t* up, long long un, long long urow0, int rank,
+                     float* h, int t, int streams, int dim) {
+    const size_t smem = (static_cast<size_t>(T) * rank + 2 * static_cast<size_t>(streams) * kHcMixCols * T) * sizeof(float);
+    hc_mix_up_kernel<T, FMT><<<dim / kHcMixCols, kHcThreads, smem>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    return velox_launch_status();
+}
+
+template <int FMT>
+int hc_mix_up_dispatch(const float* xn, const float* lo, const uint8_t* up, long long un, long long urow0, int rank,
+                       float* h, int t, int streams, int dim) {
+    if (t <= 1) return hc_mix_up_launch<1, FMT>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    if (t <= 2) return hc_mix_up_launch<2, FMT>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    if (t <= 4) return hc_mix_up_launch<4, FMT>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    if (t <= 8) return hc_mix_up_launch<8, FMT>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    return hc_mix_up_launch<16, FMT>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+}
+
 }  // namespace
 
 VELOX_API int velox_portable_rms_norm_groups(const float* x, const float* w, float* y, int rows, int groups, int dim,
@@ -780,4 +1272,39 @@ VELOX_API int velox_portable_qsa_select(const float* q, const void* pooled, floa
     }
     qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, tokens, pos0, ratio, budget / ratio, sel_len, params);
     return velox_launch_status();
+}
+
+// Fused hc_lo for rows <= 16: down / inject formats 1 (bf16) or 2 (FP8-row), dim % 128 == 0,
+// streams <= 16; injw may be null (irows 0). VELOX_ERR_UNSUPPORTED otherwise (callers fall back to
+// the unfused ops).
+VELOX_API int velox_portable_hc_lo(const float* r, const float* norm, const uint8_t* down, int dfmt, long long dn,
+                                   long long drow0, int drows, const uint8_t* injw, int ifmt, long long in_,
+                                   long long irow0, int irows, float* xn, float* lo, float* inj, int t, int streams,
+                                   int dim, float eps) {
+    if (t < 1 || t > 16 || streams < 1 || streams > kHcMaxStreams || dim % 128 != 0 || drows < 1 ||
+        (dfmt != 1 && dfmt != 2) || (irows > 0 && ifmt != 1 && ifmt != 2) ||
+        reinterpret_cast<uintptr_t>(down) % 16 != 0 || (irows > 0 && reinterpret_cast<uintptr_t>(injw) % 16 != 0) ||
+        reinterpret_cast<uintptr_t>(r) % 16 != 0 || reinterpret_cast<uintptr_t>(norm) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(xn) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    if (irows == 0) ifmt = dfmt;
+    if (dfmt == 2 && ifmt == 2)
+        return hc_lo_dispatch<2, 2>(r, norm, down, dn, drow0, drows, injw, in_, irow0, irows, xn, lo, inj, t, streams, dim, eps);
+    if (dfmt == 2)
+        return hc_lo_dispatch<2, 1>(r, norm, down, dn, drow0, drows, injw, in_, irow0, irows, xn, lo, inj, t, streams, dim, eps);
+    if (ifmt == 2)
+        return hc_lo_dispatch<1, 2>(r, norm, down, dn, drow0, drows, injw, in_, irow0, irows, xn, lo, inj, t, streams, dim, eps);
+    return hc_lo_dispatch<1, 1>(r, norm, down, dn, drow0, drows, injw, in_, irow0, irows, xn, lo, inj, t, streams, dim, eps);
+}
+
+// Fused hc_mix_up for rows <= 16: up format 1 or 2 with rank (its k) % 8 == 0 and at most 256,
+// dim % 16 == 0, up rows = streams * dim. VELOX_ERR_UNSUPPORTED otherwise.
+VELOX_API int velox_portable_hc_mix_up(const float* xn, const float* lo, const uint8_t* up, int fmt, long long un,
+                                       long long urow0, int rank, float* h, int t, int streams, int dim) {
+    if (t < 1 || t > 16 || streams < 1 || dim % 16 != 0 || rank < 8 || rank % 8 != 0 || rank > kHcMixMaxRank ||
+        (fmt != 1 && fmt != 2) || reinterpret_cast<uintptr_t>(up) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(lo) % 16 != 0 || reinterpret_cast<uintptr_t>(xn) % 16 != 0 || static_cast<long long>(streams) * kHcMixCols * 16 * 2 > 8192)
+        return VELOX_ERR_UNSUPPORTED;
+    if (fmt == 2) return hc_mix_up_dispatch<2>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    return hc_mix_up_dispatch<1>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
 }

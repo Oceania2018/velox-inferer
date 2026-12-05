@@ -8,8 +8,8 @@ use velox_core::backend::QkvRopeShape;
 use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape,
-    KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
+    ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
+    Im2colShape, KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
     QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape,
     StoreRowsShape, WeightView,
 };
@@ -2548,6 +2548,42 @@ extern "C" {
         dim: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn velox_portable_hc_lo(
+        r: *const f32,
+        norm: *const f32,
+        down: *const u8,
+        dfmt: i32,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        ifmt: i32,
+        in_: i64,
+        irow0: i64,
+        irows: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_hc_mix_up(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        fmt: i32,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn velox_portable_hc_combine(
         res: *mut f32,
         y: *const f32,
@@ -2775,6 +2811,124 @@ pub fn hc_mix(
         },
         "portable hc_mix",
     )
+}
+
+/// Formats the fused hyper-connection kernels read: bf16 and FP8-row.
+fn hc_format(f: WeightFormat) -> Option<i32> {
+    matches!(f, WeightFormat::Bf16 | WeightFormat::Fp8RowBf16).then(|| format_code(f))
+}
+
+/// The fused [`velox_core::Backend::hc_lo`] kernel (rows <= 16, bf16 / FP8-row weights,
+/// `dim % 16 == 0`, at most 8 streams). `Ok(false)`: the shape is outside the kernel, nothing ran.
+pub fn hc_lo(
+    r: &CudaBuffer,
+    norm: &CudaBuffer,
+    down: &WeightView<'_, CudaBuffer>,
+    inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+    xn: &mut CudaBuffer,
+    lo: &mut CudaBuffer,
+    shape: HcPreShape,
+) -> Result<bool> {
+    check::hc_lo(
+        r.len(),
+        norm.len(),
+        down,
+        down.buf.len(),
+        inject.as_ref().map(|(w, inj)| (*w, w.buf.len(), inj.len())),
+        xn.len(),
+        lo.len(),
+        &shape,
+    )?;
+    let Some(dfmt) = hc_format(down.format) else {
+        return Ok(false);
+    };
+    let (injw, ifmt, in_, irow0, irows, inj) = match inject {
+        Some((w, inj)) => match hc_format(w.format) {
+            Some(f) => (
+                w.buf.as_ptr().cast::<u8>(),
+                f,
+                w.parent_rows as i64,
+                w.row_begin as i64,
+                to_i32("inject rows", w.rows)?,
+                inj.as_mut_ptr(),
+            ),
+            None => return Ok(false),
+        },
+        None => (std::ptr::null(), 0, 0, 0, 0, std::ptr::null_mut()),
+    };
+    // SAFETY: buffer and weight extents validated above; the kernel reads rows < 16 of each.
+    let code = unsafe {
+        velox_portable_hc_lo(
+            r.as_ptr(),
+            norm.as_ptr(),
+            down.buf.as_ptr().cast(),
+            dfmt,
+            down.parent_rows as i64,
+            down.row_begin as i64,
+            to_i32("down rows", down.rows)?,
+            injw,
+            ifmt,
+            in_,
+            irow0,
+            irows,
+            xn.as_mut_ptr(),
+            lo.as_mut_ptr(),
+            inj,
+            to_i32("rows", shape.rows)?,
+            to_i32("streams", shape.streams)?,
+            to_i32("dim", shape.dim)?,
+            shape.eps,
+        )
+    };
+    if code == crate::VELOX_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    status(code, "portable hc_lo").map(|()| true)
+}
+
+/// The fused [`velox_core::Backend::hc_mix_up`] kernel (rows <= 16, bf16 / FP8-row `up` with
+/// `k % 8 == 0` and `k <= 512`, `dim % 16 == 0`); it leaves `gate` untouched. `Ok(false)`: the
+/// shape is outside the kernel, nothing ran.
+pub fn hc_mix_up(
+    xn: &CudaBuffer,
+    lo: &CudaBuffer,
+    up: &WeightView<'_, CudaBuffer>,
+    gate: &CudaBuffer,
+    h: &mut CudaBuffer,
+    shape: HcPreShape,
+) -> Result<bool> {
+    check::hc_mix_up(
+        xn.len(),
+        lo.len(),
+        up,
+        up.buf.len(),
+        gate.len(),
+        h.len(),
+        &shape,
+    )?;
+    let Some(fmt) = hc_format(up.format) else {
+        return Ok(false);
+    };
+    // SAFETY: buffer and weight extents validated above.
+    let code = unsafe {
+        velox_portable_hc_mix_up(
+            xn.as_ptr(),
+            lo.as_ptr(),
+            up.buf.as_ptr().cast(),
+            fmt,
+            up.parent_rows as i64,
+            up.row_begin as i64,
+            to_i32("rank", up.k)?,
+            h.as_mut_ptr(),
+            to_i32("rows", shape.rows)?,
+            to_i32("streams", shape.streams)?,
+            to_i32("dim", shape.dim)?,
+        )
+    };
+    if code == crate::VELOX_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    status(code, "portable hc_mix_up").map(|()| true)
 }
 
 pub fn hc_combine(

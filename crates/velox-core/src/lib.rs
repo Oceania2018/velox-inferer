@@ -24,10 +24,10 @@ pub use backend::{
     graph_kv_index, graph_kv_keys, ple_ctl_word, ple_hash_ctl, ple_head_index, ActPolicy, ActQuant,
     AttnPrecision, AttnShape, Backend, BackendKind, ConvShape, CopySpec, DilatedConvShape,
     ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape,
-    Im2colShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape, NormKind, PleEmbedShape,
-    PoolShape, PrevGateShape, QkvRopeShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopeLayout, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitLayer, VitRope, VitShape,
-    WeightView, GRAPH_KV_BUCKET, GRAPH_STATIC,
+    HcPreShape, Im2colShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape, NormKind,
+    PleEmbedShape, PoolShape, PrevGateShape, QkvRopeShape, QsaPoolShape, QsaSelectShape,
+    RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitLayer,
+    VitRope, VitShape, WeightView, GRAPH_KV_BUCKET, GRAPH_STATIC,
 };
 pub use error::{device_lost, mark_device_lost, Error, Result};
 pub use format::WeightFormat;

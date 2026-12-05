@@ -792,3 +792,158 @@ pub fn run_qsa<B: Backend>(b: &B, c: &QsaBenchConfig) -> Result<()> {
     }
     Ok(())
 }
+
+/// Options of `velox bench-hc`.
+pub struct HcBenchConfig {
+    pub tokens: Vec<usize>,
+    pub streams: usize,
+    pub dim: usize,
+    pub rank: usize,
+    pub iters: usize,
+}
+
+/// The hyper-connection pre-mix at decode / verify widths: the unfused six-op sequence the model
+/// runs (rms_norm_groups, linear down, silu, linear up, hc_mix, linear inject) against the fused
+/// `hc_lo` + `hc_mix_up`, FP8-row down / up and bf16 inject: launched eagerly, and recorded as one
+/// graph of 20 copies (per-copy GPU time, as a recorded decode step pays it).
+pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
+    use velox_core::{HcPreShape, WeightFormat, WeightView};
+    let (st, d, rank) = (c.streams, c.dim, c.rank);
+    let wide = st * d;
+    println!(
+        "hyper-connection pre-mix {st} x {d}, rank {rank}, fp8 down/up, bf16 inject x{st} on {}",
+        b.describe()
+    );
+    let mut rng = Rng::new(11);
+    let f8 = WeightFormat::Fp8RowBf16;
+    let down_b = b.upload_bytes(&velox_conformance::random_weight(&mut rng, f8, rank, wide))?;
+    let up_b = b.upload_bytes(&velox_conformance::random_weight(&mut rng, f8, wide, rank))?;
+    let inj_b = b.upload_bytes(&velox_conformance::random_weight(
+        &mut rng,
+        WeightFormat::Bf16,
+        st,
+        wide,
+    ))?;
+    let down = WeightView::full(&down_b, f8, rank, wide);
+    let up = WeightView::full(&up_b, f8, wide, rank);
+    let inject = WeightView::full(&inj_b, WeightFormat::Bf16, st, wide);
+    let norm = b.upload(&rng.vec(wide, 0.05))?;
+    // Best of 7 rounds of `iters` (host jitter and clock ramps only ever add time).
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        for _ in 0..5 {
+            f()?;
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..7 {
+            b.synchronize()?;
+            let t0 = Instant::now();
+            for _ in 0..c.iters {
+                f()?;
+            }
+            b.synchronize()?;
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / c.iters as f64);
+        }
+        Ok(best)
+    };
+    for &t in &c.tokens {
+        let shape = HcPreShape {
+            rows: t,
+            streams: st,
+            dim: d,
+            eps: 1e-6,
+        };
+        let r = b.upload(&rng.vec(t * wide, 1.0))?;
+        let mut xn = b.alloc(t * wide)?;
+        let mut lo = b.alloc(t * rank)?;
+        let mut gate = b.alloc(t * wide)?;
+        let mut inj = b.alloc(t * st)?;
+        let mut h = b.alloc(t * d)?;
+        let unfused = time(&mut || {
+            b.rms_norm_groups(&r, &norm, &mut xn, t, st, d, 1e-6)?;
+            b.linear(&xn, &down, &mut lo, t)?;
+            b.silu(&mut lo, t * rank)?;
+            b.linear(&lo, &up, &mut gate, t)?;
+            b.hc_mix(&xn, &gate, &mut h, t, st, d)?;
+            b.linear(&xn, &inject, &mut inj, t)
+        })?;
+        let lo_us = time(&mut || {
+            b.hc_lo(
+                &r,
+                &norm,
+                &down,
+                Some((&inject, &mut inj)),
+                &mut xn,
+                &mut lo,
+                shape,
+            )
+        })?;
+        let mix_us = time(&mut || b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape))?;
+        let fused = time(&mut || {
+            b.hc_lo(
+                &r,
+                &norm,
+                &down,
+                Some((&inject, &mut inj)),
+                &mut xn,
+                &mut lo,
+                shape,
+            )?;
+            b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape)
+        })?;
+        // The same sequences recorded as one graph of `reps` copies: GPU time per sequence
+        // (what a recorded decode step pays), without per-launch host overhead.
+        let reps = 20;
+        let key = |v: u64| velox_core::GRAPH_STATIC | (0x48 << 16) | (v << 8) | t as u64;
+        let graphed = |v: u64, f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+            Ok(time(&mut || {
+                b.graph(key(v), &mut || {
+                    for _ in 0..reps {
+                        f()?;
+                    }
+                    Ok(())
+                })
+            })? / reps as f64)
+        };
+        let g_unfused = graphed(0, &mut || {
+            b.rms_norm_groups(&r, &norm, &mut xn, t, st, d, 1e-6)?;
+            b.linear(&xn, &down, &mut lo, t)?;
+            b.silu(&mut lo, t * rank)?;
+            b.linear(&lo, &up, &mut gate, t)?;
+            b.hc_mix(&xn, &gate, &mut h, t, st, d)?;
+            b.linear(&xn, &inject, &mut inj, t)
+        })?;
+        let g_lo = graphed(1, &mut || {
+            b.hc_lo(
+                &r,
+                &norm,
+                &down,
+                Some((&inject, &mut inj)),
+                &mut xn,
+                &mut lo,
+                shape,
+            )
+        })?;
+        let g_mix = graphed(2, &mut || {
+            b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape)
+        })?;
+        let g_fused = graphed(3, &mut || {
+            b.hc_lo(
+                &r,
+                &norm,
+                &down,
+                Some((&inject, &mut inj)),
+                &mut xn,
+                &mut lo,
+                shape,
+            )?;
+            b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape)
+        })?;
+        println!(
+            "  t={t:>3}  eager:  unfused {unfused:>6.1} us  fused {fused:>6.1} us  (hc_lo {lo_us:>5.1}, hc_mix_up {mix_us:>5.1})"
+        );
+        println!(
+            "         graph:  unfused {g_unfused:>6.1} us  fused {g_fused:>6.1} us  (hc_lo {g_lo:>5.1}, hc_mix_up {g_mix:>5.1})"
+        );
+    }
+    Ok(())
+}
