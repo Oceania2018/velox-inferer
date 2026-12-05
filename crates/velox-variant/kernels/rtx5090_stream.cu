@@ -31,8 +31,8 @@ namespace {
 constexpr int kFp8 = 0, kNvfp4 = 1;
 constexpr int kWarps = 8;
 constexpr int kUnroll = 4;  // steps whose weight loads are issued together
-// Warps a launch splits K for before it stops adding cluster CTAs (about 6 per SM).
-constexpr int kClusterWarps = 1024;
+// Warps a launch splits K for before it stops adding cluster CTAs (about 12 per SM, as the K split inside a block aims for).
+constexpr int kClusterWarps = 2048;
 
 struct StreamArgs {
     const float* x;
