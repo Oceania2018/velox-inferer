@@ -85,6 +85,32 @@ pub fn reason_top() -> usize {
     *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_TOP").filter(|n: &usize| (1..=256).contains(n)).unwrap_or(8))
 }
 
+/// How an exclusion on the FG-CLIP + chat model route samples FG-CLIP's order: `[segments, per
+/// segment]` (`VELOX_PIPELINE_EXCLUDE_SEGMENTS` 4, `VELOX_PIPELINE_EXCLUDE_PER_SEGMENT` 4;
+/// operators only). An exclusion's matches need not be FG-CLIP's best for the retrieval text, so
+/// the chat model judges the start of every segment, not only the top.
+pub fn exclude_sections() -> [usize; 2] {
+    static S: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let n = |k: &str| env_parse(k).filter(|n: &usize| (1..=64).contains(n)).unwrap_or(4);
+        [n("VELOX_PIPELINE_EXCLUDE_SEGMENTS"), n("VELOX_PIPELINE_EXCLUDE_PER_SEGMENT")]
+    })
+}
+
+/// The coarse ranks (0 = FG-CLIP's first) an exclusion judges among `n` images, by segment: the
+/// order is cut into `segments` segments of `ceil(n / segments)` and each gives its first `per`
+/// ranks (a short last segment what it has). With at most `segments * per` images, every rank.
+pub fn section_ranks(n: usize, [segments, per]: [usize; 2]) -> Vec<Vec<usize>> {
+    if n <= segments * per {
+        return vec![(0..n).collect()];
+    }
+    let seg = n.div_ceil(segments);
+    (0..segments)
+        .map(|s| (s * seg..(s * seg + per.min(seg)).min(n)).collect::<Vec<usize>>())
+        .filter(|r| !r.is_empty())
+        .collect()
+}
+
 /// Whether each_image questions take the FG-CLIP + chat model route even with a reranker loaded
 /// (`VELOX_PIPELINE_IMAGES=clip27`; default: only without a reranker).
 pub fn force_clip27() -> bool {
@@ -104,6 +130,9 @@ pub struct ClipPlan {
     pub order: Vec<usize>,
     pub candidates: usize,
     pub stage0: Option<Value>,
+    /// The judged images' coarse ranks and the sections they came from (`pipeline.judged_ranks`,
+    /// `pipeline.sections`).
+    pub judged_ranks: Option<Value>,
 }
 
 /// A FG-CLIP + chat model answer (`entry`: the chat model's verdicts at their images when it
@@ -142,6 +171,11 @@ pub fn finish_clip(plan: &ClipPlan, entry: &mut Value) {
     }
     if let Some(s) = &plan.stage0 {
         p["stage0"] = s.clone();
+    }
+    if let Some(j) = &plan.judged_ranks {
+        for (k, v) in j.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
     }
     entry["pipeline"] = p;
 }
@@ -497,7 +531,15 @@ mod tests {
 
     #[test]
     fn clip_answers_judged_and_unjudged() {
-        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None };
+        let plan = ClipPlan {
+            list: 2,
+            verifying: true,
+            kept: vec![3, 1, 0],
+            order: vec![3, 1, 0, 2],
+            candidates: 4,
+            stage0: None,
+            judged_ranks: None,
+        };
         let mut entry = json!({"images": [{"type": "noul", "noul": 0.9}, {"type": "noul", "noul": 0.2},
                                           Value::Null, {"type": "noul", "noul": 0.9}]});
         finish_clip(&plan, &mut entry);
@@ -511,6 +553,17 @@ mod tests {
         assert_eq!(entry["pipeline"]["top"], json!([3, 1]));
         assert_eq!(entry["images"][0], json!({"type": "noul", "noul": null, "verified": false}));
         assert!(entry["images"][2].is_null());
+    }
+
+    #[test]
+    fn exclusions_sample_the_start_of_every_segment() {
+        let s = [4, 4];
+        assert_eq!(section_ranks(256, s), vec![vec![0, 1, 2, 3], vec![64, 65, 66, 67], vec![128, 129, 130, 131], vec![192, 193, 194, 195]]);
+        // 30 images: segments of 8, the last one short (24..30).
+        assert_eq!(section_ranks(30, s), vec![vec![0, 1, 2, 3], vec![8, 9, 10, 11], vec![16, 17, 18, 19], vec![24, 25, 26, 27]]);
+        // 17: segments of 5, the last holds 15..17 only.
+        assert_eq!(section_ranks(17, s), vec![vec![0, 1, 2, 3], vec![5, 6, 7, 8], vec![10, 11, 12, 13], vec![15, 16]]);
+        assert_eq!(section_ranks(16, s), vec![(0..16).collect::<Vec<_>>()]);
     }
 
     #[test]
