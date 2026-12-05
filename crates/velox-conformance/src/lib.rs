@@ -3058,7 +3058,10 @@ impl<B: Backend> Suite<'_, B> {
             kv: KvFormat::F32,
             ..s
         };
-        let precision = self.b.attention_precision(s);
+        // `attention_precision` describes the dense `attention` (a variant may round its QK^T to
+        // FP8); no variant overrides `attention_sparse`, whose portable kernel is exact for every
+        // cache format.
+        let precision = AttnPrecision::Exact;
         let mut qr = q.clone();
         round_attention_inputs(&mut qr, &mut kr, &mut vr, f32_shape, precision);
         let mut want = vec![0.0; q_len];
