@@ -4,10 +4,11 @@
 //! other caches; the fused hyper-connection pre-mix (`hc_lo`, `hc_mix_up`).
 
 use velox_core::backend::{
-    ple_hash_ctl, AttnShape, Backend, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape,
-    StoreRowsShape, WeightView, GRAPH_STATIC,
+    ple_hash_ctl, ActQuant, AttnShape, Backend, HcPreShape, PleEmbedShape, QsaPoolShape,
+    QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
+use velox_core::quant::quantize_activations;
 use velox_core::{graph_kv_index, KvFormat, Op, Result, WeightFormat};
 use velox_cpu::CpuBackend;
 
@@ -270,6 +271,24 @@ impl<B: Backend> Suite<'_, B> {
         let mut xnd = self.b.alloc(rows * wide)?;
         let mut lod = self.b.alloc(rows * rank)?;
         let mut injd = self.b.alloc(rows * inj_n.max(1))?;
+        // Past the fused kernel's widths the projections go through the backend's own `linear`,
+        // which may round xn (linear_act): the oracle rounds it the same way.
+        let rounded = |act: ActQuant| -> Option<Vec<f32>> {
+            (act != ActQuant::Exact).then(|| {
+                let mut q = xn_w.clone();
+                quantize_activations(&mut q, wide, act);
+                q
+            })
+        };
+        if let Some(xq) = rounded(self.b.linear_act(&dview, rows)) {
+            CpuBackend.linear(&xq, &dview_c, &mut lo_w, rows)?;
+            CpuBackend.silu(&mut lo_w, rows * rank)?;
+        }
+        if let (Some(v), Some(vc)) = (iview.as_ref(), iview_c.as_ref()) {
+            if let Some(xq) = rounded(self.b.linear_act(v, rows)) {
+                CpuBackend.linear(&xq, vc, &mut inj_w, rows)?;
+            }
+        }
         self.b.hc_lo(
             &rd,
             &nd,
