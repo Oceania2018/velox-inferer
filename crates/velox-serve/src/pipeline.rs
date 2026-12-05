@@ -78,6 +78,74 @@ fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
+/// Images the chat model judges for an each_image question in the FG-CLIP + chat model mode
+/// (`VELOX_PIPELINE_REASON_TOP`, default 8): an operator setting, never a request's.
+pub fn reason_top() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_parse("VELOX_PIPELINE_REASON_TOP").filter(|n: &usize| (1..=256).contains(n)).unwrap_or(8))
+}
+
+/// Whether each_image questions take the FG-CLIP + chat model route even with a reranker loaded
+/// (`VELOX_PIPELINE_IMAGES=clip27`; default: only without a reranker).
+pub fn force_clip27() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("VELOX_PIPELINE_IMAGES").is_ok_and(|v| v == "clip27"))
+}
+
+/// An each_image question on the FG-CLIP + chat model route (no reranker): the images its
+/// prefilter kept (FG-CLIP's top [`reason_top`] for the retrieval text), FG-CLIP's whole order,
+/// and whether the chat model judges the kept ones (`exclude`, `reason`) or not (`retrieve`).
+#[derive(Clone, Debug)]
+pub struct ClipPlan {
+    pub list: usize,
+    pub verifying: bool,
+    pub kept: Vec<usize>,
+    /// Image indexes by coarse rank (0 first).
+    pub order: Vec<usize>,
+    pub candidates: usize,
+    pub stage0: Option<Value>,
+}
+
+/// A FG-CLIP + chat model answer (`entry`: the chat model's verdicts at their images when it
+/// judged): judged images keep its `noul` and say `"verified": true`; on the retrieve route the
+/// kept images answer `{"type": "noul", "noul": null, "verified": false}`. `pipeline.top`:
+/// judged, the images with `noul >= 0.5` by `noul` (coarse rank breaks ties), never padded;
+/// retrieve, FG-CLIP's top K. Every image's `coarse` comes from the prefilter as usual.
+pub fn finish_clip(plan: &ClipPlan, entry: &mut Value) {
+    let rank: HashMap<usize, usize> = plan.order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+    let mut top: Vec<(usize, f64)> = Vec::new();
+    let Some(list) = entry["images"].as_array_mut() else { return };
+    for &img in &plan.kept {
+        let Some(slot) = list.get_mut(img) else { continue };
+        match slot["noul"].as_f64().filter(|_| plan.verifying) {
+            Some(p) => {
+                slot["verified"] = true.into();
+                if p >= 0.5 {
+                    top.push((img, p));
+                }
+            }
+            None => *slot = json!({"type": "noul", "noul": Value::Null, "verified": false}),
+        }
+    }
+    let (top, relevant): (Vec<usize>, Option<usize>) = if plan.verifying {
+        let r = |i: &usize| rank.get(i).copied().unwrap_or(usize::MAX);
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then(r(&a.0).cmp(&r(&b.0))));
+        let n = top.len();
+        (top.into_iter().take(plan.list).map(|(i, _)| i).collect(), Some(n))
+    } else {
+        (plan.order.iter().copied().take(plan.list).collect(), None)
+    };
+    let mut p = json!({"mode": "clip27", "candidates": plan.candidates,
+                       "verified": if plan.verifying { plan.kept.len() } else { 0 }, "k": plan.list, "top": top});
+    if let Some(r) = relevant {
+        p["relevant"] = r.into();
+    }
+    if let Some(s) = &plan.stage0 {
+        p["stage0"] = s.clone();
+    }
+    entry["pipeline"] = p;
+}
+
 /// A question's resolved settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -425,6 +493,24 @@ mod tests {
         assert_eq!(q.keys, ["retrieve", "exclude", "reason"]);
         assert!(q.request.to_string().contains("no people"));
         assert_eq!(exclude_request("x")["max_tokens"], 24);
+    }
+
+    #[test]
+    fn clip_answers_judged_and_unjudged() {
+        let plan = ClipPlan { list: 2, verifying: true, kept: vec![3, 1, 0], order: vec![3, 1, 0, 2], candidates: 4, stage0: None };
+        let mut entry = json!({"images": [{"type": "noul", "noul": 0.9}, {"type": "noul", "noul": 0.2},
+                                          Value::Null, {"type": "noul", "noul": 0.9}]});
+        finish_clip(&plan, &mut entry);
+        // Equal P: FG-CLIP's rank (3 before 0); image 1 failed.
+        assert_eq!(entry["pipeline"]["top"], json!([3, 0]));
+        assert_eq!(entry["pipeline"]["relevant"], 2);
+        assert_eq!(entry["images"][1]["verified"], true);
+        let plan = ClipPlan { verifying: false, ..plan };
+        let mut entry = json!({"images": [Value::Null, Value::Null, Value::Null, Value::Null]});
+        finish_clip(&plan, &mut entry);
+        assert_eq!(entry["pipeline"]["top"], json!([3, 1]));
+        assert_eq!(entry["images"][0], json!({"type": "noul", "noul": null, "verified": false}));
+        assert!(entry["images"][2].is_null());
     }
 
     #[test]

@@ -758,6 +758,9 @@ struct Reranking {
 /// The instructions of reranked groups, and stage 0 generations, of [`Reranking`].
 static RERANK_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Held by the tests that read [`RERANK_SEEN`] or run stage 0, so they do not interleave.
+static SEEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const IMG_A: &str = "iVBORw0KGgoAAAA=";
 const IMG_B: &str = "iVBORw0KGgoBBBB=";
 
@@ -910,9 +913,9 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     let mut bad = req.clone();
     bad["questions"]["pick"]["judge"] = "rerank".into();
     assert_eq!(http(port, "POST", "/v1/systemone", &bad.to_string()).0, 400);
-    // ... and so is asking for it on a server without one.
+    // On a server without one, a rank question asking for it goes to the chat model.
     let plain = start(Box::new(Embedding));
-    assert_eq!(http(plain, "POST", "/v1/systemone", &rank("rerank".into()).to_string()).0, 400);
+    assert_eq!(http(plain, "POST", "/v1/systemone", &rank("rerank".into()).to_string()).0, 200);
 }
 
 #[test]
@@ -950,6 +953,7 @@ fn many_candidates_get_the_automatic_prefilter() {
 
 #[test]
 fn the_pipeline_routes_by_the_understood_description() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls }));
     let seen = || RERANK_SEEN.lock().unwrap().clone();
@@ -1035,6 +1039,7 @@ fn the_pipeline_routes_by_the_understood_description() {
 
 #[test]
 fn many_images_get_the_sampled_cutoff() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls: calls.clone() }));
     // 40 images (above the automatic 32): IMG_A first, the rest score 0.2 with the reranker.
@@ -1081,6 +1086,7 @@ fn many_images_get_the_sampled_cutoff() {
 
 #[test]
 fn reranker_judged_images_count_what_the_chat_model_is_asked() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls }));
     let images: Vec<String> = (0..256).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
@@ -1115,4 +1121,115 @@ fn reranker_judged_images_count_what_the_chat_model_is_asked() {
     // Reranker-judged questions count their reasoning_top_k: 40 x 8 = 320 prompts are too many.
     let (s, out) = http(port, "POST", "/v1/systemone", &body(40, "rerank", probe).to_string());
     assert_eq!(s, 400, "{out}");
+}
+
+/// [`Reranking`] without its reranker: FG-CLIP (image `i`'s logit `-i`), stage 0 and the chat
+/// model ([`Scoring`]: P(true) ~ 0.95 for every image).
+struct NoReranker(Reranking);
+
+impl ChatEngine for NoReranker {
+    fn architecture(&self) -> &str {
+        "NoReranker"
+    }
+
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        self.0.generate(req, emit)
+    }
+
+    fn scores(&self) -> bool {
+        true
+    }
+
+    fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
+        self.0.score(queries)
+    }
+
+    fn relevance(&self) -> bool {
+        true
+    }
+
+    fn relevance_coarse(&self, queries: &[&str], images: &[&[u8]], n: usize) -> Result<CoarseOutcome, ApiError> {
+        self.0.relevance_coarse(queries, images, n)
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        self.0.embedder()
+    }
+
+    fn embed_max_tokens(&self) -> usize {
+        self.0.embed_max_tokens()
+    }
+
+    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
+        self.0.embed(inputs, max_tokens, truncate)
+    }
+}
+
+#[test]
+fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(NoReranker(Reranking { calls: calls.clone() })));
+    let images: Vec<String> = (0..40).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let body = |instructions: &str, extra: Value| {
+        let mut q = json!({"type": "noul", "instructions": instructions, "each_image": true});
+        for (k, v) in extra.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        json!({"state": "photos", "images": images, "questions": {"q": q}})
+    };
+    let ask = |b: Value| -> Value {
+        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let top8: Vec<usize> = (0..8).collect();
+    // Retrieve: FG-CLIP's top K, unverified; the chat model judges nothing.
+    let v = ask(body("a dog", json!({})));
+    let q = &v["answers"]["q"];
+    assert_eq!(q["pipeline"]["mode"], "clip27", "{v}");
+    assert_eq!(q["pipeline"]["stage0"]["class"], "retrieve");
+    assert_eq!(q["pipeline"]["top"], json!(top8));
+    assert_eq!(q["pipeline"]["verified"], 0);
+    assert_eq!(v["usage"]["output_tokens"], 0);
+    assert!(q["images"][0]["noul"].is_null() && q["images"][0]["verified"] == false, "{q}");
+    assert_eq!(q["images"][0]["coarse"]["rank"], 0);
+    assert_eq!(q["images"][20]["skipped"], "prefilter");
+    // Reason: the chat model judges exactly FG-CLIP's top 8; all pass (P ~ 0.95).
+    let v = ask(body("two dogs", json!({})));
+    let q = &v["answers"]["q"];
+    assert_eq!(q["pipeline"]["stage0"]["class"], "reason", "{v}");
+    assert_eq!(q["pipeline"]["verified"], 8);
+    assert_eq!(v["usage"]["output_tokens"], 8);
+    assert_eq!(q["pipeline"]["top"], json!(top8));
+    assert_eq!(q["images"][7]["verified"], true);
+    // A request cannot change the 8: its top_k, floor and verify are not used; reasoning_top_k
+    // only sets the list length.
+    let v = ask(body("two dogs", json!({"pipeline": {"reasoning_top_k": 3, "verify": 4},
+                                        "prefilter": {"query": "two dogs", "top_k": 30, "min_score": 0.9}})));
+    let q = &v["answers"]["q"];
+    assert_eq!(v["usage"]["output_tokens"], 8, "{v}");
+    assert_eq!(q["pipeline"]["verified"], 8);
+    assert_eq!(q["pipeline"]["top"], json!([0, 1, 2]));
+    // An exclusion without a base: the 8 images least like what it excludes, judged for the
+    // original (rank 0 = the least like it, image 39).
+    let v = ask(body("no dogs", json!({})));
+    let q = &v["answers"]["q"];
+    assert_eq!(q["pipeline"]["stage0"]["retrieval"], "least like excluded", "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 8);
+    assert_eq!(q["pipeline"]["top"][0], 39);
+    assert_eq!(q["images"][39]["coarse"]["rank"], 0);
+    // An explicit "rerank" takes this route too; "chat" keeps the chat model on every image.
+    let v = ask(body("a cat", json!({"judge": "rerank"})));
+    assert_eq!(v["answers"]["q"]["pipeline"]["mode"], "clip27", "{v}");
+    let v = ask(body("a cat", json!({"judge": "chat"})));
+    assert_eq!(v["usage"]["output_tokens"], 40, "{v}");
+    assert!(v["answers"]["q"].get("pipeline").is_none());
+    // Rank questions asking for the reranker go to the chat model.
+    let (s, out) = http(port, "POST", "/v1/systemone", &json!({"state": "the pump leaks", "questions": {"r": {
+        "type": "rank", "instructions": "?", "criteria": {"a": "valve", "b": "pump seal"}, "judge": "rerank"}}}).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["answers"]["r"]["similarities"]["a"].is_number(), "{out}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

@@ -1089,9 +1089,10 @@ impl Server {
         }
         // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
         let n_images = req.images.len();
-        self.check_each_image(&req)?;
-        // Stage 0: what each description of a reranker-judged each_image question asks for.
+        // Stage 0: what each description of a reranker-judged (or FG-CLIP routed) each_image
+        // question asks for; then the prompt limit, which depends on it.
         let understood = self.understand(&mut req, slot_token)?;
+        self.check_each_image(&req, &understood)?;
         let inverted: std::collections::HashSet<String> = understood
             .iter()
             .filter(|(_, (_, inverted, _))| *inverted)
@@ -1108,6 +1109,9 @@ impl Server {
         }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
+        // FG-CLIP routed questions (no reranker): retrieve answers from FG-CLIP's order, the
+        // others keep their top prompts for the chat model.
+        let clip_plans = self.clip_route(&mut req, &understood, &pre, n_images);
         // The reranker's questions, scored before (and without) a lane; those it hands on to
         // verification come back into `req` restricted to the items the chat model checks.
         let (rr_tokens, rr_positions, plans) =
@@ -1162,6 +1166,12 @@ impl Server {
             } else if let Some(entry) = answers.get_mut(name) {
                 pipeline::finish_images(plan, entry);
             }
+        }
+        for (name, plan) in &clip_plans {
+            let entry = answers.entry(name.clone()).or_insert_with(|| {
+                json!({"type": "noul", "each_image": true, "images": vec![Value::Null; n_images]})
+            });
+            pipeline::finish_clip(plan, entry);
         }
         // Prefiltered rank questions: skipped candidates and every candidate's coarse score.
         for (name, p) in &rank_pre {
@@ -1378,7 +1388,7 @@ impl Server {
         for q in &req.questions {
             if q.image.is_some()
                 && pipeline::Settings::of(q).understand
-                && self.reranks(q)
+                && (self.reranks(q) || self.clip_routes(q))
                 && !asks.iter().any(|(n, _)| *n == q.name)
             {
                 asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone())));
@@ -1457,7 +1467,11 @@ impl Server {
     /// prefilter keeps (every image without one); a reranker-judged question at most its
     /// `reasoning_top_k` (its verification pass). The reranker's own pass needs no cap: it runs in
     /// passes of `VELOX_RERANK_ROWS` rows.
-    fn check_each_image(&self, req: &systemone::Request) -> Result<(), ApiError> {
+    fn check_each_image(
+        &self,
+        req: &systemone::Request,
+        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+    ) -> Result<(), ApiError> {
         let n = req.images.len();
         let mut seen = std::collections::HashSet::new();
         let mut prompts = 0usize;
@@ -1465,7 +1479,12 @@ impl Server {
             if !seen.insert(q.name.as_str()) {
                 continue;
             }
-            prompts += if self.reranks(q) {
+            prompts += if self.clip_routes(q) {
+                // The chat model judges reason_top images unless stage 0 says retrieve.
+                let retrieve = pipeline::Settings::of(q).k == 0
+                    || understood.get(&q.name).is_some_and(|(c, _, _)| *c == pipeline::Class::Retrieve);
+                if retrieve { 0 } else { pipeline::reason_top().min(n) }
+            } else if self.reranks(q) {
                 pipeline::Settings::of(q).k.min(n)
             } else {
                 q.prefilter.as_ref().map_or(n, |p| p.top_k.min(n))
@@ -1485,11 +1504,19 @@ impl Server {
     /// ([`systemone::Question::rerankable`]), and the question asks for it, or leaves the judge to
     /// the server's default ([`default_judge`]) and that is the reranker.
     fn reranks(&self, q: &systemone::Question) -> bool {
-        let wants = match q.judge {
-            Some(j) => j == systemone::Judge::Reranker,
-            None => default_judge() == systemone::Judge::Reranker,
-        };
-        self.engine.reranker().is_some() && q.rerankable() && wants
+        self.engine.reranker().is_some() && q.rerankable() && wants_rerank(q) && !(q.image.is_some() && pipeline::force_clip27())
+    }
+
+    /// Whether `q` takes the FG-CLIP + chat model route (see [`pipeline::ClipPlan`]): an
+    /// each_image noul question that asks for the reranker (or leaves it to a `rerank` default)
+    /// on a server without one (or with `VELOX_PIPELINE_IMAGES=clip27`), with the image-text
+    /// model loaded to order the images.
+    fn clip_routes(&self, q: &systemone::Question) -> bool {
+        q.kind == systemone::Kind::Noul
+            && q.image.is_some()
+            && wants_rerank(q)
+            && self.engine.relevance()
+            && (self.engine.reranker().is_none() || pipeline::force_clip27())
     }
 
     /// The automatic prefilter of reranker-judged questions without one of their own: a rank
@@ -1503,6 +1530,24 @@ impl Server {
         let n_images = req.images.len();
         for i in 0..req.questions.len() {
             let q = &req.questions[i];
+            if self.clip_routes(q) {
+                // FG-CLIP orders every image; the chat model may judge exactly reason_top of
+                // them, whatever the request's own top_k, floor or probe say (its query and
+                // patch budget stay).
+                let mut p = q.prefilter.clone().unwrap_or_else(|| systemone::Prefilter {
+                    query: format!("{}\n{}", q.instructions, q.state).chars().take(2000).collect(),
+                    top_k: 0,
+                    min_score: None,
+                    max_patches: 256,
+                    instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                    probe: None,
+                });
+                p.top_k = pipeline::reason_top();
+                p.min_score = None;
+                p.probe = None;
+                req.questions[i].prefilter = Some(p);
+                continue;
+            }
             if q.prefilter.is_some() || !self.reranks(q) {
                 continue;
             }
@@ -1533,6 +1578,48 @@ impl Server {
         }
     }
 
+    /// The FG-CLIP + chat model route (see [`pipeline::ClipPlan`]): per FG-CLIP routed question,
+    /// its plan; a `retrieve` question's prompts leave `req` (no chat model), the others keep the
+    /// prefilter's top prompts for it.
+    fn clip_route(
+        &self,
+        req: &mut systemone::Request,
+        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+        pre: &std::collections::BTreeMap<String, PrefilterRun>,
+        n_images: usize,
+    ) -> Vec<(String, pipeline::ClipPlan)> {
+        let mut plans: Vec<(String, pipeline::ClipPlan)> = Vec::new();
+        for q in req.questions.iter().filter(|q| self.clip_routes(q)) {
+            if plans.iter().any(|(n, _)| *n == q.name) {
+                continue;
+            }
+            let Some(ranked) = pre.get(&q.name).and_then(|p| p.ranked.as_ref()) else { continue };
+            let s = pipeline::Settings::of(q);
+            let (class, _, info) = understood.get(&q.name).cloned().unwrap_or((
+                if s.k == 0 { pipeline::Class::Retrieve } else { pipeline::Class::Reason },
+                false,
+                Value::Null,
+            ));
+            let mut order: Vec<usize> = (0..ranked.rank.len()).collect();
+            order.sort_by_key(|&i| ranked.rank[i]);
+            plans.push((q.name.clone(), pipeline::ClipPlan {
+                list: if s.k > 0 { s.k } else { pipeline::default_k() },
+                verifying: s.k > 0 && class.verifies(),
+                kept: Vec::new(),
+                order,
+                candidates: n_images,
+                stage0: (!info.is_null()).then_some(info),
+            }));
+        }
+        for (name, plan) in plans.iter_mut() {
+            plan.kept = req.questions.iter().filter(|q| q.name == *name).filter_map(|q| q.image).collect();
+            if !plan.verifying {
+                req.questions.retain(|q| q.name != *name);
+            }
+        }
+        plans
+    }
+
     /// Judges the request's questions the reranker takes (see [`systemone::Judge`]): each
     /// `rank` question's candidates against its instructions and state, each `each_image` `noul`
     /// question's images (those its prefilter kept) against [`image_query`]. Their answers go to
@@ -1547,15 +1634,8 @@ impl Server {
         understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
         pre: &mut std::collections::BTreeMap<String, PrefilterRun>,
     ) -> Result<(u64, u64, Vec<(String, pipeline::Plan)>), ApiError> {
-        let loaded = self.engine.reranker().is_some();
-        if let Some(q) = req.questions.iter().find(|q| q.judge == Some(systemone::Judge::Reranker)) {
-            if !loaded {
-                return Err(ApiError::invalid(format!(
-                    "questions.{}: judge \"rerank\" needs a server with a reranker (--rerank-artifact)",
-                    q.name
-                )));
-            }
-        }
+        // Without a reranker, "rerank" questions take the FG-CLIP route (each_image) or the chat
+        // model (rank); see `clip_routes`.
         let take = |q: &systemone::Question| self.reranks(q);
         if !req.questions.iter().any(take) {
             return Ok((0, 0, Vec::new()));
@@ -2114,6 +2194,14 @@ pub fn image_query(q: &systemone::Question) -> (&str, &str) {
         "instructions" => (IMAGE_INSTRUCTION, q.instructions.as_str()),
         "prefilter" => (IMAGE_INSTRUCTION, q.prefilter.as_ref().map_or(q.instructions.as_str(), |p| p.query.as_str())),
         _ => (q.instructions.as_str(), q.state.as_str()),
+    }
+}
+
+/// Whether `q` asks for the reranker, itself or by leaving the judge to a `rerank` default.
+fn wants_rerank(q: &systemone::Question) -> bool {
+    match q.judge {
+        Some(j) => j == systemone::Judge::Reranker,
+        None => default_judge() == systemone::Judge::Reranker,
     }
 }
 
