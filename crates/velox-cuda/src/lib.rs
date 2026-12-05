@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
+use velox_core::backend::SeqsAttnShape;
+use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
@@ -88,6 +90,13 @@ mod ffi {
 
 /// Launcher return codes below zero (see velox_common.cuh).
 const VELOX_ERR_UNSUPPORTED: i32 = -1;
+
+/// VELOX_KV_DIRECT=0: attention_cached always runs kv_load + attention (A/B; the direct path is
+/// bit-identical).
+fn kv_direct() -> bool {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var("VELOX_KV_DIRECT").map_or(true, |v| v != "0"))
+}
 
 /// CUDA runtime errors that corrupt the context: once one is returned, every later call fails
 /// too and only a new process recovers (illegal address, launch timeout, context destroyed,
@@ -793,6 +802,44 @@ pub trait CudaKernels: Send + Sync {
         None
     }
 
+    /// Whether [`Self::attention_cached`] serves `shape` (it must then never report `Unsupported`
+    /// for it: callers stop providing f32 rows).
+    fn attention_cached_direct(&self, _shape: AttnShape) -> bool {
+        false
+    }
+
+    /// [`Backend::attention_cached`] reading the quantized cache directly (no f32 rows), equal bit
+    /// for bit to `kv_load` then `attention` over f32 rows. `Unsupported` (the default) when this
+    /// shape is not served so; the backend then runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        _q: &CudaBuffer,
+        _k_cache: &CudaBuffer,
+        _v_cache: &CudaBuffer,
+        _out: &mut CudaBuffer,
+        _shape: AttnShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("direct cached attention".into()))
+    }
+
+    /// A fused [`Backend::swiglu_down`] (no intermediate), equal bit for bit to `linear_swiglu`
+    /// then `linear` of `down`. `Unsupported` (the default) when these views or rows do not fit;
+    /// the backend then runs the two. A kernel that has to give up after writing `y` reports
+    /// `Unsupported` too: the composed run overwrites it.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        _x: &CudaBuffer,
+        _gate: &WeightView<'_, CudaBuffer>,
+        _up: &WeightView<'_, CudaBuffer>,
+        _down: &WeightView<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _m: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("fused swiglu_down".into()))
+    }
+
     fn embed(
         &self,
         ids: &[u32],
@@ -1065,6 +1112,81 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_full(q, k, v, out, s)
     }
 
+    /// [`Backend::attention_full_seqs`]; the default launches the portable kernel per sequence.
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::attention_full_seqs(q, k, v, out, s, seqs)
+    }
+
+    /// [`Backend::lookup_u8`]; the default is the portable kernel.
+    fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+        portable::lookup_u8(src, lut, dst, len)
+    }
+
+    /// [`Backend::probe_pool`]; the default is the portable kernel.
+    fn probe_pool(
+        &self,
+        u: &CudaBuffer,
+        x: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::probe_pool(u, x, out, s, seqs)
+    }
+
+    /// [`Backend::attention_pool`]; the default is the portable kernel.
+    fn attention_pool(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        portable::attention_pool(q, k, v, out, s, seqs)
+    }
+
+    /// Scratch lengths when this kernel set runs [`Backend::vit_layers`] for `shape` itself, else
+    /// `None` (the default): the backend then composes the stack from its other ops.
+    fn vit_scratch(&self, _shape: VitShape) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// [`Backend::vit_layers`] in this kernel set's own kernels, for shapes [`Self::vit_scratch`]
+    /// accepted (with scratch of those lengths). Never called otherwise.
+    fn vit_layers(
+        &self,
+        _x: &mut CudaBuffer,
+        _layers: &[VitLayer<'_, CudaBuffer>],
+        _shape: VitShape,
+        _scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        Err(Error::Unsupported("vit_layers kernels".into()))
+    }
+
+    /// [`Backend::vit_layers_rope`] in this kernel set's own kernels, for shapes (with `rope`)
+    /// [`Self::vit_scratch`] accepted. `table` is the [`Backend::rope_table`] of the positions.
+    fn vit_layers_rope(
+        &self,
+        _x: &mut CudaBuffer,
+        _layers: &[VitLayer<'_, CudaBuffer>],
+        _shape: VitShape,
+        _table: &CudaBuffer,
+        _rope: RopePosShape,
+        _scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        Err(Error::Unsupported("vit_layers_rope kernels".into()))
+    }
+
     /// The operand precision of `attention_full`; see [`Backend::attention_full_precision`].
     fn attention_full_precision(&self, _s: FullAttnShape) -> AttnPrecision {
         AttnPrecision::Exact
@@ -1268,6 +1390,19 @@ pub trait CudaKernels: Send + Sync {
         shape: PoolShape,
     ) -> Result<()> {
         portable::attention_ranges(q, kp, vp, out, ranges, shape)
+    }
+
+    /// [`Backend::attention_causal_seqs`]; the default is the portable tiled kernel.
+    fn attention_causal_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        portable::attention_causal_seqs(q, k, v, out, starts, shape)
     }
 
     fn dyn_conv(
@@ -2142,6 +2277,39 @@ impl Backend for CudaBackend {
         velox_core::backend::linear_swiglu_composed(self, x, gate, up, out, m, scratch)
     }
 
+    fn swiglu_down(
+        &self,
+        x: &CudaBuffer,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        mid: &mut CudaBuffer,
+        y: &mut CudaBuffer,
+        m: usize,
+        scratch: &mut CudaBuffer,
+    ) -> Result<()> {
+        // VELOX_SWIGLU_DOWN=0: always the two calls (A/B; the fused kernel is bit-identical).
+        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fused = *FUSED.get_or_init(|| std::env::var("VELOX_SWIGLU_DOWN").map_or(true, |v| v != "0"));
+        if fused && self.kernels.linear_swiglu_act(gate, up, m).is_some() {
+            check::linear(x.len, gate, gate.buf.len, mid.len, m)?;
+            check::linear(x.len, up, up.buf.len, mid.len, m)?;
+            check::linear(mid.len, down, down.buf.len, y.len, m)?;
+            let op = format!(
+                "swiglu_down {} m={m} [{}x{}]",
+                gate.format.name(),
+                gate.rows,
+                gate.k
+            );
+            match self.timed(&op, || self.kernels.swiglu_down(x, gate, up, down, y, m)) {
+                Err(Error::Unsupported(_)) => {}
+                r => return r,
+            }
+        }
+        self.linear_swiglu(x, gate, up, mid, m, scratch)?;
+        self.linear(mid, down, y, m)
+    }
+
     fn fuses_swiglu(
         &self,
         gate: &WeightView<'_, CudaBuffer>,
@@ -2418,6 +2586,21 @@ impl Backend for CudaBackend {
         check::attention_ranges(q.len, kp.len, vp.len, out.len, ranges, &shape)?;
         self.staged("attention_ranges", || {
             self.kernels.attention_ranges(q, kp, vp, out, ranges, shape)
+        })
+    }
+
+    fn attention_causal_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        starts: &[u32],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        check::attention_causal_seqs(q.len, k.len, v.len, out.len, starts, &shape)?;
+        self.staged("attention_causal_seqs", || {
+            self.kernels.attention_causal_seqs(q, k, v, out, starts, shape)
         })
     }
 
@@ -3195,6 +3378,39 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn attention_cached_direct(&self, shape: AttnShape) -> bool {
+        kv_direct() && self.kernels.attention_cached_direct(shape)
+    }
+
+    fn attention_cached(
+        &self,
+        q: &CudaBuffer,
+        k_cache: &CudaBuffer,
+        v_cache: &CudaBuffer,
+        kf: &mut CudaBuffer,
+        vf: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        if kv_direct() {
+            check::attention(q.len, k_cache.len, v_cache.len, out.len, &shape)?;
+            let op = format!("attention_cached {:?} t={}", shape.kv, shape.tokens);
+            match self.timed(&op, || self.kernels.attention_cached(q, k_cache, v_cache, out, shape)) {
+                Err(Error::Unsupported(_)) => {}
+                r => return r,
+            }
+        }
+        let all = KvStoreShape {
+            tokens: shape.pos0 + shape.tokens,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            pos0: 0,
+            format: shape.kv,
+        };
+        self.kv_load(k_cache, v_cache, kf, vf, all)?;
+        self.attention(q, kf, vf, out, AttnShape { kv: KvFormat::F32, ..shape })
+    }
+
     fn state_pack(
         &self,
         src: &CudaBuffer,
@@ -3405,6 +3621,92 @@ impl Backend for CudaBackend {
 
     fn attention_full_precision(&self, s: FullAttnShape) -> AttnPrecision {
         self.kernels.attention_full_precision(s)
+    }
+
+    fn attention_pool(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_pool(q.len, k.len, v.len, out.len, &s, seqs)?;
+        self.timed("attention_pool", || {
+            self.kernels.attention_pool(q, k, v, out, s, seqs)
+        })
+    }
+
+    fn probe_pool(
+        &self,
+        u: &CudaBuffer,
+        x: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::probe_pool(u.len, x.len, out.len, &s, seqs)?;
+        self.timed("probe_pool", || self.kernels.probe_pool(u, x, out, s, seqs))
+    }
+
+    fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
+        check::lookup_u8(src.len, lut.len, dst.len, len)?;
+        self.timed("lookup_u8", || self.kernels.lookup_u8(src, lut, dst, len))
+    }
+
+    fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {
+        self.kernels
+            .vit_scratch(shape)
+            .unwrap_or_else(|| velox_core::backend::vit_scratch_composed(shape))
+    }
+
+    fn vit_layers(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        shape: VitShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        check::vit_layers(x.len, shape)?;
+        if self.kernels.vit_scratch(shape).is_some() {
+            return self.timed("vit_layers", || {
+                self.kernels.vit_layers(x, layers, shape, scratch)
+            });
+        }
+        velox_core::backend::vit_layers_composed(self, x, layers, shape, scratch)
+    }
+
+    fn vit_layers_rope(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        shape: VitShape,
+        rope: velox_core::backend::VitRope<'_, CudaBuffer>,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        check::vit_layers_rope(x.len, shape, &rope.shape, rope.positions.len())?;
+        if self.kernels.vit_scratch(shape).is_some() {
+            return self.timed("vit_layers_rope", || {
+                self.kernels.vit_layers_rope(x, layers, shape, rope.table, rope.shape, scratch)
+            });
+        }
+        velox_core::backend::vit_layers_rope_composed(self, x, layers, shape, rope, scratch)
+    }
+
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        check::attention_full_seqs(q.len, k.len, v.len, out.len, &s, seqs)?;
+        self.timed("attention_full", || {
+            self.kernels.attention_full_seqs(q, k, v, out, s, seqs)
+        })
     }
 
     fn layer_norm(

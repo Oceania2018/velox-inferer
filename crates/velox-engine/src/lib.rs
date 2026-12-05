@@ -35,15 +35,19 @@ use velox_core::{Backend, Error as CoreError, KvFormat, StateFormat};
 use velox_frontend::image::{
     decode_data_url, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
 };
+use velox_frontend::clip::{decode_image, ClipTokenizer};
+use velox_frontend::embed::EmbedTokenizer;
 use velox_frontend::{parse_output, Frontend};
+use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
+use velox_models::qwen3_embed::Qwen3Embed;
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
-    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, Workspace,
-    DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
+    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
+    Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    ApiError, ChatEngine, Delta, EngineLoad, Outcome, ScoreOutcome, ScoreQuery, SlotError,
-    SlotGrant, SlotHold, SlotStatus,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, ScoreOutcome,
+    ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
@@ -143,6 +147,20 @@ pub struct EngineConfig {
     /// a window, so more rows mean fewer passes (each re-reads the weights and decodes the
     /// prompt's cache). About 80 KB of scoring buffers per row on Qwen3.8-27B.
     pub score_pass_rows: usize,
+}
+
+/// Patches the vision tower encodes in one call for scoring windows, at most (16 images of
+/// 256x256, 4 of 512x512); also within what its buffers already hold (`Qwen35Vision::capacity`).
+/// `VELOX_WINDOW_VISION_PATCHES` overrides it (1: every image on its own, as before batching).
+fn window_vision_patches() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_WINDOW_VISION_PATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(4096)
+    })
 }
 
 /// Whether a scoring prompt's last chunk carries its windows in the same forward pass
@@ -336,6 +354,50 @@ pub struct QwenEngine<B: Backend> {
     results: ScoreCache,
 }
 
+/// An image-text model served next to the chat model (System One `prefilter`'s coarse
+/// stage): FG-CLIP 2 and its tokenizer. It runs on the engine worker between forward calls, in
+/// the chat model's workspace memory.
+pub struct Clip<B: Backend> {
+    pub model: FgClip2<B>,
+    pub tokenizer: ClipTokenizer,
+}
+
+/// A text embedding model served next to the chat model (`/v1/embeddings`, System One rank
+/// `prefilter`): Qwen3-Embedding, its tokenizer and the name requests address it by. Like
+/// [`Clip`], it runs on the engine worker between forward calls, in the chat model's workspace
+/// memory.
+pub struct Embedder<B: Backend> {
+    pub model: Qwen3Embed<B>,
+    pub tokenizer: EmbedTokenizer,
+    pub id: String,
+}
+
+/// Models served next to the chat model ([`QwenEngine::with_side_models`]).
+pub struct SideModels<B: Backend> {
+    pub clip: Option<Clip<B>>,
+    pub embed: Option<Embedder<B>>,
+}
+
+/// Token ids for the worker to embed with [`Embedder`]; the answer is their unit embeddings.
+struct EmbedCall {
+    ids: Vec<Vec<u32>>,
+    reply: mpsc::Sender<Result<Vec<Vec<f32>>, CoreError>>,
+}
+
+/// Tokens the HTTP side hands the worker per [`EmbedCall`] at most (a few passes): a large
+/// `/v1/embeddings` request goes in several, so chat requests keep running between them.
+const EMBED_CALL_TOKENS: usize = 16384;
+
+/// Text and images for the worker to embed with [`Clip`]; the answer is the text embedding and
+/// the image embeddings in order.
+struct ClipCall {
+    /// Token ids per query.
+    ids: Vec<Vec<u32>>,
+    images: Vec<ClipPatches>,
+    /// Text embeddings per query, image embeddings.
+    reply: mpsc::Sender<Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), CoreError>>,
+}
+
 /// The model and request handling shared by the HTTP threads and the worker.
 struct Core<B: Backend> {
     b: B,
@@ -343,6 +405,8 @@ struct Core<B: Backend> {
     vision: Option<Qwen35Vision<B>>,
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
+    clip: Option<Clip<B>>,
+    embed: Option<Embedder<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -638,6 +702,8 @@ enum SlotCall {
 enum Msg {
     Job(Job),
     Slot(SlotCall),
+    Clip(ClipCall),
+    Embed(EmbedCall),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -799,6 +865,41 @@ struct Scoring {
     fork: Option<usize>,
     /// System One early exit: decoder layers the prompt and windows run (`None`: all).
     layers: Option<usize>,
+    /// Per window (empty: none has one), the image it carries: a question asked once per image
+    /// (System One `each_image`) shares everything before the image as the prompt, and each
+    /// window is that image and the question's tail.
+    media: Vec<Option<WindowImage>>,
+}
+
+/// The [`WindowMedia`] of a scoring job's windows from `encode_window_images`' buffers.
+fn window_media<'a, Buf>(
+    s: &'a Scoring,
+    bufs: &'a [Buf],
+    at: &[Option<(usize, usize)>],
+) -> Vec<Option<WindowMedia<'a, Buf>>> {
+    s.media
+        .iter()
+        .zip(at)
+        .map(|(m, at)| match (m, at) {
+            (Some(m), Some((bi, off))) => Some(WindowMedia {
+                embeds: &bufs[*bi],
+                row_offset: *off,
+                start: m.start,
+                rows: m.len,
+                positions: &m.positions,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The image of a scoring window: `images[image]` of the job, its placeholders at window tokens
+/// `start .. start + len`, and the MRoPE positions of every window token (absolute).
+struct WindowImage {
+    image: usize,
+    start: usize,
+    len: usize,
+    positions: Vec<[u32; 3]>,
 }
 
 /// What the worker sends a request's HTTP thread: committed tokens while it runs (streaming
@@ -999,6 +1100,36 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
+        Self::with_clip(b, model, vision, dflash, None, fe, cfg)
+    }
+
+    /// [`Self::new`] with an image-text model for System One `prefilter`.
+    pub fn with_clip(
+        b: B,
+        model: Qwen35Text<B>,
+        vision: Option<Qwen35Vision<B>>,
+        dflash: Option<DFlashModel<B>>,
+        clip: Option<Clip<B>>,
+        fe: Frontend,
+        cfg: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let side = SideModels { clip, embed: None };
+        Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
+    }
+
+    /// [`Self::new`] with the models served next to the chat model: an image-text model (System
+    /// One each_image `prefilter`) and a text embedding model (`/v1/embeddings`, rank
+    /// `prefilter`).
+    pub fn with_side_models(
+        b: B,
+        model: Qwen35Text<B>,
+        vision: Option<Qwen35Vision<B>>,
+        dflash: Option<DFlashModel<B>>,
+        side: SideModels<B>,
+        fe: Frontend,
+        cfg: EngineConfig,
+    ) -> Result<Self, CoreError> {
+        let SideModels { clip, embed } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
         let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
@@ -1176,6 +1307,8 @@ where
             model,
             vision,
             dflash,
+            clip,
+            embed,
             fe,
             cfg,
             special,
@@ -1540,6 +1673,35 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
+    /// Embeds a [`ClipCall`]'s text and images and answers it.
+    fn run_clip(&self, c: ClipCall) {
+        let r = match &self.clip {
+            None => Err(CoreError::Unsupported("no image-text model loaded".into())),
+            Some(clip) => c
+                .ids
+                .iter()
+                .map(|ids| clip.model.encode_text(&self.b, ids))
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|t| {
+                    let refs: Vec<&ClipPatches> = c.images.iter().collect();
+                    Ok((t, clip.model.encode_images(&self.b, &refs)?))
+                }),
+        };
+        let _ = c.reply.send(r);
+    }
+
+    /// Embeds an [`EmbedCall`]'s texts and answers it.
+    fn run_embed(&self, c: EmbedCall) {
+        let r = match &self.embed {
+            None => Err(CoreError::Unsupported("no text embedding model loaded".into())),
+            Some(e) => {
+                let refs: Vec<&[u32]> = c.ids.iter().map(Vec::as_slice).collect();
+                e.model.encode(&self.b, &refs)
+            }
+        };
+        let _ = c.reply.send(r);
+    }
+
     fn warm_up(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
@@ -1590,6 +1752,7 @@ impl<B: Backend> Core<B> {
                 ws,
                 sw,
                 &vec![&window[..]; n],
+                &[],
                 &[0],
                 limit,
             )?;
@@ -1690,9 +1853,43 @@ impl<B: Backend> Core<B> {
                 if gh % MERGE == 0 && gw % MERGE == 0 {
                     let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
                     // The largest image: its buffers are the ones every later image reuses.
-                    v.encode_in(b, &patches, gh, gw, ws.scratch_chunks())?;
+                    v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
                 }
             }
+        }
+        if let Some(c) = &self.clip {
+            let t = Instant::now();
+            c.model.reserve(b, ws.scratch_chunks())?;
+            let side = c.model.cfg.pos_side;
+            let p = ClipPatches {
+                data: vec![0u8; side * side * c.model.cfg.patch_features()],
+                gh: side,
+                gw: side,
+            };
+            c.model.encode_images(b, &[&p, &p])?;
+            let (ids, _, _) = c.tokenizer.encode("warm-up", c.model.cfg.text_len)?;
+            c.model.encode_text(b, &ids)?;
+            eprintln!(
+                "warm-up: fgclip2 ({:.0} MB of weights) in {:.1} ms",
+                c.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let Some(e) = &self.embed {
+            let t = Instant::now();
+            e.model.reserve(b, ws.scratch_chunks())?;
+            // A full pass (the buffers' largest use) and a single short text.
+            let rows = e.model.max_tokens();
+            let (one, _) = e.tokenizer.encode("warm-up", rows)?;
+            let long = vec![one[0]; rows];
+            e.model.encode(b, &[&long[..]])?;
+            e.model.encode(b, &[&one[..]])?;
+            eprintln!(
+                "warm-up: {} ({:.0} MB of weights, {rows} rows per pass) in {:.1} ms",
+                e.id,
+                e.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
         }
         b.synchronize()?;
         for lane in lanes.iter_mut() {
@@ -1942,6 +2139,8 @@ impl<B: Backend> Core<B> {
         }
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
+        let mut clip_calls: Vec<ClipCall> = Vec::new();
+        let mut embed_calls: Vec<EmbedCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -1983,7 +2182,18 @@ impl<B: Backend> Core<B> {
                         match m {
                             Msg::Job(j) => waiting.push_back(j),
                             Msg::Slot(c) => calls.push(c),
+                            Msg::Clip(c) => clip_calls.push(c),
+                            Msg::Embed(c) => embed_calls.push(c),
                         }
+                    }
+                    drop(q);
+                    // Between forward calls, with the queue released: a coarse stage is a few
+                    // tens of milliseconds and its caller is waiting on it.
+                    for c in clip_calls.drain(..) {
+                        self.run_clip(c);
+                    }
+                    for c in embed_calls.drain(..) {
+                        self.run_embed(c);
                     }
                     break;
                 }
@@ -2575,12 +2785,17 @@ impl<B: Backend> Core<B> {
             if !s.windows.is_empty() && a.scores.is_empty() {
                 let t0 = Instant::now();
                 let refs: Vec<&[u32]> = s.windows.iter().map(|w| &w[..]).collect();
+                // Windows that carry an image (System One `each_image`): their vision embeddings,
+                // encoded now, go in at the window's placeholders.
+                let (bufs, at) = self.encode_window_images(s, &a.job.images, a.lane, t0)?;
+                let media = window_media(s, &bufs, &at);
                 a.scores = self.model.score_windows(
                     &self.b,
                     &mut lane.session,
                     ws,
                     sw,
                     &refs,
+                    &media,
                     &s.candidates,
                     self.fe.public_vocab,
                 )?;
@@ -2675,6 +2890,10 @@ impl<B: Backend> Core<B> {
                     }) {
                         Some(s) => {
                             let t0 = Instant::now();
+                            // Window images (each_image) are encoded now and ride along.
+                            let (bufs, at) =
+                                self.encode_window_images(s, &a.job.images, a.lane, t0)?;
+                            let media = window_media(s, &bufs, &at);
                             a.scores = self.model.advance_score(
                                 &self.b,
                                 session,
@@ -2685,6 +2904,7 @@ impl<B: Backend> Core<B> {
                                 &inserts,
                                 &mut pre.snaps,
                                 &windows,
+                                &media,
                                 &s.candidates,
                                 self.fe.public_vocab,
                             )?;
@@ -3603,7 +3823,9 @@ impl<B: Backend> Core<B> {
         Ok((lane.session.pos, None))
     }
 
-    fn load_images(&self, urls: &[String]) -> Result<Vec<ImagePatches>, ApiError> {
+    /// Decodes and preprocesses `urls`: base64 data URLs, or `velox-bytes:` references to
+    /// `attachments` (binary images sent next to the request).
+    fn load_images(&self, urls: &[String], attachments: &[&[u8]]) -> Result<Vec<ImagePatches>, ApiError> {
         if urls.is_empty() {
             return Ok(Vec::new());
         }
@@ -3612,13 +3834,108 @@ impl<B: Backend> Core<B> {
                 "this model was loaded without vision; images are not accepted",
             ));
         };
-        urls.iter()
-            .map(|u| {
-                let (rgb, w, h) =
-                    decode_data_url(u).map_err(|e| ApiError::invalid(e.to_string()))?;
-                preprocess(&rgb, w, h, min_px, max_px).map_err(|e| ApiError::invalid(e.to_string()))
-            })
-            .collect()
+        let refs: Vec<String> = if urls.iter().any(|u| u.starts_with(systemone::ATTACHMENT_SCHEME)) {
+            attachments.iter().map(|b| systemone::attachment_ref(b)).collect()
+        } else {
+            Vec::new()
+        };
+        let refs = &refs;
+        let one = |u: &String| -> Result<ImagePatches, ApiError> {
+            let (rgb, w, h) = if u.starts_with(systemone::ATTACHMENT_SCHEME) {
+                let i = refs
+                    .iter()
+                    .position(|r| r == u)
+                    .ok_or_else(|| ApiError::invalid(format!("no attached image for {u}")))?;
+                decode_image(attachments[i])
+            } else {
+                decode_data_url(u)
+            }
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+            preprocess(&rgb, w, h, min_px, max_px).map_err(|e| ApiError::invalid(e.to_string()))
+        };
+        if urls.len() < 2 {
+            return urls.iter().map(one).collect();
+        }
+        // Decoding and resizing are CPU-bound and independent (System One each_image sends one
+        // per window): several threads, each a run of the images, results in request order.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(urls.len());
+        let per = urls.len().div_ceil(threads);
+        let one = &one;
+        std::thread::scope(|sc| {
+            let runs: Vec<_> = urls
+                .chunks(per)
+                .map(|c| sc.spawn(move || c.iter().map(one).collect::<Result<Vec<_>, _>>()))
+                .collect();
+            let mut out = Vec::with_capacity(urls.len());
+            for r in runs {
+                out.extend(
+                    r.join()
+                        .map_err(|_| ApiError::invalid("decoding an image failed"))??,
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    /// The vision embeddings of a scoring job's window images (System One `each_image`), and per
+    /// window the buffer and row its image starts at. Images of one grid are encoded together
+    /// (`encode_many`), within the patches the tower's buffers already hold, so a batch takes
+    /// about one image's launches and no new memory.
+    #[allow(clippy::type_complexity)]
+    fn encode_window_images(
+        &self,
+        s: &Scoring,
+        images: &[ImagePatches],
+        lane: usize,
+        t0: Instant,
+    ) -> Result<(Vec<B::Buffer>, Vec<Option<(usize, usize)>>), CoreError> {
+        let mut bufs: Vec<B::Buffer> = Vec::new();
+        let mut at: Vec<Option<(usize, usize)>> = vec![None; s.media.len()];
+        if !s.media.iter().any(Option::is_some) {
+            return Ok((bufs, at));
+        }
+        let vision = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
+        let limit = vision.capacity().min(window_vision_patches());
+        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (wi, m) in s.media.iter().enumerate() {
+            if let Some(m) = m {
+                let img = &images[m.image];
+                groups.entry((img.grid_h, img.grid_w)).or_default().push(wi);
+            }
+        }
+        let mut calls = 0usize;
+        for ((gh, gw), wins) in groups {
+            let per = (limit / (gh * gw)).max(1);
+            for chunk in wins.chunks(per) {
+                let mut patches = Vec::new();
+                for &wi in chunk {
+                    let m = s.media[wi].as_ref().expect("grouped above");
+                    patches.extend_from_slice(&images[m.image].data);
+                }
+                let rows_each = gh * gw / 4;
+                for (k, &wi) in chunk.iter().enumerate() {
+                    at[wi] = Some((bufs.len(), k * rows_each));
+                }
+                bufs.push(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                calls += 1;
+            }
+        }
+        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            let _ = self.b.synchronize();
+            eprintln!(
+                "[score] lane {lane} encoded {} window image(s) in {calls} call(s), {:.1} ms",
+                at.iter().filter(|e| e.is_some()).count(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok((bufs, at))
     }
 
     /// Prepares feeding `p.ids[start..]` to the lane: vision embeddings of the images past
@@ -3820,7 +4137,7 @@ impl<B: Backend> Core<B> {
         let t_tpl = t_req.elapsed();
         let ids = self.fe.encode(&text).map_err(core)?;
         let t_tok = t_req.elapsed();
-        let images = self.load_images(&urls)?;
+        let images = self.load_images(&urls, &[])?;
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             eprintln!(
                 "[request] template {:.1} ms, tokenize {:.1} ms ({} ids), images {:.1} ms ({})",
@@ -3959,6 +4276,7 @@ impl<B: Backend> Core<B> {
         &self,
         d: Draft,
         decoded: &mut Vec<(String, ImagePatches)>,
+        attachments: &[&[u8]],
     ) -> Result<Question, ApiError> {
         let mut images = Vec::with_capacity(d.urls.len());
         for u in d.urls {
@@ -3966,7 +4284,7 @@ impl<B: Backend> Core<B> {
                 Some((_, img)) => images.push(img.clone()),
                 None => {
                     let img = self
-                        .load_images(std::slice::from_ref(&u))?
+                        .load_images(std::slice::from_ref(&u), attachments)?
                         .pop()
                         .expect("one image per URL");
                     images.push(img.clone());
@@ -4028,10 +4346,21 @@ impl<B: Backend> Core<B> {
             let text = plain
                 .iter()
                 .all(|&i| qs[i].p.runs.iter().all(|r| r.start + r.len <= fork));
+            // Or the question is asked once per image (System One `each_image`): every prompt is
+            // the shared text, then its own image, then the same tail, so each rest holds exactly
+            // one image and the prefix none. The windows then carry their image (embeddings and
+            // MRoPE positions, see `score_windows`).
+            let one_image = |i: usize| match &qs[i].p.runs[..] {
+                [r] if r.start >= fork => Some(r),
+                _ => None,
+            };
+            let imaged = !text
+                && self.vision.is_some()
+                && plain.iter().all(|&i| one_image(i).is_some());
             // `score_windows` splits the windows into passes of its rows, so only each window has
             // to fit in one pass: however many there are, they take far fewer weight reads than
             // prefilling every question whole.
-            if fork > 0 && text && longest <= self.score_cap {
+            if fork > 0 && (text || imaged) && longest <= self.score_cap {
                 let mut candidates: Vec<u32> = Vec::new();
                 let mut answers = Vec::new();
                 for &i in &plain {
@@ -4053,14 +4382,48 @@ impl<B: Backend> Core<B> {
                     .map(|&i| qs[i].p.ids[fork..].to_vec())
                     .collect();
                 let q = &qs[plain[0]];
-                let p = Prompt {
-                    ids: q.p.ids[..fork].to_vec(),
-                    keys: q.p.keys[..fork].to_vec(),
-                    positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
-                    rope_delta: q.p.rope_delta,
-                    runs: q.p.runs.clone(),
-                };
-                plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                if imaged {
+                    // The prefix is text (positions equal indices); the job's images are the
+                    // windows', one each, in window order.
+                    let p = Prompt {
+                        ids: q.p.ids[..fork].to_vec(),
+                        keys: q.p.keys[..fork].to_vec(),
+                        positions: None,
+                        rope_delta: 0,
+                        runs: Vec::new(),
+                    };
+                    let mut images = Vec::with_capacity(plain.len());
+                    let mut media = Vec::with_capacity(plain.len());
+                    for &i in &plain {
+                        let run = one_image(i).expect("checked above");
+                        let all = qs[i]
+                            .p
+                            .positions
+                            .as_ref()
+                            .expect("a prompt with an image has MRoPE positions");
+                        media.push(Some(WindowImage {
+                            image: images.len(),
+                            start: run.start - fork,
+                            len: run.len,
+                            positions: all[fork..].to_vec(),
+                        }));
+                        images.push(qs[i].images[run.image].clone());
+                    }
+                    let mut job = score_job(p, images, candidates, windows);
+                    if let Some(s) = job.score.as_mut() {
+                        s.media = media;
+                    }
+                    plan.push((job, answers));
+                } else {
+                    let p = Prompt {
+                        ids: q.p.ids[..fork].to_vec(),
+                        keys: q.p.keys[..fork].to_vec(),
+                        positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
+                        rope_delta: q.p.rope_delta,
+                        runs: q.p.runs.clone(),
+                    };
+                    plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                }
                 batched = true;
             }
         }
@@ -4228,6 +4591,7 @@ fn score_job(
             windows,
             fork: None,
             layers: None,
+            media: Vec::new(),
         }),
         preamble: None,
         slot: None,
@@ -4430,6 +4794,176 @@ where
         })
     }
 
+    fn relevance(&self) -> bool {
+        self.core.clip.is_some()
+    }
+
+    fn relevance_coarse(
+        &self,
+        queries: &[&str],
+        images: &[&[u8]],
+        max_patches: usize,
+    ) -> Result<CoarseOutcome, ApiError> {
+        let clip = self
+            .core
+            .clip
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no image-text model loaded"))?;
+        let t0 = Instant::now();
+        let mut ids = Vec::with_capacity(queries.len());
+        let (mut used, mut truncated) = (Vec::new(), Vec::new());
+        for q in queries {
+            let (i, u, t) = clip.tokenizer.encode(q, clip.model.cfg.text_len).map_err(core)?;
+            ids.push(i);
+            used.push(u);
+            truncated.push(t);
+        }
+        // Decode and preprocess on several threads (a 256x256 JPEG is ~1 ms).
+        let patch = clip.model.cfg.patch;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16)
+            .min(images.len().max(1));
+        let per = images.len().div_ceil(threads).max(1);
+        let patches: Vec<ClipPatches> = std::thread::scope(|sc| {
+            let handles: Vec<_> = images
+                .chunks(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    sc.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, bytes)| {
+                                let i = c * per + j;
+                                let (rgb, w, h) = decode_image(bytes)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
+                                clip_preprocess(&rgb, w, h, patch, max_patches)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
+                            })
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("image decoding panicked"))))
+                .collect::<Result<Vec<Vec<_>>, _>>()
+                .map(|v| v.into_iter().flatten().collect())
+        })?;
+        let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        self.queue
+            .jobs
+            .lock()
+            .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+            .push_back(Msg::Clip(ClipCall {
+                ids,
+                images: patches,
+                reply: tx,
+            }));
+        self.queue.cv.notify_one();
+        let (texts, feats) = rx
+            .recv()
+            .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+            .map_err(core)?;
+        Ok(CoarseOutcome {
+            logits: texts
+                .iter()
+                .map(|text| feats.iter().map(|f| clip.model.logit(f, text)).collect())
+                .collect(),
+            query_tokens: used,
+            query_truncated: truncated,
+            decode_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        self.core.embed.as_ref().map(|e| e.id.as_str())
+    }
+
+    fn embed_max_tokens(&self) -> usize {
+        self.core.embed.as_ref().map_or(0, |e| e.model.max_tokens())
+    }
+
+    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
+        let e = self
+            .core
+            .embed
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no text embedding model loaded"))?;
+        let t0 = Instant::now();
+        let max_tokens = max_tokens.clamp(1, e.model.max_tokens());
+        // Texts are tokenized together (on several threads), token inputs cut the same way.
+        let texts: Vec<&str> = inputs
+            .iter()
+            .filter_map(|i| match i {
+                EmbedInput::Text(t) => Some(*t),
+                EmbedInput::Tokens(_) => None,
+            })
+            .collect();
+        let mut encoded = e.tokenizer.encode_many(&texts, max_tokens).map_err(core)?.into_iter();
+        let mut ids = Vec::with_capacity(inputs.len());
+        let mut truncated = Vec::with_capacity(inputs.len());
+        for (i, input) in inputs.iter().enumerate() {
+            let (t, cut) = match input {
+                EmbedInput::Text(_) => encoded.next().expect("one encoding per text"),
+                EmbedInput::Tokens(t) => {
+                    if let Some(&bad) = t.iter().find(|&&id| id as usize >= e.model.cfg.vocab) {
+                        return Err(ApiError::invalid(format!("input[{i}]: token {bad} is past the vocabulary")));
+                    }
+                    e.tokenizer.finish(t.to_vec(), max_tokens)
+                }
+            };
+            ids.push(t);
+            truncated.push(cut);
+        }
+        if let Some(i) = truncated.iter().position(|&c| c).filter(|_| !truncate) {
+            return Err(ApiError::invalid(format!(
+                "input[{i}] is longer than {max_tokens} tokens (pass \"truncate\": true to cut it)"
+            )));
+        }
+        let tokenize_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let tokens: Vec<usize> = ids.iter().map(Vec::len).collect();
+        // Calls of at most EMBED_CALL_TOKENS tokens, one after another: the worker runs chat
+        // steps between them.
+        let mut embeddings = Vec::with_capacity(ids.len());
+        let mut ids = ids.into_iter().peekable();
+        while ids.peek().is_some() {
+            let mut call = Vec::new();
+            let mut n = 0;
+            while let Some(next) = ids.peek() {
+                if !call.is_empty() && n + next.len() > EMBED_CALL_TOKENS {
+                    break;
+                }
+                n += next.len();
+                call.push(ids.next().expect("peeked"));
+            }
+            let (tx, rx) = mpsc::channel();
+            self.queue
+                .jobs
+                .lock()
+                .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+                .push_back(Msg::Embed(EmbedCall { ids: call, reply: tx }));
+            self.queue.cv.notify_one();
+            embeddings.extend(
+                rx.recv()
+                    .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+                    .map_err(core)?,
+            );
+        }
+        Ok(EmbedOutcome {
+            embeddings,
+            tokens,
+            truncated,
+            tokenize_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
     fn load(&self) -> Option<EngineLoad> {
         let g = &self.core.slots;
         Some(EngineLoad {
@@ -4585,10 +5119,23 @@ where
             .collect();
         if out.iter().any(Option::is_none) {
             // The questions of one request share their prefill, so all of them run again.
-            let mut decoded = Vec::new();
+            // Every distinct image of the request at once (in parallel), so questions that each
+            // carry their own (each_image) do not decode one after another.
+            let mut seen = std::collections::HashSet::new();
+            let urls: Vec<String> = drafts
+                .iter()
+                .flat_map(|d| d.urls.iter())
+                .filter(|u| seen.insert(u.as_str()))
+                .cloned()
+                .collect();
+            let attachments = queries.first().map_or(&[][..], |q| q.attachments);
+            let mut decoded: Vec<(String, ImagePatches)> = {
+                let imgs = self.core.load_images(&urls, attachments)?;
+                urls.into_iter().zip(imgs).collect()
+            };
             let qs = drafts
                 .into_iter()
-                .map(|d| self.core.expand_score(d, &mut decoded))
+                .map(|d| self.core.expand_score(d, &mut decoded, attachments))
                 .collect::<Result<Vec<_>, _>>()?;
             if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
                 eprintln!(

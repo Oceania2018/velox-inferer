@@ -9,8 +9,8 @@ use velox_core::backend::{
     ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
-    MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopeLayout, RopePosShape, RopeShape, RowGateShape, WeightView,
+    MoeRouteShape, NormKind, PrevGateShape, ProbePoolShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
+    RopeLayout, RopePosShape, RopeShape, RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
@@ -781,6 +781,119 @@ impl<B: Backend> Suite<'_, B> {
         self.linear_swiglu_with(fmt, k, width, begin, m, swap, split, ActPolicy::A16Only)
     }
 
+    /// `linears` of several projections of one input, each a whole destination (`[m, rows]`) of
+    /// its own parent in `fmt` under `policy` with its own activation divisor when A4, against
+    /// `linear` of each on the same backend, bit for bit (backends may quantize the input once
+    /// for all of them).
+    fn linears_whole(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        rows: &[usize],
+        m: usize,
+        policy: ActPolicy,
+    ) -> Result<()> {
+        let x = self.rng.vec(m * k, 1.0);
+        let xd = self.b.upload(&x)?;
+        let mut parents = Vec::new();
+        for &r in rows {
+            let n = r.div_ceil(128) * 128;
+            parents.push((self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?, n));
+        }
+        let views: Vec<_> = parents
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .map(|(i, ((buf, n), &r))| {
+                let p = match policy {
+                    ActPolicy::AllowA4 { divisor } => ActPolicy::AllowA4 { divisor: divisor * (1.0 + 0.25 * i as f32) },
+                    p => p,
+                };
+                WeightView::full(buf, fmt, *n, k).rows(0, r).with_act(p)
+            })
+            .collect();
+        let mut want = Vec::new();
+        for (v, &r) in views.iter().zip(rows) {
+            let mut y = self.b.alloc(m * r)?;
+            self.b.linear(&xd, v, &mut y, m)?;
+            want.extend(fetch(self.b, &y, m * r)?);
+        }
+        let mut ys = Vec::new();
+        for &r in rows {
+            ys.push(self.b.alloc(m * r)?);
+        }
+        let parts: Vec<[LinearPart<'_, _>; 1]> = views.iter().map(|v| [LinearPart { w: *v, col: 0 }]).collect();
+        {
+            let mut dsts: Vec<LinearDst<'_, '_, '_, _>> = ys
+                .iter_mut()
+                .zip(&parts)
+                .zip(rows)
+                .map(|((y, p), &r)| LinearDst { y, ld: r, parts: p })
+                .collect();
+            let widest = rows.iter().copied().max().unwrap_or(1);
+            let mut scratch = self.b.alloc(m * widest)?;
+            self.b.linears(&xd, None, None, &mut dsts, &mut scratch, m)?;
+        }
+        let mut got = Vec::new();
+        for (y, &r) in ys.iter().zip(rows) {
+            got.extend(fetch(self.b, y, m * r)?);
+        }
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linears whole {} {rows:?} k={k} m={m} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `swiglu_down` against `linear_swiglu` then `linear` of `down` on the same backend, which it
+    /// must equal bit for bit (fused or not): gate | up adjacent rows of one `[2 * width, k]`
+    /// parent from row `begin`, down a `[hidden, width]` view, all in `fmt` under `policy` (down
+    /// with its own activation divisor when A4).
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        width: usize,
+        begin: usize,
+        hidden: usize,
+        m: usize,
+        policy: ActPolicy,
+    ) -> Result<()> {
+        let n = (begin + 2 * width).div_ceil(128) * 128;
+        let nd = hidden.div_ceil(128) * 128;
+        let bytes = random_weight(&mut self.rng, fmt, n, k);
+        let bytes_d = random_weight(&mut self.rng, fmt, nd, width);
+        let x = self.rng.vec(m * k, 1.0);
+        let (wd, wdd) = (self.b.upload_bytes(&bytes)?, self.b.upload_bytes(&bytes_d)?);
+        let gate = WeightView::full(&wd, fmt, n, k).rows(begin, width).with_act(policy);
+        let up = WeightView::full(&wd, fmt, n, k).rows(begin + width, width).with_act(policy);
+        let down_policy = match policy {
+            ActPolicy::AllowA4 { divisor } => ActPolicy::AllowA4 { divisor: divisor * 0.75 },
+            p => p,
+        };
+        let down = WeightView::full(&wdd, fmt, nd, width).rows(0, hidden).with_act(down_policy);
+        let xd = self.b.upload(&x)?;
+        let (mut mid, mut scratch) = (self.b.alloc(m * width)?, self.b.alloc(2 * m * width)?);
+        let mut want = self.b.alloc(m * hidden)?;
+        self.b.linear_swiglu(&xd, &gate, &up, &mut mid, m, &mut scratch)?;
+        self.b.linear(&mid, &down, &mut want, m)?;
+        let want = fetch(self.b, &want, m * hidden)?;
+        let mut got = self.b.alloc(m * hidden)?;
+        self.b.swiglu_down(&xd, &gate, &up, &down, &mut mid, &mut got, m, &mut scratch)?;
+        let got = fetch(self.b, &got, m * hidden)?;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mismatches = bits(&got).iter().zip(bits(&want)).filter(|(a, b)| **a != *b).count();
+        let name = format!(
+            "swiglu_down {} [{width}x2,{k}] from {begin} -> [{hidden},{width}] m={m} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
     /// [`Self::linear_swiglu`] with both views under an activation policy.
     #[allow(clippy::too_many_arguments)]
     fn linear_swiglu_with(
@@ -1223,6 +1336,59 @@ impl<B: Backend> Suite<'_, B> {
             &want,
             0.0,
         );
+        Ok(())
+    }
+
+    /// `attention_cached` against `kv_load` then `attention` over the f32 rows on the same
+    /// backend, which it must equal bit for bit (direct or not): `tokens` queries after `pos0`
+    /// cached positions of a `format` cache.
+    fn attention_cached(
+        &mut self,
+        format: KvFormat,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        pos0: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let kv_len = pos0 + tokens;
+        let rows = kv_len * kv_heads;
+        let mut kvals = self.rng.vec(rows * head_dim, 3.0);
+        kvals[head_dim..2 * head_dim].fill(0.0); // a zero row (zero scales)
+        kvals[5 * head_dim + 7] = 300.0; // an outlier channel
+        let kc = encode_cache(format, &kvals, head_dim, false);
+        let vc = encode_cache(format, &self.rng.vec(rows * head_dim, 1.0), head_dim, true);
+        let q = self.rng.vec(tokens * heads * head_dim, 1.0);
+        let shape = AttnShape {
+            tokens,
+            heads,
+            kv_heads,
+            head_dim,
+            pos0,
+            kv: format,
+        };
+        let (kcd, vcd, qd) = (self.b.upload_bytes(&kc)?, self.b.upload_bytes(&vc)?, self.b.upload(&q)?);
+        let (mut kf, mut vf) = (self.b.alloc(rows * head_dim)?, self.b.alloc(rows * head_dim)?);
+        let n = tokens * heads * head_dim;
+        let mut want = self.b.alloc(n)?;
+        let all = KvStoreShape {
+            tokens: kv_len,
+            kv_heads,
+            head_dim,
+            pos0: 0,
+            format,
+        };
+        self.b.kv_load(&kcd, &vcd, &mut kf, &mut vf, all)?;
+        self.b.attention(&qd, &kf, &vf, &mut want, AttnShape { kv: KvFormat::F32, ..shape })?;
+        let want = fetch(self.b, &want, n)?;
+        let mut got = self.b.alloc(n)?;
+        self.b.attention_cached(&qd, &kcd, &vcd, &mut kf, &mut vf, &mut got, shape)?;
+        let got = fetch(self.b, &got, n)?;
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "attention_cached {format} heads={heads}/{kv_heads} d={head_dim} pos0={pos0} t={tokens} (bit mismatches {mismatches})"
+        );
+        self.record(name, None, &got, &want, 0.0);
         Ok(())
     }
 
@@ -1733,6 +1899,42 @@ impl<B: Backend> Suite<'_, B> {
         let got = fetch(self.b, &od, rows * heads * d)?;
         self.record(
             format!("attention_ranges lens {lens:?} heads {heads}/{kv_heads} x {d}"),
+            None,
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
+    /// `attention_causal_seqs` (sequences packed back to back, each attending causally to its
+    /// own rows) against the CPU oracle.
+    fn causal_seqs(&mut self, lens: &[u32], heads: usize, kv_heads: usize, d: usize) -> Result<()> {
+        let mut starts = vec![0u32];
+        for &l in lens {
+            starts.push(starts[starts.len() - 1] + l);
+        }
+        let tokens = starts[starts.len() - 1] as usize;
+        let shape = velox_core::backend::SeqsAttnShape {
+            tokens,
+            heads,
+            kv_heads,
+            head_dim: d,
+        };
+        let q = self.rng.vec(tokens * heads * d, 1.0);
+        let (k, v) = (
+            self.rng.vec(tokens * kv_heads * d, 1.0),
+            self.rng.vec(tokens * kv_heads * d, 1.0),
+        );
+        let mut want = vec![0.0; tokens * heads * d];
+        CpuBackend.attention_causal_seqs(&q, &k, &v, &mut want, &starts, shape)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(tokens * heads * d)?;
+        self.b
+            .attention_causal_seqs(&qd, &kd, &vd, &mut od, &starts, shape)?;
+        let got = fetch(self.b, &od, tokens * heads * d)?;
+        self.record(
+            format!("attention_causal_seqs lens {lens:?} heads {heads}/{kv_heads} x {d}"),
             None,
             &got,
             &want,
@@ -2961,6 +3163,280 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `lookup_u8` over `len` bytes (not a multiple of 4).
+    fn lookup_u8(&mut self, len: usize) -> Result<()> {
+        let bytes: Vec<u8> = (0..len).map(|_| (self.rng.next_u64() >> 56) as u8).collect();
+        let lut = self.rng.vec(256, 3.0);
+        let want: Vec<f32> = bytes.iter().map(|&b| lut[b as usize]).collect();
+        let (sd, ld) = (self.b.upload_bytes(&bytes)?, self.b.upload(&lut)?);
+        let mut dd = self.b.alloc(len)?;
+        self.b.lookup_u8(&sd, &ld, &mut dd, len)?;
+        let got = fetch(self.b, &dd, len)?;
+        self.record(format!("lookup_u8 len={len}"), Some(Op::LookupU8), &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `probe_pool`: fixed probes pooling whole rows of each of `seqs` sequences.
+    fn probe_pool(&mut self, s: ProbePoolShape, seqs: usize) -> Result<()> {
+        let (u, x) = (
+            self.rng.vec(s.heads * s.width, 0.1),
+            self.rng.vec(s.tokens * s.width, 1.0),
+        );
+        let out_len = seqs * s.heads * s.width;
+        let mut want = vec![0.0; out_len];
+        CpuBackend.probe_pool(&u, &x, &mut want, s, seqs)?;
+        let (ud, xd) = (self.b.upload(&u)?, self.b.upload(&x)?);
+        let mut od = self.b.alloc(out_len)?;
+        self.b.probe_pool(&ud, &xd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, out_len)?;
+        self.record(
+            format!("probe_pool t={} h={} w={} seqs={seqs}", s.tokens, s.heads, s.width),
+            Some(Op::ProbePool),
+            &got,
+            &want,
+            2e-4,
+        );
+        Ok(())
+    }
+
+    /// `attention_pool`: one query vector over each of `seqs` sequences.
+    fn attention_pool(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
+        let width = s.heads * s.head_dim;
+        let len = s.tokens * width;
+        let (q, k, v) = (
+            self.rng.vec(width, 2.0),
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 1.0),
+        );
+        let mut want = vec![0.0; seqs * width];
+        CpuBackend.attention_pool(&q, &k, &v, &mut want, s, seqs)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(seqs * width)?;
+        self.b.attention_pool(&qd, &kd, &vd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, seqs * width)?;
+        self.record(
+            format!(
+                "attention_pool t={} h={} d={} seqs={seqs}",
+                s.tokens, s.heads, s.head_dim
+            ),
+            Some(Op::AttentionPool),
+            &got,
+            &want,
+            2e-4,
+        );
+        Ok(())
+    }
+
+    /// `vit_layers`: `layers` pre-norm encoder layers with FP8 row-scaled weights (`AllowA8`, as
+    /// `velox import-fgclip2` writes them) over `seqs` sequences, against the CPU composition.
+    /// A backend rounding activations (or running the stack fused, in its own formats) is held
+    /// to a looser bound than an exact one.
+    fn vit_layers(&mut self, s: VitShape, layers: usize) -> Result<()> {
+        let (h, inter) = (s.hidden, s.intermediate);
+        // Weights of order 1 / sqrt(k), so the residual stream stays of order 1.
+        let fp8 = |rng: &mut Rng, n: usize, k: usize| -> Vec<u8> {
+            let x = rng.vec(n * k, 1.5 / (k as f32).sqrt());
+            let codes = align256(n * k);
+            let mut out = vec![0u8; codes + 2 * n];
+            for r in 0..n {
+                let row = &x[r * k..(r + 1) * k];
+                let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let bits = f32_to_bf16(amax / 448.0);
+                let scale = f32::from_bits(u32::from(bits) << 16);
+                for (c, &v) in row.iter().enumerate() {
+                    out[r * k + c] = velox_core::quant::f32_to_e4m3fn(v / scale);
+                }
+                out[codes + 2 * r..codes + 2 * r + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+        struct Host {
+            qkv: Vec<u8>,
+            out: Vec<u8>,
+            fc1: Vec<u8>,
+            fc2: Vec<u8>,
+            vecs: Vec<Vec<f32>>,
+        }
+        let mut host = Vec::new();
+        for _ in 0..layers {
+            let (qkv, out, fc1, fc2) = (
+                fp8(&mut self.rng, 3 * h, h),
+                fp8(&mut self.rng, h, h),
+                fp8(&mut self.rng, inter, h),
+                fp8(&mut self.rng, h, inter),
+            );
+            // norm1 w, b, q / k / v / out biases, norm2 w, b, fc1 bias, fc2 bias.
+            let mut vecs = Vec::new();
+            for (len, scale, offset) in [
+                (h, 0.2, 1.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 0.0),
+                (h, 0.2, 1.0),
+                (h, 0.2, 0.0),
+                (inter, 0.2, 0.0),
+                (h, 0.2, 0.0),
+            ] {
+                vecs.push(self.rng.vec(len, scale).iter().map(|v| v + offset).collect());
+            }
+            host.push(Host { qkv, out, fc1, fc2, vecs });
+        }
+        let x = self.rng.vec(s.tokens * h, 1.0);
+        let a8 = ActPolicy::AllowA8;
+        let fmt = WeightFormat::Fp8RowBf16;
+        // One backend's parameters, as views.
+        fn up<B: Backend>(b: &B, host: &[Host]) -> Result<Vec<(Vec<B::Buffer>, Vec<B::Buffer>)>> {
+            host.iter()
+                .map(|l| {
+                    let mats = [&l.qkv, &l.out, &l.fc1, &l.fc2]
+                        .iter()
+                        .map(|m| b.upload_bytes(m))
+                        .collect::<Result<Vec<_>>>()?;
+                    let vecs = l.vecs.iter().map(|v| b.upload(v)).collect::<Result<Vec<_>>>()?;
+                    Ok((mats, vecs))
+                })
+                .collect()
+        }
+        fn views<'b, B: Backend>(
+            p: &'b [(Vec<B::Buffer>, Vec<B::Buffer>)],
+            s: VitShape,
+            fmt: WeightFormat,
+            act: ActPolicy,
+        ) -> Vec<VitLayer<'b, B::Buffer>> {
+            let (h, inter) = (s.hidden, s.intermediate);
+            p.iter()
+                .map(|(m, v)| {
+                    let qkv = WeightView::full(&m[0], fmt, 3 * h, h).with_act(act);
+                    VitLayer {
+                        norm1: (&v[0], &v[1]),
+                        q: qkv.rows(0, h),
+                        k: qkv.rows(h, h),
+                        v: qkv.rows(2 * h, h),
+                        q_bias: &v[2],
+                        k_bias: &v[3],
+                        v_bias: &v[4],
+                        out: WeightView::full(&m[1], fmt, h, h).with_act(act),
+                        out_bias: &v[5],
+                        norm2: (&v[6], &v[7]),
+                        fc1: WeightView::full(&m[2], fmt, inter, h).with_act(act),
+                        fc1_bias: &v[8],
+                        fc2: WeightView::full(&m[3], fmt, h, inter).with_act(act),
+                        fc2_bias: &v[9],
+                    }
+                })
+                .collect()
+        }
+        let cpu = up(&CpuBackend, &host)?;
+        let mut want = x.clone();
+        let mut cs: Vec<Vec<f32>> = CpuBackend
+            .vit_scratch(s)
+            .iter()
+            .map(|&l| vec![0.0; l])
+            .collect();
+        // Rotary positions (rope cases): a row and a column per token, an 8-wide grid per sequence.
+        let per = s.tokens / s.seqs;
+        let positions: Vec<u32> = (0..s.tokens)
+            .map(|t| ((t % per) / 8) as u32)
+            .chain((0..s.tokens).map(|t| ((t % per) % 8) as u32))
+            .collect();
+        let rshape = RopePosShape {
+            tokens: s.tokens,
+            heads: s.heads,
+            head_dim: s.head_dim(),
+            rotary_dim: s.head_dim(),
+            theta: 10_000.0,
+            axes: 2,
+            layout: RopeLayout::Blocked,
+        };
+        let cpu_table = CpuBackend.rope_table(&positions, rshape)?;
+        if s.rope {
+            let r = velox_core::VitRope { table: &cpu_table, positions: &positions, shape: rshape };
+            CpuBackend.vit_layers_rope(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, r, &mut cs)?;
+        } else {
+            CpuBackend.vit_layers(&mut want, &views::<CpuBackend>(&cpu, s, fmt, a8), s, &mut cs)?;
+        }
+        let dev = up(self.b, &host)?;
+        let dl = views::<B>(&dev, s, fmt, a8);
+        let mut xd = self.b.upload(&x)?;
+        let mut ds = self
+            .b
+            .vit_scratch(s)
+            .iter()
+            .map(|&l| self.b.alloc(l.max(1)))
+            .collect::<Result<Vec<_>>>()?;
+        let op = if s.rope { Op::VitLayersRope } else { Op::VitLayers };
+        if s.rope {
+            let table = self.b.rope_table(&positions, rshape)?;
+            let r = velox_core::VitRope { table: &table, positions: &positions, shape: rshape };
+            self.b.vit_layers_rope(&mut xd, &dl, s, r, &mut ds)?;
+        } else {
+            self.b.vit_layers(&mut xd, &dl, s, &mut ds)?;
+        }
+        let got = fetch(self.b, &xd, s.tokens * h)?;
+        let exact = matches!(self.b.linear_act(&dl[0].fc1, s.tokens), ActQuant::Exact)
+            && self.b.native_ops().iter().all(|o| *o != op);
+        self.record(
+            format!(
+                "{} t={} seqs={} h={h} heads={} inter={inter} layers={layers}{}",
+                op.name(),
+                s.tokens,
+                s.seqs,
+                s.heads,
+                if exact { "" } else { " a8" }
+            ),
+            Some(op),
+            &got,
+            &want,
+            // FP8 rows through two random layers: the RTX 5090 composition (Fp8Row linears, f16
+            // attention) measures 0.12 here and the fused kernels the same; 0.2 still catches a
+            // wrong layout or a missing bias (errors of order 1).
+            if exact { 2e-3 } else { 0.2 },
+        );
+        Ok(())
+    }
+
+    /// `attention_full_seqs`: `seqs` sequences of `s.tokens / seqs` rows, each attending to its
+    /// own rows. The precision is the one a single sequence gets.
+    fn attention_full_seqs(&mut self, s: FullAttnShape, seqs: usize) -> Result<()> {
+        let len = s.tokens * s.heads * s.head_dim;
+        let (q, k, v) = (
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 2.0),
+            self.rng.vec(len, 1.0),
+        );
+        let precision = self.b.attention_full_precision(FullAttnShape {
+            tokens: s.tokens / seqs,
+            ..s
+        });
+        let (mut qr, mut kr, mut vr) = (q.clone(), k.clone(), v.clone());
+        round_full_attention_inputs(&mut qr, &mut kr, &mut vr, precision);
+        let mut want = vec![0.0; len];
+        CpuBackend.attention_full_seqs(&qr, &kr, &vr, &mut want, s, seqs)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(len)?;
+        self.b.attention_full_seqs(&qd, &kd, &vd, &mut od, s, seqs)?;
+        let got = fetch(self.b, &od, len)?;
+        self.record(
+            format!(
+                "attention_full_seqs t={} h={} d={} seqs={seqs}",
+                s.tokens, s.heads, s.head_dim
+            ),
+            Some(Op::AttentionFull),
+            &got,
+            &want,
+            match precision {
+                AttnPrecision::Exact => 2e-4,
+                // f16 softmax weights are not emulated.
+                AttnPrecision::F16 => 2e-3,
+                // No FP8 contract exists for attention_full.
+                AttnPrecision::Fp8QkF16Pv | AttnPrecision::Fp8QkFp8Pv => -1.0,
+            },
+        );
+        Ok(())
+    }
+
     fn vision_elementwise(&mut self, rows: usize, dim: usize) -> Result<()> {
         let len = rows * dim;
         let (x, w, b) = (
@@ -3675,6 +4151,14 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     ] {
         s.attention(a)?;
     }
+    // A prefill chunk over a quantized cache, direct (backends that read the cache straight into
+    // their attention operands) against kv_load + attention, bit for bit: past the FP8 value
+    // product's key count with a ragged last tile, below it, and two kv heads. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x4b56));
+    s.attention_cached(KvFormat::Nvfp4, 24, 4, 256, 8_500, 1_037)?;
+    s.attention_cached(KvFormat::Nvfp4, 24, 4, 256, 1_000, 600)?;
+    s.attention_cached(KvFormat::Nvfp4, 16, 2, 256, 9_001, 512)?;
+    s.rng = rng;
     // Quantized KV caches: store, then decode / verify / prefill over packed rows.
     for f in KvFormat::ALL {
         s.kv_store(f, 4, 256, 16_999, 1)?;
@@ -3784,6 +4268,73 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         heads: 2,
         head_dim: 64,
     })?;
+    // Several images in one call: three sequences, each ragged in 64-query tiles. On its own
+    // seed, so the cases after it keep their data.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x5e95));
+    s.attention_full_seqs(
+        FullAttnShape {
+            tokens: 3 * 100,
+            heads: 4,
+            head_dim: 72,
+        },
+        3,
+    )?;
+    s.rng = rng;
+    // FG-CLIP 2 (velox_models::fgclip2): the pooling head's attention and an encoder stack of
+    // FP8 layers over three ragged sequences. Their own seed, as above.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0xc11b));
+    s.lookup_u8(3 * 768 + 5)?;
+    s.attention_pool(
+        FullAttnShape {
+            tokens: 3 * 70,
+            heads: 3,
+            head_dim: 64,
+        },
+        3,
+    )?;
+    s.vit_layers(
+        VitShape {
+            tokens: 3 * 70,
+            seqs: 3,
+            hidden: 256,
+            heads: 4,
+            intermediate: 1024,
+            eps: 1e-6,
+            gelu: GeluKind::Tanh,
+            rope: false,
+        },
+        2,
+    )?;
+    s.rng = rng;
+    // The Qwen3.5 vision tower's layer: 2D RoPE, head_dim 72, an FFN width (4304) no tile
+    // divides, two images of 40 patches. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x7172));
+    s.vit_layers(
+        VitShape {
+            tokens: 2 * 40,
+            seqs: 2,
+            hidden: 1152,
+            heads: 16,
+            intermediate: 4304,
+            eps: 1e-6,
+            gelu: GeluKind::Tanh,
+            rope: true,
+        },
+        1,
+    )?;
+    s.rng = rng;
+    // The pooling head as probe_pool: heads not a multiple of the kernel's 4, a token count
+    // ending mid-chunk, a width ending mid-tile. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x9b0b));
+    s.probe_pool(
+        ProbePoolShape {
+            tokens: 3 * 70,
+            heads: 6,
+            width: 640,
+        },
+        3,
+    )?;
+    s.rng = rng;
     s.vision_elementwise(5, 1152)?;
     s.vision_elementwise(3, 4304)?;
     // Text MRoPE (3 interleaved axes, 64 of 256 dims, theta 1e7) and vision 2D RoPE (2 blocked
@@ -3859,6 +4410,22 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 128, 128, 300, true, false, a4)?;
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 256, 0, 70, false, true, a4)?;
     s.linear_swiglu_with(WeightFormat::Nvfp4, 256, 4096, 0, 1030, false, false, a4)?;
+    // The whole FFN (fused on backends that write the down projection's input in the SwiGLU
+    // epilogue): equal to the two calls bit for bit. Ragged tokens, a view one scale tile into its
+    // parent, narrow (Big tiles) and wide (Wide tiles, TMA) down projections. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x5d0f));
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 512, 0, 256, 100, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 512, 1024, 128, 640, 1030, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 4096, 0, 5120, 1536, a4)?;
+    s.swiglu_down(WeightFormat::Nvfp4, 256, 2048, 0, 1024, 2050, a4)?;
+    s.rng = rng;
+    // Projections of one input under A4, each its own destination and divisor (one shared
+    // quantization on backends that do that): Big and Wide tiles, ragged tokens. Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x11a4));
+    s.linears_whole(WeightFormat::Nvfp4, 512, &[640, 256], 1030, a4)?;
+    s.linears_whole(WeightFormat::Nvfp4, 256, &[1024, 128, 128, 512], 1536, a4)?;
+    s.linears_whole(WeightFormat::Nvfp4, 512, &[4096, 768], 2050, a4)?;
+    s.rng = rng;
     // ... and FP8 rows under A8 (the Qwen3.8 NVFP4 artifact's FP8 MLP layers): separate parents,
     // ragged columns, a view not starting on a tile, and a wide grid.
     s.linear_swiglu_with(WeightFormat::Fp8RowBf16, 256, 192, 0, 130, false, true, a8)?;
@@ -4227,6 +4794,11 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // short single chunk, odd sizes for the zero border).
     s.pool_ops(&[1, 4, 129, 300], 16, 8, 128)?;
     s.pool_ops(&[2, 7], 4, 1, 64)?;
+    // Packed causal prefill: tile edges (64 query rows, 32 keys), single rows, GQA, and a
+    // head_dim without a tiled kernel (the ranges fallback).
+    s.causal_seqs(&[1, 63, 64, 65, 130, 3, 300], 16, 8, 128)?;
+    s.causal_seqs(&[33, 1, 97], 4, 1, 64)?;
+    s.causal_seqs(&[5, 40], 6, 2, 96)?;
     s.im2col_3x3s2(2, 128, 100, 1)?;
     s.im2col_3x3s2(3, 64, 50, 480)?;
     s.im2col_3x3s2(1, 32, 13, 480)?;
