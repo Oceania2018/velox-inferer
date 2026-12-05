@@ -159,7 +159,14 @@ pub struct PipelineOpts {
     pub verify: Option<f64>,
     /// Whether the description is classified first (stage 0).
     pub understand: Option<bool>,
+    /// Text route (see `crate::pipeline::TextPlan`): candidates the chat model grades when stage 0
+    /// says `retrieve` (0..=[`MAX_RETRIEVE_TOP`]; 0: the reranker alone); `None`: the server's
+    /// `VELOX_TEXT_RETRIEVE_TOP`.
+    pub retrieve_top: Option<usize>,
 }
+
+/// The largest `pipeline.retrieve_top` a request may ask for.
+pub const MAX_RETRIEVE_TOP: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -1096,6 +1103,18 @@ fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiErr
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => o.understand = Some(*b),
         Some(_) => return Err(bad_request(format!("{param}.pipeline.understand must be a boolean"))),
+    }
+    match p.get("retrieve_top") {
+        None | Some(Value::Null) => {}
+        Some(n) => {
+            o.retrieve_top = Some(
+                n.as_u64()
+                    .filter(|n| *n <= MAX_RETRIEVE_TOP as u64)
+                    .ok_or_else(|| {
+                        bad_request(format!("{param}.pipeline.retrieve_top must be an integer in [0, {MAX_RETRIEVE_TOP}]"))
+                    })? as usize,
+            )
+        }
     }
     Ok(o)
 }

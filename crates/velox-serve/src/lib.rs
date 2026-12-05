@@ -1738,7 +1738,8 @@ impl Server {
             let (class, info) = understood.get(&q.name).cloned().unwrap_or((pipeline::Class::Reason, Value::Null));
             let src = &q.rank.as_ref().expect("a rank question").candidates;
             let keys: Vec<String> = src.iter().map(|(k, _)| k.clone()).collect();
-            let mut plan = pipeline::TextPlan::new(keys, scores, &class, pipeline::text_verifies(q));
+            let retrieve_top = q.pipeline.retrieve_top.unwrap_or_else(pipeline::text_retrieve_top);
+            let mut plan = pipeline::TextPlan::new(keys, scores, &class, pipeline::text_verifies(q), retrieve_top);
             plan.threshold = if q.threshold_given { q.threshold } else { pipeline::text_threshold() };
             plan.limit = q.limit;
             plan.candidates = src.len();

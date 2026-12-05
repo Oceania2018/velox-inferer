@@ -254,8 +254,12 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
 3. **Route**:
    - `reasoning_top_k` 0: the reranker alone; the chat model is not asked. Similarity = the
      reranker's probability, unverified.
-   - The chat model grades the reranker's top `VELOX_TEXT_RETRIEVE_TOP` (48 since rerank18; 0: the reranker
-     alone, as before) for `retrieve`, `VELOX_TEXT_EXCLUDE_TOP` (32) for `exclude` and
+   - The chat model grades the reranker's top N for `retrieve`: the question's
+     `"pipeline": {"retrieve_top": N}` (0..64; 0: the reranker alone; outside that range a 400), else
+     the server's `VELOX_TEXT_RETRIEVE_TOP` (32 since rerank19; 48 in rerank18, 24 before). It applies
+     only when stage 0 says `retrieve`; the answer echoes it as `pipeline.retrieve_top`.
+     `reasoning_top_k` 0 still means the reranker alone for every class (and skips stage 0); other
+     `reasoning_top_k` values change nothing on this route. It also grades `VELOX_TEXT_EXCLUDE_TOP` (32) for `exclude` and
      `VELOX_TEXT_REASON_TOP` (32) for `reason`, with the original question, one yes / no
      question per candidate (`VELOX_TEXT_JUDGE_FORM=each`,
      the default): the rank question's system and state, "Question: " and its instructions (a
@@ -277,7 +281,7 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
 
 Answers keep the rank format plus `rerank` (every candidate's probability) and `pipeline: {"mode":
 "text27", "candidates", "reranked", "verified", "judged": [keys the chat model graded],
-"relevant", "judge_form"?: each | rank, "calibrated"? (count), "fit"?: {"slope", "offset"}, "stage0"?: {"class", "source",
+"relevant", "retrieve_top", "judge_form"?: each | rank, "calibrated"? (count), "fit"?: {"slope", "offset"}, "stage0"?: {"class", "source",
 "ms" (from the request's start), "wait_ms" (waited after the reranker)}, "rerank_ms",
 "prefilter_ignored"?}`; `timings_ms.text_rerank`. `usage` counts the reranker's tokens and pairs
 and the chat model's grading.

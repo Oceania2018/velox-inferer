@@ -611,15 +611,15 @@ pub fn text_anchor_slope() -> f64 {
 pub const DEFAULT_TEXT_ANCHOR_SLOPE_EACH: f64 = 0.45;
 pub const DEFAULT_TEXT_ANCHOR_SLOPE_RANK: f64 = 0.40;
 
-/// Candidates the chat model grades for a `retrieve` question on the text route: the text
-/// reranker's best (`VELOX_TEXT_RETRIEVE_TOP`, default 48, at most 256; 0: the reranker alone;
-/// operators only). Refitted for rerank18 under the short-task reranker scores (5 paired tags,
-/// tuned on the old + tuning label sets, confirmed on the fresh set): 24 -> 48 raised fresh overall
-/// 0.827 -> 0.839 (retrieve 0.845 -> 0.874), old 0.822 -> 0.844; 32 did not pass (docs/systemone.md).
+/// Candidates the chat model grades for a `retrieve` question on the text route when the question
+/// sets no `pipeline.retrieve_top`: the text reranker's best (`VELOX_TEXT_RETRIEVE_TOP`, default 32,
+/// at most 256; 0: the reranker alone; operators only). Under the short-task reranker scores 48
+/// passed the refit on the label sets (fresh 0.827 -> 0.839) and 32 gave part of it (0.831) for
+/// ~80 ms less; 32 is the default (user decision, docs/systemone.md).
 pub fn text_retrieve_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        env_parse("VELOX_TEXT_RETRIEVE_TOP").filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES).unwrap_or(48)
+        env_parse("VELOX_TEXT_RETRIEVE_TOP").filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES).unwrap_or(32)
     })
 }
 
@@ -903,16 +903,19 @@ pub struct TextPlan {
     pub prefilter_ignored: bool,
     /// The judged candidates were graded one question each ([`each_questions`]).
     pub each: bool,
+    /// Candidates graded when stage 0 says `retrieve` (the question's `pipeline.retrieve_top`, else
+    /// [`text_retrieve_top`]); echoed in the answer.
+    pub retrieve_top: usize,
 }
 
 impl TextPlan {
     /// The plan over the reranker's `scores` (per key): when `verifying`, the chat model grades
-    /// the reranker's top [`text_retrieve_top`] (`retrieve`; 0: the reranker alone),
-    /// [`text_exclude_top`] (`exclude`) or [`text_reason_top`] (`reason`).
-    pub fn new(keys: Vec<String>, scores: Vec<f32>, class: &Class, verifying: bool) -> TextPlan {
+    /// the reranker's top `retrieve_top` (`retrieve`; 0: the reranker alone), [`text_exclude_top`]
+    /// (`exclude`) or [`text_reason_top`] (`reason`).
+    pub fn new(keys: Vec<String>, scores: Vec<f32>, class: &Class, verifying: bool, retrieve_top: usize) -> TextPlan {
         let n = match class {
             _ if !verifying => 0,
-            Class::Retrieve => text_retrieve_top(),
+            Class::Retrieve => retrieve_top,
             Class::Exclude { .. } => text_exclude_top(),
             Class::Reason => text_reason_top(),
         };
@@ -931,6 +934,7 @@ impl TextPlan {
             rerank_ms: 0.0,
             prefilter_ignored: false,
             each: false,
+            retrieve_top,
         }
     }
 }
@@ -994,7 +998,8 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     let mut p = json!({"mode": "text27", "candidates": plan.candidates, "reranked": plan.keys.len(),
                        "verified": plan.verifying,
                        "judged": plan.judged.iter().map(|&i| plan.keys[i].clone()).collect::<Vec<_>>(),
-                       "relevant": relevant, "rerank_ms": (plan.rerank_ms * 10.0).round() / 10.0});
+                       "relevant": relevant, "retrieve_top": plan.retrieve_top,
+                       "rerank_ms": (plan.rerank_ms * 10.0).round() / 10.0});
     if let Some(b) = offset {
         p["judge_form"] = (if plan.each { "each" } else { "rank" }).into();
         p["calibrated"] = (plan.keys.len() - plan.judged.len()).into();
@@ -1221,17 +1226,26 @@ mod tests {
     fn text_plan(class: &Class, verifying: bool) -> TextPlan {
         let keys = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
         // Reranker order: b, d, a, e, c.
-        let mut p = TextPlan::new(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], class, verifying);
+        let mut p = TextPlan::new(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], class, verifying, text_retrieve_top());
         p.candidates = 5;
         p
     }
 
     #[test]
     fn text_plans_grade_only_exclusions_and_reasoning() {
-        // text_retrieve_top (48) of 5: all.
+        // text_retrieve_top (32) of 5: all; a question's retrieve_top of 2: the reranker's best two.
         let p = text_plan(&Class::Retrieve, true);
         assert_eq!(p.judged, vec![1, 3, 0, 4, 2]);
         assert!(p.verifying);
+        assert_eq!(text_retrieve_top(), 32);
+        let keys = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let p = TextPlan::new(keys.clone(), vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Retrieve, true, 2);
+        assert_eq!(p.judged, vec![1, 3]);
+        // 0: the reranker alone; exclusions and reasoning keep the server's numbers.
+        let p = TextPlan::new(keys.clone(), vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Retrieve, true, 0);
+        assert!(p.judged.is_empty() && !p.verifying);
+        let p = TextPlan::new(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Reason, true, 0);
+        assert_eq!(p.judged.len(), 5);
         // text_reason_top (32) of 5: all, in the reranker's order.
         let p = text_plan(&Class::Reason, true);
         assert_eq!(p.judged, vec![1, 3, 0, 4, 2]);

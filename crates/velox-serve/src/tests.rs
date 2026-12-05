@@ -1410,7 +1410,8 @@ fn rank_questions_without_judge_stay_on_the_chat_model_with_the_text_reranker() 
     // without "judge"; VELOX_TEXT_JUDGE is not set, so nothing changes for them.
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(TextReranking { calls: calls.clone() }));
-    for extra in [json!({}), json!({"judge": "chat"}), json!({"pipeline": {"reasoning_top_k": 4}})] {
+    for extra in [json!({}), json!({"judge": "chat"}), json!({"pipeline": {"reasoning_top_k": 4}}),
+                  json!({"pipeline": {"retrieve_top": 5}})] {
         let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("the pump leaks", 20, extra.clone()).to_string());
         assert_eq!(s, 200, "{out}");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -1446,8 +1447,8 @@ fn text_route_by_stage0_class() {
         serde_json::from_str(&out).unwrap()
     };
     let rerank = json!({"judge": "rerank"});
-    // Retrieve: the reranker over all 40, the chat model grades its top 48, so all 40 (one question each,
-    // P(true) ~ 0.906 in this fake); none is calibrated.
+    // Retrieve: the reranker over all 40, the chat model grades its top 32 (the default; one
+    // question each, P(true) ~ 0.906 in this fake), the other 8 are calibrated from them.
     let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     let a = &v["answers"]["r"];
     let p = &a["pipeline"];
@@ -1456,10 +1457,27 @@ fn text_route_by_stage0_class() {
     assert_eq!(p["stage0"]["source"], "model");
     assert!(p["stage0"]["wait_ms"].is_number());
     assert_eq!(p["verified"], true);
-    assert_eq!(p["judged"].as_array().unwrap().len(), 40);
-    assert_eq!(p["calibrated"], 0);
+    assert_eq!(p["judged"].as_array().unwrap().len(), 32);
+    assert_eq!(p["calibrated"], 8);
+    assert_eq!(p["retrieve_top"], 32);
     assert_eq!(p["reranked"], 40);
-    assert_eq!(v["usage"]["output_tokens"], 80);
+    assert_eq!(v["usage"]["output_tokens"], 72);
+    // A question's own retrieve_top: 5 graded, echoed; 0: the reranker alone (no chat model).
+    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 5}})));
+    assert_eq!(v["answers"]["r"]["pipeline"]["judged"].as_array().unwrap().len(), 5, "{v}");
+    assert_eq!(v["answers"]["r"]["pipeline"]["retrieve_top"], 5);
+    assert_eq!(v["usage"]["output_tokens"], 45);
+    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 0}})));
+    assert_eq!(v["answers"]["r"]["pipeline"]["verified"], false, "{v}");
+    assert_eq!(v["answers"]["r"]["pipeline"]["retrieve_top"], 0);
+    assert_eq!(v["usage"]["output_tokens"], 40);
+    // Outside [0, 64]: a 400 that says so.
+    for bad in [json!(65), json!(-1), json!(2.5), json!("8")] {
+        let body = text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": bad}}));
+        let (s, out) = http(port, "POST", "/v1/systemone", &body.to_string());
+        assert_eq!(s, 400, "{out}");
+        assert!(out.contains("pipeline.retrieve_top must be an integer in [0, 64]"), "{out}");
+    }
     // The text route's default threshold is 0.3.
     assert_eq!(a["threshold"], 0.3);
     assert_eq!(a["ranking"][0]["verified"], true);
@@ -1485,8 +1503,8 @@ fn text_route_by_stage0_class() {
     assert_eq!(v["answers"]["r"]["similarities"]["c001"], 0.299);
     assert_eq!(only(json!(0.25))["answers"]["r"]["ranking"].as_array().unwrap().len(), 40);
     // Exclude: the chat model grades the reranker's top 32 with the original question (the
-    // anchors); the other 8 are calibrated from them.
-    let v = ask(text_rank("leaks not from the pump", 40, rerank.clone()));
+    // anchors); the other 8 are calibrated from them. A question's retrieve_top does not apply.
+    let v = ask(text_rank("leaks not from the pump", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 3}})));
     let a = &v["answers"]["r"];
     assert_eq!(a["pipeline"]["stage0"]["class"], "exclude", "{v}");
     assert_eq!(a["pipeline"]["judged"].as_array().unwrap().len(), 32);
