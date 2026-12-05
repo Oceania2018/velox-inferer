@@ -13,11 +13,16 @@
 // K base + 16c + 4j + {0, 1, 2, 3} (FP8; NVFP4 uses 32c), i.e. from the 16 bytes it loaded, and
 // reads the activations (B operand, token g) at the same physical K as one float4. Matrices with
 // few row tiles split K over the warps of a block, which sum their partials in shared memory in a
-// fixed order, so results are deterministic.
+// fixed order, so results are deterministic. Matrices with fewer row tiles than it takes to fill the
+// GPU (HC-style [256 x 8192], small shared-expert downs) also split K over the CTAs of a thread-block
+// cluster: each CTA reduces its warps' partials, then cluster rank 0 sums the CTAs' sums through
+// distributed shared memory, again in a fixed order. Cluster size 1 is the plain kernel.
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
@@ -26,6 +31,8 @@ namespace {
 constexpr int kFp8 = 0, kNvfp4 = 1;
 constexpr int kWarps = 8;
 constexpr int kUnroll = 4;  // steps whose weight loads are issued together
+// Warps a launch splits K for before it stops adding cluster CTAs (about 6 per SM).
+constexpr int kClusterWarps = 1024;
 
 struct StreamArgs {
     const float* x;
@@ -91,22 +98,27 @@ __device__ __forceinline__ uint32_t word(const uint4& v, int i) {
     return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
 
-// NT token columns (8 or 16), KS warps per row tile splitting K.
-template <int FMT, int NT, int KS>
+// NT token columns (8 or 16), KS warps per row tile splitting K, CS CTAs of a cluster splitting it
+// further (each CTA takes K range rank of CS, its warps split that).
+template <int FMT, int NT, int KS, int CS>
 __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs p) {
     constexpr int kStepK = FMT == kFp8 ? 64 : 128;  // K per step (a quad's 64 bytes of a row)
     constexpr int kLaneK = kStepK / 4;              // K per lane per step
     constexpr int kMmas = kLaneK / 4;               // MMAs per step
     constexpr int kTiles = kWarps / KS;
+    constexpr int kSplit = KS * CS;
     __shared__ float red[KS > 1 ? kWarps : 1][16][NT];
+    __shared__ float part[CS > 1 ? kTiles : 1][16][NT];
 
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int g = lane / 4, c = lane % 4;
-    const int r0 = (blockIdx.x * kTiles + warp / KS) * 16;
-    const int ks = warp % KS;
+    const int rank = CS > 1 ? static_cast<int>(blockIdx.x % CS) : 0;
+    const int group = CS > 1 ? static_cast<int>(blockIdx.x / CS) : static_cast<int>(blockIdx.x);
+    const int r0 = (group * kTiles + warp / KS) * 16;
+    const int ks = rank * KS + warp % KS;
     const long long k = p.k;
     const int steps = static_cast<int>(k / kStepK);
-    const int s_begin = steps * ks / KS, s_end = r0 < p.rows ? steps * (ks + 1) / KS : s_begin;
+    const int s_begin = steps * ks / kSplit, s_end = r0 < p.rows ? steps * (ks + 1) / kSplit : s_begin;
 
     const int ra = min(r0 + g, p.rows - 1), rb = min(r0 + g + 8, p.rows - 1);
     const long long pa = p.row_begin + ra, pb = p.row_begin + rb;
@@ -191,7 +203,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
         return 1.0f / *reinterpret_cast<const float*>(p.w + scale_plane + p.parent_rows * k / 16);
     };
     // C fragment: acc[t][0..1] = rows g, tokens 8t + 2c, +1; acc[t][2..3] = row g + 8.
-    if (KS == 1) {
+    if (KS == 1 && CS == 1) {
 #pragma unroll
         for (int t = 0; t < NT / 8; ++t)
 #pragma unroll
@@ -205,30 +217,87 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
 #pragma unroll
     for (int t = 0; t < NT / 8; ++t)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) red[warp][g + (i >= 2 ? 8 : 0)][8 * t + 2 * c + (i & 1)] = acc[t][i];
+        for (int i = 0; i < 4; ++i) {
+            const int r = g + (i >= 2 ? 8 : 0), tok = 8 * t + 2 * c + (i & 1);
+            if (KS > 1)
+                red[warp][r][tok] = acc[t][i];
+            else
+                part[warp][r][tok] = acc[t][i];  // KS 1 (then CS > 1): the warp's sum is the CTA's
+        }
     __syncthreads();
-    for (int e = threadIdx.x; e < kTiles * 16 * NT; e += kWarps * VELOX_WARP) {
-        const int tile = e / (16 * NT), r = (e / NT) % 16, tok = e % NT;
-        const int row = (blockIdx.x * kTiles + tile) * 16 + r;
-        if (row >= p.rows || tok >= p.m) continue;
-        float s = 0.0f;
+    if (KS > 1) {
+        for (int e = threadIdx.x; e < kTiles * 16 * NT; e += kWarps * VELOX_WARP) {
+            const int tile = e / (16 * NT), r = (e / NT) % 16, tok = e % NT;
+            float s = 0.0f;
 #pragma unroll
-        for (int j = 0; j < KS; ++j) s += red[tile * KS + j][r][tok];
-        p.y[static_cast<size_t>(tok) * p.rows + row] = s * post(p.row_begin + row);
+            for (int j = 0; j < KS; ++j) s += red[tile * KS + j][r][tok];
+            if (CS > 1) {
+                part[CS > 1 ? tile : 0][r][tok] = s;
+                continue;
+            }
+            const int row = (group * kTiles + tile) * 16 + r;
+            if (row < p.rows && tok < p.m) p.y[static_cast<size_t>(tok) * p.rows + row] = s * post(p.row_begin + row);
+        }
+    }
+    if (CS == 1) return;
+    // The cluster's CTAs hold partial sums over their K ranges; rank 0 adds them in rank order.
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    cluster.sync();
+    if (rank == 0) {
+        for (int e = threadIdx.x; e < kTiles * 16 * NT; e += kWarps * VELOX_WARP) {
+            const int tile = e / (16 * NT), r = (e / NT) % 16, tok = e % NT;
+            const int row = (group * kTiles + tile) * 16 + r;
+            if (row >= p.rows || tok >= p.m) continue;
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < CS; ++j) s += cluster.map_shared_rank(&part[0][0][0], j)[e];
+            p.y[static_cast<size_t>(tok) * p.rows + row] = s * post(p.row_begin + row);
+        }
+    }
+    // Keep every CTA's shared memory alive until rank 0 has read it.
+    cluster.sync();
+}
+
+template <int FMT, int NT, int KS, int CS>
+int launch_cs(const StreamArgs& p, int groups) {
+    const int threads = kWarps * VELOX_WARP;
+    if (CS == 1) {
+        stream_kernel<FMT, NT, KS, 1><<<groups, threads>>>(p);
+        return static_cast<int>(cudaGetLastError());
+    }
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(groups * CS);
+    cfg.blockDim = dim3(threads);
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = CS;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    return static_cast<int>(cudaLaunchKernelEx(&cfg, stream_kernel<FMT, NT, KS, CS>, p));
+}
+
+template <int FMT, int NT, int KS>
+int launch_ks(const StreamArgs& p, int cs, int groups) {
+    switch (cs) {
+        case 1: return launch_cs<FMT, NT, KS, 1>(p, groups);
+        case 2: return launch_cs<FMT, NT, KS, 2>(p, groups);
+        case 4: return launch_cs<FMT, NT, KS, 4>(p, groups);
+        default: return launch_cs<FMT, NT, KS, 8>(p, groups);
     }
 }
 
 template <int FMT, int NT>
-int launch_nt(const StreamArgs& p, int ks, int tiles) {
-    const int blocks = (tiles + kWarps / ks - 1) / (kWarps / ks);
-    const int threads = kWarps * VELOX_WARP;
+int launch_nt(const StreamArgs& p, int ks, int cs, int tiles) {
+    const int groups = (tiles + kWarps / ks - 1) / (kWarps / ks);
     switch (ks) {
-        case 1: stream_kernel<FMT, NT, 1><<<blocks, threads>>>(p); break;
-        case 2: stream_kernel<FMT, NT, 2><<<blocks, threads>>>(p); break;
-        case 4: stream_kernel<FMT, NT, 4><<<blocks, threads>>>(p); break;
-        default: stream_kernel<FMT, NT, 8><<<blocks, threads>>>(p); break;
+        case 1: return launch_ks<FMT, NT, 1>(p, cs, groups);
+        case 2: return launch_ks<FMT, NT, 2>(p, cs, groups);
+        case 4: return launch_ks<FMT, NT, 4>(p, cs, groups);
+        default: return launch_ks<FMT, NT, 8>(p, cs, groups);
     }
-    return static_cast<int>(cudaGetLastError());
 }
 
 }  // namespace
@@ -248,6 +317,11 @@ VELOX_API int velox_5090_linear_stream(const float* x, int m, const uint8_t* w, 
     const int steps = static_cast<int>(k / step);
     int ks = 1;
     while (ks < 8 && tiles * ks < 2048 && steps / (ks * 2) >= 2 * kUnroll) ks *= 2;
-    if (fmt == kFp8) return m <= 8 ? launch_nt<kFp8, 8>(p, ks, tiles) : launch_nt<kFp8, 16>(p, ks, tiles);
-    return m <= 8 ? launch_nt<kNvfp4, 8>(p, ks, tiles) : launch_nt<kNvfp4, 16>(p, ks, tiles);
+    // Still too few warps (a few row tiles): split K over up to 8 CTAs of a cluster, each warp
+    // keeping at least two steps. `VELOX_STREAM_NO_CLUSTER` keeps one CTA per row group.
+    static const bool no_cluster = getenv("VELOX_STREAM_NO_CLUSTER") != nullptr;
+    int cs = 1;
+    while (!no_cluster && cs < 8 && tiles * ks * cs * 2 <= kClusterWarps && steps / (ks * cs * 2) >= 2) cs *= 2;
+    if (fmt == kFp8) return m <= 8 ? launch_nt<kFp8, 8>(p, ks, cs, tiles) : launch_nt<kFp8, 16>(p, ks, cs, tiles);
+    return m <= 8 ? launch_nt<kNvfp4, 8>(p, ks, cs, tiles) : launch_nt<kNvfp4, 16>(p, ks, cs, tiles);
 }
