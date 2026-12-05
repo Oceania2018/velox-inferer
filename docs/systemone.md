@@ -70,30 +70,75 @@ Without the model the question is judged whole and its answer says `"prefilter":
 ## Reranker (extension)
 
 With `--rerank-artifact` (Qwen3-VL-Reranker-2B, `velox import-qwen3-vl-reranker`) the server
-judges two kinds of question with the reranker instead of the chat model:
-
-- `rank` questions of a request without images: one (query, document) pair per candidate,
-  Instruct = the question's `instructions`, Query = the state, Document = the candidate text;
-  the candidate's similarity is the pair's score;
-- `each_image` `noul` questions: one pair per image, Instruct = the question's `instructions`,
-  Query = the state, Document = the image; `noul` is the pair's score.
-
-A pair's score is the reranker's P(yes) for "does the Document meet the Query and the Instruct"
-(sigmoid of the yes - no logit after the official prompt, `velox_frontend::rerank`). The answers
-keep the chat model's format exactly (`rank`: `ranking` over `threshold` / `limit`,
-`similarities`, `legend`, `threshold`; each_image: `{"type": "noul", "noul": p}` per image) and
-`usage` counts the reranker's prompt tokens as `input_tokens` and one output position per pair.
+judges two kinds of question in stages, the reranker ordering and the chat model deciding:
+`rank` questions of a request without images (one pair per candidate: Instruct = the question's
+`instructions`, Query = the state, Document = the candidate text) and `each_image` `noul`
+questions (one pair per image: Instruct = `instructions`, Query = the state, Document = the
+image). A pair's score is the reranker's P(yes) for "does the Document meet the Query and the
+Instruct" (sigmoid of the yes - no logit after the official prompt, `velox_frontend::rerank`).
 `choice`, `score` and plain `noul` questions, and rank questions over images, stay on the chat
 model.
 
+### Pipeline (`velox_serve::pipeline`)
+
+Callers read the top K, so the top K must not be wrong; and no stage compares a score with a
+threshold except the chat model's own verdict.
+
+0. **Understand** (each_image only): one short chat-model generation (greedy, at most 40 tokens,
+   thinking off, on a lane) over the description alone classifies it: `retrieve` (it names what
+   the image shows), `exclude` with the positive form ("no people" -> "people", "not contains
+   letter BNM" -> "letters B, N, M") or `reason` (counts, comparisons, conditions). The
+   description is the question's explicit `prefilter.query`, else its `instructions`; each
+   distinct description is classified once per request; an unreadable reply is `retrieve`.
+1. **Prefilter**: as below (automatic above a size, or the request's own `prefilter`).
+2. **Rerank**: the reranker scores every item the prefilter kept. Its score only orders them.
+3. **Verify**: the chat model judges the reranker's top `ceil(verify * K)` items in one scoring
+   pass (the question restricted to them: a rank prompt listing only them, each_image prompts of
+   only those images). The top K are the verified items it judges relevant (rank: similarity at
+   least the question's `threshold`; noul: P >= 0.5), ordered by its value with the reranker's
+   order breaking ties. Verified-irrelevant items drop out and later verified ones fill in
+   (hence the 1.5 x K); fewer than K pass: fewer are returned, never unverified ones.
+
+- `exclude`: the description is replaced by the positive form wherever the question shows it
+  (instructions, state, prefilter query, the chat model's prompt; instructions that were the
+  description itself become "Does the image show {positive}?"). The prefilter keeps the images
+  *least* like the positive form (coarse rank 0 = least like it), the reranker scores them for
+  it, the chat model verifies the ones the reranker finds least like it, and the matches are the
+  verified images it judges *not* relevant to it: `noul` = 1 - P(positive), `rerank` = 1 -
+  score(positive), and `pipeline.stage0.inverted` says so.
+- `reason`: the chat model verifies everything the reranker kept, at most
+  `VELOX_PIPELINE_REASON_CAP` (32) or K if larger: relevance order is weak evidence for counts
+  and conditions.
+
+K is the question's `pipeline.k`, else a rank question's `limit`, else `VELOX_PIPELINE_K` (8).
+Per question, `"pipeline": {"k": 1..256, "verify": <factor 1..16> | false, "understand": bool}`;
+server defaults `VELOX_PIPELINE_VERIFY` (1.5; `false`: none) and `VELOX_PIPELINE_UNDERSTAND`
+(on; `0`: off). `"verify": false` stops after the reranker: its scores are the answers
+(`similarities` / `noul`), as before the pipeline, and no stage 0 runs.
+
+Answers keep the chat model's format with these additions:
+
+- rank: `similarities` holds the chat model's similarity for verified candidates (most similar
+  first), `null` for reranked-but-unverified ones (in reranker order) and for prefilter-skipped
+  ones; `ranking` lists only verified candidates at least `threshold`, at most K; `rerank` maps
+  every reranked candidate to its score; `coarse` / `prefilter` as with a prefilter;
+- each_image: a verified image's answer is the chat model's `{"type": "noul", "noul": p}`, an
+  unverified reranked image's `{"type": "noul", "noul": null}`; both carry `rerank`; skipped
+  images answer `{"skipped": "prefilter"}`; every image has `coarse` when a prefilter ran;
+- both: `pipeline: {"candidates", "reranked", "verified", "relevant", "k", "stage0"?: {"class",
+  "ms", "positive"?, "inverted"?}}`, and for each_image `top`: the image indexes of the top K.
+
+`usage` counts the reranker's prompt tokens and pairs and the chat model's verification as
+usual (stage 0's generation is not counted).
+
 `"judge"` on a question picks the judge: `"chat"` keeps the chat model (it behaves exactly as
-without the reranker: no automatic prefilter), `"rerank"` (or `"reranker"`) asks for the
+without the reranker: no automatic prefilter, no stages), `"rerank"` (or `"reranker"`) asks for the
 reranker (400 on a server without one or for a question it does not judge). Without the field
 the server's default applies: `VELOX_SYSTEMONE_JUDGE=chat|rerank`, unset = `rerank` when a
 reranker is loaded. Deploying with `VELOX_SYSTEMONE_JUDGE=chat` keeps existing traffic on the
 chat model while callers opt in per question with `"judge": "rerank"`. The reranker runs on the
-engine worker between chat forward calls, before the request takes a lane; a request whose
-questions all go to the reranker takes no lane.
+engine worker between chat forward calls, before the request takes a lane; stage 0 and the
+verification take one as any chat request does.
 
 **Prefilters.** An explicit `prefilter` runs as before and the reranker judges what it keeps. A
 reranker-judged question without one gets an automatic prefilter when it has many items: a rank
