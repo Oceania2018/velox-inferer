@@ -59,6 +59,11 @@ pub enum Op {
     AttentionWindows,
     PrevGate,
     RmsResidualAdd,
+    AttentionPool,
+    VitLayers,
+    LookupU8,
+    ProbePool,
+    VitLayersRope,
 }
 
 impl Op {
@@ -115,6 +120,11 @@ impl Op {
         Op::AttentionWindows,
         Op::PrevGate,
         Op::RmsResidualAdd,
+        Op::AttentionPool,
+        Op::VitLayers,
+        Op::LookupU8,
+        Op::ProbePool,
+        Op::VitLayersRope,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -171,6 +181,11 @@ impl Op {
             Op::AttentionWindows => "attention_windows",
             Op::PrevGate => "prev_gate",
             Op::RmsResidualAdd => "rms_residual_add",
+            Op::AttentionPool => "attention_pool",
+            Op::VitLayers => "vit_layers",
+            Op::LookupU8 => "lookup_u8",
+            Op::ProbePool => "probe_pool",
+            Op::VitLayersRope => "vit_layers_rope",
         }
     }
 }

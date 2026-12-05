@@ -12,7 +12,7 @@ fn open(path: &str) -> Result<Artifact> {
     Artifact::open(path).map_err(|e| Error::Config(e.to_string()))
 }
 
-fn required<'a>(a: &'a Args, key: &str) -> Result<&'a str> {
+pub(crate) fn required<'a>(a: &'a Args, key: &str) -> Result<&'a str> {
     a.get(key)
         .ok_or_else(|| Error::Config(format!("--{key} is required")))
 }
@@ -208,6 +208,54 @@ pub fn import_dspine(a: &Args) -> Result<ExitCode> {
     let quant = velox_models::qwen3_5::hf::DSpineQuant::parse(a.get("nvfp4").unwrap_or("mlp"))?;
     let t0 = std::time::Instant::now();
     let r = velox_models::qwen3_5::hf::import_dspine(dir, output, quant, &mut |line| {
+        eprintln!("[import] {line}")
+    })?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    println!(
+        "wrote {} ({:.2} GB; {} objects, {} bindings) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.objects,
+        r.bindings,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn import_fgclip2(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let quant = velox_models::qwen3_5::hf::ClipQuant::parse(a.get("fp8").unwrap_or("all"))?;
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::hf::import_fgclip2(dir, output, quant, &mut |line| {
+        eprintln!("[import] {line}")
+    })?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    println!(
+        "wrote {} ({:.2} GB; {} objects, {} bindings) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.objects,
+        r.bindings,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn import_qwen3_embedding(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let fp8 = match a.get("fp8").unwrap_or("all") {
+        "all" => true,
+        "none" => false,
+        other => return Err(Error::Config(format!("--fp8 must be all or none, got '{other}'"))),
+    };
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::hf::import_qwen3_embedding(dir, output, fp8, a.get("name"), &mut |line| {
         eprintln!("[import] {line}")
     })?;
     for (format, objects, bytes) in &r.formats {

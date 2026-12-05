@@ -353,6 +353,21 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> bool {
         self.inner.fuses_swiglu(gate, up, m)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_down(
+        &self,
+        x: &B::Buffer,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        mid: &mut B::Buffer,
+        y: &mut B::Buffer,
+        m: usize,
+        scratch: &mut B::Buffer,
+    ) -> Result<()> {
+        let name = if m > 1 { "swiglu_down m>1" } else { "swiglu_down m=1" };
+        self.time(name, || self.inner.swiglu_down(x, gate, up, down, mid, y, m, scratch))
+    }
     fn embed(
         &self,
         ids: &[u32],
@@ -402,6 +417,22 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("rms_norm", || {
             self.inner.rms_norm(x, w, y, rows, dim, eps, kind)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_rms_norm(
+        &self,
+        acc: &mut B::Buffer,
+        x: &B::Buffer,
+        w: &B::Buffer,
+        y: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        self.time("add_rms_norm", || {
+            self.inner.add_rms_norm(acc, x, w, y, rows, dim, eps, kind)
         })
     }
     fn rms_norm_gated(
@@ -475,6 +506,22 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("kv_load", || self.inner.kv_load(kc, vc, k, v, s))
     }
+    fn attention_cached_direct(&self, s: AttnShape) -> bool {
+        self.inner.attention_cached_direct(s)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cached(
+        &self,
+        q: &B::Buffer,
+        kc: &B::Buffer,
+        vc: &B::Buffer,
+        kf: &mut B::Buffer,
+        vf: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        self.time("attention_cached", || self.inner.attention_cached(q, kc, vc, kf, vf, out, s))
+    }
     fn state_pack(
         &self,
         src: &B::Buffer,
@@ -504,6 +551,67 @@ impl<B: Backend> Backend for Profiled<B> {
     }
     fn attention_full_precision(&self, s: FullAttnShape) -> velox_core::AttnPrecision {
         self.inner.attention_full_precision(s)
+    }
+    fn attention_pool(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("attention_pool", || {
+            self.inner.attention_pool(q, k, v, out, s, seqs)
+        })
+    }
+    fn probe_pool(
+        &self,
+        u: &B::Buffer,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+        s: velox_core::backend::ProbePoolShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("probe_pool", || self.inner.probe_pool(u, x, out, s, seqs))
+    }
+    fn lookup_u8(&self, src: &B::Buffer, lut: &B::Buffer, dst: &mut B::Buffer, len: usize) -> Result<()> {
+        self.time("lookup_u8", || self.inner.lookup_u8(src, lut, dst, len))
+    }
+    fn vit_scratch(&self, s: velox_core::VitShape) -> Vec<usize> {
+        self.inner.vit_scratch(s)
+    }
+    fn vit_layers(
+        &self,
+        x: &mut B::Buffer,
+        layers: &[velox_core::VitLayer<'_, B::Buffer>],
+        s: velox_core::VitShape,
+        scratch: &mut [B::Buffer],
+    ) -> Result<()> {
+        self.time("vit_layers", || self.inner.vit_layers(x, layers, s, scratch))
+    }
+    fn vit_layers_rope(
+        &self,
+        x: &mut B::Buffer,
+        layers: &[velox_core::VitLayer<'_, B::Buffer>],
+        s: velox_core::VitShape,
+        rope: velox_core::VitRope<'_, B::Buffer>,
+        scratch: &mut [B::Buffer],
+    ) -> Result<()> {
+        self.time("vit_layers_rope", || self.inner.vit_layers_rope(x, layers, s, rope, scratch))
+    }
+    fn attention_full_seqs(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        self.time("attention_full", || {
+            self.inner.attention_full_seqs(q, k, v, out, s, seqs)
+        })
     }
     fn conv1d_silu(
         &self,
@@ -760,6 +868,19 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("attention_ranges", || {
             self.inner.attention_ranges(q, kp, vp, out, ranges, s)
+        })
+    }
+    fn attention_causal_seqs(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        starts: &[u32],
+        s: velox_core::backend::SeqsAttnShape,
+    ) -> Result<()> {
+        self.time("attention_causal_seqs", || {
+            self.inner.attention_causal_seqs(q, k, v, out, starts, s)
         })
     }
     fn im2col_3x3s2(
