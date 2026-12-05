@@ -86,6 +86,7 @@ mod ffi {
         pub fn velox_cuda_graph_abort() -> i32;
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
+        pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
     }
 }
 
@@ -1730,6 +1731,10 @@ struct GraphStep {
     adopted: Vec<i32>,
 }
 
+/// Default size of the kernel scratch arena (`VELOX_SCRATCH_ARENA_MIB`): Qwen4-35B-A3B's CUA
+/// replay grew 340 MiB of scratch in all.
+const SCRATCH_ARENA_MIB: usize = 512;
+
 /// Bits 24..40 of a static step's key: its KV bucket (see `velox_core::graph_kv_index`).
 const GRAPH_KV_BITS: u64 = 0xffff << 24;
 
@@ -1949,6 +1954,18 @@ impl CudaBackend {
             unsafe { ffi::velox_cuda_set_device(device.index) },
             "cudaSetDevice",
         )?;
+        // Kernel scratch grows from an arena set aside now, while the device is still empty:
+        // under WSL a cudaMalloc once the attention pool has filled the device took up to 11 s
+        // mid-request (Qwen4 CUA prefill). VELOX_SCRATCH_ARENA_MIB sizes it (0: none).
+        let arena_mib = std::env::var("VELOX_SCRATCH_ARENA_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(SCRATCH_ARENA_MIB);
+        // SAFETY: plain value argument; the arena is optional, so a failure only logs.
+        let code = unsafe { ffi::velox_cuda_scratch_reserve(arena_mib << 20) };
+        if code != 0 {
+            eprintln!("cuda: scratch arena of {arena_mib} MiB not reserved (code {code})");
+        }
         let timing = timing::Timing::from_env();
         Ok(CudaBackend {
             device,
