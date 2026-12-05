@@ -826,6 +826,20 @@ impl ChatEngine for Reranking {
         Embedding.embed(inputs, max_tokens, truncate)
     }
 
+    fn relevance(&self) -> bool {
+        true
+    }
+
+    /// Image `i`'s logit is `-i` for every query: the coarse order is the request's.
+    fn relevance_coarse(&self, queries: &[&str], images: &[&[u8]], _: usize) -> Result<CoarseOutcome, ApiError> {
+        Ok(CoarseOutcome {
+            logits: queries.iter().map(|_| (0..images.len()).map(|i| -(i as f32)).collect()).collect(),
+            query_tokens: vec![3; queries.len()],
+            query_truncated: vec![false; queries.len()],
+            ..Default::default()
+        })
+    }
+
     fn reranker(&self) -> Option<&str> {
         Some("toy-rerank")
     }
@@ -972,14 +986,15 @@ fn the_pipeline_routes_by_the_understood_description() {
     assert_eq!(q["pipeline"]["verified"], 0);
     assert_eq!(q["images"][0], json!({"type": "noul", "noul": null, "verified": false, "rerank": 0.8}));
     assert!(!seen().iter().any(|l| l.starts_with("generate")), "{:?}", seen());
-    // Reason: the chat model verifies the reranker's top ceil(1.5 * 1) = 2 (both); P ~ 0.95, the
-    // reranker's order breaks the tie.
+    // Reason: the chat model verifies exactly the reranker's top K = 1 (verify 1 by default).
     let q = ask(images("two dogs", json!({"reasoning_top_k": 1})));
     assert_eq!(q["pipeline"]["stage0"]["class"], "reason", "{q}");
-    assert_eq!(q["pipeline"]["verified"], 2);
+    assert_eq!(q["pipeline"]["verified"], 1);
     assert_eq!(q["pipeline"]["top"], json!([0]));
-    assert_eq!(q["images"][1]["verified"], true);
-    assert!(q["images"][1]["noul"].as_f64().unwrap() > 0.9);
+    // K = 2: both verified; P ~ 0.95 each, the reranker's order breaks the tie.
+    let q = ask(images("two dogs", json!({"reasoning_top_k": 2})));
+    assert_eq!(q["pipeline"]["verified"], 2, "{q}");
+    assert_eq!(q["pipeline"]["top"], json!([0, 1]));
     // An exclusion with a base retrieves by the base; the chat model judges the original.
     RERANK_SEEN.lock().unwrap().clear();
     let q = ask(images("a street without cars", k1.clone()));
@@ -1016,4 +1031,50 @@ fn the_pipeline_routes_by_the_understood_description() {
     for bad in [json!({"verify": 0.5}), json!({"reasoning_top_k": 300}), json!({"understand": 1})] {
         assert_eq!(http(port, "POST", "/v1/systemone", &images("a dog", bad).to_string()).0, 400);
     }
+}
+
+#[test]
+fn many_images_get_the_sampled_cutoff() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(Reranking { calls: calls.clone() }));
+    // 40 images (above the automatic 32): IMG_A first, the rest score 0.2 with the reranker.
+    let images: Vec<String> = std::iter::once(IMG_A.to_string())
+        .chain((1..40).map(|i| format!("iVBORw0KGgo{i:02}AA=")))
+        .collect();
+    let body = |pre: Value| {
+        json!({"state": "photos", "images": images, "questions": {"q": {"type": "noul", "instructions": "a dog",
+            "each_image": true, "judge": "rerank", "pipeline": {"reasoning_top_k": 0}, "prefilter": pre}}})
+    };
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let q = &v["answers"]["q"];
+    // 10 segments of 4: heads 0.8, then 0.2, 0.2: only the first segment is kept, scored in the
+    // one reranker call that carried the probes.
+    let probe = &q["prefilter"]["probe"];
+    assert_eq!(probe["segments"], 10, "{out}");
+    assert_eq!(probe["kept_segments"], 1);
+    assert_eq!(probe["heads"][0], 0.8);
+    assert_eq!(q["prefilter"]["judged"], 4);
+    assert_eq!(q["pipeline"]["reranked"], 4);
+    assert_eq!(q["images"][10]["skipped"], "prefilter");
+    assert_eq!(q["images"][3]["rerank"], 0.2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A low threshold keeps every segment, up to max_keep; the kept images the probes did not
+    // cover go in a second call.
+    let (s, out) = http(port, "POST", "/v1/systemone",
+        &body(json!({"query": "a dog", "probe": {"min": 0.1, "max_keep": 30}})).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let q = &v["answers"]["q"];
+    assert_eq!(q["prefilter"]["probe"]["kept_segments"], 10, "{out}");
+    assert_eq!(q["prefilter"]["judged"], 30);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // An explicit top_k keeps the fixed cut; top_k with probe is a 400.
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(json!({"top_k": 5})).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["answers"]["q"]["prefilter"]["judged"], 5);
+    assert!(v["answers"]["q"]["prefilter"].get("probe").is_none());
+    assert_eq!(http(port, "POST", "/v1/systemone", &body(json!({"top_k": 5, "probe": {}})).to_string()).0, 400);
 }

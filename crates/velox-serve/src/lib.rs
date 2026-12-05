@@ -381,6 +381,19 @@ struct PrefilterRun {
     kind: systemone::Kind,
     /// `None`: no image-text model on this server, every image judged.
     ranked: Option<Ranked>,
+    /// The sampled cutoff still to decide (see [`systemone::Probe`]), and once decided, the
+    /// answer's `prefilter.probe`.
+    probe: Option<ProbeRun>,
+    probe_info: Option<Value>,
+}
+
+/// A sampled cutoff between the coarse ranking and the reranker: the images by coarse rank and
+/// the segment length.
+#[derive(Clone)]
+struct ProbeRun {
+    order: Vec<usize>,
+    seg_len: usize,
+    probe: systemone::Probe,
 }
 
 struct Ranked {
@@ -1084,7 +1097,7 @@ impl Server {
             .map(|(n, _)| n.clone())
             .collect();
         self.auto_prefilter(&mut req);
-        let pre = self.prefilter(&mut req, attachments, &inverted)?;
+        let mut pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
         let mut answers = Map::new();
@@ -1097,7 +1110,7 @@ impl Server {
         // The reranker's questions, scored before (and without) a lane; those it hands on to
         // verification come back into `req` restricted to the items the chat model checks.
         let (rr_tokens, rr_positions, plans) =
-            self.rerank_questions(&mut req, attachments, &mut answers, n_images, &understood)?;
+            self.rerank_questions(&mut req, attachments, &mut answers, n_images, &understood, &mut pre)?;
         input += rr_tokens;
         output += rr_positions;
         let t_lane = Instant::now();
@@ -1183,6 +1196,9 @@ impl Server {
                 Some(r) => {
                     entry["prefilter"] = json!({"judged": r.judged, "query_tokens": r.query_tokens,
                                                 "query_truncated": r.query_truncated});
+                    if let Some(info) = &p.probe_info {
+                        entry["prefilter"]["probe"] = info.clone();
+                    }
                     if let Some(list) = entry["images"].as_array_mut() {
                         for (i, a) in list.iter_mut().enumerate() {
                             if a.is_null() {
@@ -1259,7 +1275,7 @@ impl Server {
                 )));
             }
             for (name, kind, _) in asks {
-                out.insert(name, PrefilterRun { kind, ranked: None });
+                out.insert(name, PrefilterRun { kind, ranked: None, probe: None, probe_info: None });
             }
             return Ok(out);
         }
@@ -1290,9 +1306,28 @@ impl Server {
             } else {
                 logits
             };
-            // An inverted question's floor would read the wrong way round: none.
-            let floor = if inverted.contains(&name) { None } else { p.min_score };
-            let (order, picked) = systemone::candidates(by, p.top_k, floor);
+            // An inverted question's floor would read the wrong way round: none; nor does it
+            // probe (the reranker's heads would score what it excludes): it keeps the
+            // automatic number.
+            let inv = inverted.contains(&name);
+            let floor = if inv { None } else { p.min_score };
+            let top_k = if inv && p.probe.is_some() { auto_images_keep().min(p.top_k) } else { p.top_k };
+            let (order, mut picked) = systemone::candidates(by, top_k, floor);
+            // The sampled cutoff: the first `max_keep` images and every segment's head go on;
+            // the reranker decides the cut (`rerank_questions`).
+            let probe = p.probe.filter(|_| !inv).map(|pr| {
+                let n = order.len();
+                let seg_len = n.div_ceil(pr.segments).max(1);
+                picked = order.iter().copied().take(pr.max_keep).collect();
+                for s in 0..pr.segments {
+                    if let Some(&h) = order.get(s * seg_len) {
+                        if !picked.contains(&h) {
+                            picked.push(h);
+                        }
+                    }
+                }
+                ProbeRun { order: order.clone(), seg_len, probe: pr }
+            });
             let mut rank = vec![0usize; logits.len()];
             for (r, &i) in order.iter().enumerate() {
                 rank[i] = r;
@@ -1310,6 +1345,8 @@ impl Server {
                     query_tokens: coarse.query_tokens[k],
                     query_truncated: coarse.query_truncated[k],
                 }),
+                probe,
+                probe_info: None,
             });
             keep.insert(name, kept);
         }
@@ -1447,16 +1484,18 @@ impl Server {
                         min_score: None,
                         max_patches: 256,
                         instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                        probe: None,
                     })
                 }
                 _ => (n_images > auto_images()).then(|| systemone::Prefilter {
                     // The description may be in either (the image-text model cuts it to its
                     // text length): the question first, then the state.
                     query: format!("{}\n{}", q.instructions, q.state).chars().take(2000).collect(),
-                    top_k: auto_images_keep(),
+                    top_k: systemone::default_probe().max_keep,
                     min_score: None,
                     max_patches: 256,
                     instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                    probe: Some(systemone::default_probe()),
                 }),
             };
             req.questions[i].prefilter = p;
@@ -1475,6 +1514,7 @@ impl Server {
         answers: &mut Map<String, Value>,
         n_images: usize,
         understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+        pre: &mut std::collections::BTreeMap<String, PrefilterRun>,
     ) -> Result<(u64, u64, Vec<(String, pipeline::Plan)>), ApiError> {
         let loaded = self.engine.reranker().is_some();
         if let Some(q) = req.questions.iter().find(|q| q.judge == Some(systemone::Judge::Reranker)) {
@@ -1526,13 +1566,106 @@ impl Server {
             owners[g].push(qi);
         }
         let t = Instant::now();
-        let out = self.engine.rerank(&groups)?;
-        if out.scores.len() != groups.len() || out.scores.iter().zip(&groups).any(|(s, g)| s.len() != g.docs.len()) {
-            return Err(ApiError::internal("reranker: scores do not match the request"));
+        // The reranker over a selection of each group's documents (indexes into its `docs`).
+        let run = |sel: &[Vec<usize>]| -> Result<RerankOutcome, ApiError> {
+            let sub: Vec<RerankGroup<'_>> = groups
+                .iter()
+                .zip(sel)
+                .map(|(g, idx)| RerankGroup {
+                    instruction: g.instruction,
+                    query: g.query,
+                    docs: idx.iter().map(|&i| g.docs[i]).collect(),
+                })
+                .collect();
+            let o = self.engine.rerank(&sub)?;
+            if o.scores.len() != sub.len() || o.scores.iter().zip(&sub).any(|(s, g)| s.len() != g.docs.len()) {
+                return Err(ApiError::internal("reranker: scores do not match the request"));
+            }
+            Ok(o)
+        };
+        let image_of = |g: usize, i: usize| mine[owners[g][i]].image.unwrap_or(0);
+        let probes: Vec<Option<ProbeRun>> = names
+            .iter()
+            .zip(&groups)
+            .map(|(n, g)| {
+                let image = !g.docs.is_empty() && matches!(g.docs[0], RerankInput::Image(_));
+                pre.get(n).and_then(|p| p.probe.clone()).filter(|_| image)
+            })
+            .collect();
+        // Phase 1: everything, except that a probed question sends its first segment and every
+        // segment's head (the probes cost no pass of their own).
+        let mut sel: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+        for (g, grp) in groups.iter().enumerate() {
+            let all: Vec<usize> = (0..grp.docs.len()).collect();
+            sel.push(match &probes[g] {
+                None => all,
+                Some(pr) => {
+                    let first: std::collections::HashSet<usize> = pr.order.iter().copied().take(pr.seg_len).collect();
+                    let heads: std::collections::HashSet<usize> =
+                        (0..pr.probe.segments).filter_map(|s| pr.order.get(s * pr.seg_len).copied()).collect();
+                    all.into_iter().filter(|&i| first.contains(&image_of(g, i)) || heads.contains(&image_of(g, i))).collect()
+                }
+            });
         }
+        let first_out = run(&sel)?;
+        let mut got: Vec<Vec<Option<f32>>> = groups.iter().map(|g| vec![None; g.docs.len()]).collect();
+        for (g, (idx, sc)) in sel.iter().zip(&first_out.scores).enumerate() {
+            for (&i, &x) in idx.iter().zip(sc) {
+                got[g][i] = Some(x);
+            }
+        }
+        let (mut tokens, mut prepare_ms, mut model_ms) = (first_out.tokens, first_out.prepare_ms, first_out.model_ms);
+        // The cut, then phase 2: the kept images not scored yet.
+        let mut keep: Vec<Vec<usize>> = groups.iter().map(|g| (0..g.docs.len()).collect()).collect();
+        let mut second: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
+        for g in 0..groups.len() {
+            let Some(pr) = &probes[g] else { continue };
+            let at: std::collections::HashMap<usize, usize> = (0..groups[g].docs.len()).map(|i| (image_of(g, i), i)).collect();
+            let heads: Vec<f32> = (0..pr.probe.segments)
+                .filter_map(|s| pr.order.get(s * pr.seg_len))
+                .map(|img| at.get(img).and_then(|&i| got[g][i]).unwrap_or(0.0))
+                .collect();
+            let segs = pipeline::probe_cut(&heads, pr.probe.min);
+            let n = (segs * pr.seg_len).min(pr.order.len()).min(pr.probe.max_keep);
+            let kept: std::collections::HashSet<usize> = pr.order.iter().copied().take(n).collect();
+            keep[g] = (0..groups[g].docs.len()).filter(|&i| kept.contains(&image_of(g, i))).collect();
+            second[g] = keep[g].iter().copied().filter(|&i| got[g][i].is_none()).collect();
+            if let Some(run) = pre.get_mut(&names[g]) {
+                if let Some(r) = run.ranked.as_mut() {
+                    r.judged = keep[g].len();
+                }
+                let round4 = |x: f32| (f64::from(x) * 1e4).round() / 1e4;
+                run.probe_info = Some(json!({"segments": heads.len(), "segment_len": pr.seg_len,
+                    "heads": heads.iter().map(|&h| round4(h)).collect::<Vec<_>>(),
+                    "kept_segments": segs, "min": pr.probe.min, "max_keep": pr.probe.max_keep}));
+            }
+        }
+        if second.iter().any(|v| !v.is_empty()) {
+            let o = run(&second)?;
+            for (g, (idx, sc)) in second.iter().zip(&o.scores).enumerate() {
+                for (&i, &x) in idx.iter().zip(sc) {
+                    got[g][i] = Some(x);
+                }
+            }
+            tokens += o.tokens;
+            prepare_ms += o.prepare_ms;
+            model_ms += o.model_ms;
+        }
+        let out = RerankOutcome { scores: Vec::new(), tokens, prepare_ms, model_ms };
+        let finals: Vec<(Vec<f32>, Vec<usize>)> = (0..groups.len())
+            .map(|g| {
+                let scores = keep[g].iter().map(|&i| got[g][i].unwrap_or(0.0)).collect();
+                let owned = if probes[g].is_some() { keep[g].iter().map(|&i| owners[g][i]).collect() } else { owners[g].clone() };
+                (scores, owned)
+            })
+            .collect();
         let mut positions = 0u64;
         let mut plans = Vec::new();
-        for ((g, owned), name) in out.scores.iter().zip(&owners).zip(&names) {
+        for (gi, name) in names.iter().enumerate() {
+            let (g, owned) = (&finals[gi].0, &finals[gi].1);
+            if owned.is_empty() {
+                continue;
+            }
             let first = &mine[owned[0]];
             positions += g.len() as u64;
             let settings = pipeline::Settings::of(first);

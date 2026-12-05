@@ -13,10 +13,10 @@
 //!    `base`, or (no base) the images least like `excluded`;
 //! 2. **rerank**: the reranker scores every item kept; its score only orders them;
 //! 3. **verify** (`exclude`, `reason`; rank questions that ask for it): the chat model judges the
-//!    ORIGINAL description (it understands negation and counts) on the reranker's top
-//!    `ceil(verify * K)`; the top K are the verified items it judges relevant, by its value (the
-//!    reranker's order breaks ties), never padded with unverified ones. `retrieve` stops after
-//!    the reranker: its top K are the reranker's, marked unverified.
+//!    ORIGINAL description (it understands negation and counts) on the reranker's top K (`verify`
+//!    times K; 1 by default); the top K are the verified items it judges relevant, by its value
+//!    (the reranker's order breaks ties), fewer when some fail, never padded with unverified
+//!    ones. `retrieve` stops after the reranker: its top K are the reranker's, marked unverified.
 //!
 //! Nothing compares a reranker score with a threshold. This module holds the parts without the
 //! server: settings, stage 0 (prompts, parsing, the cache), which items the chat model verifies,
@@ -36,10 +36,29 @@ pub fn default_k() -> usize {
     *N.get_or_init(|| env_parse("VELOX_PIPELINE_K").unwrap_or(8))
 }
 
-/// The verification batch as a factor of K (`VELOX_PIPELINE_VERIFY`, >= 1, default 1.5).
+/// The verification batch as a factor of K (`VELOX_PIPELINE_VERIFY`, >= 1, default 1: the chat
+/// model verifies exactly the reranker's top K, and the top K are those it judges relevant).
 pub fn default_verify() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_parse::<f64>("VELOX_PIPELINE_VERIFY").filter(|x| *x >= 1.0).unwrap_or(1.5))
+    *V.get_or_init(|| env_parse::<f64>("VELOX_PIPELINE_VERIFY").filter(|x| *x >= 1.0).unwrap_or(1.0))
+}
+
+/// The sampled cutoff (see `systemone::Probe`): how many segments to keep from the reranker's
+/// scores of their heads. The first is always kept; a later one is kept while its head scores at
+/// least `min`, and also when its head is below but the next head is not (one low head alone does
+/// not cut); the cut falls before the first of two consecutive low heads (the last head counts as
+/// followed by a low one).
+pub fn probe_cut(heads: &[f32], min: f32) -> usize {
+    let mut kept = heads.len().min(1);
+    for s in 1..heads.len() {
+        let low = heads[s] < min;
+        let next_low = heads.get(s + 1).is_none_or(|&h| h < min);
+        if low && next_low {
+            break;
+        }
+        kept = s + 1;
+    }
+    kept
 }
 
 /// Whether stage 0 runs by default (`VELOX_PIPELINE_UNDERSTAND`, default on; `0` / `false` off).
@@ -406,6 +425,18 @@ mod tests {
         assert_eq!(q.keys, ["retrieve", "exclude", "reason"]);
         assert!(q.request.to_string().contains("no people"));
         assert_eq!(exclude_request("x")["max_tokens"], 24);
+    }
+
+    #[test]
+    fn the_probe_cuts_at_two_low_heads() {
+        // Kept while heads pass; one low head alone does not cut.
+        assert_eq!(probe_cut(&[0.9, 0.6, 0.2, 0.5, 0.1, 0.1, 0.8], 0.3), 4);
+        assert_eq!(probe_cut(&[0.9, 0.2, 0.1, 0.9], 0.3), 1);
+        // The first segment always; a low last head counts as followed by a low one.
+        assert_eq!(probe_cut(&[0.1, 0.1], 0.3), 1);
+        assert_eq!(probe_cut(&[0.9, 0.9, 0.2], 0.3), 2);
+        assert_eq!(probe_cut(&[0.9, 0.9, 0.9], 0.3), 3);
+        assert_eq!(probe_cut(&[], 0.3), 0);
     }
 
     #[test]

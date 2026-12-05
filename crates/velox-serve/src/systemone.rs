@@ -81,6 +81,20 @@ pub struct Prefilter {
     /// [`DEFAULT_RANK_INSTRUCTION`]). A short task statement ranks better than the question's
     /// full instructions.
     pub instruction: String,
+    /// each_image with the reranker: the sampled cutoff instead of a fixed `top_k` (which is then
+    /// `max_keep`); see [`Probe`].
+    pub probe: Option<Probe>,
+}
+
+/// The sampled cutoff of an each_image prefilter (extension; reranker-judged questions): the
+/// image-text model ranks every image, the ranked list is cut into `segments` equal segments,
+/// the reranker scores each segment's first image, and the segments are kept from the top until
+/// two consecutive heads score below `min` (the first segment always; at most `max_keep` images).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probe {
+    pub segments: usize,
+    pub min: f32,
+    pub max_keep: usize,
 }
 
 /// The instruction of a rank prefilter's query embedding when the request gives none.
@@ -1085,8 +1099,19 @@ fn parse_prefilter(
         }
     };
     let most = if rank { MAX_RANK_CANDIDATES } else { MAX_EACH_IMAGE_PROMPTS };
-    let top_k = int("top_k", 1, most as u64)?
-        .ok_or_else(|| bad_request(format!("{param}.top_k is required")))?;
+    let probe = match p.get("probe") {
+        None | Some(Value::Null) => None,
+        Some(_) if rank => return Err(bad_request(format!("{param}.probe applies to each_image questions"))),
+        Some(v) => Some(parse_probe(v, &format!("{param}.probe"))?),
+    };
+    let top_k = match (int("top_k", 1, most as u64)?, probe) {
+        (Some(_), Some(_)) => {
+            return Err(bad_request(format!("{param}: top_k and probe exclude each other")));
+        }
+        (Some(k), None) => k,
+        (None, Some(pr)) => pr.max_keep,
+        (None, None) => return Err(bad_request(format!("{param}.top_k is required"))),
+    };
     let max_patches = int("max_num_patches", 64, 4096)?.unwrap_or(256);
     // A sigmoid score in [0, 1] for images; a cosine in [-1, 1] for rank candidates.
     let floor = if rank { -1.0 } else { 0.0 };
@@ -1111,7 +1136,48 @@ fn parse_prefilter(
         min_score,
         max_patches,
         instruction,
+        probe,
     }))
+}
+
+/// The defaults of the sampled cutoff (`VELOX_RERANK_PROBE_SEGMENTS` 10, `_MIN` 0.3, `_MAX_KEEP` 64).
+pub fn default_probe() -> Probe {
+    fn env<T: std::str::FromStr>(k: &str) -> Option<T> {
+        std::env::var(k).ok().and_then(|v| v.parse().ok())
+    }
+    static P: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
+    *P.get_or_init(|| Probe {
+        segments: env("VELOX_RERANK_PROBE_SEGMENTS").filter(|n| (2..=64).contains(n)).unwrap_or(10),
+        min: env("VELOX_RERANK_PROBE_MIN").filter(|x: &f32| (0.0..=1.0).contains(x)).unwrap_or(0.3),
+        max_keep: env("VELOX_RERANK_PROBE_MAX_KEEP").filter(|n| (1..=MAX_EACH_IMAGE_PROMPTS).contains(n)).unwrap_or(64),
+    })
+}
+
+/// `prefilter.probe`: `{"segments": 2..64, "min": 0..1, "max_keep": 1..256}`, each optional.
+fn parse_probe(v: &Value, param: &str) -> Result<Probe, ApiError> {
+    if !v.is_object() {
+        return Err(bad_request(format!("{param} must be an object")));
+    }
+    let mut pr = default_probe();
+    if let Some(x) = v.get("segments").filter(|x| !x.is_null()) {
+        pr.segments = x
+            .as_u64()
+            .filter(|n| (2..=64).contains(n))
+            .ok_or_else(|| bad_request(format!("{param}.segments must be an integer in [2, 64]")))? as usize;
+    }
+    if let Some(x) = v.get("min").filter(|x| !x.is_null()) {
+        pr.min = x
+            .as_f64()
+            .filter(|m| (0.0..=1.0).contains(m))
+            .ok_or_else(|| bad_request(format!("{param}.min must be a number in [0, 1]")))? as f32;
+    }
+    if let Some(x) = v.get("max_keep").filter(|x| !x.is_null()) {
+        pr.max_keep = x
+            .as_u64()
+            .filter(|n| (1..=MAX_EACH_IMAGE_PROMPTS as u64).contains(n))
+            .ok_or_else(|| bad_request(format!("{param}.max_keep must be an integer in [1, 256]")))? as usize;
+    }
+    Ok(pr)
 }
 
 /// The encoded bytes of an image part of [`Request::images`]: a base64 data URL, or a reference
