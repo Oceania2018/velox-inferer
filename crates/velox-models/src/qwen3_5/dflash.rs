@@ -86,6 +86,9 @@ pub struct DFlashConfig {
     pub eps: f32,
     pub theta: f32,
     pub window: usize,
+    /// Draft rows attend causally within their block (`is_causal`, Qwen4's drafter); otherwise
+    /// every row sees the whole block.
+    pub causal: bool,
     /// Target blocks whose residual outputs form the conditioning features, in order.
     pub target_layers: Vec<usize>,
     pub mask_token: u32,
@@ -150,6 +153,7 @@ impl DFlashConfig {
             eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             theta: v["rope_parameters"]["rope_theta"].as_f64().unwrap_or(1e7) as f32,
             window: field(v, "sliding_window")?,
+            causal: v["is_causal"].as_bool().unwrap_or(false),
             target_layers,
             mask_token: field(d, "mask_token_id")? as u32,
             conv_group: field(d, "conv_group_size")?,
@@ -435,20 +439,35 @@ impl<B: Backend> DFlashModel<B> {
             let obj = art
                 .object(&id)
                 .ok_or_else(|| Error::Config(format!("missing object {id}")))?;
-            let ok = matches!(&obj.kind, ObjectKind::Tensor { shape, format, layout }
-                if shape.len() == 2 && shape[1] as usize == cfg.rank
-                    && WeightFormat::from_names(format, layout).ok() == Some(WeightFormat::Bf16));
-            if !ok || range.is_some() {
-                return Err(Error::Config(format!(
-                    "{name}: expected bf16 [vocab, rank]"
-                )));
-            }
+            // bf16 as stored, or any row format decoded and rounded to bf16 (Qwen4's are q8_g32).
+            let fmt = match &obj.kind {
+                ObjectKind::Tensor { shape, format, layout }
+                    if shape.len() == 2 && shape[1] as usize == cfg.rank && range.is_none() =>
+                {
+                    WeightFormat::from_names(format, layout).ok().map(|f| (f, shape[0] as usize))
+                }
+                _ => None,
+            };
+            let Some((fmt, rows)) = fmt else {
+                return Err(Error::Config(format!("{name}: expected [vocab, rank]")));
+            };
             let raw = art
                 .read_object(&id)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            Ok(raw
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            if fmt == WeightFormat::Bf16 {
+                return Ok(raw
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect());
+            }
+            let vals = velox_core::format::decode_rows(fmt, &raw, rows, cfg.rank, 0, rows)?;
+            Ok(vals
+                .iter()
+                .map(|v| {
+                    // Round to nearest even.
+                    let bits = v.to_bits();
+                    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+                })
                 .collect())
         };
         let pred = codebook(&l, "dflash2/candidate_selector/predecessor_codebook")?;
@@ -930,7 +949,7 @@ impl<B: Backend> DFlashModel<B> {
                         ctx_lo: st.lo,
                         window: c.window,
                         ring: c.window,
-                        causal: false,
+                        causal: c.causal,
                     },
                 )?;
                 b.linear(&dw.attn, &self.view(&l.output), &mut dw.z, w)?;
@@ -1112,7 +1131,7 @@ impl<B: Backend> DFlashModel<B> {
                             ctx_lo: st.lo,
                             window: c.window,
                             ring: c.window,
-                            causal: false,
+                            causal: c.causal,
                         },
                     )?;
                     b.copy(&dw.sattn, 0, &mut dw.attn, r * qd, w * qd)?;

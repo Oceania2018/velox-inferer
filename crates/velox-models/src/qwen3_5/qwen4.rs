@@ -46,6 +46,8 @@ pub(super) struct Q4Bufs<B: Backend> {
     scratch: Option<B::Buffer>,
     /// Axis-major `[3, blocks]` rotary positions of the blocks a chunk pools.
     block_pos: B::Buffer,
+    /// DFlash features of a batch being assembled (`verify_batch`, `mixed_step`).
+    feat_tmp: Option<B::Buffer>,
 }
 
 /// Host-side Qwen4 state of a session.
@@ -91,6 +93,7 @@ impl<B: Backend> Qwen35Text<B> {
             sel: a(t * sel_len)?,
             scratch: None,
             block_pos: a(3 * t.div_ceil(q.qsa.ratio) + 3)?,
+            feat_tmp: None,
         }))
     }
 
@@ -293,15 +296,28 @@ impl<B: Backend> Qwen35Text<B> {
                     norm,
                     ..
                 } => {
+                    // A verify window's qkv and a/b rows go to the session's record, and its
+                    // recurrences advance into scratch state (the session keeps the state before
+                    // the window; commit replays the kept prefix).
+                    let Session { spec, conv: s_conv, ssm: s_ssm, q4_spec, .. } = &mut *s;
+                    let recording = spec.as_ref().is_some_and(|sp| sp.recording);
+                    let (qkv_buf, ab_buf, mut state_out) =
+                        match (recording, q4_spec.as_mut(), ws.spec_state.as_mut()) {
+                            (true, Some(rec), Some((sc, ss))) => {
+                                let Q4Spec { qkv: rq, conv_out: ro, ab: ra, .. } = &mut **rec;
+                                (&mut rq[gi], &mut ra[gi], Some((sc, ss, &mut ro[gi])))
+                            }
+                            _ => (&mut ws.qkv, &mut ws.ab, None),
+                        };
                     gdn_projections(
                         b,
                         |d| w.view(d),
                         &ws.h,
                         None,
                         None,
-                        (qkv, &mut ws.qkv),
+                        (qkv, &mut *qkv_buf),
                         (z, &mut ws.z),
-                        (ab, &mut ws.ab),
+                        (ab, &mut *ab_buf),
                         &mut ws.conv_out,
                         t,
                     )?;
@@ -322,18 +338,18 @@ impl<B: Backend> Qwen35Text<B> {
                             row0,
                         };
                         let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
-                        b.conv1d_silu(&ws.qkv, cw, &mut s.conv[gi], &mut ws.conv_out, cs)?;
-                        b.gated_delta_net(
-                            &ws.conv_out,
-                            &ws.ab,
-                            al,
-                            dt,
-                            &mut s.ssm[gi],
-                            &mut ws.o,
-                            gs,
-                        )?;
+                        match &mut state_out {
+                            Some((sc, ss, so)) => {
+                                b.conv1d_silu_from(qkv_buf, cw, &s_conv[gi], sc, so, cs)?;
+                                b.gated_delta_net_out(so, ab_buf, al, dt, &s_ssm[gi], ss, &mut ws.o, gs)?;
+                            }
+                            None => {
+                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
+                                b.gated_delta_net(&ws.conv_out, ab_buf, al, dt, &mut s_ssm[gi], &mut ws.o, gs)?;
+                            }
+                        }
                         for cp in snaps.iter_mut().filter(|cp| cp.pos == pos0 + end) {
-                            cp.put_layer(b, gi, &s.conv[gi], &s.ssm[gi])?;
+                            cp.put_layer(b, gi, &s_conv[gi], &s_ssm[gi])?;
                         }
                         row0 = end;
                     }
@@ -481,22 +497,28 @@ impl<B: Backend> Qwen35Text<B> {
         // gn -> xn, its convolution -> gate.
         b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut q4.xn, t, st, hd, c.eps)?;
         let hist = pc.history();
+        let dshape = DilatedConvShape {
+            tokens: t,
+            channels: wide,
+            width: pc.conv_width,
+            dilation: pc.dilation,
+        };
+        let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
+        if recording {
+            // A verify window: the convolution runs on a copy of the history and its input rows
+            // are recorded for commit; the session keeps the history and context before it.
+            let rec = s.q4_spec.as_mut().expect("verify allocates the record");
+            b.copy(&s.conv[conv_i], 0, &mut rec.ple_state, 0, hist * wide)?;
+            b.copy(&q4.xn, 0, &mut rec.ple_gn, 0, t * wide)?;
+            b.conv1d_dilated_silu(&q4.xn, w.param(pw.conv), &mut rec.ple_state, &mut q4.gate, dshape)?;
+            b.add(&mut q4.r, &q4.ple_gv, t * wide)?;
+            return b.add(&mut q4.r, &q4.gate, t * wide);
+        }
         let snapping = cuts.len() > 1 || snaps.iter().any(|cp| cp.pos == pos0 + t);
         if snapping {
             b.copy(&s.conv[conv_i], 0, &mut q4.ple_prev, 0, hist * wide)?;
         }
-        b.conv1d_dilated_silu(
-            &q4.xn,
-            w.param(pw.conv),
-            &mut s.conv[conv_i],
-            &mut q4.gate,
-            DilatedConvShape {
-                tokens: t,
-                channels: wide,
-                width: pc.conv_width,
-                dilation: pc.dilation,
-            },
-        )?;
+        b.conv1d_dilated_silu(&q4.xn, w.param(pw.conv), &mut s.conv[conv_i], &mut q4.gate, dshape)?;
         if snapping {
             // The history at a cut `k`: the last `hist` rows of [previous history; gn rows].
             for &k in cuts {
@@ -787,5 +809,284 @@ impl<B: Backend> Qwen35Text<B> {
         } else {
             b.attention(&ws.qn, kc, vc, &mut ws.attn, shape)
         }
+    }
+}
+
+/// A Qwen4 session's speculative-verify record (allocated with its first verify): what `commit`
+/// replays a kept prefix from. Each session has its own, so several sessions can be verified
+/// before any of them is committed (`verify_batch`, `mixed_step`).
+pub(super) struct Q4Spec<B: Backend> {
+    /// Per GDN layer `[VERIFY_MAX, *]`: the window's raw qkv, conv outputs and a/b rows.
+    qkv: Vec<B::Buffer>,
+    conv_out: Vec<B::Buffer>,
+    ab: Vec<B::Buffer>,
+    /// The PLE convolution's normalised input rows of the window `[VERIFY_MAX, wide]`, the
+    /// convolution history the window ran on (a copy; the session keeps the one before it) and
+    /// two slots of scratch for the n-gram context.
+    ple_gn: B::Buffer,
+    ple_state: B::Buffer,
+    hist_tmp: B::Buffer,
+    /// The window's ids (the n-gram context after a kept prefix comes from them).
+    ids: Vec<u32>,
+}
+
+impl<B: Backend> Qwen35Text<B> {
+    fn q4_ensure_spec(&self, b: &B, s: &mut Session<B>) -> Result<()> {
+        if s.q4_spec.is_some() {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let gdn = s.ssm.len();
+        let rows = |n: usize| -> Result<Vec<B::Buffer>> {
+            (0..gdn).map(|_| b.alloc(VERIFY_MAX * n)).collect()
+        };
+        let hist = self.q4().ple.map_or(1, |p| p.history());
+        s.q4_spec = Some(Box::new(Q4Spec {
+            qkv: rows(c.gdn_qkv())?,
+            conv_out: rows(c.gdn_qkv())?,
+            ab: rows(2 * c.gdn_v_heads)?,
+            ple_gn: b.alloc(VERIFY_MAX * c.wide())?,
+            ple_state: b.alloc(hist * c.wide())?,
+            hist_tmp: b.alloc(2)?,
+            ids: Vec::new(),
+        }));
+        Ok(())
+    }
+
+    /// The final mixer of rows `0 .. t` of the residual into `out` (`[t, hidden]`).
+    fn q4_final_rows(&self, b: &B, q4: &mut Q4Bufs<B>, out: &mut B::Buffer, t: usize) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = self.q4();
+        let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
+        b.rms_norm_groups(&q4.r, w.param(hc.norm), &mut q4.xn, t, q.streams, c.hidden, c.eps)?;
+        b.linear(&q4.xn, &w.view(&hc.down), &mut q4.lo, t)?;
+        b.silu(&mut q4.lo, t * q.hc_rank)?;
+        b.linear(&q4.lo, &w.view(&hc.up), &mut q4.gate, t)?;
+        b.hc_mix(&q4.xn, &q4.gate, out, t, q.streams, c.hidden)
+    }
+
+    /// [`Self::verify`] of a Qwen4 model (eager; the window's GDN rows go to the session's own
+    /// record).
+    pub(super) fn verify_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        ids: &[u32],
+        k: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.verify_rows_qwen4(b, s, ws, ids)?;
+        let c = &self.cfg;
+        let t = ids.len();
+        b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)?;
+        b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k)
+    }
+
+    /// The forward pass of a verify window: final-mixed rows in `ws.hidden`.
+    fn verify_rows_qwen4(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>, ids: &[u32]) -> Result<()> {
+        let t = ids.len();
+        if t == 0 || t > VERIFY_MAX || t > ws.max_tokens {
+            return Err(Error::Shape(format!("verify takes 1..={VERIFY_MAX} tokens, got {t}")));
+        }
+        if s.pos + t > s.capacity {
+            return Err(Error::Config(format!(
+                "{} + {t} tokens exceed session capacity {}",
+                s.pos, s.capacity
+            )));
+        }
+        self.ensure_spec(s)?;
+        self.ensure_spec_state(b, ws)?;
+        self.q4_ensure_spec(b, s)?;
+        s.prepare_kv(b, s.pos, s.pos + t)?;
+        {
+            let Session { spec, pos, q4_spec, .. } = &mut *s;
+            let sp = spec.as_mut().expect("allocated above");
+            sp.pos0 = *pos;
+            sp.tokens = t;
+            sp.recording = true;
+            sp.batch_row0 = None;
+            q4_spec.as_mut().expect("allocated above").ids = ids.to_vec();
+        }
+        let r = self.chunk_qwen4(b, s, ws, Ids::Host(ids), 0, None, &[], &mut []);
+        if let Some(sp) = s.spec.as_mut() {
+            sp.recording = false;
+        }
+        r?;
+        ws.last_row = t - 1;
+        let Workspace { q4, hidden, .. } = &mut *ws;
+        self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), hidden, t)
+    }
+
+    /// [`Self::commit`] of a Qwen4 model: replays the kept prefix's GDN rows and moves the PLE
+    /// history and n-gram context past it.
+    pub(super) fn commit_qwen4(&self, b: &B, s: &mut Session<B>, keep: usize) -> Result<()> {
+        let c = &self.cfg;
+        let n_gdn = s.ssm.len();
+        let Session { spec, conv, ssm, pos, q4_spec, .. } = &mut *s;
+        let sp = spec
+            .as_mut()
+            .ok_or_else(|| Error::Config("commit without verify".into()))?;
+        let rec = q4_spec
+            .as_mut()
+            .ok_or_else(|| Error::Config("commit without verify rows".into()))?;
+        if keep > sp.tokens {
+            return Err(Error::Shape(format!("commit {keep} of a {}-token window", sp.tokens)));
+        }
+        if keep > 0 {
+            let gdn_params = self.w.layers.iter().filter_map(|l| match &l.mixer {
+                Mixer::Gdn { a_log, dt_bias, .. } => Some((*a_log, *dt_bias)),
+                _ => None,
+            });
+            let (gdn_conv, ple) = conv.split_at_mut(n_gdn);
+            let mut layers: Vec<GdnReplayLayer<'_, B::Buffer>> = gdn_conv
+                .iter_mut()
+                .zip(ssm.iter_mut())
+                .zip(gdn_params)
+                .enumerate()
+                .map(|(gi, ((cs, ss), (a_log, dt_bias)))| GdnReplayLayer {
+                    qkv: &rec.qkv[gi],
+                    conv_out: &rec.conv_out[gi],
+                    ab: &rec.ab[gi],
+                    a_log: self.w.param(a_log),
+                    dt_bias: self.w.param(dt_bias),
+                    conv_state: cs,
+                    ssm: ss,
+                })
+                .collect();
+            b.gdn_replay(
+                &mut layers,
+                ConvShape {
+                    tokens: keep,
+                    channels: c.gdn_qkv(),
+                    width: c.conv_width,
+                    row0: 0,
+                },
+                GdnShape {
+                    tokens: keep,
+                    k_heads: c.gdn_k_heads,
+                    v_heads: c.gdn_v_heads,
+                    k_dim: c.gdn_k_dim,
+                    v_dim: c.gdn_v_dim,
+                    row0: 0,
+                },
+            )?;
+            if let (Some(pc), [state, hist]) = (self.q4().ple, ple) {
+                // History: the last `h` rows of [history before the window; kept gn rows].
+                let (h, wide) = (pc.history(), c.wide());
+                for j in 0..h {
+                    let r = keep + j;
+                    if r < h {
+                        b.copy(state, r * wide, &mut rec.ple_state, j * wide, wide)?;
+                    } else {
+                        b.copy(&rec.ple_gn, (r - h) * wide, &mut rec.ple_state, j * wide, wide)?;
+                    }
+                }
+                b.copy(&rec.ple_state, 0, state, 0, h * wide)?;
+                // n-gram context: the last two ids of [context; kept ids].
+                let ids = &rec.ids;
+                if keep >= 2 {
+                    b.write_at(hist, 0, &[f32::from_bits(ids[keep - 2]), f32::from_bits(ids[keep - 1])])?;
+                } else {
+                    b.copy(hist, 1, &mut rec.hist_tmp, 0, 1)?;
+                    b.write_at(&mut rec.hist_tmp, 1, &[f32::from_bits(ids[0])])?;
+                    b.copy(&rec.hist_tmp, 0, hist, 0, 2)?;
+                }
+            }
+        }
+        *pos = sp.pos0 + keep;
+        Ok(())
+    }
+
+    /// [`Self::verify_batch`] of a Qwen4 model: one verify per session (each keeps its own
+    /// record), the DFlash features of window `i` moved to rows `feat0 + (earlier windows)`.
+    pub(super) fn verify_batch_qwen4(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+        feat0: usize,
+    ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
+        let c = &self.cfg;
+        let cols = ws.capture.len() * c.hidden;
+        let total: usize = feat0 + windows.iter().map(|w| w.len()).sum::<usize>();
+        if cols > 0 {
+            let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+            if q4.feat_tmp.as_ref().is_none_or(|f| b.len(f) < total * cols) {
+                q4.feat_tmp = Some(b.alloc(ws.max_tokens * cols)?);
+            }
+            if feat0 > 0 {
+                let (f, tmp) = (ws.features.as_ref().expect("capture"), q4.feat_tmp.as_mut().expect("above"));
+                b.copy(f, 0, tmp, 0, feat0 * cols)?;
+            }
+        }
+        let mut out = Vec::with_capacity(windows.len());
+        let mut row = feat0;
+        for (s, w) in sessions.iter_mut().zip(windows) {
+            out.push(self.verify_qwen4(b, s, ws, w, k, limit)?);
+            if cols > 0 {
+                let Workspace { features, q4, .. } = &mut *ws;
+                let tmp = q4.as_mut().expect("Qwen4").feat_tmp.as_mut().expect("above");
+                b.copy(features.as_ref().expect("capture"), 0, tmp, row * cols, w.len() * cols)?;
+            }
+            row += w.len();
+        }
+        if cols > 0 {
+            let Workspace { features, q4, .. } = &mut *ws;
+            let tmp = q4.as_ref().expect("Qwen4").feat_tmp.as_ref().expect("above");
+            b.copy(tmp, 0, features.as_mut().expect("capture"), 0, total * cols)?;
+        }
+        Ok(out)
+    }
+
+    /// [`Self::mixed_step`] of a Qwen4 model: the prefill chunk, then each window's verify.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn mixed_step_qwen4(
+        &self,
+        b: &B,
+        prefill: PrefillChunk<'_, '_, B>,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+    ) -> Result<(Option<Vec<(u32, f32)>>, Vec<Vec<Vec<(u32, f32)>>>)> {
+        let tp = prefill.ids.len();
+        let ps = prefill.session;
+        if ps.pos + tp > ps.capacity || tp == 0 || tp > ws.max_tokens {
+            return Err(Error::Config(format!(
+                "mixed step: {} + {tp} tokens (capacity {}, workspace {})",
+                ps.pos, ps.capacity, ws.max_tokens
+            )));
+        }
+        ps.prepare_kv(b, ps.pos, ps.pos + tp)?;
+        for cp in prefill.snaps.iter_mut().filter(|cp| cp.pos == ps.pos) {
+            ps.snapshot_into(b, cp)?;
+        }
+        self.chunk_qwen4(
+            b,
+            ps,
+            ws,
+            Ids::Host(prefill.ids),
+            0,
+            prefill.positions,
+            prefill.inserts,
+            prefill.snaps,
+        )?;
+        let cands = if prefill.candidates {
+            ws.last_row = tp - 1;
+            Some(self.candidates(b, ws, k, limit)?)
+        } else {
+            None
+        };
+        let rows = if windows.is_empty() {
+            Vec::new()
+        } else {
+            self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, tp)?
+        };
+        Ok((cands, rows))
     }
 }

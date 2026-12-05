@@ -67,6 +67,8 @@ pub struct Session<B: Backend> {
     pub layers: Option<usize>,
     /// Qwen4's host-side state (see `qwen4`).
     q4: qwen4::Q4Session,
+    /// Qwen4's speculative-verify record (allocated with the first verify).
+    q4_spec: Option<Box<qwen4::Q4Spec<B>>>,
 }
 
 /// Up to this many tokens (decode, verify) adjacent projections run as one fused linear; larger
@@ -1217,6 +1219,7 @@ impl<B: Backend> Qwen35Text<B> {
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             layers: None,
             q4: qwen4::Q4Session::default(),
+            q4_spec: None,
             paging: paged.then(|| {
                 let chunk = b.vm_chunk_len();
                 paging::KvPaging::new(chunk, kv_len.div_ceil(chunk))
@@ -2291,6 +2294,9 @@ impl<B: Backend> Qwen35Text<B> {
         limit: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         self.expert_tick(b, ids.len())?;
+        if self.cfg.qwen4.is_some() {
+            return self.verify_qwen4(b, s, ws, ids, k, limit);
+        }
         let t = ids.len();
         if t == 0 || t > VERIFY_MAX || t > ws.max_tokens {
             return Err(Error::Shape(format!(
@@ -2353,6 +2359,10 @@ impl<B: Backend> Qwen35Text<B> {
         ws: &mut Workspace<B>,
         keep: usize,
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            let _ = ws;
+            return self.commit_qwen4(b, s, keep);
+        }
         let c = &self.cfg;
         // Static, and no attention (bucket 0).
         let key = graph_key(GRAPH_COMMIT, keep as u64, s, Some(0));
@@ -2532,6 +2542,9 @@ impl<B: Backend> Qwen35Text<B> {
         limit: usize,
     ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
         self.expert_tick(b, windows.iter().map(|w| w.len()).sum())?;
+        if self.cfg.qwen4.is_some() {
+            return self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, 0);
+        }
         let n = windows.len();
         if bw.scoring {
             return Err(Error::Config(
@@ -2627,6 +2640,9 @@ impl<B: Backend> Qwen35Text<B> {
         bw: &BatchWorkspace<B>,
         keep: usize,
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            return self.commit_qwen4(b, s, keep);
+        }
         let c = &self.cfg;
         let Session {
             spec,
@@ -3041,6 +3057,9 @@ impl<B: Backend> Qwen35Text<B> {
             b,
             prefill.ids.len() + windows.iter().map(|w| w.len()).sum::<usize>(),
         )?;
+        if self.cfg.qwen4.is_some() {
+            return self.mixed_step_qwen4(b, prefill, sessions, ws, windows, k, limit);
+        }
         let (c, w) = (&self.cfg, &self.w);
         let n = windows.len();
         let tp = prefill.ids.len();
