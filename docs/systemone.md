@@ -141,6 +141,11 @@ Answers keep the chat model's format with these additions:
 `usage` counts the reranker's prompt tokens and pairs and the chat model's verification as
 usual (stage 0 is not counted).
 
+The each_image limit (256 prompts per request) counts what the chat model can be asked: a
+chat-judged question one prompt per image its prefilter keeps (every image without one), a
+reranker-judged question its `reasoning_top_k`. The reranker's own pass is not capped (it runs in
+passes of `VELOX_RERANK_ROWS` rows), so 5 questions x 256 images with the sampled cutoff pass.
+
 `"judge"` on a question picks the judge: `"chat"` keeps the chat model (it behaves exactly as
 without the reranker: no automatic prefilter, no stages), `"rerank"` (or `"reranker"`) asks for the
 reranker (400 on a server without one or for a question it does not judge). Without the field

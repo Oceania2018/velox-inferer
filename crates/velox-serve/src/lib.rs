@@ -1089,6 +1089,7 @@ impl Server {
         }
         // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
         let n_images = req.images.len();
+        self.check_each_image(&req)?;
         // Stage 0: what each description of a reranker-judged each_image question asks for.
         let understood = self.understand(&mut req, slot_token)?;
         let inverted: std::collections::HashSet<String> = understood
@@ -1266,7 +1267,8 @@ impl Server {
             return Ok(out);
         }
         if !self.engine.relevance() {
-            let prompts = req.questions.iter().filter(|q| q.image.is_some()).count();
+            // The chat model's prompts; the reranker scores its questions' images in passes.
+            let prompts = req.questions.iter().filter(|q| q.image.is_some() && !self.reranks(q)).count();
             if prompts > systemone::MAX_EACH_IMAGE_PROMPTS {
                 return Err(ApiError::invalid(format!(
                     "prefilter is unavailable on this server (no image-text model), and judging every image takes {prompts} \
@@ -1448,6 +1450,35 @@ impl Server {
             out.insert(name, (class, inverted, info));
         }
         Ok(out)
+    }
+
+    /// The each_image prompts the chat model can be asked, at most
+    /// [`systemone::MAX_EACH_IMAGE_PROMPTS`]: a question the chat model judges, one per image its
+    /// prefilter keeps (every image without one); a reranker-judged question at most its
+    /// `reasoning_top_k` (its verification pass). The reranker's own pass needs no cap: it runs in
+    /// passes of `VELOX_RERANK_ROWS` rows.
+    fn check_each_image(&self, req: &systemone::Request) -> Result<(), ApiError> {
+        let n = req.images.len();
+        let mut seen = std::collections::HashSet::new();
+        let mut prompts = 0usize;
+        for q in req.questions.iter().filter(|q| q.image.is_some()) {
+            if !seen.insert(q.name.as_str()) {
+                continue;
+            }
+            prompts += if self.reranks(q) {
+                pipeline::Settings::of(q).k.min(n)
+            } else {
+                q.prefilter.as_ref().map_or(n, |p| p.top_k.min(n))
+            };
+        }
+        if prompts > systemone::MAX_EACH_IMAGE_PROMPTS {
+            return Err(ApiError::invalid(format!(
+                "each_image questions times images must be at most {} ({prompts}: the chat model's prompts, \
+                 reranker-judged questions counted by their reasoning_top_k)",
+                systemone::MAX_EACH_IMAGE_PROMPTS
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the reranker judges `q`: one is loaded, the reranker can judge it

@@ -1078,3 +1078,41 @@ fn many_images_get_the_sampled_cutoff() {
     assert!(v["answers"]["q"]["prefilter"].get("probe").is_none());
     assert_eq!(http(port, "POST", "/v1/systemone", &body(json!({"top_k": 5, "probe": {}})).to_string()).0, 400);
 }
+
+#[test]
+fn reranker_judged_images_count_what_the_chat_model_is_asked() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(Reranking { calls }));
+    let images: Vec<String> = (0..256).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let body = |n: usize, judge: &str, pre: Value| {
+        let qs: Map<String, Value> = (0..n)
+            .map(|i| {
+                (format!("q{i}"), json!({"type": "noul", "instructions": format!("a dog {i}"), "each_image": true,
+                                         "judge": judge, "prefilter": pre}))
+            })
+            .collect();
+        json!({"state": "photos", "images": images, "questions": qs})
+    };
+    // The demo's shape: 5 questions x 256 images with the sampled cutoff.
+    let probe = json!({"query": "a dog", "probe": {}, "max_num_patches": 256});
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(5, "rerank", probe.clone()).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    for i in 0..5 {
+        let q = &v["answers"][format!("q{i}")];
+        assert!(q["pipeline"]["reranked"].as_u64().unwrap() >= 1, "{q}");
+        assert!(q["prefilter"]["probe"].is_object(), "{q}");
+    }
+    // Without any prefilter too (the server's automatic one).
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(5, "rerank", Value::Null).to_string());
+    assert_eq!(s, 200, "{out}");
+    // The chat model keeps the cap: 256 prompts pass, more do not.
+    let chat = body(1, "chat", Value::Null);
+    assert_eq!(http(port, "POST", "/v1/systemone", &chat.to_string()).0, 200);
+    assert_eq!(http(port, "POST", "/v1/systemone", &body(2, "chat", Value::Null).to_string()).0, 400);
+    let top16 = json!({"query": "a dog", "top_k": 16});
+    assert_eq!(http(port, "POST", "/v1/systemone", &body(5, "chat", top16).to_string()).0, 200);
+    // Reranker-judged questions count their reasoning_top_k: 40 x 8 = 320 prompts are too many.
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(40, "rerank", probe).to_string());
+    assert_eq!(s, 400, "{out}");
+}

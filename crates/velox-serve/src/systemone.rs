@@ -942,8 +942,12 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             }
         }
         if each_image {
-            // A prefiltered question judges at most top_k images.
-            expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
+            // A prefiltered question judges at most top_k images. Only questions that ask for the
+            // chat model count here: a reranker may judge the others, and the server, which
+            // knows, counts what the chat model can be asked of them (`Server::check_each_image`).
+            if q.judge == Some(Judge::Chat) {
+                expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
+            }
             if expanded > MAX_EACH_IMAGE_PROMPTS {
                 return Err(bad_request(format!(
                     "each_image questions times images must be at most {MAX_EACH_IMAGE_PROMPTS}"
