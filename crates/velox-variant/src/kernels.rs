@@ -493,6 +493,21 @@ extern "C" {
         scale: f32,
         fp8_pv: i32,
     ) -> i32;
+    fn velox_5090_attention_sparse_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
     fn velox_5090_attention_prefill_kvnvfp4(
         q: *const f32,
         k_cache: *const u8,
@@ -590,6 +605,19 @@ fn verify_nvfp4(s: &AttnShape) -> bool {
     s.kv == KvFormat::Nvfp4
         && s.head_dim == 256
         && s.heads % s.kv_heads == 0
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// From this many query tokens QSA sparse attention over an FP8 cache (head_dim 256, 8 query heads
+/// per KV head: Qwen4-35B-A3B) uses the tensor-core kernel (AttnPrecision::F16); decode and verify
+/// widths stay on the exact portable kernel.
+const SPARSE_MMA_MIN_TOKENS: usize = 32;
+
+fn sparse_mma(s: &AttnShape) -> bool {
+    s.kv == KvFormat::Fp8
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
         && s.kv_len() <= i32::MAX as usize
 }
 
@@ -1610,6 +1638,56 @@ impl CudaKernels for Rtx5090Kernels {
         } else {
             AttnPrecision::Exact
         }
+    }
+
+    fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
+        if sparse_mma(s) {
+            AttnPrecision::F16
+        } else {
+            AttnPrecision::Exact
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_sparse(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        sel: &CudaBuffer,
+        sel_len: usize,
+        out: &mut CudaBuffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        if !sparse_mma(&s) {
+            return portable::attention_sparse(q, k, v, sel, sel_len, out, s);
+        }
+        // Graph steps stage the caches, as the portable kernel does.
+        let Some(params) = portable::graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])? else {
+            return Ok(());
+        };
+        // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected positions
+        // index rows below kv_len.
+        status(
+            unsafe {
+                velox_5090_attention_sparse_fp8(
+                    q.as_ptr(),
+                    k.as_ptr().cast(),
+                    v.as_ptr().cast(),
+                    sel.as_ptr(),
+                    to_i32("sel_len", sel_len)?,
+                    out.as_mut_ptr(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("kv_heads", s.kv_heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    s.scale(),
+                    velox_core::kv::hadamard_norm(s.head_dim),
+                    params,
+                )
+            },
+            "rtx5090 attention_sparse (fp8)",
+        )
     }
 
     fn attention(
