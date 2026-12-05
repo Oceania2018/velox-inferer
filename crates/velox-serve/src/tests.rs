@@ -577,3 +577,173 @@ fn engines_without_slots_answer_501() {
         "slots_unsupported"
     );
 }
+
+/// [`Scoring`] plus a toy embedding model: a text is the unit vector of the first of "pump",
+/// "valve", "boiler" it contains (else a fourth axis), 1 token per character plus the end token.
+struct Embedding;
+
+fn toy_embedding(text: &str) -> Vec<f32> {
+    let axis = if text.contains("pump") {
+        0
+    } else if text.contains("valve") {
+        1
+    } else if text.contains("boiler") {
+        3
+    } else {
+        2
+    };
+    (0..4).map(|i| if i == axis { 1.0 } else { 0.0 }).collect()
+}
+
+impl ChatEngine for Embedding {
+    fn architecture(&self) -> &str {
+        "Embedding"
+    }
+
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        Err(ApiError::not_implemented("scoring only"))
+    }
+
+    fn scores(&self) -> bool {
+        true
+    }
+
+    fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
+        Scoring.score(queries)
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        Some("toy-embed")
+    }
+
+    fn embed_max_tokens(&self) -> usize {
+        64
+    }
+
+    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
+        let mut out = EmbedOutcome::default();
+        for input in inputs {
+            let (v, n) = match input {
+                EmbedInput::Text(t) => (toy_embedding(t), t.chars().count() + 1),
+                EmbedInput::Tokens(t) => (toy_embedding(""), t.len() + 1),
+            };
+            if n > max_tokens && !truncate {
+                return Err(ApiError::invalid("too long"));
+            }
+            out.embeddings.push(v);
+            out.tokens.push(n.min(max_tokens));
+            out.truncated.push(n > max_tokens);
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn rank_prefilter_grades_the_nearest_candidates() {
+    let port = start(Box::new(Embedding));
+    let rank = |pre: Value| {
+        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
+            "criteria": {"a": "valve stuck", "b": "pump seal leaking", "c": "door squeaks", "d": "pump noisy"},
+            "prefilter": pre}}})
+    };
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 2})).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let a = &v["answers"]["similar"];
+    // Only the two pump orders were graded: two branches scored.
+    assert_eq!(v["usage"]["output_tokens"], 2, "{body}");
+    assert_eq!(a["prefilter"]["judged"], 2, "{body}");
+    assert_eq!(a["prefilter"]["candidates"], 4);
+    let sim = a["similarities"].as_object().unwrap();
+    let keys: Vec<&str> = sim.keys().map(String::as_str).collect();
+    // Graded first, then the skipped ones as null.
+    assert_eq!(keys.len(), 4);
+    assert!(sim["b"].is_number() && sim["d"].is_number(), "{body}");
+    assert!(sim["a"].is_null() && sim["c"].is_null(), "{body}");
+    assert!(keys[..2].contains(&"b") && keys[..2].contains(&"d"));
+    assert!(a["ranking"].as_array().unwrap().iter().all(|r| r["key"] == "b" || r["key"] == "d"));
+    assert_eq!(a["coarse"]["b"], json!({"score": 1.0, "rank": 0}));
+    assert_eq!(a["coarse"]["d"]["rank"], 1);
+    assert_eq!(a["coarse"]["a"]["score"], 0.0);
+    // A floor both pump orders reach.
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 3, "min_score": 1.0})).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["usage"]["output_tokens"], 2, "{body}");
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 2, "min_score": 1.5})).to_string());
+    assert_eq!(s, 400, "{body}");
+    // A floor no candidate reaches: nothing is scored, every candidate is skipped.
+    let mut none = rank(json!({"top_k": 2, "min_score": 0.99}));
+    none["state"] = "the boiler".into();
+    let (s, body) = http(port, "POST", "/v1/systemone", &none.to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let a = &v["answers"]["similar"];
+    assert_eq!(v["usage"]["output_tokens"], 0, "{body}");
+    assert_eq!(a["prefilter"]["judged"], 0);
+    assert!(a["similarities"].as_object().unwrap().values().all(Value::is_null), "{body}");
+    assert_eq!(a["ranking"], json!([]));
+    // Without an embedding model: every candidate graded, the answer says so.
+    let plain = start(Box::new(Scoring));
+    let (s, body) = http(plain, "POST", "/v1/systemone", &rank(json!({"top_k": 2})).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["answers"]["similar"]["prefilter"], "unavailable");
+    assert_eq!(v["usage"]["output_tokens"], 4);
+    assert!(v["answers"]["similar"]["similarities"].as_object().unwrap().values().all(Value::is_number));
+}
+
+#[test]
+fn embeddings_follow_openai() {
+    let port = start(Box::new(Embedding));
+    let (s, body) = http(port, "POST", "/v1/embeddings", &json!({"model": "toy-embed", "input": "pump"}).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["object"], "list");
+    assert_eq!(v["model"], "toy-embed");
+    assert_eq!(v["data"][0], json!({"object": "embedding", "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}));
+    assert_eq!(v["usage"], json!({"prompt_tokens": 5, "total_tokens": 5}));
+    // Arrays of texts and of token ids; dimensions renormalize; base64 is little-endian f32.
+    let (s, body) = http(port, "POST", "/v1/embeddings", &json!({"input": ["valve", [1, 2, 3]], "dimensions": 2}).to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["data"][0]["embedding"], json!([0.0, 1.0]));
+    assert_eq!(v["data"][1]["embedding"], json!([0.0, 0.0]));
+    assert_eq!(v["data"][1]["index"], 1);
+    let (_, body) = http(port, "POST", "/v1/embeddings", &json!({"input": [5, 6], "encoding_format": "base64"}).to_string());
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let raw = systemone::base64_decode(v["data"][0]["embedding"].as_str().unwrap()).unwrap();
+    assert_eq!(raw.len(), 16);
+    assert_eq!(f32::from_le_bytes(raw[8..12].try_into().unwrap()), 1.0);
+    // Too long: a 400 unless truncated.
+    let long = "x".repeat(100);
+    assert_eq!(http(port, "POST", "/v1/embeddings", &json!({"input": long}).to_string()).0, 400);
+    let (s, body) = http(port, "POST", "/v1/embeddings", &json!({"input": long, "truncate": true}).to_string());
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["usage"]["prompt_tokens"], 64);
+    for bad in [
+        json!({}),
+        json!({"input": ""}),
+        json!({"input": []}),
+        json!({"input": [[]]}),
+        json!({"input": [1, "a"]}),
+        json!({"input": "a", "dimensions": 9}),
+        json!({"input": "a", "encoding_format": "int8"}),
+    ] {
+        let (s, body) = http(port, "POST", "/v1/embeddings", &bad.to_string());
+        assert_eq!(s, 400, "{bad} -> {body}");
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"].is_string());
+    }
+    assert_eq!(http(port, "POST", "/v1/embeddings", &json!({"model": "m", "input": "a"}).to_string()).0, 404);
+    assert_eq!(http(port, "GET", "/v1/embeddings", "").0, 405);
+    let (_, models) = http(port, "GET", "/v1/models", "");
+    let ids: Vec<String> = serde_json::from_str::<Value>(&models).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["m", "toy-embed"]);
+    // Without an embedding model the route does not exist.
+    assert_eq!(http(start(Box::new(Scoring)), "POST", "/v1/embeddings", "{}").0, 404);
+}

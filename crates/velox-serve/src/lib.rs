@@ -3,8 +3,9 @@
 //! Endpoints: `GET /health`, `GET /version` (the commit this binary was built from and its
 //! latest changes, see [`build_info`]), `GET /changes` (CHANGES.md), `GET /v1/models`, `GET /metrics` (Prometheus text, including the
 //! `velox_max_concurrency` gauge llm-inference-daemon probes), `POST /v1/chat/completions`
-//! (JSON or SSE stream), and `POST /v1/systemone` (ninfer's System One decisions, see
-//! [`systemone`]) when the engine scores. Responses carry llama.cpp-style `timings` like
+//! (JSON or SSE stream), `POST /v1/systemone` (ninfer's System One decisions, see
+//! [`systemone`]) when the engine scores, and `POST /v1/embeddings` (OpenAI's) when it has a text
+//! embedding model. Responses carry llama.cpp-style `timings` like
 //! ninfer's, so the replay gate and the daemon read both engines the same way.
 //!
 //! The API layer is engine-agnostic: it validates and frames requests and hands them to a
@@ -36,6 +37,15 @@ impl ApiError {
             status: 400,
             kind: "invalid_request_error",
             code: "invalid_request",
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        ApiError {
+            status: 500,
+            kind: "server_error",
+            code: "internal_error",
             message: message.into(),
         }
     }
@@ -171,6 +181,9 @@ pub struct ScoreQuery<'a> {
     pub slot_token: Option<&'a str>,
     /// System One `layers` (the same for every query of a request); `None`: the engine's default.
     pub layers: Option<usize>,
+    /// Binary images the request's `velox-bytes:` URLs refer to (see
+    /// [`systemone::attachment_ref`]); the same for every query of a request.
+    pub attachments: &'a [&'a [u8]],
 }
 
 pub trait ChatEngine: Send + Sync {
@@ -230,6 +243,113 @@ pub trait ChatEngine: Send + Sync {
     fn load(&self) -> Option<EngineLoad> {
         None
     }
+    /// Whether [`Self::relevance_coarse`] is implemented (an image-text model is loaded). Without
+    /// it System One `prefilter` is unavailable (every image is judged).
+    fn relevance(&self) -> bool {
+        false
+    }
+    /// System One `prefilter`'s coarse stage: decodes `images` (JPEG / PNG), each resized to
+    /// at most `max_patches` 16x16 patches, encodes them once, and returns one relevance logit
+    /// per image for each of `queries` (an image-text model's `cos * scale + bias`; its sigmoid
+    /// is the probability).
+    fn relevance_coarse(
+        &self,
+        _queries: &[&str],
+        _images: &[&[u8]],
+        _max_patches: usize,
+    ) -> Result<CoarseOutcome, ApiError> {
+        Err(ApiError::not_implemented("this engine has no image-text model"))
+    }
+    /// The name of the text embedding model, when one is loaded ([`Self::embed`]). Without it
+    /// `POST /v1/embeddings` answers 404 and System One rank `prefilter` is unavailable.
+    fn embedder(&self) -> Option<&str> {
+        None
+    }
+    /// Tokens one input may have at most (0 without an embedding model).
+    fn embed_max_tokens(&self) -> usize {
+        0
+    }
+    /// Unit embeddings of `inputs`, in order, each ending with the model's end token. An input
+    /// over `max_tokens` tokens (end token included) is cut to it when `truncate`, else the call
+    /// is a 400 before anything runs.
+    fn embed(
+        &self,
+        _inputs: &[EmbedInput<'_>],
+        _max_tokens: usize,
+        _truncate: bool,
+    ) -> Result<EmbedOutcome, ApiError> {
+        Err(ApiError::not_implemented("this engine has no text embedding model"))
+    }
+}
+
+/// One input of [`ChatEngine::embed`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EmbedInput<'a> {
+    Text(&'a str),
+    /// Token ids (OpenAI's token-array input), without the end token.
+    Tokens(&'a [u32]),
+}
+
+/// [`ChatEngine::embed`]'s answer.
+#[derive(Clone, Debug, Default)]
+pub struct EmbedOutcome {
+    /// Unit vectors, one per input.
+    pub embeddings: Vec<Vec<f32>>,
+    /// Per input: tokens embedded (end token included), and whether it was cut.
+    pub tokens: Vec<usize>,
+    pub truncated: Vec<bool>,
+    pub tokenize_ms: f64,
+    /// The model's time, queue included.
+    pub model_ms: f64,
+}
+
+/// Inputs of one `/v1/embeddings` request, at most (OpenAI's limit).
+pub const MAX_EMBED_INPUTS: usize = 2048;
+
+/// [`ChatEngine::relevance_coarse`]'s answer.
+#[derive(Clone, Debug, Default)]
+pub struct CoarseOutcome {
+    /// Per query, one per image, in order.
+    pub logits: Vec<Vec<f32>>,
+    /// Per query: its tokens (with the end token), and whether it was cut to the model's length.
+    pub query_tokens: Vec<usize>,
+    pub query_truncated: Vec<bool>,
+    /// Decoding and preprocessing the images, and the model's device time (queue included).
+    pub decode_ms: f64,
+    pub model_ms: f64,
+}
+
+/// A prefiltered rank question's coarse stage (see `Server::rank_prefilter`).
+struct RankPrefilterRun {
+    /// `None`: no embedding model on this server, every candidate graded.
+    coarse: Option<RankCoarse>,
+}
+
+struct RankCoarse {
+    /// The question as asked (all candidates): legend, threshold, and its source.
+    question: systemone::Question,
+    /// Cosine of every candidate (source order), and the indexes by descending cosine.
+    cosines: Vec<f32>,
+    order: Vec<usize>,
+    judged: usize,
+    query_tokens: usize,
+    query_truncated: bool,
+}
+
+/// A prefiltered question's coarse stage (see `ChatServer::prefilter`).
+struct PrefilterRun {
+    kind: systemone::Kind,
+    /// `None`: no image-text model on this server, every image judged.
+    ranked: Option<Ranked>,
+}
+
+struct Ranked {
+    /// Per image: sigmoid of the coarse logit, and rank (0 = best).
+    score: Vec<f32>,
+    rank: Vec<usize>,
+    judged: usize,
+    query_tokens: usize,
+    query_truncated: bool,
 }
 
 /// Engine for a model whose execution path velox does not implement yet. Loading, health,
@@ -401,6 +521,8 @@ fn unix_now() -> u64 {
 struct Request {
     method: String,
     path: String,
+    /// The `Content-Type` header ("" when absent).
+    content_type: String,
     body: Vec<u8>,
 }
 
@@ -418,6 +540,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
     );
     let path = target.split('?').next().unwrap_or("").to_string();
     let (mut length, mut chunked) = (0usize, false);
+    let mut content_type = String::new();
     loop {
         let mut h = String::new();
         r.read_line(&mut h)?;
@@ -429,6 +552,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => length = v.trim().parse().unwrap_or(0),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+                "content-type" => content_type = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -458,7 +582,12 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>
         body.resize(length, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request {
+        method,
+        path,
+        content_type,
+        body,
+    }))
 }
 
 fn respond(w: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
@@ -557,11 +686,13 @@ impl Server {
                 "text/markdown; charset=utf-8",
                 build_info::CHANGES.as_bytes(),
             ),
-            ("GET", "/v1/models") => respond_json(
-                w,
-                200,
-                &json!({"object": "list", "data": [{"id": self.cfg.model_id, "object": "model", "created": self.started, "owned_by": "velox-inferer"}]}),
-            ),
+            ("GET", "/v1/models") => {
+                let mut data = vec![json!({"id": self.cfg.model_id, "object": "model", "created": self.started, "owned_by": "velox-inferer"})];
+                if let Some(id) = self.engine.embedder() {
+                    data.push(json!({"id": id, "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
+                }
+                respond_json(w, 200, &json!({"object": "list", "data": data}))
+            }
             ("GET", "/metrics") => respond(
                 w,
                 200,
@@ -576,8 +707,9 @@ impl Server {
                 self.engine.idle();
                 r
             }
+            ("POST", "/v1/embeddings") if self.engine.embedder().is_some() => self.embeddings(w, &req.body),
             ("POST", "/v1/systemone") if self.engine.scores() => {
-                let r = self.systemone(w, &req.body);
+                let r = self.systemone(w, &req.content_type, &req.body);
                 let _ = w.flush();
                 let _ = w.shutdown(std::net::Shutdown::Write);
                 self.engine.idle();
@@ -616,6 +748,9 @@ impl Server {
             }
             (_, "/v1/systemone") if self.engine.scores() => {
                 respond_json(w, 405, &json!({"error": "method not allowed"}))
+            }
+            (_, "/v1/embeddings") if self.engine.embedder().is_some() => {
+                respond_json(w, 405, &ApiError::invalid("method not allowed").body())
             }
             _ => respond_json(
                 w,
@@ -850,38 +985,64 @@ impl Server {
     /// independent engine requests (a shared state and system prompt hit the prefix cache after
     /// the first). Any failure fails the request; errors are `{"error": "<message>"}` as the spec
     /// has them.
-    fn systemone(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    fn systemone(&self, w: &mut TcpStream, content_type: &str, body: &[u8]) -> std::io::Result<()> {
         let t_req = Instant::now();
         self.requests.fetch_add(1, Ordering::Relaxed);
         let fail = |w: &mut TcpStream, e: ApiError| {
             self.count_error(&e, t_req);
             respond_json(w, e.status, &json!({"error": e.message}))
         };
-        let raw = match serde_json::from_slice::<Value>(body) {
-            Ok(v) => v,
-            Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
+        // multipart/form-data: the JSON body as the `request` part and the images as binary
+        // `image` parts (in order), so they travel without base64's third more bytes.
+        let (raw, attachments) = match systemone::multipart_boundary(content_type) {
+            Some(boundary) => match systemone::from_multipart(body, &boundary) {
+                Ok(v) => v,
+                Err(e) => return fail(w, e),
+            },
+            None => match serde_json::from_slice::<Value>(body) {
+                Ok(v) => (v, Vec::new()),
+                Err(e) => return fail(w, ApiError::invalid(format!("body is not JSON: {e}"))),
+            },
         };
-        let req = match systemone::parse(&raw) {
-            Ok(r) => r,
-            Err(e) => return fail(w, e),
-        };
-        let slot_token = raw.get("slot_token").and_then(Value::as_str);
-        let model = req.model.as_deref().unwrap_or(&self.cfg.model_id);
-        if model != self.cfg.model_id {
-            return fail(
-                w,
-                ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model '{model}' not found"),
-                },
-            );
+        match self.systemone_value(&raw, t_req, &attachments) {
+            Ok(body) => respond_json(w, 200, &body),
+            Err(e) => fail(w, e),
         }
+    }
+
+    /// A System One request (`raw`, as `/v1/systemone` takes it, images as base64) answered: the
+    /// response body. Counts the request's tokens and latency (not the request itself or its
+    /// errors; the caller does).
+    fn systemone_value(
+        &self,
+        raw: &Value,
+        t_req: Instant,
+        attachments: &[&[u8]],
+    ) -> Result<Value, ApiError> {
+        let mut req = systemone::parse(raw)?;
+        let slot_token = raw.get("slot_token").and_then(Value::as_str);
+        let model = req.model.clone().unwrap_or_else(|| self.cfg.model_id.clone());
+        if model != self.cfg.model_id {
+            return Err(ApiError {
+                status: 404,
+                kind: "invalid_request_error",
+                code: "model_not_found",
+                message: format!("model '{model}' not found"),
+            });
+        }
+        // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
+        let n_images = req.images.len();
+        let pre = self.prefilter(&mut req, attachments)?;
+        let rank_pre = self.rank_prefilter(&mut req)?;
+        let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
         let t_lane = Instant::now();
         let _lane = self.lane_permit(slot_token);
         let t0 = Instant::now();
         let mut answers = Map::new();
+        // each_image answers by image index: a prefilter leaves gaps (filled in below).
+        for (name, p) in &pre {
+            answers.insert(name.clone(), json!({"type": p.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]}));
+        }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
         let queries: Vec<ScoreQuery<'_>> = req
@@ -893,22 +1054,77 @@ impl Server {
                 branches: &q.branches,
                 slot_token,
                 layers: req.layers,
+                attachments,
             })
             .collect();
-        let outcomes = match self.engine.score(&queries) {
-            Ok(o) => o,
-            Err(e) => return fail(w, e),
-        };
+        let outcomes = if queries.is_empty() { Vec::new() } else { self.engine.score(&queries)? };
         for (q, o) in req.questions.iter().zip(&outcomes) {
             match systemone::answer(q, &o.logprobs) {
-                Ok(a) => answers.insert(q.name.clone(), a),
-                Err(e) => return fail(w, e),
+                // `each_image`: one answer per image, at the image's index.
+                Ok(a) if q.image.is_some() => {
+                    let entry = answers.entry(q.name.clone()).or_insert_with(|| {
+                        json!({"type": q.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
+                    });
+                    if let Some(slot) = entry["images"].get_mut(q.image.unwrap_or(0)) {
+                        *slot = a;
+                    }
+                }
+                Ok(a) => {
+                    answers.insert(q.name.clone(), a);
+                }
+                Err(e) => return Err(e),
             };
             input += o.prompt_tokens;
             cached += o.cached_tokens.min(o.prompt_tokens);
             output += systemone::output_tokens(q);
             queue_ms += o.queue_ms;
             layers = layers.max(o.layers);
+        }
+        // Prefiltered rank questions: skipped candidates and every candidate's coarse score.
+        for (name, p) in &rank_pre {
+            match &p.coarse {
+                None => {
+                    if let Some(a) = answers.get_mut(name) {
+                        a["prefilter"] = "unavailable".into();
+                    }
+                }
+                Some(c) => {
+                    let src = &c.question.rank.as_ref().expect("a rank question").candidates;
+                    let info = json!({"judged": c.judged, "candidates": src.len(),
+                                      "query_tokens": c.query_tokens, "query_truncated": c.query_truncated});
+                    match answers.get_mut(name) {
+                        Some(a) => {
+                            let graded = a.take();
+                            *a = systemone::rank_with_skipped(Some(graded), &c.question, src, &c.cosines, &c.order, info);
+                        }
+                        // It kept no candidate, so it was not scored.
+                        None => {
+                            let a = systemone::rank_with_skipped(None, &c.question, src, &c.cosines, &c.order, info);
+                            answers.insert(name.clone(), a);
+                        }
+                    }
+                }
+            }
+        }
+        // Prefiltered questions: the skipped images, and every image's coarse score and rank.
+        for (name, p) in &pre {
+            let entry = &mut answers[name];
+            match &p.ranked {
+                None => entry["prefilter"] = "unavailable".into(),
+                Some(r) => {
+                    entry["prefilter"] = json!({"judged": r.judged, "query_tokens": r.query_tokens,
+                                                "query_truncated": r.query_truncated});
+                    if let Some(list) = entry["images"].as_array_mut() {
+                        for (i, a) in list.iter_mut().enumerate() {
+                            if a.is_null() {
+                                *a = json!({"skipped": "prefilter"});
+                            }
+                            let round4 = |x: f32| (f64::from(x) * 1e4).round() / 1e4;
+                            a["coarse"] = json!({"score": round4(r.score[i]), "rank": r.rank[i]});
+                        }
+                    }
+                }
+            }
         }
         self.prompt_tokens.fetch_add(input, Ordering::Relaxed);
         self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
@@ -932,7 +1148,297 @@ impl Server {
         if layers > 0 {
             body["usage"]["layers"] = layers.into();
         }
-        respond_json(w, 200, &body)
+        if !pre.is_empty() || !rank_pre.is_empty() {
+            let r1 = |x: f64| (x * 10.0).round() / 10.0;
+            body["timings_ms"] = json!({"prefilter": r1(prefilter_ms), "total": r1(t_req.elapsed().as_secs_f64() * 1e3)});
+        }
+        Ok(body)
+    }
+
+    /// Runs the request's `prefilter`s (see [`systemone::Prefilter`]): one coarse ranking of the
+    /// images for every prefiltered question (encoded once), then drops the prompts of the images
+    /// each question does not keep. Without an image-text model every image stays (answers say
+    /// so), as long as that fits the each_image limit.
+    fn prefilter(
+        &self,
+        req: &mut systemone::Request,
+        attachments: &[&[u8]],
+    ) -> Result<std::collections::BTreeMap<String, PrefilterRun>, ApiError> {
+        let mut asks: Vec<(String, systemone::Kind, systemone::Prefilter)> = Vec::new();
+        // each_image questions (one per image); rank prefilters are `rank_prefilter`'s.
+        for q in req.questions.iter().filter(|q| q.image.is_some()) {
+            if let Some(p) = &q.prefilter {
+                if !asks.iter().any(|(n, ..)| n == &q.name) {
+                    asks.push((q.name.clone(), q.kind, p.clone()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        if asks.is_empty() {
+            return Ok(out);
+        }
+        if !self.engine.relevance() {
+            let prompts = req.questions.iter().filter(|q| q.image.is_some()).count();
+            if prompts > systemone::MAX_EACH_IMAGE_PROMPTS {
+                return Err(ApiError::invalid(format!(
+                    "prefilter is unavailable on this server (no image-text model), and judging every image takes {prompts} \
+                     each_image prompts (at most {})",
+                    systemone::MAX_EACH_IMAGE_PROMPTS
+                )));
+            }
+            for (name, kind, _) in asks {
+                out.insert(name, PrefilterRun { kind, ranked: None });
+            }
+            return Ok(out);
+        }
+        let refs: Vec<String> = attachments.iter().map(|a| systemone::attachment_ref(a)).collect();
+        let bytes = req
+            .images
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                systemone::image_bytes(p, attachments, &refs)
+                    .ok_or_else(|| ApiError::invalid(format!("images[{i}]: not readable as image data")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
+        let queries: Vec<&str> = asks.iter().map(|(_, _, p)| p.query.as_str()).collect();
+        let max_patches = asks.iter().map(|(_, _, p)| p.max_patches).max().unwrap_or(256);
+        let coarse = self.engine.relevance_coarse(&queries, &refs, max_patches)?;
+        if coarse.logits.len() != asks.len() || coarse.logits.iter().any(|l| l.len() != refs.len()) {
+            return Err(ApiError::internal("prefilter: coarse scores do not match the request"));
+        }
+        let mut keep = std::collections::HashMap::new();
+        for (k, (name, kind, p)) in asks.into_iter().enumerate() {
+            let logits = &coarse.logits[k];
+            let (order, picked) = systemone::candidates(logits, p.top_k, p.min_score);
+            let mut rank = vec![0usize; logits.len()];
+            for (r, &i) in order.iter().enumerate() {
+                rank[i] = r;
+            }
+            let mut kept = vec![false; logits.len()];
+            for &i in &picked {
+                kept[i] = true;
+            }
+            out.insert(name.clone(), PrefilterRun {
+                kind,
+                ranked: Some(Ranked {
+                    score: logits.iter().map(|&l| systemone::sigmoid(l)).collect(),
+                    rank,
+                    judged: picked.len(),
+                    query_tokens: coarse.query_tokens[k],
+                    query_truncated: coarse.query_truncated[k],
+                }),
+            });
+            keep.insert(name, kept);
+        }
+        req.questions.retain(|q| match (q.image, keep.get(&q.name)) {
+            (Some(i), Some(kept)) => kept[i],
+            _ => true,
+        });
+        Ok(out)
+    }
+
+    /// Runs the request's rank `prefilter`s (see [`systemone::Prefilter`]): every query and
+    /// candidate text embedded in one call (each distinct text once), the candidates ranked by
+    /// cosine, and each question's prompt rebuilt over the ones it keeps. A question that keeps
+    /// none is not scored (its answer lists every candidate as skipped). Without an embedding
+    /// model every candidate stays (answers say so).
+    fn rank_prefilter(
+        &self,
+        req: &mut systemone::Request,
+    ) -> Result<std::collections::BTreeMap<String, RankPrefilterRun>, ApiError> {
+        let mut out = std::collections::BTreeMap::new();
+        let asks: Vec<usize> = (0..req.questions.len())
+            .filter(|&i| {
+                let q = &req.questions[i];
+                q.kind == systemone::Kind::Rank && q.prefilter.is_some() && q.rank.is_some()
+            })
+            .collect();
+        if asks.is_empty() {
+            return Ok(out);
+        }
+        if self.engine.embedder().is_none() {
+            for &i in &asks {
+                let q = &req.questions[i];
+                let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+                if n > systemone::MAX_RANK_CANDIDATES {
+                    return Err(ApiError::invalid(format!(
+                        "questions.{}: prefilter is unavailable on this server (no text embedding model), \
+                         and grading every candidate allows at most {} ({n} given)",
+                        q.name,
+                        systemone::MAX_RANK_CANDIDATES
+                    )));
+                }
+            }
+            for &i in &asks {
+                out.insert(req.questions[i].name.clone(), RankPrefilterRun { coarse: None });
+            }
+            return Ok(out);
+        }
+        // Distinct texts: each question's query, then its candidates.
+        let mut texts: Vec<String> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut slot = |t: String, texts: &mut Vec<String>| -> usize {
+            *index.entry(t.clone()).or_insert_with(|| {
+                texts.push(t);
+                texts.len() - 1
+            })
+        };
+        let mut plan: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for &i in &asks {
+            let q = &req.questions[i];
+            let p = q.prefilter.as_ref().expect("filtered above");
+            let query = slot(format!("Instruct: {}\nQuery:{}", p.instruction, p.query), &mut texts);
+            let cands = q.rank.as_ref().expect("filtered above").candidates.iter();
+            let cands = cands.map(|(_, t)| slot(t.clone(), &mut texts)).collect();
+            plan.push((i, query, cands));
+        }
+        let inputs: Vec<EmbedInput<'_>> = texts.iter().map(|t| EmbedInput::Text(t)).collect();
+        let e = self.engine.embed(&inputs, systemone::RANK_PREFILTER_TOKENS, true)?;
+        if e.embeddings.len() != texts.len() {
+            return Err(ApiError::internal("prefilter: embeddings do not match the request"));
+        }
+        let mut drop = Vec::new();
+        for (i, query, cands) in plan {
+            let q = &mut req.questions[i];
+            let p = q.prefilter.clone().expect("filtered above");
+            let qv = &e.embeddings[query];
+            let cosines: Vec<f32> = cands
+                .iter()
+                .map(|&c| e.embeddings[c].iter().zip(qv).map(|(a, b)| a * b).sum())
+                .collect();
+            let (order, picked) = systemone::top_k_above(&cosines, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
+            let question = q.clone();
+            if picked.is_empty() {
+                drop.push(i);
+            } else if picked.len() < cosines.len() {
+                systemone::restrict_rank(q, &picked);
+            }
+            out.insert(q.name.clone(), RankPrefilterRun {
+                coarse: Some(RankCoarse {
+                    question,
+                    cosines,
+                    order,
+                    judged: picked.len(),
+                    query_tokens: e.tokens[query],
+                    query_truncated: e.truncated[query],
+                }),
+            });
+        }
+        for i in drop.into_iter().rev() {
+            req.questions.remove(i);
+        }
+        Ok(out)
+    }
+
+    /// `POST /v1/embeddings` (OpenAI): `input` a string, an array of strings, an array of token
+    /// ids or an array of those; `encoding_format` `float` (default) or `base64` (little-endian
+    /// f32); `dimensions` keeps the first N values, renormalized (Qwen3-Embedding is trained for
+    /// that). Extension: `truncate: true` cuts inputs over the model's length instead of a 400.
+    /// Runs on the engine worker between chat steps; takes no lane.
+    fn embeddings(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+        let t_req = Instant::now();
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match self.embeddings_value(body) {
+            Ok(v) => {
+                let mut l = self.latency.lock().unwrap();
+                l.duration.observe(t_req.elapsed().as_secs_f64());
+                drop(l);
+                respond_json(w, 200, &v)
+            }
+            Err(e) => {
+                self.count_error(&e, t_req);
+                respond_json(w, e.status, &e.body())
+            }
+        }
+    }
+
+    fn embeddings_value(&self, body: &[u8]) -> Result<Value, ApiError> {
+        let t0 = Instant::now();
+        let req: Value =
+            serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
+        let id = self.engine.embedder().unwrap_or_default().to_string();
+        if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
+            if m.as_str() != Some(id.as_str()) {
+                return Err(ApiError {
+                    status: 404,
+                    kind: "invalid_request_error",
+                    code: "model_not_found",
+                    message: format!("model {m} not found (embeddings: '{id}')"),
+                });
+            }
+        }
+        let parsed = parse_embed_input(req.get("input"))?;
+        let inputs: Vec<EmbedInput<'_>> = parsed
+            .iter()
+            .map(|x| match x {
+                Ok(t) => EmbedInput::Text(t),
+                Err(ids) => EmbedInput::Tokens(ids),
+            })
+            .collect();
+        let base64 = match req.get("encoding_format").and_then(Value::as_str) {
+            None | Some("float") => false,
+            Some("base64") => true,
+            Some(other) => return Err(ApiError::invalid(format!("encoding_format must be float or base64, got '{other}'"))),
+        };
+        let truncate = match req.get("truncate") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(ApiError::invalid("truncate must be a boolean")),
+        };
+        let max = self.engine.embed_max_tokens();
+        let out = self.engine.embed(&inputs, max, truncate)?;
+        let dims = match req.get("dimensions") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let full = out.embeddings.first().map_or(0, Vec::len);
+                Some(
+                    v.as_u64()
+                        .filter(|&d| d >= 1 && d as usize <= full)
+                        .ok_or_else(|| ApiError::invalid(format!("dimensions must be an integer in [1, {full}]")))?
+                        as usize,
+                )
+            }
+        };
+        let data: Vec<Value> = out
+            .embeddings
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let v = match dims {
+                    Some(d) if d < v.len() => {
+                        let n = v[..d].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt() as f32;
+                        v[..d].iter().map(|x| if n > 0.0 { x / n } else { 0.0 }).collect()
+                    }
+                    _ => v.clone(),
+                };
+                let embedding = if base64 {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    Value::String(systemone::base64_encode(&bytes))
+                } else {
+                    json!(v)
+                };
+                json!({"object": "embedding", "index": i, "embedding": embedding})
+            })
+            .collect();
+        let tokens: usize = out.tokens.iter().sum();
+        self.prompt_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
+        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            eprintln!(
+                "[embeddings] {} inputs, {tokens} tokens: tokenize {:.1} ms, model {:.1} ms, total {:.1} ms",
+                data.len(),
+                out.tokenize_ms,
+                out.model_ms,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(json!({
+            "object": "list",
+            "data": data,
+            "model": id,
+            "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+        }))
     }
 
     fn chat(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
@@ -1078,6 +1584,40 @@ impl Server {
 }
 
 /// The response of a slot call that was not granted.
+/// `/v1/embeddings` `input`: each item a text (`Ok`) or token ids (`Err`).
+#[allow(clippy::type_complexity)]
+fn parse_embed_input(v: Option<&Value>) -> Result<Vec<Result<String, Vec<u32>>>, ApiError> {
+    let bad = |m: &str| ApiError::invalid(format!("input {m}"));
+    let ids = |a: &[Value]| -> Result<Vec<u32>, ApiError> {
+        a.iter()
+            .map(|x| x.as_u64().filter(|&t| t <= u64::from(u32::MAX)).map(|t| t as u32))
+            .collect::<Option<Vec<u32>>>()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| bad("token arrays must be nonempty arrays of token ids"))
+    };
+    let items = match v {
+        Some(Value::String(t)) => vec![Ok(t.clone())],
+        Some(Value::Array(a)) if a.is_empty() => return Err(bad("must not be empty")),
+        Some(Value::Array(a)) if a.iter().all(Value::is_number) => vec![Err(ids(a)?)],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| match x {
+                Value::String(t) => Ok(Ok(t.clone())),
+                Value::Array(t) => Ok(Err(ids(t)?)),
+                _ => Err(bad("items must be strings or arrays of token ids")),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => return Err(bad("is required: a string, an array of strings or token ids")),
+    };
+    if items.len() > MAX_EMBED_INPUTS {
+        return Err(bad(&format!("has {} items; at most {MAX_EMBED_INPUTS}", items.len())));
+    }
+    if items.iter().any(|x| matches!(x, Ok(t) if t.is_empty())) {
+        return Err(bad("strings must not be empty"));
+    }
+    Ok(items)
+}
+
 fn slot_failure(w: &mut TcpStream, e: SlotError) -> std::io::Result<()> {
     let (status, body) = match e {
         SlotError::NoSlot(m) => (409, slot_error("no_slot", m)),

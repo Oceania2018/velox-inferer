@@ -280,7 +280,7 @@ pub(crate) struct Loader<'a, B: Backend> {
     experts: Vec<ExpertRecords<B>>,
     bytes: u64,
     /// Matrices placed in system RAM (by binding name); `bytes` counts device bytes only.
-    host: Vec<String>,
+    pub(crate) host: Vec<String>,
     pub(crate) host_bytes: u64,
 }
 
@@ -718,6 +718,53 @@ impl<'a, B: Backend> Loader<'a, B> {
     /// The activation policy of `name`: the meet over its uses; `A16Only` when it has none.
     fn policy(&self, name: &str) -> ActPolicy {
         self.policies.get(name).copied().unwrap_or_default()
+    }
+
+    /// `name`'s matrix as `fp8_e4m3fn_row_bf16` (each row at the full E4M3 range), whatever the
+    /// artifact stores: the parent decoded on the host and re-encoded, uploaded as a parent of its
+    /// own, shared by every view of it (q, k and v of one stacked matrix, say). The activations
+    /// may round to FP8 (`AllowA8`), as fused kernels on FP8 weights take them.
+    pub(crate) fn matrix_fp8(&mut self, name: &str) -> Result<WDesc> {
+        let (id, range) = self.binding(name)?;
+        let key = format!("{id}#fp8");
+        let (parent, _, n, k) = match self.index.get(&key) {
+            Some(&e) => e,
+            None => {
+                let obj = self
+                    .art
+                    .object(&id)
+                    .ok_or_else(|| Error::Config(format!("missing object {id}")))?;
+                let (fmt, n, k) = match &obj.kind {
+                    ObjectKind::Tensor { shape, format, layout } if shape.len() == 2 => (
+                        WeightFormat::from_names(format, layout)?,
+                        shape[0] as usize,
+                        shape[1] as usize,
+                    ),
+                    other => return Err(Error::Config(format!("object {id} is not a matrix: {other:?}"))),
+                };
+                let bytes = self.art.read_object(&id).map_err(werr)?;
+                let x = decode_rows(fmt, &bytes, n, k, 0, n)?;
+                let enc = super::hf::encode_fp8_rows(&x, n, k);
+                self.bytes += enc.len() as u64;
+                self.parents.push(self.b.upload_bytes(&enc)?);
+                let e = (self.parents.len() - 1, WeightFormat::Fp8RowBf16, n, k);
+                self.index.insert(key, e);
+                e
+            }
+        };
+        let (row_begin, rows) = match range {
+            None => (0, n),
+            Some((a, e)) => ((a / k as u64) as usize, ((e - a) / k as u64) as usize),
+        };
+        Ok(WDesc {
+            parent,
+            format: WeightFormat::Fp8RowBf16,
+            n,
+            k,
+            row_begin,
+            rows,
+            act: ActPolicy::AllowA8,
+        })
     }
 
     /// (parent buffers, parameter buffers, uploaded bytes).

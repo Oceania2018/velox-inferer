@@ -714,7 +714,7 @@ fn score_windows_match_each_window_fed_alone() {
         let mut sw = model.score_workspace(&b, 2, 6).unwrap();
         let refs: Vec<&[u32]> = windows.iter().map(|w| &w[..]).collect();
         let got = model
-            .score_windows(&b, &mut s, &mut ws, &mut sw, &refs, &targets, V as usize)
+            .score_windows(&b, &mut s, &mut ws, &mut sw, &refs, &[], &targets, V as usize)
             .unwrap();
         assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(&want) {
@@ -732,6 +732,184 @@ fn score_windows_match_each_window_fed_alone() {
             .advance(&b, &mut s, &mut ws, &[42], None, &[])
             .unwrap();
         assert_eq!(after, model.logits(&b, &mut ws).unwrap(), "{fmt}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Windows carrying an image (System One `each_image`): per window, `score_windows` with
+/// [`WindowMedia`] returns what the plain forward gives after the window fed alone with the same
+/// embeddings inserted at its placeholders and the same MRoPE positions; a text window in the
+/// same pass keeps the positions after the prompt.
+#[test]
+fn score_windows_with_images_match_each_window_fed_alone() {
+    use crate::qwen3_5::{EmbedInsert, ExpertPolicy, Qwen35Text, WindowMedia};
+    use velox_core::backend::{log_softmax_gather_row, Backend as _};
+
+    let dir = std::env::temp_dir().join(format!(
+        "velox-hf-{}",
+        velox_weights::hex(&velox_weights::new_artifact_id())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    checkpoint(&dir);
+    let out = dir.join("model.vi");
+    import(&dir, &out, &mut |_| {}).unwrap();
+    let art = Artifact::open(&out).unwrap();
+    let cfg = TextConfig::from_json(&art.components()["text"]["config"]).unwrap();
+    let hidden = cfg.hidden;
+    let b = CpuBackend;
+    let w = TextWeights::load_opts(&b, &art, &cfg, false, &[], |_| {}).unwrap();
+    let mut model = Qwen35Text::new(cfg, w);
+    model
+        .enable_experts(&b, 0, ExpertPolicy::default())
+        .unwrap();
+    let mut ws = model.workspace(&b, 32).unwrap();
+    let prompt: Vec<u32> = (0..19).map(|i| (i * 37 + 11) % V as u32).collect();
+    let base = prompt.len() as u32;
+    // A window: <start>, an image of `gh x gw` merged tokens (placeholder id 3), <end>, text;
+    // positions as `prompt::build` gives them after a text prefix of `base` tokens.
+    let image_window = |gh: u32, gw: u32, tail: &[u32]| {
+        let mut ids = vec![5u32];
+        let mut pos = vec![[base; 3]];
+        let c = base + 1;
+        for y in 0..gh {
+            for x in 0..gw {
+                ids.push(3);
+                pos.push([c, c + y, c + x]);
+            }
+        }
+        let mut next = c + gh.max(gw);
+        for &t in std::iter::once(&6u32).chain(tail) {
+            ids.push(t);
+            pos.push([next; 3]);
+            next += 1;
+        }
+        (ids, pos, (gh * gw) as usize)
+    };
+    let (w1, p1, r1) = image_window(2, 3, &[8, 9]);
+    let (w2, p2, r2) = image_window(1, 2, &[8]);
+    let text: Vec<u32> = vec![7, 1, 2];
+    // Deterministic stand-ins for vision embeddings.
+    let embeds = |rows: usize, seed: f32| -> Vec<f32> {
+        (0..rows * hidden)
+            .map(|i| ((i as f32 * 0.37 + seed).sin()) * 0.5)
+            .collect()
+    };
+    let (e1, e2) = (embeds(r1, 1.0), embeds(r2, 2.0));
+    let (b1, b2) = (b.upload(&e1).unwrap(), b.upload(&e2).unwrap());
+    let targets = [0u32, 5, 17, (V - 1) as u32];
+
+    for fmt in [velox_core::KvFormat::F32, velox_core::KvFormat::Bf16] {
+        let mut s = model.session_with(&b, 64, fmt).unwrap();
+        model
+            .advance(&b, &mut s, &mut ws, &prompt, None, &[])
+            .unwrap();
+        let at_prompt = s.checkpoint(&b).unwrap();
+
+        // Each window fed alone after the prompt.
+        let mut want = Vec::new();
+        for (ids, pos, rows, buf) in [
+            (&w1, Some(&p1), r1, Some(&b1)),
+            (&w2, Some(&p2), r2, Some(&b2)),
+            (&text, None, 0, None),
+        ] {
+            s.restore(&b, &at_prompt).unwrap();
+            let inserts: Vec<EmbedInsert<'_, _>> = buf
+                .map(|buf| EmbedInsert {
+                    token: 1,
+                    rows,
+                    buf,
+                    row_offset: 0,
+                })
+                .into_iter()
+                .collect();
+            model
+                .advance(&b, &mut s, &mut ws, ids, pos.map(|p| &p[..]), &inserts)
+                .unwrap();
+            let logits = model.logits(&b, &mut ws).unwrap();
+            want.extend(log_softmax_gather_row(&logits[..V as usize], &targets));
+        }
+
+        // All three as windows of one pass (24 rows), then two rows per pass.
+        for (seqs, width) in [(4, 6), (2, 6)] {
+            s.restore(&b, &at_prompt).unwrap();
+            let mut sw = model.score_workspace(&b, seqs, width).unwrap();
+            let refs: Vec<&[u32]> = vec![&w1, &w2, &text];
+            let media = vec![
+                Some(WindowMedia {
+                    embeds: &b1,
+                    row_offset: 0,
+                    start: 1,
+                    rows: r1,
+                    positions: &p1,
+                }),
+                Some(WindowMedia {
+                    embeds: &b2,
+                    row_offset: 0,
+                    start: 1,
+                    rows: r2,
+                    positions: &p2,
+                }),
+                None,
+            ];
+            let got = model
+                .score_windows(&b, &mut s, &mut ws, &mut sw, &refs, &media, &targets, V as usize)
+                .unwrap();
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                    "{fmt}, {seqs}x{width}: {g} vs {w}"
+                );
+            }
+            assert_eq!(s.pos, prompt.len());
+        }
+
+        // The same windows riding the prompt's only chunk (`advance_score`): one pass for both.
+        let mut wide = model.workspace(&b, 64).unwrap();
+        let mut sw = model.score_workspace(&b, 4, 10).unwrap();
+        let mut s = model.session_with(&b, 64, fmt).unwrap();
+        let refs: Vec<&[u32]> = vec![&w1, &w2, &text];
+        let media = vec![
+            Some(WindowMedia {
+                embeds: &b1,
+                row_offset: 0,
+                start: 1,
+                rows: r1,
+                positions: &p1,
+            }),
+            Some(WindowMedia {
+                embeds: &b2,
+                row_offset: 0,
+                start: 1,
+                rows: r2,
+                positions: &p2,
+            }),
+            None,
+        ];
+        assert!(model.rides_score(&b, &s, &wide, &sw, prompt.len(), &refs));
+        let got = model
+            .advance_score(
+                &b,
+                &mut s,
+                &mut wide,
+                &mut sw,
+                &prompt,
+                None,
+                &[],
+                &mut [],
+                &refs,
+                &media,
+                &targets,
+                V as usize,
+            )
+            .unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                "{fmt}, riding: {g} vs {w}"
+            );
+        }
+        assert_eq!(s.pos, prompt.len());
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -785,7 +963,7 @@ fn advance_score_matches_prefill_then_score_windows() {
                 .advance_snap(&b, &mut s, &mut ws, &prompt[fed..], None, &[], &mut snaps)
                 .unwrap();
             let want = model
-                .score_windows(&b, &mut s, &mut ws, &mut sw, &refs, &targets, V as usize)
+                .score_windows(&b, &mut s, &mut ws, &mut sw, &refs, &[], &targets, V as usize)
                 .unwrap();
             model
                 .advance(&b, &mut s, &mut ws, &[42], None, &[])
@@ -820,7 +998,7 @@ fn advance_score_matches_prefill_then_score_windows() {
                     None,
                     &[],
                     &mut snaps,
-                    &refs,
+                    &refs, &[],
                     &targets,
                     V as usize,
                 )

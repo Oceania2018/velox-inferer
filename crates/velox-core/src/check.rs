@@ -5,10 +5,107 @@ use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PrevGateShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
-    WeightView,
+    VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
+
+/// [`attention_full`] over `seqs` equal-length sequences making up `s.tokens`.
+pub fn attention_full_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    s: &FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    if seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "attention_full: {} tokens are not {seqs} equal sequences",
+            s.tokens
+        )));
+    }
+    attention_full(q, k, v, out, s)
+}
+
+/// [`crate::Backend::probe_pool`]: `[heads, width]` probes, `seqs` equal sequences.
+pub fn probe_pool(u: usize, x: usize, out: usize, s: &crate::backend::ProbePoolShape, seqs: usize) -> Result<()> {
+    if s.tokens == 0 || s.heads == 0 || s.width == 0 || seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "probe_pool: {s:?} is not {seqs} equal non-empty sequences"
+        )));
+    }
+    need("probe_pool u", u, product(&[s.heads, s.width])?)?;
+    need("probe_pool x", x, product(&[s.tokens, s.width])?)?;
+    need("probe_pool out", out, product(&[seqs, s.heads, s.width])?)
+}
+
+/// [`crate::Backend::attention_pool`]: one `[heads, head_dim]` query, `seqs` equal sequences.
+pub fn attention_pool(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    s: &FullAttnShape,
+    seqs: usize,
+) -> Result<()> {
+    if s.tokens == 0 || s.heads == 0 || s.head_dim == 0 || seqs == 0 || s.tokens % seqs != 0 {
+        return Err(Error::Shape(format!(
+            "attention_pool: {s:?} is not {seqs} equal non-empty sequences"
+        )));
+    }
+    let width = product(&[s.heads, s.head_dim])?;
+    let len = product(&[s.tokens, width])?;
+    need("attention_pool q", q, width)?;
+    need("attention_pool k", k, len)?;
+    need("attention_pool v", v, len)?;
+    need("attention_pool out", out, product(&[seqs, width])?)
+}
+
+/// [`crate::Backend::lookup_u8`]: `len` source bytes (in f32 words), a 256-entry table.
+pub fn lookup_u8(src: usize, lut: usize, dst: usize, len: usize) -> Result<()> {
+    need("lookup_u8 src", src, len.div_ceil(4))?;
+    need("lookup_u8 lut", lut, 256)?;
+    need("lookup_u8 dst", dst, len)
+}
+
+/// [`crate::Backend::vit_layers`]: the residual stream `x` and the geometry.
+pub fn vit_layers(x: usize, s: VitShape) -> Result<()> {
+    if s.rope {
+        return Err(Error::Shape("vit_layers: a shape with rope runs through vit_layers_rope".into()));
+    }
+    vit_geometry(x, s)
+}
+
+/// [`crate::Backend::vit_layers_rope`]: as [`vit_layers`], and a rotary shape over the same tokens
+/// and heads with `positions` for each of its axes.
+pub fn vit_layers_rope(x: usize, s: VitShape, r: &crate::backend::RopePosShape, positions: usize) -> Result<()> {
+    if !s.rope
+        || r.tokens != s.tokens
+        || r.heads != s.heads
+        || r.head_dim != s.hidden / s.heads.max(1)
+        || r.rotary_dim == 0
+        || r.rotary_dim % 2 != 0
+        || r.rotary_dim > r.head_dim
+        || positions != r.tokens * r.axes
+    {
+        return Err(Error::Shape(format!("vit_layers_rope: {s:?} with {r:?} and {positions} positions")));
+    }
+    vit_geometry(x, s)
+}
+
+fn vit_geometry(x: usize, s: VitShape) -> Result<()> {
+    if s.tokens == 0
+        || s.seqs == 0
+        || s.tokens % s.seqs != 0
+        || s.heads == 0
+        || s.hidden % s.heads != 0
+        || s.intermediate == 0
+    {
+        return Err(Error::Shape(format!("vit_layers geometry {s:?}")));
+    }
+    need("vit_layers x", x, product(&[s.tokens, s.hidden])?)
+}
 
 pub fn attention_full(q: usize, k: usize, v: usize, out: usize, s: &FullAttnShape) -> Result<()> {
     if s.tokens == 0 || s.heads == 0 || s.head_dim == 0 {
@@ -601,6 +698,38 @@ pub fn attention_ranges(
         }
     }
     Ok(())
+}
+
+/// `attention_causal_seqs`: a valid geometry, `starts` ascending from 0 to `tokens` with no
+/// empty sequence, and buffers that fit.
+pub fn attention_causal_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    starts: &[u32],
+    s: &crate::backend::SeqsAttnShape,
+) -> Result<()> {
+    if s.tokens == 0 || s.kv_heads == 0 || s.head_dim == 0 || s.heads % s.kv_heads != 0 {
+        return Err(Error::Shape(format!("attention_causal_seqs: {s:?}")));
+    }
+    if starts.len() < 2
+        || starts[0] != 0
+        || starts[starts.len() - 1] as usize != s.tokens
+        || starts.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(Error::Shape(format!(
+            "attention_causal_seqs: sequence starts {:?} for {} tokens",
+            &starts[..starts.len().min(8)],
+            s.tokens
+        )));
+    }
+    let qn = product(&[s.tokens, s.heads, s.head_dim])?;
+    let kn = product(&[s.tokens, s.kv_heads, s.head_dim])?;
+    need("attention_causal_seqs q", q, qn)?;
+    need("attention_causal_seqs out", out, qn)?;
+    need("attention_causal_seqs k", k, kn)?;
+    need("attention_causal_seqs v", v, kn)
 }
 
 /// `im2col_3x3s2`: the NHWC input and the patch matrix fit their buffers.
