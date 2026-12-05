@@ -148,12 +148,40 @@ passes of `VELOX_RERANK_ROWS` rows), so 5 questions x 256 images with the sample
 
 `"judge"` on a question picks the judge: `"chat"` keeps the chat model (it behaves exactly as
 without the reranker: no automatic prefilter, no stages), `"rerank"` (or `"reranker"`) asks for the
-reranker (400 on a server without one or for a question it does not judge). Without the field
+reranker (400 for a question it does not judge; on a server without one see "Without a reranker"
+below). Without the field
 the server's default applies: `VELOX_SYSTEMONE_JUDGE=chat|rerank`, unset = `rerank` when a
 reranker is loaded. Deploying with `VELOX_SYSTEMONE_JUDGE=chat` keeps existing traffic on the
 chat model while callers opt in per question with `"judge": "rerank"`. The reranker runs on the
 engine worker between chat forward calls, before the request takes a lane; stage 0 and the
 verification take one as any chat request does.
+
+### Without a reranker: FG-CLIP and the chat model
+
+On a server without `--rerank-artifact` (or with `VELOX_PIPELINE_IMAGES=clip27`), an each_image
+`noul` question that asks for the reranker (`"judge": "rerank"`, or no `judge` under
+`VELOX_SYSTEMONE_JUDGE=rerank`) takes this route when FG-CLIP 2 is loaded (without it, the chat
+model judges every image as before). Rank questions asking for the reranker go to the chat model
+(with the embedding prefilter when they have one), as without a reranker.
+
+1. Stage 0 as above (scoring-pass classification, bounded exclusion split, cache, timeout =
+   `reason`). `reasoning_top_k` 0 skips it (and the chat model).
+2. FG-CLIP ranks every image for the retrieval text (the description, an exclusion's base, or the
+   images least like what it excludes), whatever the number of images.
+3. `retrieve`: no chat model. `pipeline.top` is FG-CLIP's top K (K: `reasoning_top_k`, default
+   8: it sets only the list length here); the kept images answer `{"type": "noul", "noul": null,
+   "verified": false}` with their `coarse`; nothing compares a score with a threshold.
+4. `exclude`, `reason` (and `understand: false`): the chat model judges the ORIGINAL description on
+   FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (8) images in one scoring pass. `pipeline.top` lists
+   the ones it judges relevant (P >= 0.5) by P (coarse rank breaks ties), at most K, never padded.
+
+The 8 is an operator setting only: a request's prefilter `top_k`, `min_score` and `probe`, and
+`pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
+used); no request field changes how many images the chat model judges. The sampled cutoff needs
+the reranker and is not used. Answers carry `pipeline: {"mode": "clip27", "candidates",
+"verified", "k", "relevant"?, "stage0"?, "top"}` and the prefilter's `coarse` / `prefilter` fields
+as usual. The each_image limit counts 8 prompts per `exclude` / `reason` question and none per
+`retrieve` question.
 
 **Prefilters.** An explicit `prefilter` runs as before and the reranker judges what it keeps. A
 reranker-judged question without one gets an automatic prefilter when it has many items: a rank
