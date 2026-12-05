@@ -235,8 +235,10 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
 1. **No embedding model.** The text reranker scores every candidate, up to
    `VELOX_TEXT_MAX_CANDIDATES` (1024; more is a 400). A request's own `prefilter` is ignored on
    this route (`pipeline.prefilter_ignored: true`): the embedding model only serves
-   `/v1/embeddings` and the chat path. Instruct = the question's `instructions` (or
-   `VELOX_TEXT_RERANK_INSTRUCTION`), Query = the state, Document = the candidate.
+   `/v1/embeddings` and the chat path. Instruct = the short generic task `DEFAULT_RANK_INSTRUCTION` ("Given a description, retrieve past
+   records about the same subject with the same kind of issue"; `VELOX_TEXT_RERANK_INSTRUCTION=question`
+   uses the question's own instructions, any other value that text), Query = the state, Document =
+   the candidate.
 2. **Stage 0**, started with the request and read after the reranker (they run side by side): one
    scoring pass of the chat model on the state (`VELOX_TEXT_STAGE0_TEXT=both`: state and
    instructions), a choice between `retrieve` (a reported problem or topic: an item and what is
@@ -301,6 +303,19 @@ request without what it rules out (at most 16 tokens) for the reranker to rank b
 4.2 s (the decode stalls beside other lanes), so it is not used. The exclusion gap is the chat model's
 own verdict, not the depth: of 52 labelled relevant exclusion pairs 35 were graded and 18 of those
 got P(true) < 0.3 (luna gives 29 of the 52 >= 0.3); lower cuts lower every class's accuracy.
+
+**Reranker instruction.** Until rerank16 the reranker read the question's own instructions (the long
+work-order rubric) as its Instruct. Against the official PyTorch Qwen3-Reranker (BF16, model-card
+template, the short task as Instruct) velox's route scores differed by mean |d| 0.18 / 0.24 / 0.09 on
+the old / fresh / tuning label sets. On the 60 worst pairs (mean |d| 0.86) velox given the reference's
+own inputs matched it (FP8 artifact mean |d| 0.033, max 0.28; BF16 artifact 0.013 / 0.10): the
+instruction accounted for ~0.81 of the 0.86, FP8 ~0.02 (FP8 scores also move up to 0.09 with what
+else shares the pass, BF16 0.01), the eval's state tags < 0.01. Reranker alone at 0.3 (reference scores
+with the short task vs velox with the rubric): fresh 0.610 -> 0.772 (retrieve 0.728 -> 0.874, exclude
+0.597 -> 0.584, reason 0.459 -> 0.824), old 0.687 -> 0.720, tuning 0.831 -> 0.831. The short task is
+the default since rerank17 (also a shorter shared prefix: 500 pairs 161 -> 116 ms standalone). The
+anchor slope, top N and stage-0 margin were fitted on the old scores; the route is re-evaluated with
+the new ones.
 
 **Wording** (`VELOX_TEXT_JUDGE_WORDING`): `f` (default since rerank16) adds generic rules
 to the shared prefix, before the candidates: judge each record on its own; a match needs the same item

@@ -682,12 +682,27 @@ pub fn text_understands(q: &Question) -> bool {
     text_verifies(q) && q.pipeline.understand.unwrap_or_else(default_understand)
 }
 
-/// The text reranker's instruction (`VELOX_TEXT_RERANK_INSTRUCTION`; unset: the question's own
-/// instructions). The query is always the state.
+/// The text reranker's instruction (`VELOX_TEXT_RERANK_INSTRUCTION`): unset, the short generic
+/// task [`systemone::DEFAULT_RANK_INSTRUCTION`]; `question`, the question's own instructions (the
+/// behaviour before rerank17); any other text, that text. The query is always the state. A long
+/// rubric as the Instruct moved Qwen3-Reranker's scores far from what the short task gives (mean
+/// |d| 0.18-0.24 on the labelled pairs) and cost accuracy: the reranker alone at 0.3 on the fresh
+/// blind-labelled set 0.610 with the question's instructions, 0.772 with the short task
+/// (docs/systemone.md).
 pub fn text_rerank_instruction() -> Option<&'static str> {
     static I: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    I.get_or_init(|| std::env::var("VELOX_TEXT_RERANK_INSTRUCTION").ok().filter(|s| !s.trim().is_empty()))
+    I.get_or_init(|| rerank_instruction_from(std::env::var("VELOX_TEXT_RERANK_INSTRUCTION").ok().as_deref()))
         .as_deref()
+}
+
+/// [`text_rerank_instruction`] for a `VELOX_TEXT_RERANK_INSTRUCTION` value (`None`: the
+/// question's instructions).
+pub fn rerank_instruction_from(env: Option<&str>) -> Option<String> {
+    match env.map(str::trim) {
+        None | Some("") => Some(systemone::DEFAULT_RANK_INSTRUCTION.to_string()),
+        Some(v) if v.eq_ignore_ascii_case("question") => None,
+        Some(v) => Some(v.to_string()),
+    }
 }
 
 /// The stage 0 cache holds image and text descriptions apart (their prompts differ).
@@ -1181,6 +1196,15 @@ mod tests {
         let qs = each_questions("r", &src, &many).unwrap();
         assert_eq!(qs.len(), 70);
         assert_eq!(qs[69].name, each_name("r", 69));
+    }
+
+    #[test]
+    fn the_text_reranker_reads_the_short_task_by_default() {
+        assert_eq!(rerank_instruction_from(None).as_deref(), Some(systemone::DEFAULT_RANK_INSTRUCTION));
+        assert_eq!(rerank_instruction_from(Some(" ")).as_deref(), Some(systemone::DEFAULT_RANK_INSTRUCTION));
+        assert_eq!(rerank_instruction_from(Some("question")), None);
+        assert_eq!(rerank_instruction_from(Some("Find it")).as_deref(), Some("Find it"));
+        assert_eq!(text_rerank_instruction(), Some(systemone::DEFAULT_RANK_INSTRUCTION));
     }
 
     #[test]

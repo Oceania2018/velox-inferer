@@ -30,7 +30,10 @@ slope 0.45 for this form. `retrieve` questions are graded too: the 27B judges th
 in part (one pass fewer for the 32-candidate grading). The per-candidate questions get generic matching rules in
 their shared prefix (`VELOX_TEXT_JUDGE_WORDING=f`, the default; `a` restores the plain question): on a fresh
 description set never used for tuning, blind-label accuracy 0.815 -> 0.846 (retrieve 0.816 -> 0.825, exclude
-0.831 -> 0.870, reason 0.797 -> 0.851), equal to luna overall, no latency cost. Offline vs the chat model over every candidate,
+0.831 -> 0.870, reason 0.797 -> 0.851), equal to luna overall, no latency cost. The text reranker reads the short generic task as its Instruct
+instead of the question's long instructions (`VELOX_TEXT_RERANK_INSTRUCTION=question` restores them): its
+scores now match the official PyTorch Qwen3-Reranker within FP8 noise (they differed by mean 0.18-0.24),
+reranker-alone accuracy on the fresh label set 0.610 -> 0.772, and the reranker pass is shorter. Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 
