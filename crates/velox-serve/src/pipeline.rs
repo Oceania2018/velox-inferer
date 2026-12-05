@@ -21,6 +21,18 @@
 //! Nothing compares a reranker score with a threshold. This module holds the parts without the
 //! server: settings, stage 0 (prompts, parsing, the cache), which items the chat model verifies,
 //! and the answers.
+//!
+//! **The text route** ([`TextPlan`]): a rank question asking for `"judge": "rerank"` (or any rank
+//! question with `VELOX_TEXT_JUDGE=rerank`) on a server with the text reranker
+//! (`--text-rerank-artifact`, Qwen3-Reranker) and without the VL reranker. Stage 0 classifies the
+//! question's state with one scoring pass ([`classify_text`]; no generation), cached and bounded
+//! like the images'. The text reranker scores every candidate the question kept (above
+//! [`text_prefilter_above`] the embedding model first keeps [`text_prefilter_keep`]; a request's
+//! own `prefilter` runs instead), with the original question. `retrieve`: the chat model grades the
+//! reranker's top [`anchor_top`] and the others are calibrated from the anchor ([`finish_text`]);
+//! `exclude` / `reason`: the chat model grades the reranker's top [`reason_top`] with the
+//! original question. Rank questions without `"judge"` stay on the chat model unless the operator
+//! opts them in.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -572,6 +584,284 @@ pub fn finish_anchored(plan: &ClipPlan, entry: &mut Value) -> bool {
     true
 }
 
+// ---- The text route (rank questions on the text reranker; see docs/systemone.md) ----
+
+/// Whether rank questions WITHOUT `"judge"` take the text route when the text reranker is loaded
+/// (`VELOX_TEXT_JUDGE=rerank`; default off: only questions asking for `"judge": "rerank"` do, and
+/// the others stay on the chat model whatever `VELOX_SYSTEMONE_JUDGE` says).
+pub fn text_judge_default() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| matches!(std::env::var("VELOX_TEXT_JUDGE").as_deref(), Ok("rerank" | "reranker")))
+}
+
+/// How far a text-reranker logit step moves the calibrated similarity of a `retrieve` rank
+/// question (`VELOX_TEXT_ANCHOR_SLOPE`; operators only): fitted leave-one-out against the chat
+/// model's similarities over every candidate (docs/systemone.md).
+pub fn text_anchor_slope() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        env_parse::<f64>("VELOX_TEXT_ANCHOR_SLOPE").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(DEFAULT_TEXT_ANCHOR_SLOPE)
+    })
+}
+
+/// See [`text_anchor_slope`].
+pub const DEFAULT_TEXT_ANCHOR_SLOPE: f64 = 0.35;
+
+/// Candidates the text reranker scores whole (`VELOX_TEXT_PREFILTER_ABOVE`); above it the
+/// embedding model (when loaded) first keeps [`text_prefilter_keep`] for it. A request's own
+/// `prefilter` always runs instead.
+pub fn text_prefilter_above() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_parse("VELOX_TEXT_PREFILTER_ABOVE").filter(|&n: &usize| n >= 1).unwrap_or(DEFAULT_TEXT_PREFILTER_ABOVE))
+}
+
+/// Candidates the automatic embedding prefilter keeps for the text reranker
+/// (`VELOX_TEXT_PREFILTER_KEEP`, at most 256).
+pub fn text_prefilter_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        env_parse("VELOX_TEXT_PREFILTER_KEEP")
+            .filter(|n: &usize| (1..=systemone::MAX_RANK_CANDIDATES).contains(n))
+            .unwrap_or(DEFAULT_TEXT_PREFILTER_KEEP)
+    })
+}
+
+pub const DEFAULT_TEXT_PREFILTER_ABOVE: usize = 256;
+pub const DEFAULT_TEXT_PREFILTER_KEEP: usize = 128;
+
+/// The text stage 0 reads of a rank question (`VELOX_TEXT_STAGE0_TEXT`): `state` (default) the
+/// state alone, `both` the state and the instructions.
+pub fn text_description(q: &Question) -> String {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VELOX_TEXT_STAGE0_TEXT").unwrap_or_default());
+    let text = if mode == "both" { format!("{}\n{}", q.state, q.instructions) } else { q.state.clone() };
+    text.chars().take(2000).collect()
+}
+
+/// Whether the chat model grades a text-route question (unless `reasoning_top_k` is 0).
+pub fn text_verifies(q: &Question) -> bool {
+    q.pipeline.reasoning_top_k != Some(0)
+}
+
+/// Whether text stage 0 runs for a text-route question (it grades, and `understand` is not false;
+/// default [`default_understand`]).
+pub fn text_understands(q: &Question) -> bool {
+    text_verifies(q) && q.pipeline.understand.unwrap_or_else(default_understand)
+}
+
+/// The text reranker's instruction (`VELOX_TEXT_RERANK_INSTRUCTION`; unset: the question's own
+/// instructions). The query is always the state.
+pub fn text_rerank_instruction() -> Option<&'static str> {
+    static I: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    I.get_or_init(|| std::env::var("VELOX_TEXT_RERANK_INSTRUCTION").ok().filter(|s| !s.trim().is_empty()))
+        .as_deref()
+}
+
+/// The stage 0 cache holds image and text descriptions apart (their prompts differ).
+pub fn text_cache_key(description: &str) -> String {
+    format!("{TEXT_KEY}{description}")
+}
+
+/// The prefix of [`text_cache_key`].
+pub const TEXT_KEY: &str = "text\u{0}";
+
+/// The choice question that classifies a text search request (one scoring pass; nothing is
+/// generated on the text route).
+pub fn classify_text_question(description: &str) -> Result<Question, ApiError> {
+    let body = json!({
+        "state": format!("A search request over text records (work orders, notes, documents):\n\"{description}\""),
+        "system": "You classify search requests.",
+        "questions": {"kind": {
+            "type": "choice",
+            "instructions": "What does the request ask for?",
+            "criteria": {
+                "retrieve": "records about what it names: an item, a system, a problem or a topic, with any details \
+                             (\"toilet leaking at the base\", \"AC not cooling\", \"water heater replaced\")",
+                "exclude": "records about something but WITHOUT or OTHER THAN something, said outright or implied \
+                            (\"leaks not coming from the toilet\", \"HVAC problems other than the thermostat\", \
+                            \"plumbing work except drains\")",
+                "reason": "records to check by counting, comparing or testing a condition (\"units with more than two \
+                           visits\", \"orders completed after June\", \"repairs that cost over $500\")",
+            },
+        }},
+    });
+    let mut r = systemone::parse(&body)?;
+    Ok(r.questions.remove(0))
+}
+
+/// Text stage 0 on the engine: the scoring pass only (an exclusion carries no base / excluded
+/// parts; the chat model judges it with the original question). Any failure is `reason`.
+pub fn classify_text(engine: &dyn ChatEngine, description: &str) -> Class {
+    let run = || -> Result<Class, ApiError> {
+        let q = classify_text_question(description)?;
+        let query = ScoreQuery {
+            request: &q.request,
+            candidates: &q.candidates,
+            branches: &q.branches,
+            slot_token: None,
+            layers: None,
+            attachments: &[],
+        };
+        let out = engine.score(std::slice::from_ref(&query))?;
+        let a = systemone::answer(&q, &out.first().map(|o| o.logprobs.clone()).unwrap_or_default())?;
+        Ok(match a["choice"].as_str() {
+            Some("retrieve") => Class::Retrieve,
+            Some("exclude") => Class::Exclude { base: String::new(), excluded: String::new() },
+            _ => Class::Reason,
+        })
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("[systemone] text stage 0 failed ({}); grading with the chat model", e.message);
+        Class::Reason
+    })
+}
+
+/// The logit of a reranker probability (clamped away from 0 and 1).
+pub fn logit(p: f32) -> f32 {
+    let p = f64::from(p).clamp(1e-7, 1.0 - 1e-7);
+    (p / (1.0 - p)).ln() as f32
+}
+
+/// A rank question on the text route between the text reranker and its answer.
+#[derive(Clone, Debug)]
+pub struct TextPlan {
+    /// The reranked candidates' keys (the candidates the question kept), and the text reranker's
+    /// probability and logit per key.
+    pub keys: Vec<String>,
+    pub scores: Vec<f32>,
+    pub z: Vec<f32>,
+    /// Whether the chat model grades (else the answer is the reranker's order).
+    pub verifying: bool,
+    /// Indexes into `keys` the chat model grades: the reranker's top [`anchor_top`]
+    /// (`retrieve`) or [`reason_top`] (otherwise).
+    pub judged: Vec<usize>,
+    /// `retrieve`: the calibration's slope (see [`finish_text`]).
+    pub anchor_slope: Option<f64>,
+    pub threshold: f64,
+    /// The ranking's length at most (`None`: every candidate at least `threshold`).
+    pub limit: Option<usize>,
+    /// Candidates of the question as asked (before any prefilter).
+    pub candidates: usize,
+    pub stage0: Option<Value>,
+    pub rerank_ms: f64,
+}
+
+impl TextPlan {
+    /// The plan over the reranker's `scores` (per key): the chat model grades the top
+    /// [`anchor_top`] of a `retrieve` question (anchored), the top [`reason_top`] otherwise;
+    /// nothing when `verifying` is false.
+    pub fn new(keys: Vec<String>, scores: Vec<f32>, class: &Class, verifying: bool) -> TextPlan {
+        let retrieve = *class == Class::Retrieve;
+        let n = if !verifying { 0 } else if retrieve { anchor_top() } else { reason_top() };
+        let judged: Vec<usize> = order(&scores).into_iter().take(n).collect();
+        TextPlan {
+            z: scores.iter().map(|&p| logit(p)).collect(),
+            keys,
+            scores,
+            verifying: verifying && !judged.is_empty(),
+            judged,
+            anchor_slope: (verifying && retrieve).then(text_anchor_slope),
+            threshold: 0.5,
+            limit: None,
+            candidates: 0,
+            stage0: None,
+            rerank_ms: 0.0,
+        }
+    }
+}
+
+/// A text-route rank answer. `graded`: the chat model's answer over the judged candidates
+/// (verifying), or the question's empty answer (for its legend and threshold).
+///
+/// - `retrieve` (anchored): the judged candidates keep the chat model's similarity; the anchor is
+///   the judged one with the higher similarity (the reranker's order breaks ties); every other
+///   reranked candidate gets [`calibrate`] of its reranker logit from the anchor (4 decimals,
+///   listed in `pipeline.calibrated`).
+/// - `exclude` / `reason`: the judged candidates keep the chat model's similarity, the others are
+///   `null`.
+/// - unverified: every similarity `null`; `ranking` is the reranker's top (`limit`, else
+///   [`default_k`]) as `{"key", "rerank", "verified": false}`.
+///
+/// Verified, `ranking` lists the candidates whose similarity is at least the threshold, most
+/// similar first (the reranker's order breaks ties), at most `limit`, never padded. `rerank` maps
+/// every reranked candidate to the reranker's probability; `pipeline` says how it was judged.
+pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
+    let sims = &graded["similarities"];
+    let rank: Vec<usize> = {
+        let mut r = vec![0; plan.keys.len()];
+        for (pos, i) in order(&plan.scores).into_iter().enumerate() {
+            r[i] = pos;
+        }
+        r
+    };
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    let mut calibrated = Vec::new();
+    let mut anchor = Value::Null;
+    if plan.verifying {
+        let judged: Vec<(usize, f64)> = plan
+            .judged
+            .iter()
+            .map(|&i| (i, sims[&plan.keys[i]].as_f64().unwrap_or(0.0)))
+            .collect();
+        scored.extend(judged.iter().copied());
+        if let Some(slope) = plan.anchor_slope {
+            let best = judged.iter().max_by(|x, y| x.1.total_cmp(&y.1).then(rank[y.0].cmp(&rank[x.0])));
+            if let Some(&(a, sa)) = best {
+                for i in order(&plan.scores) {
+                    if plan.judged.contains(&i) {
+                        continue;
+                    }
+                    let q = round4(calibrate(sa, plan.z[a], plan.z[i], slope));
+                    scored.push((i, q));
+                    calibrated.push(plan.keys[i].clone());
+                }
+                anchor = json!({"key": plan.keys[a], "similarity": sa, "slope": slope});
+            }
+        }
+    }
+    scored.sort_by(|x, y| y.1.total_cmp(&x.1).then(rank[x.0].cmp(&rank[y.0])));
+    let mut similarities = Map::new();
+    let mut ranking = Vec::new();
+    for &(i, s) in &scored {
+        similarities.insert(plan.keys[i].clone(), s.into());
+        if s >= plan.threshold && plan.limit.is_none_or(|l| ranking.len() < l) {
+            ranking.push(json!({"key": plan.keys[i], "similarity": s}));
+        }
+    }
+    let relevant = scored.iter().filter(|s| s.1 >= plan.threshold).count();
+    if !plan.verifying {
+        for i in order(&plan.scores).into_iter().take(plan.limit.unwrap_or_else(default_k)) {
+            ranking.push(json!({"key": plan.keys[i], "rerank": round4(f64::from(plan.scores[i])), "verified": false}));
+        }
+    }
+    let mut rerank = Map::new();
+    for i in order(&plan.scores) {
+        if !similarities.contains_key(&plan.keys[i]) {
+            similarities.insert(plan.keys[i].clone(), Value::Null);
+        }
+        rerank.insert(plan.keys[i].clone(), round4(f64::from(plan.scores[i])).into());
+    }
+    let mut p = json!({"mode": "text27", "candidates": plan.candidates, "reranked": plan.keys.len(),
+                       "judged": plan.judged.iter().filter(|_| plan.verifying).map(|&i| plan.keys[i].clone()).collect::<Vec<_>>(),
+                       "rerank_ms": (plan.rerank_ms * 10.0).round() / 10.0});
+    if plan.verifying {
+        p["relevant"] = relevant.into();
+    }
+    if !anchor.is_null() {
+        p["anchor"] = anchor;
+        p["calibrated"] = calibrated.into();
+    }
+    if let Some(s) = &plan.stage0 {
+        p["stage0"] = s.clone();
+    }
+    let mut a = graded.clone();
+    a["ranking"] = ranking.into();
+    a["similarities"] = similarities.into();
+    a["rerank"] = rerank.into();
+    a["pipeline"] = p;
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,5 +984,79 @@ mod tests {
         finish_images(&p, &mut entry);
         assert_eq!(entry["pipeline"]["top"], json!([1, 2]));
         assert!(entry["images"].as_array().unwrap().iter().all(|a| a["noul"].is_null() && a["verified"] == false));
+    }
+
+    #[test]
+    fn text_stage0_question_and_logit() {
+        let q = classify_text_question("leaks not from the toilet").unwrap();
+        assert_eq!(q.keys, ["retrieve", "exclude", "reason"]);
+        assert!(q.request.to_string().contains("leaks not from the toilet"));
+        assert_ne!(text_cache_key("a cat"), "a cat");
+        assert!((logit(0.5)).abs() < 1e-6);
+        assert!((logit(0.880797) - 2.0).abs() < 1e-3);
+        assert!(logit(1.0).is_finite() && logit(0.0).is_finite());
+    }
+
+    fn text_plan(class: &Class, verifying: bool) -> TextPlan {
+        let keys = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        // Reranker order: b, d, a, e, c.
+        let mut p = TextPlan::new(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], class, verifying);
+        p.candidates = 7;
+        p
+    }
+
+    #[test]
+    fn text_plans_judge_by_class() {
+        let p = text_plan(&Class::Retrieve, true);
+        // anchor_top (2): the reranker's two best.
+        assert_eq!(p.judged, vec![1, 3]);
+        assert!(p.anchor_slope.is_some() && p.verifying);
+        let p = text_plan(&Class::Reason, true);
+        // reason_top (16) of 5: all, in the reranker's order; no calibration.
+        assert_eq!(p.judged, vec![1, 3, 0, 4, 2]);
+        assert!(p.anchor_slope.is_none());
+        let p = text_plan(&Class::Exclude { base: String::new(), excluded: String::new() }, false);
+        assert!(p.judged.is_empty() && !p.verifying);
+    }
+
+    #[test]
+    fn text_answers_reason_retrieve_and_unverified() {
+        let empty = json!({"type": "rank", "similarities": {}, "ranking": [], "legend": {}, "threshold": 0.5});
+        // reason: graded b 0.25, d 0.75, a 0.75, e 0.5, c 1.0; ties by the reranker (d before a).
+        let mut p = text_plan(&Class::Reason, true);
+        p.limit = Some(3);
+        let graded = json!({"type": "rank", "similarities": {"a": 0.75, "b": 0.25, "c": 1.0, "d": 0.75, "e": 0.5},
+                            "ranking": [], "legend": {}, "threshold": 0.5});
+        let a = finish_text(&p, &graded);
+        assert_eq!(a["ranking"], json!([{"key": "c", "similarity": 1.0}, {"key": "d", "similarity": 0.75},
+                                        {"key": "a", "similarity": 0.75}]));
+        assert_eq!(a["pipeline"]["relevant"], 4);
+        assert_eq!(a["pipeline"]["judged"], json!(["b", "d", "a", "e", "c"]));
+        assert_eq!(a["rerank"]["b"], 0.95);
+        assert!(a["pipeline"].get("anchor").is_none());
+        // retrieve: b and d judged; d (0.75) anchors; the others calibrated from its logit.
+        let p = text_plan(&Class::Retrieve, true);
+        let graded = json!({"type": "rank", "similarities": {"b": 0.5, "d": 0.75}, "ranking": [], "legend": {},
+                            "threshold": 0.5});
+        let a = finish_text(&p, &graded);
+        assert_eq!(a["pipeline"]["anchor"]["key"], "d");
+        let slope = text_anchor_slope();
+        let qa = round4(calibrate(0.75, logit(0.9), logit(0.6), slope));
+        assert_eq!(a["similarities"]["a"], qa);
+        assert_eq!(a["pipeline"]["calibrated"], json!(["a", "e", "c"]));
+        // Calibrated scores fall with the reranker's logit.
+        let (sa, se, sc) = (a["similarities"]["a"].as_f64().unwrap(), a["similarities"]["e"].as_f64().unwrap(),
+                            a["similarities"]["c"].as_f64().unwrap());
+        assert!(sa > se && se > sc);
+        assert_eq!(a["ranking"][0], json!({"key": "d", "similarity": 0.75}));
+        assert!(a["ranking"].as_array().unwrap().iter().all(|r| r["similarity"].as_f64().unwrap() >= 0.5));
+        // Unverified: the reranker's top, similarities null.
+        let mut p = text_plan(&Class::Retrieve, false);
+        p.limit = Some(2);
+        let a = finish_text(&p, &empty);
+        assert_eq!(a["ranking"], json!([{"key": "b", "rerank": 0.95, "verified": false},
+                                        {"key": "d", "rerank": 0.9, "verified": false}]));
+        assert!(a["similarities"].as_object().unwrap().values().all(Value::is_null));
+        assert_eq!(a["pipeline"]["judged"], json!([]));
     }
 }

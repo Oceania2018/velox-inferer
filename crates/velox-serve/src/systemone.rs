@@ -548,7 +548,9 @@ fn parse_rank(
         )));
     };
     let prefiltered = item.get("prefilter").is_some_and(|p| !p.is_null());
-    let most = if prefiltered { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
+    // A question asking for the reranker may list more: the text route scores them all (the
+    // server rejects it when the chat model would have to grade them all instead).
+    let most = if prefiltered || q.judge == Some(Judge::Reranker) { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
     if map.is_empty() || map.len() > most {
         return Err(with_code(
             format!(

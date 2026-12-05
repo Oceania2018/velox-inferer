@@ -292,6 +292,15 @@ pub trait ChatEngine: Send + Sync {
     fn rerank(&self, _groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
         Err(ApiError::not_implemented("this engine has no reranker"))
     }
+    /// The name of the text-only reranker, when one is loaded ([`Self::text_rerank`]): System
+    /// One's text route for rank questions (see [`pipeline`]).
+    fn text_reranker(&self) -> Option<&str> {
+        None
+    }
+    /// [`Self::rerank`] on the text-only reranker (text documents only).
+    fn text_rerank(&self, _groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        Err(ApiError::not_implemented("this engine has no text reranker"))
+    }
 }
 
 /// One query of [`ChatEngine::rerank`] and its documents.
@@ -1101,6 +1110,7 @@ impl Server {
             .map(|(n, _)| n.clone())
             .collect();
         self.auto_prefilter(&mut req, &understood);
+        self.check_rank_sizes(&req)?;
         let mut pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
@@ -1111,6 +1121,11 @@ impl Server {
         }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
+        // Text-route rank questions: the text reranker over the candidates they kept; those the
+        // chat model grades come back restricted to its candidates.
+        let (tr_tokens, tr_positions, text_plans) = self.text_route(&mut req, &mut answers, &understood)?;
+        input += tr_tokens;
+        output += tr_positions;
         // FG-CLIP routed questions (no reranker): retrieve answers from FG-CLIP's order, the
         // others keep their top prompts for the chat model.
         let clip_plans = self.clip_route(&mut req, &understood, &pre, n_images);
@@ -1174,6 +1189,11 @@ impl Server {
                 json!({"type": "noul", "each_image": true, "images": vec![Value::Null; n_images]})
             });
             pipeline::finish_clip(plan, entry);
+        }
+        for (name, plan) in &text_plans {
+            if let Some(a) = answers.get_mut(name) {
+                *a = pipeline::finish_text(plan, a);
+            }
         }
         // Prefiltered rank questions: skipped candidates and every candidate's coarse score.
         for (name, p) in &rank_pre {
@@ -1246,9 +1266,12 @@ impl Server {
         if layers > 0 {
             body["usage"]["layers"] = layers.into();
         }
-        if !pre.is_empty() || !rank_pre.is_empty() {
+        if !pre.is_empty() || !rank_pre.is_empty() || !text_plans.is_empty() {
             let r1 = |x: f64| (x * 10.0).round() / 10.0;
             body["timings_ms"] = json!({"prefilter": r1(prefilter_ms), "total": r1(t_req.elapsed().as_secs_f64() * 1e3)});
+            if let Some((_, p)) = text_plans.first() {
+                body["timings_ms"]["text_rerank"] = r1(p.rerank_ms).into();
+            }
         }
         Ok(body)
     }
@@ -1387,14 +1410,17 @@ impl Server {
         _slot_token: Option<&str>,
     ) -> Result<std::collections::HashMap<String, (pipeline::Class, bool, Value)>, ApiError> {
         let mut out = std::collections::HashMap::new();
-        let mut asks: Vec<(String, String)> = Vec::new();
+        // (question, description, text route): a text question's description is its cache key
+        // ([`pipeline::text_cache_key`]).
+        let mut asks: Vec<(String, String, bool)> = Vec::new();
         for q in &req.questions {
-            if q.image.is_some()
-                && pipeline::Settings::of(q).understand
-                && (self.reranks(q) || self.clip_routes(q))
-                && !asks.iter().any(|(n, _)| *n == q.name)
-            {
-                asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone())));
+            if asks.iter().any(|(n, ..)| *n == q.name) {
+                continue;
+            }
+            if q.image.is_some() && pipeline::Settings::of(q).understand && (self.reranks(q) || self.clip_routes(q)) {
+                asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone()), false));
+            } else if self.text_routes(q) && pipeline::text_understands(q) {
+                asks.push((q.name.clone(), pipeline::text_cache_key(&pipeline::text_description(q)), true));
             }
         }
         if asks.is_empty() {
@@ -1406,7 +1432,7 @@ impl Server {
             std::collections::HashMap::new();
         let mut found: std::collections::HashMap<String, (pipeline::Class, &'static str)> =
             std::collections::HashMap::new();
-        for (_, desc) in &asks {
+        for (_, desc, _) in &asks {
             if found.contains_key(desc) || pending.contains_key(desc) {
                 continue;
             }
@@ -1417,7 +1443,10 @@ impl Server {
             let (tx, rx) = std::sync::mpsc::channel();
             let (engine, cache, text) = (self.engine.clone(), self.stage0.clone(), desc.clone());
             std::thread::spawn(move || {
-                let class = pipeline::classify(engine.as_ref(), &text);
+                let class = match text.strip_prefix(pipeline::TEXT_KEY) {
+                    Some(t) => pipeline::classify_text(engine.as_ref(), t),
+                    None => pipeline::classify(engine.as_ref(), &text),
+                };
                 if let Ok(mut m) = cache.lock() {
                     m.insert(text, class.clone());
                 }
@@ -1438,10 +1467,15 @@ impl Server {
             found.insert(desc, got);
         }
         let ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
-        for (name, desc) in asks {
+        for (name, desc, text) in asks {
             let (class, source) = found[&desc].clone();
             let mut inverted = false;
             let mut info = json!({"class": class.name(), "source": source, "ms": ms});
+            if text {
+                // The text route retrieves by the original question whatever the class.
+                out.insert(name, (class, false, info));
+                continue;
+            }
             if let pipeline::Class::Exclude { base, excluded } = &class {
                 info["base"] = base.clone().into();
                 info["excluded"] = excluded.clone().into();
@@ -1526,6 +1560,112 @@ impl Server {
             && (self.engine.reranker().is_none() || pipeline::force_clip27())
     }
 
+    /// Whether `q` takes the text route (see [`pipeline::TextPlan`]): a rank question without
+    /// images that asks for the reranker (or, with `VELOX_TEXT_JUDGE=rerank`, leaves the judge
+    /// unsaid) on a server with the text reranker and without the VL reranker. Without `"judge"`
+    /// and without the opt-in it stays on the chat model, whatever `VELOX_SYSTEMONE_JUDGE` says.
+    fn text_routes(&self, q: &systemone::Question) -> bool {
+        q.kind == systemone::Kind::Rank
+            && q.rerankable()
+            && self.engine.text_reranker().is_some()
+            && self.engine.reranker().is_none()
+            && match q.judge {
+                Some(j) => j == systemone::Judge::Reranker,
+                None => pipeline::text_judge_default(),
+            }
+    }
+
+    /// A rank question over more than [`systemone::MAX_RANK_CANDIDATES`] candidates needs a
+    /// prefilter unless the text reranker scores them all (a question asking for the reranker may
+    /// list up to [`systemone::MAX_PREFILTER_CANDIDATES`]).
+    fn check_rank_sizes(&self, req: &systemone::Request) -> Result<(), ApiError> {
+        for q in req.questions.iter().filter(|q| q.kind == systemone::Kind::Rank) {
+            let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+            if n > systemone::MAX_RANK_CANDIDATES && q.prefilter.is_none() && !self.text_routes(q) {
+                return Err(ApiError {
+                    code: "too_many_candidates",
+                    ..ApiError::invalid(format!(
+                        "questions.{}: {n} candidates need a prefilter on this server (the chat model grades at most {})",
+                        q.name,
+                        systemone::MAX_RANK_CANDIDATES
+                    ))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The text route's reranker pass (see [`pipeline::TextPlan`]): every text-route question's
+    /// candidates (those it kept) scored by the text reranker in one call, with the original
+    /// question (instructions and state). A question the chat model grades is restricted to the
+    /// candidates it judges; the others leave `req` with their empty answer in `answers`. Returns
+    /// the reranker's prompt tokens, its scored positions and the plans.
+    #[allow(clippy::type_complexity)]
+    fn text_route(
+        &self,
+        req: &mut systemone::Request,
+        answers: &mut Map<String, Value>,
+        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+    ) -> Result<(u64, u64, Vec<(String, pipeline::TextPlan)>), ApiError> {
+        let idx: Vec<usize> = (0..req.questions.len()).filter(|&i| self.text_routes(&req.questions[i])).collect();
+        if idx.is_empty() {
+            return Ok((0, 0, Vec::new()));
+        }
+        let t = Instant::now();
+        let instruction = pipeline::text_rerank_instruction();
+        let groups: Vec<RerankGroup<'_>> = idx
+            .iter()
+            .map(|&i| {
+                let q = &req.questions[i];
+                RerankGroup {
+                    instruction: instruction.unwrap_or(q.instructions.as_str()),
+                    query: q.state.as_str(),
+                    docs: systemone::rank_texts(q).into_iter().map(RerankInput::Text).collect(),
+                }
+            })
+            .collect();
+        let o = self.engine.text_rerank(&groups)?;
+        if o.scores.len() != groups.len() || o.scores.iter().zip(&groups).any(|(s, g)| s.len() != g.docs.len()) {
+            return Err(ApiError::internal("text reranker: scores do not match the request"));
+        }
+        let positions: u64 = groups.iter().map(|g| g.docs.len() as u64).sum();
+        drop(groups);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let mut plans = Vec::with_capacity(idx.len());
+        let mut done = Vec::new();
+        for (scores, &i) in o.scores.into_iter().zip(&idx) {
+            let q = &req.questions[i];
+            // Without stage 0 (or before its answer) the chat model grades the top 16.
+            let (class, _, info) = understood.get(&q.name).cloned().unwrap_or((pipeline::Class::Reason, false, Value::Null));
+            let mut plan = pipeline::TextPlan::new(q.keys.clone(), scores, &class, pipeline::text_verifies(q));
+            let src = &q.rank.as_ref().expect("a rank question").candidates;
+            plan.threshold = q.threshold;
+            plan.limit = q.limit;
+            plan.candidates = src.len();
+            plan.stage0 = (!info.is_null()).then_some(info);
+            plan.rerank_ms = ms;
+            if plan.verifying {
+                let keep: Vec<usize> = plan
+                    .judged
+                    .iter()
+                    .filter_map(|&j| src.binary_search_by(|(k, _)| k.as_str().cmp(plan.keys[j].as_str())).ok())
+                    .collect();
+                systemone::restrict_rank(&mut req.questions[i], &keep);
+            } else {
+                answers.insert(q.name.clone(), systemone::rank_answer(q, &vec![0.0; q.keys.len()]));
+                done.push(i);
+            }
+            plans.push((req.questions[i].name.clone(), plan));
+        }
+        for i in done.into_iter().rev() {
+            req.questions.remove(i);
+        }
+        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            eprintln!("[systemone] text reranker: {} questions, {positions} pairs, {} tokens in {ms:.1} ms", plans.len(), o.tokens);
+        }
+        Ok((o.tokens, positions, plans))
+    }
+
     /// The automatic prefilter of reranker-judged questions without one of their own: a rank
     /// question with more than [`auto_text`] candidates keeps the [`auto_text`] best by the
     /// embedding model, an each_image question over more than [`auto_images`] images the
@@ -1559,6 +1699,23 @@ impl Server {
                 p.min_score = None;
                 p.probe = None;
                 req.questions[i].prefilter = Some(p);
+                continue;
+            }
+            if self.text_routes(q) {
+                // The text reranker scores every candidate up to a size; above it the embedding
+                // model keeps the best for it, by the original question (the state).
+                let n = q.rank.as_ref().map_or(0, |r| r.candidates.len());
+                if q.prefilter.is_none() && n > pipeline::text_prefilter_above() && self.engine.embedder().is_some() {
+                    let p = systemone::Prefilter {
+                        query: q.state.chars().take(2000).collect(),
+                        top_k: pipeline::text_prefilter_keep(),
+                        min_score: None,
+                        max_patches: 256,
+                        instruction: systemone::DEFAULT_RANK_INSTRUCTION.to_string(),
+                        probe: None,
+                    };
+                    req.questions[i].prefilter = Some(p);
+                }
                 continue;
             }
             if q.prefilter.is_some() || !self.reranks(q) {
