@@ -274,6 +274,7 @@ int launch_cs(const StreamArgs& p, int groups) {
     attr[0].val.clusterDim.x = CS;
     attr[0].val.clusterDim.y = 1;
     attr[0].val.clusterDim.z = 1;
+    cfg.stream = cudaStreamPerThread;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
     return static_cast<int>(cudaLaunchKernelEx(&cfg, stream_kernel<FMT, NT, KS, CS>, p));
@@ -318,10 +319,15 @@ VELOX_API int velox_5090_linear_stream(const float* x, int m, const uint8_t* w, 
     int ks = 1;
     while (ks < 8 && tiles * ks < 2048 && steps / (ks * 2) >= 2 * kUnroll) ks *= 2;
     // Still too few warps (a few row tiles): split K over up to 8 CTAs of a cluster, each warp
-    // keeping at least two steps. `VELOX_STREAM_NO_CLUSTER` keeps one CTA per row group.
+    // keeping at least two steps. Only inside a graph capture: an eager cluster launch costs the
+    // host several times a plain one (WSL), more than the kernel saves. `VELOX_STREAM_NO_CLUSTER`
+    // keeps one CTA per row group.
     static const bool no_cluster = getenv("VELOX_STREAM_NO_CLUSTER") != nullptr;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const bool capturing = !no_cluster && cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
+                           capture == cudaStreamCaptureStatusActive;
     int cs = 1;
-    while (!no_cluster && cs < 8 && tiles * ks * cs * 2 <= kClusterWarps && steps / (ks * cs * 2) >= 2) cs *= 2;
+    while (capturing && cs < 8 && tiles * ks * cs * 2 <= kClusterWarps && steps / (ks * cs * 2) >= 2) cs *= 2;
     if (fmt == kFp8) return m <= 8 ? launch_nt<kFp8, 8>(p, ks, cs, tiles) : launch_nt<kFp8, 16>(p, ks, cs, tiles);
     return m <= 8 ? launch_nt<kNvfp4, 8>(p, ks, cs, tiles) : launch_nt<kNvfp4, 16>(p, ks, cs, tiles);
 }
