@@ -171,17 +171,23 @@ model judges every image as before). Rank questions asking for the reranker go t
 3. `retrieve`: no chat model. `pipeline.top` is FG-CLIP's top K (K: `reasoning_top_k`, default
    8: it sets only the list length here); the kept images answer `{"type": "noul", "noul": null,
    "verified": false}` with their `coarse`; nothing compares a score with a threshold.
-4. `exclude`, `reason` (and `understand: false`): the chat model judges the ORIGINAL description on
-   FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (8) images in one scoring pass. `pipeline.top` lists
-   the ones it judges relevant (P >= 0.5) by P (coarse rank breaks ties), at most K, never padded.
+4. `reason` (and `understand: false`): the chat model judges the ORIGINAL description on FG-CLIP's
+   top `VELOX_PIPELINE_REASON_TOP` (8) images in one scoring pass.
+5. `exclude`: its matches need not be FG-CLIP's best for the retrieval text, so the chat model
+   judges a sample of the whole order: cut into `VELOX_PIPELINE_EXCLUDE_SEGMENTS` (4) segments of
+   `ceil(N / 4)`, the first `VELOX_PIPELINE_EXCLUDE_PER_SEGMENT` (4) ranks of each (a short last
+   segment gives what it has): 16 images; with at most 16 images, all of them. The answer lists
+   the judged coarse ranks (`pipeline.judged_ranks`) and per segment (`pipeline.sections`).
+6. `pipeline.top` (reason, exclude) lists the judged images the chat model finds relevant (P >=
+   0.5) by P (coarse rank breaks ties), at most K, never padded.
 
-The 8 is an operator setting only: a request's prefilter `top_k`, `min_score` and `probe`, and
-`pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
-used); no request field changes how many images the chat model judges. The sampled cutoff needs
+These counts are operator settings only: a request's prefilter `top_k`, `min_score` and `probe`,
+and `pipeline.verify`, are ignored on this route (its prefilter `query` and `max_num_patches` are
+used); no request field changes how many images, or which, the chat model judges. The sampled cutoff needs
 the reranker and is not used. Answers carry `pipeline: {"mode": "clip27", "candidates",
-"verified", "k", "relevant"?, "stage0"?, "top"}` and the prefilter's `coarse` / `prefilter` fields
-as usual. The each_image limit counts 8 prompts per `exclude` / `reason` question and none per
-`retrieve` question.
+"verified", "k", "relevant"?, "stage0"?, "top", "judged_ranks"?, "sections"?}` and the prefilter's `coarse` / `prefilter` fields
+as usual. The each_image limit counts the images the chat model judges: 8 per `reason` question,
+16 (or all, below 16) per `exclude` question, none per `retrieve` question.
 
 **Prefilters.** An explicit `prefilter` runs as before and the reranker judges what it keeps. A
 reranker-judged question without one gets an automatic prefilter when it has many items: a rank
