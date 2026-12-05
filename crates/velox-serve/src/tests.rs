@@ -1420,6 +1420,7 @@ fn rank_questions_without_judge_stay_on_the_chat_model_with_the_text_reranker() 
         assert_eq!(a["similarities"].as_object().unwrap().len(), 20);
         assert!(a["similarities"].as_object().unwrap().values().all(Value::is_number), "{out}");
         assert!(a.get("pipeline").is_none() && a.get("rerank").is_none(), "{out}");
+        assert_eq!(a["threshold"], 0.5);
         assert!(v.get("timings_ms").is_none());
     }
     // The same request as before: the chat model's answer exactly (a server without the text
@@ -1459,14 +1460,23 @@ fn text_route_by_stage0_class() {
     assert_eq!(p["judged"], json!([]));
     assert_eq!(p["reranked"], 40);
     assert_eq!(v["usage"]["output_tokens"], 40);
+    // The text route's default threshold is 0.3: the 20 pump candidates (~0.9), not the valve
+    // ones (~0.27).
+    assert_eq!(a["threshold"], 0.3);
     assert_eq!(a["ranking"].as_array().unwrap().len(), 20);
     assert_eq!(a["ranking"][0], json!({"key": "c000", "similarity": 0.9, "verified": false}));
     assert_eq!(a["similarities"]["c001"], 0.299);
     assert!(a.get("prefilter").is_none() && p.get("prefilter_ignored").is_none());
     assert!(v["timings_ms"]["text_rerank"].is_number());
-    // The same state again: stage 0 from the cache.
+    // The same state again: stage 0 from the cache. A lower default would list the valve
+    // candidates too (0.299 .. 0.261 here): 0.25 as the question's own threshold does.
     let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
     assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["source"], "cache");
+    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "threshold": 0.25})));
+    assert_eq!(v["answers"]["r"]["threshold"], 0.25);
+    assert_eq!(v["answers"]["r"]["ranking"].as_array().unwrap().len(), 40, "{v}");
+    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "threshold": 0.5})));
+    assert_eq!(v["answers"]["r"]["threshold"], 0.5);
     // Exclude: the chat model grades the reranker's top 32 with the original question (the
     // anchors); the other 8 are calibrated from them.
     let v = ask(text_rank("leaks not from the pump", 40, rerank.clone()));

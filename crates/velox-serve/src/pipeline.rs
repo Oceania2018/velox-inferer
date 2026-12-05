@@ -630,6 +630,13 @@ pub fn text_max_candidates() -> usize {
     })
 }
 
+/// The ranking threshold of a text-route question that sets none (`VELOX_TEXT_THRESHOLD`, default
+/// 0.3, in [0, 1]); a question's own `threshold` wins. The chat path keeps 0.5.
+pub fn text_threshold() -> f64 {
+    static T: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *T.get_or_init(|| env_parse::<f64>("VELOX_TEXT_THRESHOLD").filter(|x| (0.0..=1.0).contains(x)).unwrap_or(0.3))
+}
+
 /// The text stage 0 reads of a rank question (`VELOX_TEXT_STAGE0_TEXT`): `state` (default) the
 /// state alone, `both` the state and the instructions.
 pub fn text_description(q: &Question) -> String {
@@ -866,6 +873,7 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     a["ranking"] = ranking.into();
     a["similarities"] = similarities.into();
     a["rerank"] = rerank.into();
+    a["threshold"] = plan.threshold.into();
     a["pipeline"] = p;
     a
 }

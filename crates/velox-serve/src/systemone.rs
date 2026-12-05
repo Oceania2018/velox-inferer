@@ -192,6 +192,9 @@ pub struct Question {
     pub legend: Vec<String>,
     /// rank: minimum similarity listed in the ranking.
     pub threshold: f64,
+    /// rank: whether the request set `threshold` (else it is the default 0.5; the text route
+    /// then uses its own default).
+    pub threshold_given: bool,
     /// rank: maximum ranking length.
     pub limit: Option<usize>,
     /// The chat request to score: system, user (images, then the text), and the assistant prefill
@@ -570,7 +573,10 @@ fn parse_rank(
     candidates.sort();
     if let Some(t) = item.get("threshold").filter(|t| !t.is_null()) {
         match t.as_f64() {
-            Some(v) if (0.0..=1.0).contains(&v) => q.threshold = v,
+            Some(v) if (0.0..=1.0).contains(&v) => {
+                q.threshold = v;
+                q.threshold_given = true;
+            }
             _ => {
                 return Err(bad_request(format!(
                     "{param}.threshold must be a number in [0, 1]"
@@ -893,6 +899,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             keys: Vec::new(),
             legend: Vec::new(),
             threshold: 0.5,
+            threshold_given: false,
             limit: None,
             request: Value::Null,
             candidates: Vec::new(),

@@ -18,7 +18,8 @@ classifies the state beside it (one scoring pass, ~38 ms on production). `retrie
 alone (its probability, unverified); `exclude` / `reason` -> the chat model grades the reranker's top
 32 (`VELOX_TEXT_REASON_TOP`) and every other candidate scores `sigmoid(0.40 z + b)`, `b` fitted per
 request on those 32 (`VELOX_TEXT_ANCHOR_SLOPE`). Rank questions without `"judge"` (and `"chat"` ones)
-are unchanged unless `VELOX_TEXT_JUDGE=rerank`. Offline vs the chat model over every candidate,
+are unchanged unless `VELOX_TEXT_JUDGE=rerank`. On this route a question without its own `threshold`
+lists scores >= `VELOX_TEXT_THRESHOLD` (0.3; the chat path keeps 0.5). Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 

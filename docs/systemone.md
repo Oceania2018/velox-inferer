@@ -253,8 +253,10 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
      `VELOX_TEXT_ANCHOR_SLOPE` (0.40) and `b` fitted per request on the anchors (minimum
      cross-entropy of `sigmoid(a * z_j + b)` against their similarities; bisection).
 
-   `ranking` lists the candidates scoring at least the question's `threshold`, highest first (the
-   reranker's order breaks ties), at most `limit`, never padded: `{"key", "similarity",
+   `ranking` lists the candidates scoring at least the threshold, highest first (the reranker's
+   order breaks ties), at most `limit`, never padded. The threshold is the question's own
+   `threshold` when it sets one, else `VELOX_TEXT_THRESHOLD` (0.3; the chat path keeps 0.5), and
+   the answer's `threshold` reports the one used. Entries are `{"key", "similarity",
    "verified"}`, plus `"calibrated": true` for a calibrated one. The 32, the slope and the cap are
    operator settings; `verify` and other `reasoning_top_k` values change nothing here.
 

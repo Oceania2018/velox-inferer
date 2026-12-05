@@ -1726,7 +1726,7 @@ impl Server {
             let src = &q.rank.as_ref().expect("a rank question").candidates;
             let keys: Vec<String> = src.iter().map(|(k, _)| k.clone()).collect();
             let mut plan = pipeline::TextPlan::new(keys, scores, &class, pipeline::text_verifies(q));
-            plan.threshold = q.threshold;
+            plan.threshold = if q.threshold_given { q.threshold } else { pipeline::text_threshold() };
             plan.limit = q.limit;
             plan.candidates = src.len();
             plan.stage0 = (!info.is_null()).then_some(info);
