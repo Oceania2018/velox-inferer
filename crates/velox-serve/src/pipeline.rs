@@ -674,22 +674,20 @@ pub fn text_cache_key(description: &str) -> String {
 pub const TEXT_KEY: &str = "text\u{0}";
 
 /// The choice question that classifies a text search request (one scoring pass; nothing is
-/// generated on the text route).
+/// generated on the text route). Class definitions only, no example requests: tuned on 25 of 50
+/// labelled work-order descriptions (docs/systemone.md).
 pub fn classify_text_question(description: &str) -> Result<Question, ApiError> {
     let body = json!({
-        "state": format!("A search request over text records (work orders, notes, documents):\n\"{description}\""),
+        "state": format!("A search request over text records (work orders, notes, documents):
+\"{description}\""),
         "system": "You classify search requests.",
         "questions": {"kind": {
             "type": "choice",
-            "instructions": "What does the request ask for?",
+            "instructions": "Is the request a report of a problem (retrieve), a problem with something ruled out                              (exclude), or a condition a matching record must meet beyond its item and problem (reason)?",
             "criteria": {
-                "retrieve": "records about what it names: an item, a system, a problem or a topic, with any details \
-                             (\"toilet leaking at the base\", \"AC not cooling\", \"water heater replaced\")",
-                "exclude": "records about something but WITHOUT or OTHER THAN something, said outright or implied \
-                            (\"leaks not coming from the toilet\", \"HVAC problems other than the thermostat\", \
-                            \"plumbing work except drains\")",
-                "reason": "records to check by counting, comparing or testing a condition (\"units with more than two \
-                           visits\", \"orders completed after June\", \"repairs that cost over $500\")",
+                "retrieve": "a reported problem or a topic: an item or system and what is wrong with it, however                              detailed (where, the symptom, a part or cause the reporter suspects)",
+                "exclude": "a problem or topic with something ruled out (without or other than a part, cause, place                             or kind of problem)",
+                "reason": "a condition on the record beyond its item and problem: what caused it, what it led to,                            what was found, replaced or done, a relation between two things, a count, a date or an amount",
             },
         }},
     });
@@ -697,8 +695,29 @@ pub fn classify_text_question(description: &str) -> Result<Question, ApiError> {
     Ok(r.questions.remove(0))
 }
 
+/// The probability of `retrieve` text stage 0 needs before it answers `retrieve`
+/// (`VELOX_TEXT_STAGE0_RETRIEVE_MIN`, default 0.8): below it the question goes to the chat model
+/// (`exclude` or `reason`, whichever is likelier), since sending a reasoning request to the
+/// reranker alone costs accuracy and the reverse only one grading pass.
+pub fn text_stage0_retrieve_min() -> f64 {
+    static M: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *M.get_or_init(|| env_parse::<f64>("VELOX_TEXT_STAGE0_RETRIEVE_MIN").filter(|x| (0.0..=1.0).contains(x)).unwrap_or(0.8))
+}
+
+/// Text stage 0's class from its choice answer's probabilities (see [`text_stage0_retrieve_min`]).
+pub fn text_class(probabilities: &Value, retrieve_min: f64) -> Class {
+    let p = |k: &str| probabilities[k].as_f64().unwrap_or(0.0);
+    if p("retrieve") >= retrieve_min {
+        Class::Retrieve
+    } else if p("exclude") >= p("reason") {
+        Class::Exclude { base: String::new(), excluded: String::new() }
+    } else {
+        Class::Reason
+    }
+}
+
 /// Text stage 0 on the engine: the scoring pass only (an exclusion carries no base / excluded
-/// parts). Any failure is `reason`.
+/// parts), then [`text_class`]. Any failure is `reason`.
 pub fn classify_text(engine: &dyn ChatEngine, description: &str) -> Class {
     let run = || -> Result<Class, ApiError> {
         let q = classify_text_question(description)?;
@@ -712,11 +731,7 @@ pub fn classify_text(engine: &dyn ChatEngine, description: &str) -> Class {
         };
         let out = engine.score(std::slice::from_ref(&query))?;
         let a = systemone::answer(&q, &out.first().map(|o| o.logprobs.clone()).unwrap_or_default())?;
-        Ok(match a["choice"].as_str() {
-            Some("retrieve") => Class::Retrieve,
-            Some("exclude") => Class::Exclude { base: String::new(), excluded: String::new() },
-            _ => Class::Reason,
-        })
+        Ok(text_class(&a["probabilities"], text_stage0_retrieve_min()))
     };
     run().unwrap_or_else(|e| {
         eprintln!("[systemone] text stage 0 failed ({}); grading with the chat model", e.message);
@@ -1011,6 +1026,20 @@ mod tests {
         assert!((logit(0.5)).abs() < 1e-6);
         assert!((logit(0.880797) - 2.0).abs() < 1e-3);
         assert!(logit(1.0).is_finite() && logit(0.0).is_finite());
+    }
+
+    #[test]
+    fn text_stage0_answers_retrieve_only_above_the_margin() {
+        let p = |r: f64, e: f64, x: f64| json!({"retrieve": r, "exclude": e, "reason": x});
+        assert_eq!(text_class(&p(0.85, 0.05, 0.1), 0.8), Class::Retrieve);
+        // Likeliest but under the margin: the chat model grades (the likelier of the other two).
+        assert_eq!(text_class(&p(0.7, 0.05, 0.25), 0.8), Class::Reason);
+        assert_eq!(text_class(&p(0.7, 0.2, 0.1), 0.8).name(), "exclude");
+        assert_eq!(text_class(&p(0.7, 0.2, 0.1), 0.5), Class::Retrieve);
+        assert!(text_class(&json!({}), 0.8).verifies());
+        // No example requests in the prompt: only the class definitions.
+        let q = classify_text_question("x").unwrap();
+        assert!(!q.request.to_string().contains("toilet"));
     }
 
     #[test]
