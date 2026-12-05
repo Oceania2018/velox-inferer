@@ -1,17 +1,17 @@
 //! Qwen4-35B-A3B ops: QSA caches as strided bf16 rows of a paged buffer (`store_rows_bf16`,
 //! `qsa_pool` with 1-D offset or MRoPE positions, `qsa_select`), the PLE n-gram NF4 lookup
 //! (`ple_embed`), and the decode-step ops recorded in a graph and replayed at another position on
-//! other caches.
+//! other caches; the fused hyper-connection pre-mix (`hc_lo`, `hc_mix_up`).
 
 use velox_core::backend::{
-    ple_hash_ctl, AttnShape, Backend, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
-    GRAPH_STATIC,
+    ple_hash_ctl, AttnShape, Backend, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape,
+    StoreRowsShape, WeightView, GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
-use velox_core::{graph_kv_index, KvFormat, Op, Result};
+use velox_core::{graph_kv_index, KvFormat, Op, Result, WeightFormat};
 use velox_cpu::CpuBackend;
 
-use crate::{fetch, Suite};
+use crate::{fetch, random_weight, Suite};
 
 /// The Qwen4-35B-A3B op cases.
 pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
@@ -69,6 +69,20 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     s.ple_embed(9, 160, 2, 130, 3, true)?;
     s.ple_embed(300, 128, 4, 1000, 8, true)?;
     s.qsa_graph_replay()?;
+    // Fused hyper-connection pre-mix: the Qwen4-35B-A3B shape (4 streams of 2048, rank 256, FP8
+    // down / up, bf16 inject) at decode and verify widths; odd shapes and formats on views inside
+    // larger parents (ragged row groups, 5 streams, no inject); a dim (48) and a width (20 rows)
+    // outside the fused kernels (the unfused fallback).
+    const F8: WeightFormat = WeightFormat::Fp8RowBf16;
+    const B16: WeightFormat = WeightFormat::Bf16;
+    for rows in [1, 8, 16] {
+        s.hc_pre(rows, 4, 2048, 256, (F8, 0), Some((B16, 4, 0)), (F8, 0))?;
+    }
+    s.hc_pre(3, 2, 128, 24, (B16, 5), Some((F8, 3, 2)), (B16, 7))?;
+    s.hc_pre(5, 3, 256, 40, (F8, 2), None, (F8, 1))?;
+    s.hc_pre(2, 5, 384, 136, (F8, 0), Some((B16, 11, 1)), (F8, 3))?;
+    s.hc_pre(4, 2, 48, 24, (B16, 0), Some((B16, 2, 0)), (B16, 0))?;
+    s.hc_pre(20, 4, 256, 64, (F8, 0), Some((B16, 4, 0)), (F8, 0))?;
     // attention_sparse at Qwen4-35B-A3B decode and verify widths: selections long enough to split
     // across CTAs and merge, every cache format, plus an odd head size.
     for kv in [
@@ -175,6 +189,149 @@ struct PleFixture {
 }
 
 impl<B: Backend> Suite<'_, B> {
+    /// `hc_lo` and `hc_mix_up` against the oracle (the unfused ops in f64). Weights are
+    /// `(format, extra parent rows before the view)`; inject also has its row count. `hc_mix_up`
+    /// takes the same random `xn` / `lo` on both sides, so each op is measured on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_pre(
+        &mut self,
+        rows: usize,
+        streams: usize,
+        dim: usize,
+        rank: usize,
+        down: (WeightFormat, usize),
+        inject: Option<(WeightFormat, usize, usize)>,
+        up: (WeightFormat, usize),
+    ) -> Result<()> {
+        let shape = HcPreShape {
+            rows,
+            streams,
+            dim,
+            eps: 1e-6,
+        };
+        let wide = shape.wide();
+        let tag = format!(
+            "t={rows} {streams}x{dim} rank={rank} down={} up={} inject={}",
+            down.0.name(),
+            up.0.name(),
+            inject.map_or("none".into(), |(f, n, _)| format!("{}x{n}", f.name()))
+        );
+        // Residual rows of varied scale per stream, norm gains near the model's.
+        let mut r = self.rng.vec(rows * wide, 2.0);
+        for (i, v) in r.iter_mut().enumerate() {
+            *v *= 1.0 + ((i / dim) % 5) as f32;
+        }
+        let norm = self.rng.vec(wide, 0.05);
+        let dn = rank + down.1;
+        let dbytes = random_weight(&mut self.rng, down.0, dn, wide);
+        let ibytes = inject.map(|(f, n, extra)| random_weight(&mut self.rng, f, n + extra, wide));
+        let un = wide + up.1;
+        let ubytes = random_weight(&mut self.rng, up.0, un, rank);
+
+        // hc_lo
+        let (dc, ic) = (
+            CpuBackend.upload_bytes(&dbytes)?,
+            ibytes
+                .as_ref()
+                .map(|b| CpuBackend.upload_bytes(b))
+                .transpose()?,
+        );
+        let dview_c = WeightView::full(&dc, down.0, dn, wide).rows(down.1, rank);
+        let iview_c = inject
+            .zip(ic.as_ref())
+            .map(|((f, n, extra), b)| WeightView::full(b, f, n + extra, wide).rows(extra, n));
+        let inj_n = inject.map_or(0, |i| i.1);
+        let (mut xn_w, mut lo_w, mut inj_w) = (
+            vec![0.0; rows * wide],
+            vec![0.0; rows * rank],
+            vec![0.0; rows * inj_n.max(1)],
+        );
+        CpuBackend.hc_lo(
+            &r,
+            &norm,
+            &dview_c,
+            iview_c.as_ref().map(|v| (v, &mut inj_w)),
+            &mut xn_w,
+            &mut lo_w,
+            shape,
+        )?;
+        let (dd, id) = (
+            self.b.upload_bytes(&dbytes)?,
+            ibytes
+                .as_ref()
+                .map(|b| self.b.upload_bytes(b))
+                .transpose()?,
+        );
+        let dview = WeightView::full(&dd, down.0, dn, wide).rows(down.1, rank);
+        let iview = inject
+            .zip(id.as_ref())
+            .map(|((f, n, extra), b)| WeightView::full(b, f, n + extra, wide).rows(extra, n));
+        let (rd, nd) = (self.b.upload(&r)?, self.b.upload(&norm)?);
+        let mut xnd = self.b.alloc(rows * wide)?;
+        let mut lod = self.b.alloc(rows * rank)?;
+        let mut injd = self.b.alloc(rows * inj_n.max(1))?;
+        self.b.hc_lo(
+            &rd,
+            &nd,
+            &dview,
+            iview.as_ref().map(|v| (v, &mut injd)),
+            &mut xnd,
+            &mut lod,
+            shape,
+        )?;
+        let xn_g = fetch(self.b, &xnd, rows * wide)?;
+        let lo_g = fetch(self.b, &lod, rows * rank)?;
+        self.record(
+            format!("hc_lo xn {tag}"),
+            Some(Op::HcLo),
+            &xn_g,
+            &xn_w,
+            1e-5,
+        );
+        self.record(
+            format!("hc_lo lo {tag}"),
+            Some(Op::HcLo),
+            &lo_g,
+            &lo_w,
+            2e-4,
+        );
+        if inj_n > 0 {
+            let inj_g = fetch(self.b, &injd, rows * inj_n)?;
+            self.record(
+                format!("hc_lo inj {tag}"),
+                Some(Op::HcLo),
+                &inj_g,
+                &inj_w[..rows * inj_n],
+                2e-4,
+            );
+        }
+
+        // hc_mix_up on fresh inputs of the model's scale (gates of order 1).
+        let xn = self.rng.vec(rows * wide, 1.0);
+        let lo = self.rng.vec(rows * rank, 0.05);
+        let uc = CpuBackend.upload_bytes(&ubytes)?;
+        let uview_c = WeightView::full(&uc, up.0, un, rank).rows(up.1, wide);
+        let mut gate_w = vec![0.0; rows * wide];
+        let mut h_w = vec![0.0; rows * dim];
+        CpuBackend.hc_mix_up(&xn, &lo, &uview_c, &mut gate_w, &mut h_w, shape)?;
+        let ud = self.b.upload_bytes(&ubytes)?;
+        let uview = WeightView::full(&ud, up.0, un, rank).rows(up.1, wide);
+        let (xd, ld) = (self.b.upload(&xn)?, self.b.upload(&lo)?);
+        let mut gd = self.b.alloc(rows * wide)?;
+        let mut hd = self.b.alloc(rows * dim)?;
+        self.b
+            .hc_mix_up(&xd, &ld, &uview, &mut gd, &mut hd, shape)?;
+        let h_g = fetch(self.b, &hd, rows * dim)?;
+        self.record(
+            format!("hc_mix_up {tag}"),
+            Some(Op::HcMixUp),
+            &h_g,
+            &h_w,
+            1e-4,
+        );
+        Ok(())
+    }
+
     fn ple_fixture(
         &mut self,
         tokens: usize,
@@ -210,7 +367,11 @@ impl<B: Backend> Suite<'_, B> {
                 for g in 0..row_dim / 16 {
                     let r = self.rng.next_u64();
                     // Mostly valid scale bytes; a few invalid ones (read as 126).
-                    table[at + row_dim / 2 + g] = if r.is_multiple_of(97) { 0xff } else { (r % 127) as u8 };
+                    table[at + row_dim / 2 + g] = if r.is_multiple_of(97) {
+                        0xff
+                    } else {
+                        (r % 127) as u8
+                    };
                 }
             }
             let divisor = 0.01 + 10.0 * self.rng.uniform().abs();

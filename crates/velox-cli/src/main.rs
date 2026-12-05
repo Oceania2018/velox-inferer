@@ -47,6 +47,8 @@ COMMANDS:
                           [--suite qwen4-ops] (only the Qwen4 QSA cache / PLE op cases)
   bench-qsa               qsa_select + attention_sparse at prefill/decode widths
       --tokens 1,2048 --pos0 12288 --budget 2048 --kv-format fp8
+  bench-hc                hyper-connection pre-mix: unfused ops vs fused hc_lo + hc_mix_up
+      --tokens 1,8,16 --streams 4 --dim 2048 --rank 256 --iters 100 (best of 7 rounds)
   bench                   Synthetic decoder-stack benchmark
       --model <name>        shape preset (default llama-3.1-8b)
       --layers <n>          layers to instantiate (default 2)
@@ -222,6 +224,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("bench-moe") => bench_moe(a),
         Some("bench-attn") => bench_attn(a),
         Some("bench-qsa") => bench_qsa(a),
+        Some("bench-hc") => bench_hc(a),
         Some("bench-pool-attn") => bench_pool_attn(a),
         Some("bench-verify") => bench_verify::run(a),
         Some("inspect") => weights::inspect(a),
@@ -606,6 +609,30 @@ fn bench_qsa(a: &Args) -> Result<ExitCode> {
         Selected::Cpu(b) => bench::run_qsa(b, &cfg)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => bench::run_qsa(b, &cfg)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_hc(a: &Args) -> Result<ExitCode> {
+    let tokens = a
+        .get("tokens")
+        .unwrap_or("1,8,16")
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| velox_core::Error::Config("--tokens takes comma-separated integers".into()))?;
+    let cfg = bench::HcBenchConfig {
+        tokens,
+        streams: a.parse("streams", 4)?,
+        dim: a.parse("dim", 2048)?,
+        rank: a.parse("rank", 256)?,
+        iters: a.parse("iters", 100)?,
+    };
+    let sel = select::backend(a)?;
+    match &sel {
+        Selected::Cpu(b) => bench::run_hc(b, &cfg)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => bench::run_hc(b, &cfg)?,
     }
     Ok(ExitCode::SUCCESS)
 }

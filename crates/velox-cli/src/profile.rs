@@ -9,9 +9,9 @@ use std::time::Instant;
 use velox_core::backend::{
     ActQuant, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape, Copy2dShape,
     DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape, GdnShape, GeluKind, HcCombineShape,
-    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
-    QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape,
-    WeightView,
+    HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape,
+    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
+    StoreRowsShape, WeightView,
 };
 use velox_core::{DeviceProfile, Op, Result, StateFormat};
 
@@ -984,6 +984,32 @@ impl<B: Backend> Backend for Profiled<B> {
         self.time("hc_mix", || {
             self.inner.hc_mix(xn, gate, out, rows, streams, dim)
         })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &B::Buffer,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_lo", || {
+            self.inner.hc_lo(r, norm, down, inject, xn, lo, s)
+        })
+    }
+    fn hc_mix_up(
+        &self,
+        xn: &B::Buffer,
+        lo: &B::Buffer,
+        up: &WeightView<'_, B::Buffer>,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
     }
     fn hc_combine(
         &self,
