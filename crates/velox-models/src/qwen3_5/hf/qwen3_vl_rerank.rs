@@ -15,7 +15,10 @@
 //! MRoPE sections), `rerank` (the yes / no and vision token ids, the image pixel bounds of the
 //! official script and its token limit) and the tokenizer as the `tokenizer.json` resource.
 //! Matrices are BF16 as stored, or FP8 rows (E4M3, one BF16 multiplier per row, `AllowA8`) per
-//! [`RerankQuant`].
+//! [`RerankQuant`]. The decoder's MLP down projections stay BF16 under FP8 unless asked
+//! (`fp8_down`): with FP8 activations there, scores moved twice as far from the float32
+//! reference (mean |d| 0.040 vs 0.022 over 128 pairs) and text agreement with the 27B dropped
+//! (0.94 -> 0.80 on one rank set).
 
 use std::path::Path;
 
@@ -79,6 +82,7 @@ pub fn import_qwen3_vl_reranker(
     dir: &Path,
     out: &Path,
     quant: RerankQuant,
+    fp8_down: bool,
     name: Option<&str>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<ImportReport> {
@@ -108,7 +112,7 @@ pub fn import_qwen3_vl_reranker(
     let st = SafeTensors::open_dir(dir)?;
     let mut b = Builder::new(&st);
     let fp8_text = quant != RerankQuant::None;
-    decoder(&mut b, "model.language_model.", "rerank", tc, fp8_text, progress)?;
+    decoder(&mut b, "model.language_model.", "rerank", tc, fp8_text, fp8_down, progress)?;
     // The score vector: lm_head rows of yes and no (tied to the token embedding unless the
     // checkpoint has its own head), their difference rounded to BF16 as the script's
     // score_linear holds it.
@@ -165,6 +169,7 @@ pub fn import_qwen3_vl_reranker(
         "converter": "velox import-qwen3-vl-reranker",
         "hf": { "dir": name, "architectures": v.get("architectures") },
         "fp8": format!("{quant:?}").to_lowercase(),
+        "fp8_down": fp8_text && fp8_down,
     });
     let w = write_artifact(&st, b, components, json!({ "name": name }), provenance, out, progress)?;
     Ok(ImportReport {

@@ -113,13 +113,15 @@ pub(super) fn fp8_matrix(b: &mut Builder<'_>, name: &str, parts: &[(&str, u64, u
 /// A Qwen3 dense decoder (HF tensors `{src}embed_tokens.weight`, `{src}layers.{i}.*`,
 /// `{src}norm.weight`; config `v` with the HF field names) as velox's `{dst}/` bindings: the
 /// layout [`crate::qwen3_embed::Qwen3Embed::load_from`] reads. `fp8`: the layers' matrices as FP8
-/// rows (else BF16 as stored).
+/// rows (else BF16 as stored); `fp8_down`: the MLP down projection too (its input, the SwiGLU
+/// output, has the largest outliers of the layer and suffers most from FP8 activations).
 pub(super) fn decoder(
     b: &mut Builder<'_>,
     src: &str,
     dst: &str,
     v: &Value,
     fp8: bool,
+    fp8_down: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let h = int(v, "hidden_size")?;
@@ -170,7 +172,7 @@ pub(super) fn decoder(
             &[d("mlp/gate"), d("mlp/up")],
             fp8,
         )?;
-        stack(b, &format!("{dst}.{i}.down"), &[l("mlp.down_proj.weight")], &[d("mlp/down")], fp8)?;
+        stack(b, &format!("{dst}.{i}.down"), &[l("mlp.down_proj.weight")], &[d("mlp/down")], fp8 && fp8_down)?;
         b.vector(&d("attn_norm"), &l("input_layernorm.weight"), h as usize)?;
         b.vector(&d("ffn_norm"), &l("post_attention_layernorm.weight"), h as usize)?;
         b.vector(&d("q_norm"), &l("self_attn.q_norm.weight"), head_dim as usize)?;
@@ -214,7 +216,7 @@ pub fn import_qwen3_embedding(
     let mut b = Builder::new(&st);
     // Sentence-transformers exports name the tensors without the `model.` prefix.
     let prefix = if b.has("model.embed_tokens.weight") { "model." } else { "" };
-    decoder(&mut b, prefix, "embed", &v, fp8, progress)?;
+    decoder(&mut b, prefix, "embed", &v, fp8, true, progress)?;
 
     let tok_path = dir.join("tokenizer.json");
     let tok = std::fs::read(&tok_path).map_err(|e| Error::Config(format!("{}: {e}", tok_path.display())))?;

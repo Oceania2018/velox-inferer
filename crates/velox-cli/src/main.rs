@@ -109,7 +109,8 @@ COMMANDS:
   import-qwen3-vl-reranker  Qwen3-VL-Reranker checkpoint (HF, BF16 safetensors) -> a standalone .vi with
                           the qwen3_vl_rerank and vision components (serve --rerank-artifact)
       --dir <dir> --output <.vi> [--fp8 none|text|all] (FP8-row matrices: none, the text decoder,
-      or decoder and vision tower; default all) [--name <id>]
+      or decoder and vision tower; default all; the decoder's MLP down projections stay BF16
+      unless --fp8-down) [--name <id>]
   rerank-check            Qwen3-VL-Reranker against a PyTorch reference (scores and token ids), timings
       --artifact <.vi> [--ref <dir with ref.json and img/> --ref-json ref_fp32.json] [--max-delta 0.01] [--bench-pairs <ref dir>
       --reps 10] [--eval-images <rr_ref_images.jsonl> --images-dir <dir> --instruction <text>]

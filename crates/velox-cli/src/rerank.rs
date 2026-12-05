@@ -261,9 +261,10 @@ fn eval_images<B: Backend>(cx: &Ctx<'_, B>, a: &Args, path: &Path) -> Result<()>
     let mut times = Vec::new();
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         let q: Value = serde_json::from_str(line).map_err(|e| Error::Config(e.to_string()))?;
-        let pool = ids_of(&q["pool"]);
+        // Flickr ids pass u32.
+        let pool: Vec<u64> = q["pool"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         let coarse: Vec<u64> = q["coarse_rank"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-        let gold = q["gold"].as_u64().unwrap_or(0) as u32;
+        let gold = q["gold"].as_u64().unwrap_or(0);
         let g = pool.iter().position(|&p| p == gold).unwrap_or(usize::MAX);
         let judged: Vec<usize> = (0..pool.len()).filter(|&i| coarse[i] < 16).collect();
         let text = q["text"].as_str().unwrap_or_default();

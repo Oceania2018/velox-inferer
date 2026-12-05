@@ -277,7 +277,9 @@ pub fn import_qwen3_vl_reranker(a: &Args) -> Result<ExitCode> {
     let output = Path::new(required(a, "output")?);
     let quant = velox_models::qwen3_5::hf::RerankQuant::parse(a.get("fp8").unwrap_or("all"))?;
     let t0 = std::time::Instant::now();
-    let r = velox_models::qwen3_5::hf::import_qwen3_vl_reranker(dir, output, quant, a.get("name"), &mut |line| {
+    // --fp8-down: the decoder's MLP down projections FP8 too (they stay BF16 by default).
+    let fp8_down = a.get("fp8-down").is_some();
+    let r = velox_models::qwen3_5::hf::import_qwen3_vl_reranker(dir, output, quant, fp8_down, a.get("name"), &mut |line| {
         eprintln!("[import] {line}")
     })?;
     for (format, objects, bytes) in &r.formats {
