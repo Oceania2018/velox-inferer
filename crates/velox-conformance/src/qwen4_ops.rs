@@ -16,7 +16,14 @@ use crate::{fetch, Suite};
 /// The Qwen4-35B-A3B op cases.
 pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     // QSA selection over a bf16 pooled cache inside a paged buffer, and a strided f32 one.
-    for (tokens, pos0, budget) in [(5, 0, 64), (1, 900, 256), (40, 230, 128), (3, 2100, 2048)] {
+    // The last is a prefill chunk past the budget (tiled scoring, ragged tiles).
+    for (tokens, pos0, budget) in [
+        (5, 0, 64),
+        (1, 900, 256),
+        (40, 230, 128),
+        (3, 2100, 2048),
+        (301, 3001, 2048),
+    ] {
         s.qsa_select_cache(QsaSelectShape {
             pooled_offset: 24,
             pooled_stride: 200,
@@ -62,6 +69,37 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     s.ple_embed(9, 160, 2, 130, 3, true)?;
     s.ple_embed(300, 128, 4, 1000, 8, true)?;
     s.qsa_graph_replay()?;
+    // attention_sparse at Qwen4-35B-A3B decode and verify widths: selections long enough to split
+    // across CTAs and merge, every cache format, plus an odd head size.
+    for kv in [
+        KvFormat::F32,
+        KvFormat::Bf16,
+        KvFormat::Fp8,
+        KvFormat::Nvfp4,
+    ] {
+        for (tokens, pos0, sel_len) in [(1, 3000, 2051), (3, 700, 300), (33, 100, 40)] {
+            let sh = AttnShape {
+                tokens,
+                heads: 16,
+                kv_heads: 2,
+                head_dim: 256,
+                pos0,
+                kv,
+            };
+            s.attention_sparse(sh, sel_len)?;
+        }
+    }
+    s.attention_sparse(
+        AttnShape {
+            tokens: 2,
+            heads: 9,
+            kv_heads: 3,
+            head_dim: 40,
+            pos0: 900,
+            kv: KvFormat::Bf16,
+        },
+        515,
+    )?;
     Ok(())
 }
 

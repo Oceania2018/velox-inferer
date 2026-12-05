@@ -689,3 +689,84 @@ pub fn run_pool_attn<B: Backend>(b: &B, c: &PoolAttnConfig) -> Result<()> {
     }
     Ok(())
 }
+
+pub struct QsaBenchConfig {
+    pub tokens: Vec<usize>,
+    pub pos0: usize,
+    pub qsa_heads: usize,
+    pub dim: usize,
+    pub budget: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub kv: velox_core::KvFormat,
+    pub iters: usize,
+}
+
+/// `qsa_select` over a bf16 pooled cache and `attention_sparse` over its selection, at prefill
+/// chunk and decode widths (Qwen4-35B-A3B's sparse attention layers).
+pub fn run_qsa<B: Backend>(b: &B, c: &QsaBenchConfig) -> Result<()> {
+    use velox_core::{AttnShape, QsaSelectShape};
+    println!(
+        "qsa_select h={} d={} budget={} + attention_sparse {}/{} d={} {} at pos0 {} on {}",
+        c.qsa_heads,
+        c.dim,
+        c.budget,
+        c.heads,
+        c.kv_heads,
+        c.head_dim,
+        c.kv,
+        c.pos0,
+        b.describe()
+    );
+    let mut rng = Rng::new(7);
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        for _ in 0..2 {
+            f()?;
+        }
+        b.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..c.iters {
+            f()?;
+        }
+        b.synchronize()?;
+        Ok(t0.elapsed().as_secs_f64() * 1e3 / c.iters as f64)
+    };
+    for &t in &c.tokens {
+        let s = QsaSelectShape {
+            pooled_offset: 0,
+            pooled_stride: c.dim,
+            bf16: true,
+            ..QsaSelectShape::dense_cache(t, c.qsa_heads, c.dim, c.pos0, 4, c.budget)
+        };
+        let blocks = s.complete_blocks(t - 1);
+        let q = b.upload(&rng.vec(t * c.qsa_heads * c.dim, 1.0))?;
+        let pooled = b.upload(&rng.vec(blocks.div_ceil(2) * c.dim + c.dim, 1.0))?;
+        let mut sel = b.alloc(t * s.sel_len())?;
+        let mut scratch = b.alloc(t * blocks.max(1))?;
+        let ms_sel = time(&mut || b.qsa_select(&q, &pooled, &mut sel, &mut scratch, s))?;
+        let a = AttnShape {
+            tokens: t,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            pos0: c.pos0,
+            kv: c.kv,
+        };
+        let rows = a.kv_len() * c.kv_heads;
+        let kv = |rng: &mut Rng, is_v| -> Result<B::Buffer> {
+            let x = rng.vec(rows * c.head_dim, 1.0);
+            if c.kv == velox_core::KvFormat::F32 {
+                b.upload(&x)
+            } else {
+                b.upload_bytes(&velox_core::kv::encode_cache(c.kv, &x, c.head_dim, is_v))
+            }
+        };
+        let (k, v) = (kv(&mut rng, false)?, kv(&mut rng, true)?);
+        let qa = b.upload(&rng.vec(t * c.heads * c.head_dim, 1.0))?;
+        let mut out = b.alloc(t * c.heads * c.head_dim)?;
+        let ms_att = time(&mut || b.attention_sparse(&qa, &k, &v, &sel, s.sel_len(), &mut out, a))?;
+        println!("  t={t:>5}  qsa_select {ms_sel:>9.3} ms   attention_sparse {ms_att:>9.3} ms");
+    }
+    Ok(())
+}
