@@ -26,7 +26,7 @@ use super::{read_json, write_artifact, Builder, ImportReport, Piece, Policy, Row
 
 /// The f32 values of rows `[r0, r0 + rows)` of BF16 or F32 tensor `name` (read as a matrix), and
 /// its column count.
-fn read_rows(b: &Builder<'_>, name: &str, r0: u64, rows: u64) -> Result<(Vec<f32>, u64)> {
+pub(super) fn read_rows(b: &Builder<'_>, name: &str, r0: u64, rows: u64) -> Result<(Vec<f32>, u64)> {
     let t = b.get(name)?;
     let (n, k) = t.matrix();
     if r0 + rows > n {
@@ -53,7 +53,7 @@ fn read_rows(b: &Builder<'_>, name: &str, r0: u64, rows: u64) -> Result<(Vec<f32
 
 /// Whole tensors `srcs` stacked into one matrix object `id` (FP8 rows when `fp8`, else BF16 as
 /// stored), bound as consecutive `parts`, one per source.
-fn stack(b: &mut Builder<'_>, id: &str, srcs: &[String], parts: &[String], fp8: bool) -> Result<()> {
+pub(super) fn stack(b: &mut Builder<'_>, id: &str, srcs: &[String], parts: &[String], fp8: bool) -> Result<()> {
     if !fp8 {
         let spans: Vec<(&str, u64, u64)> = {
             let mut r0 = 0;
@@ -94,6 +94,99 @@ fn stack(b: &mut Builder<'_>, id: &str, srcs: &[String], parts: &[String], fp8: 
     Ok(())
 }
 
+/// Tensor `name` (a BF16 or F32 matrix) as one FP8-row object, bound as `parts` (binding, first
+/// row, rows).
+pub(super) fn fp8_matrix(b: &mut Builder<'_>, name: &str, parts: &[(&str, u64, u64)]) -> Result<()> {
+    let (n, _) = b.get(name)?.matrix();
+    let (x, k) = read_rows(b, name, 0, n)?;
+    let oid = b.push(
+        format!("hf/{name}"),
+        super::tensor_entry(json!([n, k]), "fp8_e4m3fn_row_bf16", "row_scale_v1"),
+        vec![Piece::Data(encode_fp8_rows(&x, n as usize, k as usize))],
+    );
+    for &(p, r0, rows) in parts {
+        b.bind(&oid, (n, k), (p, r0, rows), &Policy::A8);
+    }
+    Ok(())
+}
+
+/// A Qwen3 dense decoder (HF tensors `{src}embed_tokens.weight`, `{src}layers.{i}.*`,
+/// `{src}norm.weight`; config `v` with the HF field names) as velox's `{dst}/` bindings: the
+/// layout [`crate::qwen3_embed::Qwen3Embed::load_from`] reads. `fp8`: the layers' matrices as FP8
+/// rows (else BF16 as stored).
+pub(super) fn decoder(
+    b: &mut Builder<'_>,
+    src: &str,
+    dst: &str,
+    v: &Value,
+    fp8: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let h = int(v, "hidden_size")?;
+    let layers = int(v, "num_hidden_layers")?;
+    let heads = int(v, "num_attention_heads")?;
+    let kv_heads = int(v, "num_key_value_heads")?;
+    let head_dim = v["head_dim"].as_u64().unwrap_or(h / heads.max(1));
+    let ffn = int(v, "intermediate_size")?;
+    let vocab = int(v, "vocab_size")?;
+    if v["attention_bias"].as_bool() == Some(true) {
+        return Err(Error::Unsupported("qwen3 decoder: attention bias".into()));
+    }
+    let s = |n: &str| format!("{src}{n}");
+    let emb = s("embed_tokens.weight");
+    if b.get(&emb)?.matrix() != (vocab, h) {
+        return Err(Error::Config(format!("{emb}: shape {:?}", b.get(&emb)?.shape)));
+    }
+    let table = format!("{dst}/token_embedding");
+    // The token embedding as BF16 (converted when the checkpoint is F32).
+    if b.get(&emb)?.dtype == "BF16" {
+        b.stacked(&format!("{dst}.token_embedding"), &[RowSrc::all(emb.clone())], &[(&table, 0, vocab)])?;
+    } else {
+        let (x, _) = read_rows(b, &emb, 0, vocab)?;
+        let bytes = x.iter().flat_map(|&f| f32_to_bf16(f).to_le_bytes()).collect();
+        let id = b.push(
+            format!("hf/{dst}.token_embedding"),
+            super::tensor_entry(json!([vocab, h]), "bf16", "contiguous_le_v1"),
+            vec![Piece::Data(bytes)],
+        );
+        b.bind(&id, (vocab, h), (&table, 0, vocab), &Policy::A16);
+    }
+    for i in 0..layers {
+        progress(&format!("layer {}/{layers}", i + 1));
+        let l = |n: &str| s(&format!("layers.{i}.{n}"));
+        let d = |n: &str| format!("{dst}/layers/{i}/{n}");
+        stack(
+            b,
+            &format!("{dst}.{i}.qkv"),
+            &[l("self_attn.q_proj.weight"), l("self_attn.k_proj.weight"), l("self_attn.v_proj.weight")],
+            &[d("attention/query"), d("attention/key"), d("attention/value")],
+            fp8,
+        )?;
+        stack(b, &format!("{dst}.{i}.o"), &[l("self_attn.o_proj.weight")], &[d("attention/output")], fp8)?;
+        stack(
+            b,
+            &format!("{dst}.{i}.gate_up"),
+            &[l("mlp.gate_proj.weight"), l("mlp.up_proj.weight")],
+            &[d("mlp/gate"), d("mlp/up")],
+            fp8,
+        )?;
+        stack(b, &format!("{dst}.{i}.down"), &[l("mlp.down_proj.weight")], &[d("mlp/down")], fp8)?;
+        b.vector(&d("attn_norm"), &l("input_layernorm.weight"), h as usize)?;
+        b.vector(&d("ffn_norm"), &l("post_attention_layernorm.weight"), h as usize)?;
+        b.vector(&d("q_norm"), &l("self_attn.q_norm.weight"), head_dim as usize)?;
+        b.vector(&d("k_norm"), &l("self_attn.k_norm.weight"), head_dim as usize)?;
+        // Shapes the model relies on (the loader checks rows).
+        let (qr, qk) = b.get(&l("self_attn.q_proj.weight"))?.matrix();
+        let (kr, _) = b.get(&l("self_attn.k_proj.weight"))?.matrix();
+        let (or, ok) = b.get(&l("self_attn.o_proj.weight"))?.matrix();
+        let (gr, _) = b.get(&l("mlp.gate_proj.weight"))?.matrix();
+        if qr != heads * head_dim || kr != kv_heads * head_dim || qk != h || or != h || ok != heads * head_dim || gr != ffn {
+            return Err(Error::Config(format!("layer {i}: projection shapes do not match the config")));
+        }
+    }
+    b.vector(&format!("{dst}/final_norm"), &s("norm.weight"), h as usize)
+}
+
 fn int(v: &Value, key: &str) -> Result<u64> {
     v[key]
         .as_u64()
@@ -117,72 +210,11 @@ pub fn import_qwen3_embedding(
             dir.display()
         )));
     }
-    let h = int(&v, "hidden_size")?;
-    let layers = int(&v, "num_hidden_layers")?;
-    let heads = int(&v, "num_attention_heads")?;
-    let kv_heads = int(&v, "num_key_value_heads")?;
-    let head_dim = v["head_dim"].as_u64().unwrap_or(h / heads.max(1));
-    let ffn = int(&v, "intermediate_size")?;
-    let vocab = int(&v, "vocab_size")?;
-    if v["attention_bias"].as_bool() == Some(true) {
-        return Err(Error::Unsupported("qwen3 embedding: attention bias".into()));
-    }
     let st = SafeTensors::open_dir(dir)?;
     let mut b = Builder::new(&st);
     // Sentence-transformers exports name the tensors without the `model.` prefix.
     let prefix = if b.has("model.embed_tokens.weight") { "model." } else { "" };
-    let s = |n: &str| format!("{prefix}{n}");
-    let emb = s("embed_tokens.weight");
-    if b.get(&emb)?.matrix() != (vocab, h) {
-        return Err(Error::Config(format!("{emb}: shape {:?}", b.get(&emb)?.shape)));
-    }
-    // The token embedding as BF16 (converted when the checkpoint is F32).
-    if b.get(&emb)?.dtype == "BF16" {
-        b.stacked("embed.token_embedding", &[RowSrc::all(emb.clone())], &[("embed/token_embedding", 0, vocab)])?;
-    } else {
-        let (x, _) = read_rows(&b, &emb, 0, vocab)?;
-        let bytes = x.iter().flat_map(|&f| f32_to_bf16(f).to_le_bytes()).collect();
-        let id = b.push(
-            "hf/embed.token_embedding".into(),
-            super::tensor_entry(json!([vocab, h]), "bf16", "contiguous_le_v1"),
-            vec![Piece::Data(bytes)],
-        );
-        b.bind(&id, (vocab, h), ("embed/token_embedding", 0, vocab), &Policy::A16);
-    }
-    for i in 0..layers {
-        progress(&format!("layer {}/{layers}", i + 1));
-        let l = |n: &str| s(&format!("layers.{i}.{n}"));
-        let d = |n: &str| format!("embed/layers/{i}/{n}");
-        stack(
-            &mut b,
-            &format!("embed.{i}.qkv"),
-            &[l("self_attn.q_proj.weight"), l("self_attn.k_proj.weight"), l("self_attn.v_proj.weight")],
-            &[d("attention/query"), d("attention/key"), d("attention/value")],
-            fp8,
-        )?;
-        stack(&mut b, &format!("embed.{i}.o"), &[l("self_attn.o_proj.weight")], &[d("attention/output")], fp8)?;
-        stack(
-            &mut b,
-            &format!("embed.{i}.gate_up"),
-            &[l("mlp.gate_proj.weight"), l("mlp.up_proj.weight")],
-            &[d("mlp/gate"), d("mlp/up")],
-            fp8,
-        )?;
-        stack(&mut b, &format!("embed.{i}.down"), &[l("mlp.down_proj.weight")], &[d("mlp/down")], fp8)?;
-        b.vector(&d("attn_norm"), &l("input_layernorm.weight"), h as usize)?;
-        b.vector(&d("ffn_norm"), &l("post_attention_layernorm.weight"), h as usize)?;
-        b.vector(&d("q_norm"), &l("self_attn.q_norm.weight"), head_dim as usize)?;
-        b.vector(&d("k_norm"), &l("self_attn.k_norm.weight"), head_dim as usize)?;
-        // Shapes the model relies on (the loader checks rows).
-        let (qr, qk) = b.get(&l("self_attn.q_proj.weight"))?.matrix();
-        let (kr, _) = b.get(&l("self_attn.k_proj.weight"))?.matrix();
-        let (or, ok) = b.get(&l("self_attn.o_proj.weight"))?.matrix();
-        let (gr, _) = b.get(&l("mlp.gate_proj.weight"))?.matrix();
-        if qr != heads * head_dim || kr != kv_heads * head_dim || qk != h || or != h || ok != heads * head_dim || gr != ffn {
-            return Err(Error::Config(format!("layer {i}: projection shapes do not match the config")));
-        }
-    }
-    b.vector("embed/final_norm", &s("norm.weight"), h as usize)?;
+    decoder(&mut b, prefix, "embed", &v, fp8, progress)?;
 
     let tok_path = dir.join("tokenizer.json");
     let tok = std::fs::read(&tok_path).map_err(|e| Error::Config(format!("{}: {e}", tok_path.display())))?;
