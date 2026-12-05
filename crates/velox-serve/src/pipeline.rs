@@ -594,19 +594,22 @@ pub fn text_judge_default() -> bool {
 }
 
 /// The slope `a` of an exclude / reason question's calibration, `sigmoid(a * z + b)` with `b`
-/// fitted per request on the judged candidates (`VELOX_TEXT_ANCHOR_SLOPE`, default 0.40; operators
-/// only): fitted leave-one-out (cross-entropy of the calibrated candidates against the chat
-/// model's similarities over every candidate) on 48 sets, 30 BEIR / C-MTEB queries over 256
-/// passages and 18 work-order sets (docs/systemone.md).
+/// fitted per request on the judged candidates (`VELOX_TEXT_ANCHOR_SLOPE`; operators only). The
+/// default follows the judge form ([`text_judge_each`]), each fitted leave-one-out by
+/// cross-entropy of the calibrated candidates against the chat model (docs/systemone.md): `each`
+/// 0.45 (its P(true) on the reranker's ranks 33-128 of 50 work-order descriptions), `rank` 0.40
+/// (its similarities over every candidate of 48 sets).
 pub fn text_anchor_slope() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
-        env_parse::<f64>("VELOX_TEXT_ANCHOR_SLOPE").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(DEFAULT_TEXT_ANCHOR_SLOPE)
+        let default = if text_judge_each() { DEFAULT_TEXT_ANCHOR_SLOPE_EACH } else { DEFAULT_TEXT_ANCHOR_SLOPE_RANK };
+        env_parse::<f64>("VELOX_TEXT_ANCHOR_SLOPE").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(default)
     })
 }
 
 /// See [`text_anchor_slope`].
-pub const DEFAULT_TEXT_ANCHOR_SLOPE: f64 = 0.40;
+pub const DEFAULT_TEXT_ANCHOR_SLOPE_EACH: f64 = 0.45;
+pub const DEFAULT_TEXT_ANCHOR_SLOPE_RANK: f64 = 0.40;
 
 /// Candidates the chat model grades for an exclude / reason question on the text route: the text
 /// reranker's best (`VELOX_TEXT_REASON_TOP`, default 32, at most 256; operators only).
