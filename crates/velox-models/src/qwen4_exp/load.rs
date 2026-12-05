@@ -515,6 +515,7 @@ impl<B: Backend> Loader<'_, B> {
             gate: m(gate.2, 0, w, h),
             up: m(up.2, offsets[1], w, h),
             down: m(down.2, offsets[2], h, w),
+            on_device: false,
         })
     }
 

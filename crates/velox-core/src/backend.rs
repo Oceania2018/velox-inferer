@@ -908,10 +908,27 @@ impl<Buf> ExpertBank<'_, Buf> {
 }
 
 /// Pooled index keys of the QSA indexer ([`Backend::qsa_pool`]) for blocks `block0 .. block0 +
-/// blocks`: block `b` is the mean of raw keys `b·ratio .. (b + 1)·ratio` (rows of `[positions,
-/// dim]`), plain-RMS-normalised with `weight`, then rotated rotate-half over its first
-/// `rotary_dim` dims at position `b·ratio` (pair `i` by `theta^(-2i/rotary_dim)`), into row `b` of
-/// the pooled cache.
+/// blocks`: block `b` is the mean of raw keys `b·ratio .. (b + 1)·ratio`, plain-RMS-normalised
+/// with `weight` (the effective per-dim gain, NInfer's `1 + w`), then rotated rotate-half over its
+/// first `rotary_dim` dims (pair `(i, i + rotary_dim/2)` by `pos_axis(i) · theta^(-2i/rotary_dim)`),
+/// into the pooled row of block `b`.
+///
+/// Cache addressing, in cache elements (f32, or bf16 with `bf16`: two per f32 slot, low half
+/// first): raw key of position `p` at `raw_offset + p·raw_stride`, pooled row of block `b` at
+/// `pooled_offset + b·pooled_stride`, each `dim` contiguous elements. The dense f32 caches are
+/// `raw_offset = pooled_offset = 0`, `raw_stride = pooled_stride = dim`, `bf16 = false`.
+///
+/// Positions: without a positions buffer every axis of block `b` is at `b·ratio + pos_delta`
+/// (`pos_delta` is `rope_delta` for text after images); with one (`[axes, blocks]` i32 bits in f32
+/// slots, axis-major: entry `a·blocks + i` is axis `a` of block `block0 + i`'s first token), pair
+/// `i` uses axis `i % axes` (interleaved MRoPE, as [`RopeLayout::Interleaved`]) and `pos_delta`
+/// is ignored. Positions must be non-negative.
+///
+/// `bf16` mirrors NInfer's indexer exactly up to the f32 rounding of its rotation: the f32 mean
+/// (`acc += x · (1/ratio)` over the rows in order) is rounded to bf16, normalised in f32
+/// (`(x · rsqrt(mean(x²) + eps)) · weight`), rotated with `(sin, cos)` of the f64 phase reduced
+/// to `[-π, π]` then rounded to f32, and stored as bf16 (RNE). Without it the computation is the
+/// f64 reference rounded to f32.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QsaPoolShape {
     pub block0: usize,
@@ -921,6 +938,45 @@ pub struct QsaPoolShape {
     pub rotary_dim: usize,
     pub theta: f32,
     pub eps: f32,
+    pub raw_offset: usize,
+    pub raw_stride: usize,
+    pub pooled_offset: usize,
+    pub pooled_stride: usize,
+    pub bf16: bool,
+    pub pos_delta: i64,
+    /// Axes of an explicit positions buffer (ignored without one).
+    pub axes: usize,
+}
+
+impl QsaPoolShape {
+    /// Dense f32 caches (`raw [positions, dim]`, `pooled [blocks, dim]`) at 1-D positions
+    /// `b·ratio`.
+    pub fn dense(
+        block0: usize,
+        blocks: usize,
+        ratio: usize,
+        dim: usize,
+        rotary_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Self {
+        QsaPoolShape {
+            block0,
+            blocks,
+            ratio,
+            dim,
+            rotary_dim,
+            theta,
+            eps,
+            raw_offset: 0,
+            raw_stride: dim,
+            pooled_offset: 0,
+            pooled_stride: dim,
+            bf16: false,
+            pos_delta: 0,
+            axes: 1,
+        }
+    }
 }
 
 /// QSA token selection ([`Backend::qsa_select`]) for `tokens` queries at positions `pos0 + t`,
@@ -929,6 +985,9 @@ pub struct QsaPoolShape {
 /// selection is the members of the `min(budget / ratio, nc)` best blocks (ties to the lower
 /// block) and the tail `nc·ratio ..= pos0 + t`, as ascending positions padded with -1 to
 /// [`Self::sel_len`] (i32 bits in f32 slots).
+///
+/// The pooled row of block `b` starts at element `pooled_offset + b·pooled_stride` of the cache
+/// (bf16 elements with `bf16`, as [`QsaPoolShape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaSelectShape {
     pub tokens: usize,
@@ -937,9 +996,132 @@ pub struct QsaSelectShape {
     pub pos0: usize,
     pub ratio: usize,
     pub budget: usize,
+    pub pooled_offset: usize,
+    pub pooled_stride: usize,
+    pub bf16: bool,
+}
+
+/// Rows written as bf16 into a strided cache ([`Backend::store_rows_bf16`]): row `t <
+/// rows` of a dense `[rows, dim]` f32 source goes to bf16 elements `offset + (row0 + t)·stride ..`
+/// `+ dim` of the destination (RNE, two elements per f32 slot, low half first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreRowsShape {
+    pub rows: usize,
+    pub dim: usize,
+    pub row0: usize,
+    pub stride: usize,
+    pub offset: usize,
+}
+
+/// Qwen4 per-layer-embedding lookup ([`Backend::ple_embed`]): n-gram hashes of the token ids
+/// (ngram 3) select one NF4 row per head of a sharded, row-paged table.
+///
+/// For token `t` with id `x`, previous id `p` and the one before `o` (from `hist_in` before the
+/// first ids), `o' = eos` when `p == eos`, else `o`; `u2 = x·m0 ^ p·m1`, `u3 = u2 ^ o'·m2` (u64
+/// wrapping). Head `h < heads_per_ngram` uses `u2`, the next `heads_per_ngram` heads `u3`; its
+/// global row is `offset[h] + pmod(u as i64, vocab[h])` (the non-negative remainder of the signed
+/// value, as NInfer). Row `r` lives in shard `r / shard_rows` (rows past `shards · shard_rows`
+/// read as +0) at local row `l = r % shard_rows`, at byte `s·shard_stride + (l / rows_per_page)·
+/// 4096 + (l % rows_per_page)·row_bytes` of the table: `row_dim / 2` code bytes (low nibble the
+/// even element) then `row_dim / 16` E4M3 scale bytes (0..=126; larger read as 126). Element `i`
+/// of a row in shard `s` is `lut[(s·127 + scale[i/16])·16 + code_i]`
+/// ([`crate::format::nf4_lut`] per shard). Head `h` fills columns `h·row_dim ..` of the token's
+/// `[2·heads_per_ngram·row_dim]` output row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PleEmbedShape {
+    pub tokens: usize,
+    pub heads_per_ngram: usize,
+    pub row_dim: usize,
+    pub eos: u32,
+    pub shards: usize,
+    pub shard_rows: usize,
+    /// Bytes between consecutive shards' first pages.
+    pub shard_stride: usize,
+    pub rows_per_page: usize,
+    pub row_bytes: usize,
+}
+
+impl PleEmbedShape {
+    /// Bytes of a 4K page of the `row_paged_g16_4k_v1` layout.
+    pub const PAGE: usize = 4096;
+
+    pub fn heads(&self) -> usize {
+        2 * self.heads_per_ngram
+    }
+
+    /// Output columns per token.
+    pub fn width(&self) -> usize {
+        self.heads() * self.row_dim
+    }
+
+    /// `row_bytes` and `rows_per_page` of the `nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` layout
+    /// for `row_dim` values per row.
+    pub fn nf4_geometry(row_dim: usize) -> (usize, usize) {
+        let row_bytes = row_dim / 2 + row_dim / 16;
+        (row_bytes, Self::PAGE / row_bytes.max(1))
+    }
+
+    /// Bytes one shard's pages take (`shard_rows` rows, whole pages).
+    pub fn shard_page_bytes(&self) -> usize {
+        self.shard_rows.div_ceil(self.rows_per_page.max(1)) * Self::PAGE
+    }
+}
+
+/// The hash controls [`Backend::ple_embed`] reads: `[m0, m1, m2, vocab[0..H], offset[0..H]]`, each
+/// u64 stored as its low then high u32 (bits in f32 slots), `(3 + 2H)·2` slots.
+pub fn ple_hash_ctl(multipliers: [u64; 3], vocab: &[u64], offsets: &[u64]) -> Vec<f32> {
+    multipliers
+        .iter()
+        .chain(vocab)
+        .chain(offsets)
+        .flat_map(|&v| [f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32)])
+        .collect()
+}
+
+/// The u64 at index `i` of [`ple_hash_ctl`] slots.
+pub fn ple_ctl_word(ctl: &[f32], i: usize) -> u64 {
+    u64::from(ctl[2 * i].to_bits()) | u64::from(ctl[2 * i + 1].to_bits()) << 32
+}
+
+/// NInfer's PLE head index: the non-negative remainder of `u` read as a signed i64, modulo
+/// `vocab` (0 when `vocab` is 0).
+pub fn ple_head_index(u: u64, vocab: u64) -> u64 {
+    if vocab == 0 {
+        return 0;
+    }
+    let negative = u >> 63 != 0;
+    let magnitude = if negative { u.wrapping_neg() } else { u };
+    let index = magnitude % vocab;
+    if negative && index != 0 {
+        vocab - index
+    } else {
+        index
+    }
 }
 
 impl QsaSelectShape {
+    /// Dense f32 pooled cache `[blocks, dim]`.
+    pub fn dense_cache(
+        tokens: usize,
+        heads: usize,
+        dim: usize,
+        pos0: usize,
+        ratio: usize,
+        budget: usize,
+    ) -> Self {
+        QsaSelectShape {
+            tokens,
+            heads,
+            dim,
+            pos0,
+            ratio,
+            budget,
+            pooled_offset: 0,
+            pooled_stride: dim,
+            bf16: false,
+        }
+    }
+
     /// Entries per query: the budget plus the longest tail.
     pub fn sel_len(&self) -> usize {
         self.budget + self.ratio - 1
@@ -2557,14 +2739,42 @@ pub trait Backend {
     fn moe_experts_act(&self, _bank: &ExpertBank<'_, Self::Buffer>, _rows: usize) -> ActQuant {
         ActQuant::Exact
     }
-    /// QSA pooled keys of completed blocks; see [`QsaPoolShape`]. `raw` is `[positions, dim]`,
-    /// `pooled` is `[blocks, dim]`, `weight` is `[dim]`.
+    /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
+    /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(
         &self,
         raw: &Self::Buffer,
         weight: &Self::Buffer,
+        positions: Option<&Self::Buffer>,
         pooled: &mut Self::Buffer,
         shape: QsaPoolShape,
+    ) -> Result<()>;
+    /// Writes f32 rows into a strided bf16 cache (RNE); see [`StoreRowsShape`]. Used for the QSA
+    /// raw index keys of a paged cache.
+    fn store_rows_bf16(
+        &self,
+        src: &Self::Buffer,
+        dst: &mut Self::Buffer,
+        shape: StoreRowsShape,
+    ) -> Result<()>;
+    /// Qwen4 PLE n-gram lookup; see [`PleEmbedShape`]. `table` holds the shards' bytes (usually
+    /// [`Self::alloc_host`] memory the device reads directly), `lut` is `[shards, 127, 16]` f32
+    /// ([`crate::format::nf4_lut`] of each shard's divisor), `ctl` is [`ple_hash_ctl`]. `ids`
+    /// holds `tokens` u32 ids (bits in f32 slots) from slot `ids_offset`; `hist_in` the two ids
+    /// before them, oldest first (`eos`: none). `hist_out` (not `hist_in`) receives the last two
+    /// ids of `hist_in ++ ids`. `out` is `[tokens, 2·heads_per_ngram·row_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &Self::Buffer,
+        lut: &Self::Buffer,
+        ctl: &Self::Buffer,
+        ids: &Self::Buffer,
+        ids_offset: usize,
+        hist_in: &Self::Buffer,
+        hist_out: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: PleEmbedShape,
     ) -> Result<()>;
     /// QSA selection; see [`QsaSelectShape`]. `q` is `[tokens, heads, dim]`, `pooled` holds at
     /// least the complete blocks of the last query, `sel` is `[tokens, sel_len]` and `scratch`
@@ -2786,6 +2996,30 @@ pub fn log_softmax_gather_row(row: &[f32], ids: &[u32]) -> Vec<f32> {
             None => f32::NEG_INFINITY,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod ple_tests {
+    use super::{ple_ctl_word, ple_hash_ctl, ple_head_index};
+
+    #[test]
+    fn ple_head_index_is_the_signed_positive_remainder() {
+        assert_eq!(ple_head_index(17, 5), 2);
+        // u = -3 as i64: pmod(-3, 5) = 2, where the unsigned (2^64 - 3) % 5 would be 3.
+        assert_eq!(ple_head_index(3u64.wrapping_neg(), 5), 2);
+        assert_eq!(ple_head_index(10u64.wrapping_neg(), 5), 0);
+        assert_eq!(ple_head_index(1 << 63, 7), 7 - (1u64 << 63) % 7);
+        assert_eq!(ple_head_index(u64::MAX, 1), 0);
+        assert_eq!(ple_head_index(123, 0), 0);
+    }
+
+    #[test]
+    fn ple_ctl_round_trips_u64_words() {
+        let ctl = ple_hash_ctl([u64::MAX, 1 << 40, 3], &[5, 6], &[7, 1 << 33]);
+        assert_eq!(ctl.len(), (3 + 2 * 2) * 2);
+        let words: Vec<u64> = (0..7).map(|i| ple_ctl_word(&ctl, i)).collect();
+        assert_eq!(words, [u64::MAX, 1 << 40, 3, 5, 6, 7, 1 << 33]);
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod hf;
 mod mtp;
 mod paging;
+mod qwen4;
 mod vision;
 mod weights;
 
@@ -27,6 +28,7 @@ use crate::experts::ExpertCache;
 pub use crate::experts::CacheReport;
 pub use config::{
     FfnConfig, LayerKind, MoeConfig, TextConfig, DENSE_ARCHITECTURE, MOE_ARCHITECTURE,
+    QWEN4_MOE_ARCHITECTURE,
 };
 pub use dflash::{
     BlockCandidates, DFlashConfig, DFlashModel, DFlashState, DFlashWorkspace, DraftContext,
@@ -63,6 +65,8 @@ pub struct Session<B: Backend> {
     /// (`VELOX_SYSTEMONE_LAYERS`): the final norm and the head read the residual stream after layer
     /// `n - 1`, and the caches of layers `n..` are left as they were.
     pub layers: Option<usize>,
+    /// Qwen4's host-side state (see `qwen4`).
+    q4: qwen4::Q4Session,
 }
 
 /// Up to this many tokens (decode, verify) adjacent projections run as one fused linear; larger
@@ -722,6 +726,10 @@ impl<B: Backend> Session<B> {
             for gi in 0..self.ssm.len() {
                 cp.put_layer(b, gi, &self.conv[gi], &self.ssm[gi])?;
             }
+            // Qwen4's PLE entries follow the GDN layers' convolution rows.
+            for i in self.ssm.len()..self.conv.len() {
+                b.copy(&self.conv[i], 0, &mut cp.conv[i], 0, b.len(&self.conv[i]))?;
+            }
         }
         cp.pos = self.pos;
         cp.rope_delta = self.rope_delta;
@@ -916,6 +924,8 @@ pub struct Workspace<B: Backend> {
     /// `emb` / `rows_hidden` hold `max_tokens` rows (MTP drafting reads them); without, they are
     /// placeholders and `keep_rows` does not fill them.
     rows: bool,
+    /// Qwen4's residual streams, PLE and QSA buffers.
+    q4: Option<qwen4::Q4Bufs<B>>,
     /// Physical memory the per-phase buffers share (see [`overlay`]); empty without virtual
     /// memory. Declared last, so the buffers mapping it drop first.
     backing: Vec<B::Chunk>,
@@ -1116,6 +1126,10 @@ impl<B: Backend> Qwen35Text<B> {
         };
         let mut e = e.lock().expect("expert cache lock");
         let e = &mut *e;
+        if e.cache.capacity == 0 {
+            // Every expert is read in place (device-resident records): nothing to move.
+            return Ok(());
+        }
         if e.pending >= e.policy.interval {
             let moves = if e.pending >= e.policy.prompt {
                 usize::MAX
@@ -1187,18 +1201,22 @@ impl<B: Backend> Qwen35Text<B> {
                 }
             }
         }
+        let kv_row = c.kv_heads * kv_format.row_slots(c.head_dim);
+        self.q4_check_kv_row(kv_row)?;
+        self.q4_session_state(b, kv_len, paged, &mut kv, &mut conv)?;
         Ok(Session {
             pos: 0,
             capacity,
             rope_delta: 0,
             kv_format,
             kv,
-            kv_row: c.kv_heads * kv_format.row_slots(c.head_dim),
+            kv_row,
             conv,
             ssm,
             spec: None,
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             layers: None,
+            q4: qwen4::Q4Session::default(),
             paging: paged.then(|| {
                 let chunk = b.vm_chunk_len();
                 paging::KvPaging::new(chunk, kv_len.div_ceil(chunk))
@@ -1330,6 +1348,7 @@ impl<B: Backend> Qwen35Text<B> {
             spec_rows: None,
             spec_state: None,
             rows,
+            q4: self.q4_bufs(b, t)?,
             backing,
         })
     }
@@ -1428,9 +1447,13 @@ impl<B: Backend> Qwen35Text<B> {
             | u64::from(ws.keep_rows) << 10
             | 1 << 11;
         let key = graph_key(GRAPH_ADVANCE, shape, s, Some(s.pos + 1));
-        b.graph(key, &mut || {
-            self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])
-        })?;
+        if self.cfg.qwen4.is_some() {
+            self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])?;
+        } else {
+            b.graph(key, &mut || {
+                self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])
+            })?;
+        }
         ws.last_row = 0;
         Ok(())
     }
@@ -1496,6 +1519,7 @@ impl<B: Backend> Qwen35Text<B> {
             && snaps.is_empty()
             // Recorded steps run every layer; an early-exit session runs eagerly.
             && s.layers.is_none()
+            && self.cfg.qwen4.is_none()
         {
             // Decode and verify steps repeat with the same structure: one recorded graph per shape.
             let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
@@ -1536,6 +1560,9 @@ impl<B: Backend> Qwen35Text<B> {
         inserts: &[EmbedInsert<'_, B::Buffer>],
         snaps: &mut [Checkpoint<B>],
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            return self.chunk_qwen4(b, s, ws, ids, base, positions, inserts, snaps);
+        }
         let c = &self.cfg;
         let w = &self.w;
         let t = ids.len();
@@ -1868,6 +1895,7 @@ impl<B: Backend> Qwen35Text<B> {
             output,
             q_norm,
             k_norm,
+            qsa: _,
         } = mixer
         else {
             return Err(Error::Config("attention_mixer on a GDN layer".into()));
@@ -2131,7 +2159,8 @@ impl<B: Backend> Qwen35Text<B> {
         let ex = &mut *ex;
         // Sets in the slotted cache count selections for it; the rest are not counted.
         let (cache, l, counts) = if m.experts < ex.main {
-            (&mut ex.cache, m.experts, true)
+            let slotted = ex.cache.capacity > 0;
+            (&mut ex.cache, m.experts, slotted)
         } else {
             (&mut ex.rest, m.experts - ex.main, false)
         };
@@ -3517,6 +3546,7 @@ impl<B: Backend> Qwen35Text<B> {
             output,
             q_norm,
             k_norm,
+            qsa: _,
         } = mixer
         else {
             return Err(Error::Config("attention_batch on a GDN layer".into()));
@@ -3785,6 +3815,11 @@ impl<B: Backend> Qwen35Text<B> {
     fn head(&self, b: &B, ws: &mut Workspace<B>) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
         let row = ws.last_row;
+        if c.qwen4.is_some() {
+            // The final hyper-connection mixer is the final norm.
+            self.q4_final_row(b, ws, row)?;
+            return b.linear(&ws.last_n, &w.view(&w.head), &mut ws.logits, 1);
+        }
         b.copy(&ws.x, row * c.hidden, &mut ws.last, 0, c.hidden)?;
         b.rms_norm(
             &ws.last,

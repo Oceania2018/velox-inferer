@@ -18,6 +18,8 @@ pub struct ExpertRecords<B: Backend> {
     pub gate: ExpertMatrix,
     pub up: ExpertMatrix,
     pub down: ExpertMatrix,
+    /// `records` is device memory (every expert resident): no slots are needed.
+    pub on_device: bool,
 }
 
 const UNMAPPED: i32 = -1;

@@ -9,7 +9,7 @@ use velox_engine::{EngineConfig, QwenEngine};
 use velox_frontend::Frontend;
 use velox_models::qwen3_5::{
     DFlashModel, Qwen35Text, Qwen35Vision, TextConfig, TextWeights, DENSE_ARCHITECTURE,
-    MOE_ARCHITECTURE,
+    MOE_ARCHITECTURE, QWEN4_MOE_ARCHITECTURE,
 };
 use velox_serve::{ChatEngine, Config, Server, UnimplementedEngine};
 use velox_weights::Artifact;
@@ -322,7 +322,10 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let profile = crate::select::profile(a)?.map_or("unknown", |p| p.id);
 
     let engine: Box<dyn ChatEngine> =
-        if architecture == DENSE_ARCHITECTURE || architecture == MOE_ARCHITECTURE {
+        if architecture == DENSE_ARCHITECTURE
+            || architecture == MOE_ARCHITECTURE
+            || architecture == QWEN4_MOE_ARCHITECTURE
+        {
             match crate::select::backend(a)? {
                 Selected::Cpu(b) => build(b, &art, a)?,
                 #[cfg(feature = "cuda")]

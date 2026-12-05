@@ -781,6 +781,12 @@ pub(crate) fn enable_experts<B: Backend>(
     if slot == 0 {
         return Ok(());
     }
+    if model.w.experts.iter().all(|r| r.on_device) {
+        // Every expert already lives in device memory (Qwen4): no slots, no cache updates.
+        model.enable_experts(b, 0, ExpertPolicy::default())?;
+        eprintln!("experts: all {} sets on the device", model.w.experts.len());
+        return Ok(());
+    }
     b.synchronize()?;
     let free = b.mem_info().map_or(0, |(free, _)| free);
     let margin: usize = a.parse("vram-margin-mib", margin_mib)?;

@@ -722,6 +722,7 @@ VELOX_API int velox_portable_kv_load(const unsigned char* k_cache, const unsigne
 }
 
 // ---- attention_sparse ----
+// params: null, or device [k, v] staged by a graph step (the selection carries the positions).
 
 namespace {
 // One warp per (token, head) over the cache positions its selection lists (negative entries skipped).
@@ -729,7 +730,11 @@ template <int FMT, int PER>
 __global__ void kvq_sparse_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
                                   const unsigned char* __restrict__ v, const float* __restrict__ sel, int sel_len,
                                   float* __restrict__ out, int heads, int kv_heads, int head_dim, float scale,
-                                  float norm) {
+                                  float norm, const long long* __restrict__ pp) {
+    if (pp != nullptr) {
+        k = reinterpret_cast<const unsigned char*>(pp[0]);
+        v = reinterpret_cast<const unsigned char*>(pp[1]);
+    }
     const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
     const int kvh = h / (heads / kv_heads);
     const size_t q_off = (static_cast<size_t>(t) * heads + h) * head_dim;
@@ -770,33 +775,35 @@ __global__ void kvq_sparse_kernel(const float* __restrict__ q, const unsigned ch
 
 template <int FMT>
 int kvq_sparse(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
-               float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm) {
+               float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm,
+               const long long* pp) {
     const dim3 grid(heads, tokens);
     if (head_dim <= 32)
-        kvq_sparse_kernel<FMT, 1><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 1><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else if (head_dim <= 64)
-        kvq_sparse_kernel<FMT, 2><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 2><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else if (head_dim <= 128)
-        kvq_sparse_kernel<FMT, 4><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 4><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else
-        kvq_sparse_kernel<FMT, 8><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 8><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     return velox_launch_status();
 }
 }  // namespace
 
 VELOX_API int velox_portable_attention_sparse(const float* q, const unsigned char* k, const unsigned char* v,
                                               const float* sel, int sel_len, float* out, int tokens, int heads,
-                                              int kv_heads, int head_dim, float scale, int format, float norm) {
+                                              int kv_heads, int head_dim, float scale, int format, float norm,
+                                              const long long* params) {
     if (tokens > 65535 || head_dim > 256) return VELOX_ERR_UNSUPPORTED;
     switch (format) {
         case VELOX_KV_F32:
-            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_BF16:
-            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_FP8:
-            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_NVFP4:
-            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         default: return VELOX_ERR_UNSUPPORTED;
     }
 }
