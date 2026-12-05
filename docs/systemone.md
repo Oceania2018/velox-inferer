@@ -239,19 +239,30 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
    `VELOX_TEXT_RERANK_INSTRUCTION`), Query = the state, Document = the candidate.
 2. **Stage 0**, started with the request and read after the reranker (they run side by side): one
    scoring pass of the chat model on the state (`VELOX_TEXT_STAGE0_TEXT=both`: state and
-   instructions), a choice between `retrieve` (records about what it names), `exclude` (about
-   something but without / other than something) and `reason` (counting, comparing, testing a
-   condition). Nothing is generated. Cached by text apart from the images', bounded by
+   instructions), a choice between `retrieve` (a reported problem or topic: an item and what is
+   wrong with it, however detailed), `exclude` (a problem with something ruled out) and `reason`
+   (a condition the record must meet beyond its item and problem: a cause, an outcome, what was
+   found or replaced, a relation, a count, a date or an amount). The prompt holds class
+   definitions only, no example requests. It answers `retrieve` only when P(retrieve) >=
+   `VELOX_TEXT_STAGE0_RETRIEVE_MIN` (0.8), else the likelier of `exclude` / `reason` (both go to the
+   chat model): a reasoning request answered by the reranker alone loses accuracy, the reverse
+   costs one grading pass. Nothing is generated. Cached by text apart from the images', bounded by
    `VELOX_PIPELINE_UNDERSTAND_MS` (800 from the request's start; past it `reason`).
    `reasoning_top_k` 0 or `understand: false` skip it (`understand: false` counts as `reason`).
 3. **Route**:
    - `retrieve` (and `reasoning_top_k` 0): the reranker alone; the chat model is not asked.
      Similarity = the reranker's probability, unverified.
    - `exclude`, `reason`: the chat model grades the reranker's top `VELOX_TEXT_REASON_TOP` (32)
-     with the original question. Those are the anchors and keep its similarity; every other
-     candidate scores `sigmoid(a * z + b)`, `z` its reranker logit (yes - no), `a` =
-     `VELOX_TEXT_ANCHOR_SLOPE` (0.40) and `b` fitted per request on the anchors (minimum
-     cross-entropy of `sigmoid(a * z_j + b)` against their similarities; bisection).
+     with the original question, one yes / no question per candidate (`VELOX_TEXT_JUDGE_FORM=each`,
+     the default): the rank question's system and state, "Question: " and its instructions (a
+     prefix the 32 share, fed once), then "Candidate record: <text>" and "Does this record match
+     the request, as the task above defines it?"; the similarity is P(true). They run in the
+     request's one scoring batch, like each_image prompts. `VELOX_TEXT_JUDGE_FORM=rank` grades them
+     with the rank question instead (one prompt, the rating scale's expected level). The judged
+     are the anchors and keep the chat model's value; every other candidate scores
+     `sigmoid(a * z + b)`, `z` its reranker logit (yes - no), `a` = `VELOX_TEXT_ANCHOR_SLOPE`
+     (default 0.45 for `each`, 0.40 for `rank`) and `b` fitted per request on the anchors (minimum
+     cross-entropy of `sigmoid(a * z_j + b)` against their values; bisection).
 
    `ranking` lists the candidates scoring at least the threshold, highest first (the reranker's
    order breaks ties), at most `limit`, never padded. The threshold is the question's own
@@ -262,12 +273,21 @@ without `"judge"`; a test pins that their answers are byte-for-byte the chat mod
 
 Answers keep the rank format plus `rerank` (every candidate's probability) and `pipeline: {"mode":
 "text27", "candidates", "reranked", "verified", "judged": [keys the chat model graded],
-"relevant", "calibrated"? (count), "fit"?: {"slope", "offset"}, "stage0"?: {"class", "source",
+"relevant", "judge_form"?: each | rank, "calibrated"? (count), "fit"?: {"slope", "offset"}, "stage0"?: {"class", "source",
 "ms" (from the request's start), "wait_ms" (waited after the reranker)}, "rerank_ms",
 "prefilter_ignored"?}`; `timings_ms.text_rerank`. `usage` counts the reranker's tokens and pairs
 and the chat model's grading.
 
-**Calibration** (offline: velox FP8 reranker scores, the chat model's similarities over every
+**Judge form** (production rerank13, read-only: the reranker's top 32 of the 500 work orders for each
+of the 50 labelled descriptions, both forms sent as the server builds them;
+`image-relevance/pipeline_eval/judge_form_probe.py`), against luna's per-record answers (p >= 0.3
+relevant; a judged value >= 0.3 relevant): agreement on the 32, rank form 0.691, each form 0.861;
+precision 0.474 / 0.661, recall 0.843 / 0.772. Grading 32 takes p50 94 ms (rank, one prompt with 32
+short branches) and 190 ms (each, 32 prompts after a shared prefix), HTTP round trip. Slope for the
+each form, leave-one-out on the same 50 (cross-entropy of the calibrated ranks 33-128 against
+their own P(true)): 0.45 (range 0.45-0.50); calibrated vs P(true) agreement at 0.3 0.898.
+
+**Calibration (rank form)** (offline: velox FP8 reranker scores, the chat model's similarities over every
 candidate; 48 sets: 30 BEIR scifact / nfcorpus / C-MTEB DuRetrieval queries over 256 passages, 18
 work-order sets). Slope by leave-one-out on the 32-anchor form, cross-entropy of the calibrated
 candidates: 0.40 (range 0.35-0.40). Over the 14,244 calibrated candidates: offset rule
@@ -293,12 +313,25 @@ probability is low on these passages (nfcorpus R@8 0.06 at P >= 0.5): retrieve a
 threshold, so a caller wanting more lowers `threshold`. Stage 0 sent 3 of 4 synthetic reasoning
 descriptions to `retrieve` (production, see below), the route's main loss.
 
-**Stage 0** (production, the classification prompt as a chat choice question, HTTP round trip):
-p50 38 ms, p90 66 ms, max 71 ms over 50 uncached states; it now overlaps the reranker pass. All 4
-retrieve and 6 exclusion descriptions classified as meant; of 4 reasoning ones 1 ("more than one
-visit"), the other 3 ("the same leak came back after it was repaired", "the replacement was a
-valve", "mentions both a leak and a smell") read `retrieve`. The 36 real work-order and benchmark
-states: 35 `retrieve`, 1 `reason`.
+**Stage 0** (production, the classification prompt as a chat choice question, HTTP round trip:
+p50 35 ms, max 64 ms; it overlaps the reranker pass). 50 labelled work-order descriptions (20
+retrieve, 16 exclude, 14 reason; `image-relevance/pipeline_eval/stage0_text_tune.py`), split
+stratified into dev and held-out halves; the prompt and margin were chosen on dev (rule: no
+exclude / reason on dev sent to retrieve, then the largest margin rerouting at most 2% of 61 real
+work-order requests to the chat model). Confusion (rows truth retrieve / exclude / reason, columns
+decided):
+
+| | before (rerank13, argmax) | after (definitions, retrieve >= 0.8) |
+|---|---|---|
+| dev (25) | 10 0 0 / 0 8 0 / 5 2 0 | 10 0 0 / 0 8 0 / 0 0 7 |
+| held-out (25) | 10 0 0 / 0 8 0 / 5 1 1 | 9 1 0 / 0 8 0 / 0 1 6 |
+| all 50 | 20 0 0 / 0 16 0 / 10 3 1 | 19 1 0 / 0 16 0 / 0 1 13 |
+| real requests sent to the chat model | 0 / 61 | 1 / 61 |
+
+Reasoning requests sent to the reranker alone: 10 of 14 before, 0 after; at margin 0.6 (also
+perfect on dev) 2 held-out reasoning requests would still go to retrieve. Off-domain search
+queries (BEIR / C-MTEB) go to the chat model more often (1 -> 17 of 30): claims and conditions read
+as `reason`; that costs a grading pass, not accuracy.
 
 **Model.** `velox_models::qwen3_vl_rerank` without the vision tower (plain RoPE): the importer
 writes the `qwen3_vl_rerank` component with `rerank.template: "text"` (the model card's prompt,

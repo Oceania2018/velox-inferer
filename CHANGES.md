@@ -19,7 +19,12 @@ alone (its probability, unverified); `exclude` / `reason` -> the chat model grad
 32 (`VELOX_TEXT_REASON_TOP`) and every other candidate scores `sigmoid(0.40 z + b)`, `b` fitted per
 request on those 32 (`VELOX_TEXT_ANCHOR_SLOPE`). Rank questions without `"judge"` (and `"chat"` ones)
 are unchanged unless `VELOX_TEXT_JUDGE=rerank`. On this route a question without its own `threshold`
-lists scores >= `VELOX_TEXT_THRESHOLD` (0.3; the chat path keeps 0.5). Offline vs the chat model over every candidate,
+lists scores >= `VELOX_TEXT_THRESHOLD` (0.3; the chat path keeps 0.5). Stage 0 uses class definitions
+only and answers `retrieve` only at P >= 0.8 (`VELOX_TEXT_STAGE0_RETRIEVE_MIN`): on 50 labelled
+descriptions reasoning requests sent to the reranker alone 10/14 -> 0/14, real requests sent to the
+27B 0/61 -> 1/61. The 27B grades the 32 with one yes / no question each (`VELOX_TEXT_JUDGE_FORM=each`;
+`rank` keeps the rank question): agreement with luna on the top 32 0.69 -> 0.86, 94 -> 190 ms;
+slope 0.45 for this form. Offline vs the chat model over every candidate,
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 
