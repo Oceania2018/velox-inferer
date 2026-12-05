@@ -210,7 +210,7 @@ impl<B: Backend> Suite<'_, B> {
                 for g in 0..row_dim / 16 {
                     let r = self.rng.next_u64();
                     // Mostly valid scale bytes; a few invalid ones (read as 126).
-                    table[at + row_dim / 2 + g] = if r % 97 == 0 { 0xff } else { (r % 127) as u8 };
+                    table[at + row_dim / 2 + g] = if r.is_multiple_of(97) { 0xff } else { (r % 127) as u8 };
                 }
             }
             let divisor = 0.01 + 10.0 * self.rng.uniform().abs();
@@ -263,7 +263,7 @@ impl<B: Backend> Suite<'_, B> {
         let ids: Vec<u32> = (0..tokens + 3)
             .map(|i| {
                 let r = self.rng.next_u64();
-                if r % 5 == 0 || i == 4 {
+                if r.is_multiple_of(5) || i == 4 {
                     eos
                 } else {
                     (r >> 8) as u32 % 50_000
