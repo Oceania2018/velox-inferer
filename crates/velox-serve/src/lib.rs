@@ -12,6 +12,7 @@
 //! [`ChatEngine`]. Model execution lives behind that trait.
 
 pub mod build_info;
+pub mod pipeline;
 pub mod systemone;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1071,8 +1072,15 @@ impl Server {
         }
         // Prefilter before taking a lane: it runs on the image-text model, not on a lane.
         let n_images = req.images.len();
+        // Stage 0: what each description of a reranker-judged each_image question asks for.
+        let understood = self.understand(&mut req, slot_token)?;
+        let inverted: std::collections::HashSet<String> = understood
+            .iter()
+            .filter(|(_, (c, applied, _))| *applied && matches!(c, pipeline::Class::Exclude(_)))
+            .map(|(n, _)| n.clone())
+            .collect();
         self.auto_prefilter(&mut req);
-        let pre = self.prefilter(&mut req, attachments)?;
+        let pre = self.prefilter(&mut req, attachments, &inverted)?;
         let rank_pre = self.rank_prefilter(&mut req)?;
         let prefilter_ms = t_req.elapsed().as_secs_f64() * 1e3;
         let mut answers = Map::new();
@@ -1082,10 +1090,12 @@ impl Server {
         }
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
-        // The reranker's questions, answered before (and without) a lane.
-        let reranked = self.rerank_questions(&mut req, attachments, &mut answers, n_images)?;
-        input += reranked.0;
-        output += reranked.1;
+        // The reranker's questions, scored before (and without) a lane; those it hands on to
+        // verification come back into `req` restricted to the items the chat model checks.
+        let (rr_tokens, rr_positions, plans) =
+            self.rerank_questions(&mut req, attachments, &mut answers, n_images, &understood)?;
+        input += rr_tokens;
+        output += rr_positions;
         let t_lane = Instant::now();
         let _lane = (!req.questions.is_empty()).then(|| self.lane_permit(slot_token));
         let t0 = Instant::now();
@@ -1123,6 +1133,17 @@ impl Server {
             output += systemone::output_tokens(q);
             queue_ms += o.queue_ms;
             layers = layers.max(o.layers);
+        }
+        // Verified questions: the top K from the chat model's verdicts (before the prefilter's
+        // skipped items are added below).
+        for (name, plan) in &plans {
+            if plan.kind == systemone::Kind::Rank {
+                if let Some(a) = answers.get_mut(name) {
+                    *a = pipeline::finish_rank(plan, a);
+                }
+            } else if let Some(entry) = answers.get_mut(name) {
+                pipeline::finish_images(plan, entry);
+            }
         }
         // Prefiltered rank questions: skipped candidates and every candidate's coarse score.
         for (name, p) in &rank_pre {
@@ -1203,10 +1224,13 @@ impl Server {
     /// images for every prefiltered question (encoded once), then drops the prompts of the images
     /// each question does not keep. Without an image-text model every image stays (answers say
     /// so), as long as that fits the each_image limit.
+    /// `inverted`: questions stage 0 turned into their positive form (an exclusion); they keep
+    /// the images least like it (rank 0 = the least like it).
     fn prefilter(
         &self,
         req: &mut systemone::Request,
         attachments: &[&[u8]],
+        inverted: &std::collections::HashSet<String>,
     ) -> Result<std::collections::BTreeMap<String, PrefilterRun>, ApiError> {
         let mut asks: Vec<(String, systemone::Kind, systemone::Prefilter)> = Vec::new();
         // each_image questions (one per image); rank prefilters are `rank_prefilter`'s.
@@ -1255,7 +1279,14 @@ impl Server {
         let mut keep = std::collections::HashMap::new();
         for (k, (name, kind, p)) in asks.into_iter().enumerate() {
             let logits = &coarse.logits[k];
-            let (order, picked) = systemone::candidates(logits, p.top_k, p.min_score);
+            let negated: Vec<f32>;
+            let by = if inverted.contains(&name) {
+                negated = logits.iter().map(|x| -x).collect();
+                &negated
+            } else {
+                logits
+            };
+            let (order, picked) = systemone::candidates(by, p.top_k, p.min_score);
             let mut rank = vec![0usize; logits.len()];
             for (r, &i) in order.iter().enumerate() {
                 rank[i] = r;
@@ -1280,6 +1311,66 @@ impl Server {
             (Some(i), Some(kept)) => kept[i],
             _ => true,
         });
+        Ok(out)
+    }
+
+    /// Stage 0 (see [`pipeline`]): one short chat-model generation per distinct description of
+    /// the reranker-judged each_image questions that verify and understand (their explicit
+    /// `prefilter.query`, else their instructions), on a lane. An exclusion is applied at once:
+    /// the description is replaced by its positive form wherever the question shows it (the
+    /// instructions become [`pipeline::positive_question`] when they were the description).
+    /// Returns per question name: the class, whether it was applied, and the answer's `stage0`.
+    fn understand(
+        &self,
+        req: &mut systemone::Request,
+        slot_token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, (pipeline::Class, bool, Value)>, ApiError> {
+        let mut out = std::collections::HashMap::new();
+        let mut asks: Vec<(String, String)> = Vec::new();
+        for q in &req.questions {
+            let s = pipeline::Settings::of(q);
+            if q.image.is_some() && s.understand && s.verify.is_some() && self.reranks(q) && !asks.iter().any(|(n, _)| *n == q.name) {
+                asks.push((q.name.clone(), q.description.clone().unwrap_or_else(|| q.instructions.clone())));
+            }
+        }
+        if asks.is_empty() {
+            return Ok(out);
+        }
+        let _lane = self.lane_permit(slot_token);
+        let mut cache: std::collections::HashMap<String, (pipeline::Class, f64)> = std::collections::HashMap::new();
+        for (name, desc) in asks {
+            if !cache.contains_key(&desc) {
+                let t = Instant::now();
+                let mut text = String::new();
+                let class = match self.engine.generate(&pipeline::stage0_request(&desc), &mut |d| {
+                    if let Delta::Content(c) = d {
+                        text.push_str(&c);
+                    }
+                }) {
+                    Ok(_) => pipeline::parse_stage0(&text),
+                    Err(e) => {
+                        eprintln!("[systemone] stage 0 failed ({}); judging as retrieve", e.message);
+                        pipeline::Class::Retrieve
+                    }
+                };
+                cache.insert(desc.clone(), (class, t.elapsed().as_secs_f64() * 1e3));
+            }
+            let (class, ms) = cache[&desc].clone();
+            let mut applied = true;
+            if let pipeline::Class::Exclude(pos) = &class {
+                applied = false;
+                for q in req.questions.iter_mut().filter(|q| q.name == name) {
+                    let to = if q.description.is_some() { pos.clone() } else { pipeline::positive_question(pos) };
+                    applied |= systemone::replace_description(q, &desc, &to);
+                }
+            }
+            let mut info = json!({"class": class.name(), "ms": (ms * 10.0).round() / 10.0});
+            if let pipeline::Class::Exclude(pos) = &class {
+                info["positive"] = pos.clone().into();
+                info["inverted"] = applied.into();
+            }
+            out.insert(name, (class, applied, info));
+        }
         Ok(out)
     }
 
@@ -1345,7 +1436,8 @@ impl Server {
         attachments: &[&[u8]],
         answers: &mut Map<String, Value>,
         n_images: usize,
-    ) -> Result<(u64, u64), ApiError> {
+        understood: &std::collections::HashMap<String, (pipeline::Class, bool, Value)>,
+    ) -> Result<(u64, u64, Vec<(String, pipeline::Plan)>), ApiError> {
         let loaded = self.engine.reranker().is_some();
         if let Some(q) = req.questions.iter().find(|q| q.judge == Some(systemone::Judge::Reranker)) {
             if !loaded {
@@ -1357,7 +1449,7 @@ impl Server {
         }
         let take = |q: &systemone::Question| self.reranks(q);
         if !req.questions.iter().any(take) {
-            return Ok((0, 0));
+            return Ok((0, 0, Vec::new()));
         }
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut req.questions).into_iter().partition(take);
         req.questions = rest;
@@ -1401,9 +1493,48 @@ impl Server {
             return Err(ApiError::internal("reranker: scores do not match the request"));
         }
         let mut positions = 0u64;
+        let mut plans = Vec::new();
         for ((g, owned), name) in out.scores.iter().zip(&owners).zip(&names) {
             let first = &mine[owned[0]];
             positions += g.len() as u64;
+            let settings = pipeline::Settings::of(first);
+            if settings.verify.is_some() {
+                // Stage 3: the chat model verifies the reranker's top (see `pipeline`).
+                let (class, applied, info) = understood
+                    .get(name)
+                    .cloned()
+                    .unwrap_or((pipeline::Class::Retrieve, true, Value::Null));
+                let class = if applied { class } else { pipeline::Class::Retrieve };
+                let inverted = matches!(class, pipeline::Class::Exclude(_));
+                let scores: Vec<f32> = g.iter().map(|&x| if inverted { 1.0 - x } else { x }).collect();
+                let mut plan = pipeline::Plan::new(first.kind, &settings, &class, scores);
+                plan.stage0 = (!info.is_null()).then_some(info);
+                if first.kind == systemone::Kind::Rank {
+                    let src = &first.rank.as_ref().expect("a rank question").candidates;
+                    plan.keys = first.keys.clone();
+                    plan.threshold = first.threshold;
+                    plan.candidates = src.len();
+                    let keep: Vec<usize> = plan
+                        .verified
+                        .iter()
+                        .filter_map(|&i| src.binary_search_by(|(k, _)| k.as_str().cmp(plan.keys[i].as_str())).ok())
+                        .collect();
+                    let mut q = first.clone();
+                    systemone::restrict_rank(&mut q, &keep);
+                    req.questions.push(q);
+                } else {
+                    plan.images = owned.iter().map(|&qi| mine[qi].image.unwrap_or(0)).collect();
+                    plan.candidates = n_images;
+                    answers.entry(name.clone()).or_insert_with(|| {
+                        json!({"type": first.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]})
+                    });
+                    for &j in &plan.verified {
+                        req.questions.push(mine[owned[j]].clone());
+                    }
+                }
+                plans.push((name.clone(), plan));
+                continue;
+            }
             if first.kind == systemone::Kind::Rank {
                 let sims: Vec<f64> = g.iter().map(|&x| f64::from(x)).collect();
                 answers.insert(name.clone(), systemone::rank_answer(first, &sims));
@@ -1428,7 +1559,7 @@ impl Server {
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
-        Ok((out.tokens, positions))
+        Ok((out.tokens, positions, plans))
     }
 
     /// Runs the request's rank `prefilter`s (see [`systemone::Prefilter`]): every query and

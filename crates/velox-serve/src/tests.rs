@@ -755,6 +755,9 @@ struct Reranking {
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// The instructions of reranked groups, and stage 0 generations, of [`Reranking`].
+static RERANK_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 const IMG_A: &str = "iVBORw0KGgoAAAA=";
 const IMG_B: &str = "iVBORw0KGgoBBBB=";
 
@@ -763,8 +766,30 @@ impl ChatEngine for Reranking {
         "Reranking"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
-        Err(ApiError::not_implemented("scoring only"))
+    /// Stage 0: "no ..." descriptions are exclusions, "two ..." reasoning, the rest retrieval.
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        let user = req["messages"][1]["content"].as_str().unwrap_or_default();
+        RERANK_SEEN.lock().unwrap().push(format!("generate {user}"));
+        let desc = user.split("description:\n\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
+        let reply = if let Some(rest) = desc.strip_prefix("no ") {
+            format!("EXCLUDE: {rest}")
+        } else if desc.starts_with("two ") {
+            "REASON".to_string()
+        } else {
+            "RETRIEVE".to_string()
+        };
+        emit(Delta::Content(reply));
+        Ok(Outcome {
+            finish_reason: "stop".into(),
+            prompt_tokens: 30,
+            cached_tokens: 0,
+            completion_tokens: 3,
+            queue_ms: 0.0,
+            prompt_ms: 0.0,
+            predicted_ms: 0.0,
+            first_token: None,
+            slot: None,
+        })
     }
 
     fn scores(&self) -> bool {
@@ -793,6 +818,7 @@ impl ChatEngine for Reranking {
 
     fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RERANK_SEEN.lock().unwrap().extend(groups.iter().map(|g| format!("rerank {}", g.instruction)));
         let first = systemone::base64_decode(IMG_A).unwrap();
         let scores = groups
             .iter()
@@ -818,7 +844,8 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     let port = start(Box::new(Reranking { calls: calls.clone() }));
     let rank = |judge: Value| {
         json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-            "criteria": {"a": "valve stuck", "b": "pump seal leaking"}, "judge": judge}}})
+            "criteria": {"a": "valve stuck", "b": "pump seal leaking"}, "judge": judge,
+            "pipeline": {"verify": false}}}})
     };
     // Default: the reranker's scores are the similarities, in the chat model's format.
     let (s, body) = http(port, "POST", "/v1/systemone", &rank(Value::Null).to_string());
@@ -837,7 +864,7 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{body}");
     // each_image noul: one score per image; a choice question beside it stays on the chat model.
     let req = json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {
-        "dog": {"type": "noul", "instructions": "a dog?", "each_image": true},
+        "dog": {"type": "noul", "instructions": "a dog?", "each_image": true, "pipeline": {"verify": false}},
         "pick": {"type": "choice", "instructions": "?", "criteria": {"a": null, "b": null}}}});
     let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
     assert_eq!(s, 200, "{body}");
@@ -866,7 +893,7 @@ fn many_candidates_get_the_automatic_prefilter() {
         .collect();
     let body = |judge: Value, pre: Value| {
         json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-            "criteria": criteria.clone(), "judge": judge, "prefilter": pre}}})
+            "criteria": criteria.clone(), "judge": judge, "prefilter": pre, "pipeline": {"verify": false}}}})
     };
     let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, Value::Null).to_string());
     assert_eq!(s, 200, "{out}");
@@ -887,4 +914,73 @@ fn many_candidates_get_the_automatic_prefilter() {
     let (s, out) = http(port, "POST", "/v1/systemone", &body("chat".into(), Value::Null).to_string());
     assert_eq!(s, 200, "{out}");
     assert!(serde_json::from_str::<Value>(&out).unwrap()["answers"]["similar"].get("prefilter").is_none(), "{out}");
+}
+
+#[test]
+fn the_pipeline_verifies_the_reranker_top_with_the_chat_model() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(Reranking { calls }));
+    // Rank: the reranker orders, the chat model (Scoring: every candidate at level 0, irrelevant)
+    // verifies ceil(1 * 1) = 1, the reranker's best; nothing passes, so the ranking is empty.
+    let req = json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
+        "criteria": {"a": "valve stuck", "b": "pump seal leaking", "c": "door"},
+        "judge": "rerank", "pipeline": {"k": 1, "verify": 1}}}});
+    let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let a = &v["answers"]["similar"];
+    assert_eq!(a["ranking"], json!([]), "{body}");
+    assert!(a["similarities"]["b"].is_number() && a["similarities"]["a"].is_null(), "{body}");
+    assert_eq!(a["rerank"]["b"], 0.9);
+    assert_eq!(a["pipeline"], json!({"candidates": 3, "reranked": 3, "verified": 1, "relevant": 0, "k": 1}));
+    // The reranker's three pairs and the verified candidate's branch.
+    assert_eq!(v["usage"]["output_tokens"], 3 + 1, "{body}");
+
+    // each_image: the chat model (P(true) ~ 0.95) verifies the reranker's best image.
+    let images = |instructions: &str| {
+        json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {"q": {"type": "noul",
+            "instructions": instructions, "each_image": true, "judge": "rerank", "pipeline": {"k": 1, "verify": 1}}}})
+    };
+    let (s, body) = http(port, "POST", "/v1/systemone", &images("a dog").to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let q = &v["answers"]["q"];
+    assert!(q["images"][0]["noul"].as_f64().unwrap_or_else(|| panic!("{body}")) > 0.9, "{body}");
+    assert_eq!(q["images"][0]["rerank"], 0.8);
+    assert_eq!(q["images"][1], json!({"type": "noul", "noul": null, "rerank": 0.2}));
+    assert_eq!(q["pipeline"]["top"], json!([0]));
+    assert_eq!(q["pipeline"]["stage0"]["class"], "retrieve");
+
+    // An exclusion: judged for its positive form, which the reranker and the chat model see; the
+    // reranker's bottom image (B) is verified and the chat model's P inverted: it shows dogs, so
+    // it is not a match, and the top is empty rather than padded.
+    RERANK_SEEN.lock().unwrap().clear();
+    let (s, body) = http(port, "POST", "/v1/systemone", &images("no dogs").to_string());
+    assert_eq!(s, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let q = &v["answers"]["q"];
+    assert_eq!(q["pipeline"]["stage0"]["class"], "exclude", "{body}");
+    assert_eq!(q["pipeline"]["stage0"]["positive"], "dogs");
+    assert_eq!(q["pipeline"]["stage0"]["inverted"], true);
+    assert!(q["images"][1]["noul"].as_f64().unwrap() < 0.1, "{body}");
+    assert!(q["images"][0]["noul"].is_null(), "{body}");
+    assert_eq!(q["pipeline"]["top"], json!([]));
+    let seen = RERANK_SEEN.lock().unwrap().clone();
+    assert!(seen.iter().any(|l| l == "rerank Does the image show dogs?"), "{seen:?}");
+
+    // Reasoning verifies everything the reranker kept; stage 0 off skips the generation.
+    let (_, body) = http(port, "POST", "/v1/systemone", &images("two dogs").to_string());
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["answers"]["q"]["pipeline"]["verified"], 2, "{body}");
+    RERANK_SEEN.lock().unwrap().clear();
+    let mut off = images("no dogs");
+    off["questions"]["q"]["pipeline"]["understand"] = false.into();
+    let (_, body) = http(port, "POST", "/v1/systemone", &off.to_string());
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["answers"]["q"]["pipeline"].get("stage0").is_none(), "{body}");
+    assert!(!RERANK_SEEN.lock().unwrap().iter().any(|l| l.starts_with("generate")));
+    // Bad pipeline fields are 400s.
+    let mut bad = images("a dog");
+    bad["questions"]["q"]["pipeline"]["verify"] = 0.5.into();
+    assert_eq!(http(port, "POST", "/v1/systemone", &bad.to_string()).0, 400);
 }
