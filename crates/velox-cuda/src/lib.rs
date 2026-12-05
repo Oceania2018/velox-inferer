@@ -1461,8 +1461,8 @@ pub trait CudaKernels: Send + Sync {
         portable::hc_mix(xn, gate, out, rows, streams, dim)
     }
 
-    /// [`Backend::hc_lo`]: the fused portable kernel for rows <= 16, otherwise the portable ops in
-    /// sequence (exact activations either way).
+    /// [`Backend::hc_lo`]: the fused portable kernel for rows <= 16 (exact activations), otherwise
+    /// the ops in sequence (activations rounded as `linear` rounds them).
     #[allow(clippy::too_many_arguments)]
     fn hc_lo(
         &self,
@@ -1478,18 +1478,20 @@ pub trait CudaKernels: Send + Sync {
         if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
             return Ok(());
         }
+        // Prefill widths: the ops in sequence through this implementation's own `linear`, so a
+        // variant's tuned GEMMs (and the weight's activation policy) serve the projections.
         let t = shape.rows;
-        portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
-        portable::linear(xn, down, lo, t)?;
-        portable::silu(lo, t * down.rows)?;
+        self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        self.linear(xn, down, lo, t)?;
+        self.silu(lo, t * down.rows)?;
         if let Some((w, inj)) = inject {
-            portable::linear(xn, w, inj, t)?;
+            self.linear(xn, w, inj, t)?;
         }
         Ok(())
     }
 
     /// [`Backend::hc_mix_up`]: the fused portable kernel for rows <= 16 (`gate` untouched),
-    /// otherwise portable `linear` into `gate` and `hc_mix`.
+    /// otherwise `linear` into `gate` and `hc_mix`.
     fn hc_mix_up(
         &self,
         xn: &CudaBuffer,
@@ -1502,8 +1504,8 @@ pub trait CudaKernels: Send + Sync {
         if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
             return Ok(());
         }
-        portable::linear(lo, up, gate, shape.rows)?;
-        portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+        self.linear(lo, up, gate, shape.rows)?;
+        self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
     fn hc_combine(
