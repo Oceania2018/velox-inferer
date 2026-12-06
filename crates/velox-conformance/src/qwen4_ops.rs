@@ -37,6 +37,30 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         pooled_stride: 41,
         ..QsaSelectShape::dense_cache(7, 3, 40, 61, 3, 30)
     })?;
+    // Qwen4-35B-A3B decode and speculative-verify widths over long contexts (the index cache's
+    // pooled rows: offset 3 rows, stride 4 rows of 1024): selections of 512 of up to ~8K blocks,
+    // rows on both sides of the budget (pos0 2044: 511..513 blocks), and repeated pooled rows
+    // whose equal scores the selection breaks toward the lower block.
+    for (tokens, pos0, distinct) in [
+        (1, 20000, 0),
+        (8, 20001, 0),
+        (16, 30001, 0),
+        (8, 2044, 0),
+        (8, 600, 0),
+        (7, 9000, 0),
+        (8, 20001, 7),
+        (16, 4100, 3),
+    ] {
+        s.qsa_select_rows(
+            QsaSelectShape {
+                pooled_offset: 3 * 1024,
+                pooled_stride: 4 * 1024,
+                bf16: true,
+                ..QsaSelectShape::dense_cache(tokens, 4, 128, pos0, 4, 2048)
+            },
+            distinct,
+        )?;
+    }
     // Qwen4-35B-A3B: QSA caches as strided rows of a paged buffer, f32 and bf16, 1-D positions
     // (with a rope_delta) and 3-axis interleaved MRoPE positions of each block's first token.
     for bf16 in [false, true] {
@@ -149,6 +173,21 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
             };
             s.attention_sparse(sh, sel_len)?;
         }
+    }
+    // The production FP8 cache at verify widths over long contexts, a selection of the full
+    // budget plus a tail (ascending in the model; shuffled with -1 mixed in here).
+    for (tokens, pos0) in [(8, 20000), (16, 12000), (5, 30000), (31, 3000)] {
+        s.attention_sparse(
+            AttnShape {
+                tokens,
+                heads: 16,
+                kv_heads: 2,
+                head_dim: 256,
+                pos0,
+                kv: KvFormat::Fp8,
+            },
+            2051,
+        )?;
     }
     s.attention_sparse(
         AttnShape {
@@ -736,14 +775,49 @@ impl<B: Backend> Suite<'_, B> {
 
     /// `qsa_select` over a strided pooled cache (f32 or bf16).
     pub(crate) fn qsa_select_cache(&mut self, s: QsaSelectShape) -> Result<()> {
+        self.qsa_select_rows(s, 0)
+    }
+
+    /// `qsa_select` over a strided pooled cache whose rows repeat with period `distinct` (0: all
+    /// rows random): equal rows score equal, so the selection's ties to the lower block decide.
+    pub(crate) fn qsa_select_rows(&mut self, s: QsaSelectShape, distinct: usize) -> Result<()> {
         let blocks = s.complete_blocks(s.tokens - 1).max(1);
         let q = self.rng.vec(s.tokens * s.heads * s.dim, 1.0);
         let elems = strided_elems(blocks, s.dim, s.pooled_offset, s.pooled_stride);
-        let pooled = if s.bf16 {
+        let mut pooled = if s.bf16 {
             bf16_slots(&mut self.rng, elems, 1.0)
         } else {
             self.rng.vec(elems, 1.0)
         };
+        if distinct > 0 {
+            // Element e of the cache: an f32 slot, or a 16-bit half of one.
+            let get = |p: &[f32], e: usize| -> u32 {
+                if s.bf16 {
+                    p[e / 2].to_bits() >> (16 * (e % 2)) & 0xffff
+                } else {
+                    p[e].to_bits()
+                }
+            };
+            let set = |p: &mut [f32], e: usize, x: u32| {
+                if s.bf16 {
+                    let sh = 16 * (e % 2);
+                    let w = p[e / 2].to_bits() & !(0xffff << sh) | x << sh;
+                    p[e / 2] = f32::from_bits(w);
+                } else {
+                    p[e] = f32::from_bits(x);
+                }
+            };
+            for b in distinct..blocks {
+                let (src, dst) = (
+                    s.pooled_offset + (b % distinct) * s.pooled_stride,
+                    s.pooled_offset + b * s.pooled_stride,
+                );
+                for c in 0..s.dim {
+                    let x = get(&pooled, src + c);
+                    set(&mut pooled, dst + c, x);
+                }
+            }
+        }
         let len = s.tokens * s.sel_len();
         let mut want = vec![0.0; len];
         let mut scratch = vec![0.0; s.tokens * blocks];
@@ -756,13 +830,18 @@ impl<B: Backend> Suite<'_, B> {
             |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as i32 as f32).collect() };
         let got = as_num(&fetch(self.b, &sd, len)?);
         let name = format!(
-            "qsa_select {} t={} pos0={} budget={} pooled@{}+b*{}",
+            "qsa_select {} t={} pos0={} budget={} pooled@{}+b*{}{}",
             if s.bf16 { "bf16" } else { "f32" },
             s.tokens,
             s.pos0,
             s.budget,
             s.pooled_offset,
-            s.pooled_stride
+            s.pooled_stride,
+            if distinct > 0 {
+                format!(" rows%{distinct}")
+            } else {
+                String::new()
+            }
         );
         self.record(name, Some(Op::QsaSelect), &got, &as_num(&want), 0.0);
         Ok(())
