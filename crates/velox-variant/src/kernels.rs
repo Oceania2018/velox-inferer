@@ -1405,6 +1405,72 @@ fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant
     })
 }
 
+extern "C" {
+    fn velox_5090_moe_prefill_scratch(
+        rows: i32,
+        k: i32,
+        width: i32,
+        hidden: i32,
+        experts: i32,
+    ) -> i64;
+    fn velox_5090_moe_prefill_device(p: *const u8) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_5090_moe_prefill(
+        x: *const f32,
+        ids: *const f32,
+        wts: *const f32,
+        records: *const u8,
+        slots: *const u8,
+        map: *const f32,
+        record_bytes: i64,
+        slot_bytes: i64,
+        slot_count: i32,
+        gate_off: i64,
+        up_off: i64,
+        down_off: i64,
+        width: i32,
+        hidden: i32,
+        rows: i32,
+        k: i32,
+        experts: i32,
+        gate_up_divisor: f32,
+        down_divisor: f32,
+        y: *mut f32,
+        scratch: *mut f32,
+    ) -> i32;
+}
+
+/// Most route slots per row rtx5090_moe_prefill.cu takes.
+const MOE_PREFILL_MAX_K: usize = 64;
+
+/// (gate/up divisor, down divisor) when rtx5090_moe_prefill.cu's native FP4 x FP4 grouped GEMMs
+/// cover `bank` at `rows` rows: prefill widths (rows > 16) of NVFP4 banks [512, 2048] whose
+/// gate/up and down inputs both allow A4, matrices 16-byte aligned in their records, and the
+/// records in device memory (the kernels read every expert with TMA, so none may live in system
+/// RAM). The rounding (ActQuant::Nvfp4, each input with its own divisor) depends on the bank
+/// only, never on the placement of experts at run time.
+fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f32)> {
+    let (ActPolicy::AllowA4 { divisor }, ActPolicy::AllowA4 { divisor: down }) =
+        (bank.act, bank.down_act)
+    else {
+        return None;
+    };
+    let aligned = |m: &velox_core::ExpertMatrix| m.offset % 16 == 0;
+    let covered = rows > MOE_NVFP4_DECODE_MAX
+        && rows <= (1 << 20)
+        && moe_nvfp4(bank, rows)
+        && aligned(&bank.gate)
+        && aligned(&bank.up)
+        && aligned(&bank.down)
+        && bank.width() == 512
+        && bank.hidden() == 2048
+        && bank.experts <= 1024
+        && bank.slot_count <= i32::MAX as usize
+        // SAFETY: a pointer attribute query; the pointer is not dereferenced.
+        && unsafe { velox_5090_moe_prefill_device(bank.records.as_ptr().cast()) } != 0;
+    covered.then_some((divisor, down))
+}
+
 /// Whether rtx5060_moe_nvfp4.cu covers `bank`: NVFP4 gate, up and down (any activation policy:
 /// the kernels keep activations exact or round them to bf16), within the launcher's limits so
 /// moe_experts_act never reports a rounding the portable fallback would not apply.
@@ -1505,6 +1571,19 @@ impl CudaKernels for Rtx5090Kernels {
             };
             return portable.max((bytes as usize).div_ceil(4));
         }
+        if moe_prefill(bank, rows).is_some() && k <= MOE_PREFILL_MAX_K {
+            // SAFETY: a pure size computation.
+            let bytes = unsafe {
+                velox_5090_moe_prefill_scratch(
+                    rows as i32,
+                    k as i32,
+                    bank.width() as i32,
+                    bank.hidden() as i32,
+                    bank.experts as i32,
+                )
+            };
+            return portable.max((bytes as usize).div_ceil(4));
+        }
         if moe_nvfp4(bank, rows) {
             // SAFETY: a pure size computation.
             let bytes = unsafe {
@@ -1544,6 +1623,8 @@ impl CudaKernels for Rtx5090Kernels {
             ActQuant::Int8G32
         } else if let Some(act) = moe_verify(bank, rows) {
             act
+        } else if let Some((divisor, _)) = moe_prefill(bank, rows) {
+            ActQuant::Nvfp4 { divisor }
         } else if moe_nvfp4(bank, rows) && moe_nvfp4_mode(rows) >= 2 {
             ActQuant::Bf16
         } else {
@@ -1602,6 +1683,47 @@ impl CudaKernels for Rtx5090Kernels {
                     )
                 },
                 "rtx5090 moe_experts (verify)",
+            );
+            return or_fallback(r, || {
+                portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
+            });
+        }
+        if let Some((divisor, down_divisor)) = moe_prefill(bank, rows) {
+            if k > MOE_PREFILL_MAX_K {
+                // Past the kernel's route slots: the exact portable kernel, no coarser than the
+                // rounding moe_experts_act reports.
+                return portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k);
+            }
+            // SAFETY: CudaBackend validated the bank and extents (check::moe_experts); the scratch
+            // holds moe_scratch_len slots for this row count; expert ids past the bank are skipped;
+            // moe_prefill checked that the records are device memory.
+            let r = status(
+                unsafe {
+                    velox_5090_moe_prefill(
+                        x.as_ptr(),
+                        ids.as_ptr(),
+                        weights.as_ptr(),
+                        bank.records.as_ptr().cast(),
+                        bank.slots.as_ptr().cast(),
+                        bank.map.as_ptr(),
+                        bank.record_bytes as i64,
+                        bank.slot_bytes as i64,
+                        to_i32("slot_count", bank.slot_count)?,
+                        bank.gate.offset as i64,
+                        bank.up.offset as i64,
+                        bank.down.offset as i64,
+                        to_i32("width", bank.width())?,
+                        to_i32("hidden", bank.hidden())?,
+                        to_i32("rows", rows)?,
+                        to_i32("k", k)?,
+                        to_i32("experts", bank.experts)?,
+                        divisor,
+                        down_divisor,
+                        y.as_mut_ptr(),
+                        scratch.as_mut_ptr(),
+                    )
+                },
+                "rtx5090 moe_experts (prefill)",
             );
             return or_fallback(r, || {
                 portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
