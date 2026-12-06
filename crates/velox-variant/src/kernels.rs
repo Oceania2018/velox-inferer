@@ -1455,6 +1455,12 @@ fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f
     else {
         return None;
     };
+    // `VELOX_NO_MOE_PREFILL_A4`: prefill keeps bf16 activations (rtx5060_moe_nvfp4.cu), as
+    // before this kernel; for accuracy comparisons.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VELOX_NO_MOE_PREFILL_A4").is_none()) {
+        return None;
+    }
     let aligned = |m: &velox_core::ExpertMatrix| m.offset % 16 == 0;
     let covered = rows > MOE_NVFP4_DECODE_MAX
         && rows <= (1 << 20)
