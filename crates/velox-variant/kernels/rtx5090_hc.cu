@@ -19,14 +19,6 @@
 // hc5_mix_up (grid: 16 columns of every stream, two warps per stream splitting K): gate rows from
 //   lo (MMA), then h as hc_mix forms it, the streams summed in order.
 //
-// The three kernels chain with programmatic dependent launch (as NInfer's HC mix does): down
-// triggers its dependents as it starts, so finish's CTAs are resident early and load what down does
-// not write (residual, block output, gate logits, gains, down row scales) before
-// griddepcontrol.wait; finish waits, then triggers mix_up, which loads its up weights before its
-// own wait. Each kernel waits before it triggers (a trigger first let a captured graph read stale
-// data in the MoE chain). Down itself launches without PDL (its predecessor may be a copy node).
-// VELOX_HC_NO_PDL launches all three plainly (A/B; results are identical either way).
-//
 // Tried and dropped (slower on the 5090): one clustered kernel per stream (32 SMs cannot stream
 // the weights; each DSMEM / cluster-barrier step costs ~1 us) and folding hc5_finish into the
 // down kernel through last-arriver tickets (each tail's single CTA or warp is bound by its own
@@ -38,9 +30,6 @@
 // covers a lane's codes, and the activations' B fragments follow the same order.
 #include <cuda_fp16.h>
 #include <stdint.h>
-#include <stdlib.h>
-
-#include <utility>
 
 #include "velox_common.cuh"
 
@@ -63,13 +52,6 @@ __device__ __forceinline__ float h5_pow2_scale(float amax) {
 }
 
 __device__ __forceinline__ float h5_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-
-// Programmatic dependent launch: wait for the predecessor grid (a no-op without PDL), then let the
-// successor's CTAs start.
-__device__ __forceinline__ void h5_pdl_wait() { asm volatile("griddepcontrol.wait;
-" ::: "memory"); }
-__device__ __forceinline__ void h5_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;
-" ::: "memory"); }
 
 __device__ __forceinline__ uint32_t h5_e4m3x2(uint32_t two) {
     uint32_t r;
@@ -170,10 +152,6 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
                          : make_uint4(0u, 0u, 0u, 0u);
         }
     }
-    // Launched without PDL, so the wait returns at once; finish may start now (it waits for this
-    // grid before it reads the partials).
-    h5_pdl_wait();
-    h5_pdl_trigger();
     // This warp's tokens: residual, block output, gate logit, gains, all requested at once.
     const int cl = 8 * lane;
     float4 x[TPW][2], yv[TPW][2];
@@ -300,10 +278,7 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
     const int rr = blockIdx.x + gridDim.x * (threadIdx.x / VELOX_WARP);
     const bool row_ok = rr < drows + irows;
     float4 pv[kH5Tok / 4];
-    const float rsc = row_ok && rr < drows ? h5_row_scale(down, dn, k, drow0 + rr) : 0.0f;
-    // Everything above predates the down kernel; the partials and sums are its output.
-    h5_pdl_wait();
-    h5_pdl_trigger();
+    float rsc = 0.0f;
     if (row_ok) {
         const int pr = rr < drows ? rr : dpad + rr - drows;
 #pragma unroll
@@ -311,6 +286,7 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
             pv[i] = lane < slices
                         ? __ldcg(reinterpret_cast<const float4*>(part + (static_cast<size_t>(lane) * prow + pr) * kH5Tok) + i)
                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (rr < drows) rsc = h5_row_scale(down, dn, k, drow0 + rr);
     }
     (void)warps;
     for (int x = threadIdx.x; x < kH5Tok * 16; x += blockDim.x) inv[x] = 0.0f;
@@ -398,8 +374,6 @@ hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, co
                     : make_uint4(0u, 0u, 0u, 0u);
     }
     const float rs0 = h5_row_scale(up, un, rank, row0), rs1 = h5_row_scale(up, un, rank, row0 + 8);
-    // xn and lo are finish's output.
-    h5_pdl_wait();
     // The xn values this lane's gates multiply, requested now.
     float xv[NT][4];
 #pragma unroll
@@ -480,27 +454,6 @@ struct H5Scratch {
     VeloxScratch part, ss;
 };
 
-bool h5_pdl() {
-    static const bool off = getenv("VELOX_HC_NO_PDL") != nullptr;
-    return !off;
-}
-
-// Launches `kernel` on the per-thread stream, as a programmatic dependent of its predecessor when
-// `pdl` (the kernel waits in-kernel before it reads the predecessor's outputs).
-template <class... P, class... A>
-cudaError_t h5_launch(void (*kernel)(P...), dim3 grid, unsigned threads, bool pdl, A&&... args) {
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = grid;
-    cfg.blockDim = dim3(threads);
-    cfg.stream = cudaStreamPerThread;
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr[0].val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = attr;
-    cfg.numAttrs = pdl ? 1 : 0;
-    return cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...);
-}
-
 }  // namespace
 
 // hc_lo: down FP8-row (format 2) rows drow0.., inject bf16 (injw may be null); y null = no
@@ -529,10 +482,8 @@ extern "C" int velox_5090_hc_lo(float* r, const float* norm, const uint8_t* down
     else
         hc5_down_kernel<2><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
                                                  part, ss, t, streams, dim, prow, dpad);
-    if (cudaError_t e = h5_launch(hc5_finish_kernel, dim3(kH5FinishCtas), 256, h5_pdl(), r, norm, down, dn, drow0,
-                                  drows, irows, y, injp, ld, col, static_cast<const float*>(part),
-                                  static_cast<const float*>(ss), xn, lo, inj, t, streams, dim, eps, prow, dpad))
-        return static_cast<int>(e);
+    hc5_finish_kernel<<<kH5FinishCtas, 256>>>(r, norm, down, dn, drow0, drows, irows, y, injp, ld, col, part, ss, xn, lo, inj,
+                                   t, streams, dim, eps, prow, dpad);
     return velox_launch_status();
 }
 
@@ -542,9 +493,9 @@ extern "C" int velox_5090_hc_mix_up(const float* xn, const float* lo, const uint
                                     long long urow0, int rank, float* h, int t, int streams, int dim) {
     if (t < 1 || t > kH5Tok || streams < 4 || streams > 8 || dim % 16 != 0 || rank % 64 != 0 || rank > 256)
         return VELOX_ERR_UNSUPPORTED;
-    auto kernel = t <= 8 ? hc5_mix_up_kernel<1> : hc5_mix_up_kernel<2>;
-    if (cudaError_t e = h5_launch(kernel, dim3(dim / 16), 2 * streams * VELOX_WARP, h5_pdl(), xn, lo, up, un, urow0, rank,
-                                  h, t, streams, dim))
-        return static_cast<int>(e);
+    if (t <= 8)
+        hc5_mix_up_kernel<1><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    else
+        hc5_mix_up_kernel<2><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
     return velox_launch_status();
 }
