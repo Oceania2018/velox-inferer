@@ -184,21 +184,15 @@ pub const GRAPH_STATIC: u64 = 1 << 63;
 /// backend sizes attention grids for the bucket and reads the actual length on the device.
 pub const GRAPH_KV_BUCKET: usize = 1024;
 
-/// Keys a static graph step's KV bucket covers for `kv` keys (always a multiple of
-/// [`GRAPH_KV_BUCKET`], at least `kv`): 1024-key buckets up to 8K keys, then the largest power of
-/// two at most `kv / 8`, so a grid sized for the bucket overshoots the actual length by under 1/8
-/// (kernels stop at the actual length) and 64K-128K keys take 8 buckets instead of 64. Every new
-/// bucket records a new graph, and instantiating one at long context under WSL/WDDM spent 2.5-46 s
-/// in the driver's allocation (RTX 5090 Laptop, 124K keys): with 1024-key buckets, every long
-/// prompt of a slightly different length paid that again.
+/// Keys a static graph step's KV bucket covers for `kv` keys: the next power of two, at least
+/// [`GRAPH_KV_BUCKET`]. Every new bucket records a new graph, and instantiating one under WSL/WDDM
+/// spent 0.9-1.8 s at 22-27K keys (RTX 5090, Qwen4-35B-A3B verify) and 2.5-46 s at 124K keys (RTX
+/// 5090 Laptop): with 2K-key buckets past 16K, a CUA session growing from 16K to 27K keys stalled
+/// three times. Grids sized for the bucket overshoot the actual length by up to 2x, but kernels
+/// stop at the actual length: verify at 20K keys under a 32K bucket measured the same as under a
+/// 22.5K one (7.5 ms a round).
 pub fn graph_kv_keys(kv: usize) -> usize {
-    let step = if kv <= 8 * GRAPH_KV_BUCKET {
-        GRAPH_KV_BUCKET
-    } else {
-        let eighth = kv / 8;
-        (1usize << (usize::BITS - 1 - eighth.leading_zeros())).max(GRAPH_KV_BUCKET)
-    };
-    kv.max(1).div_ceil(step) * step
+    kv.max(1).next_power_of_two().max(GRAPH_KV_BUCKET)
 }
 
 /// The bucket index a static graph key carries in bits 24..40 for `kv` keys (see
@@ -3175,14 +3169,8 @@ mod graph_kv_tests {
             assert_eq!(keys % GRAPH_KV_BUCKET, 0, "{kv} -> {keys}");
             assert!(keys >= last, "not monotone at {kv}");
             last = keys;
-            if kv <= 8 * GRAPH_KV_BUCKET {
-                assert_eq!(keys, kv.div_ceil(GRAPH_KV_BUCKET) * GRAPH_KV_BUCKET);
-            } else {
-                assert!(
-                    (keys - kv) * 8 < kv,
-                    "{kv} -> {keys} overshoots by 1/8 or more"
-                );
-            }
+            assert!(keys.is_power_of_two(), "{kv} -> {keys}");
+            assert!(keys < 2 * kv.max(GRAPH_KV_BUCKET / 2) + 1, "{kv} -> {keys}");
             assert_eq!(graph_kv_index(kv) as usize * GRAPH_KV_BUCKET, keys);
         }
         // Long prompts a few hundred keys apart share one recording.
@@ -3192,6 +3180,8 @@ mod graph_kv_tests {
             v.dedup();
             v.len()
         };
-        assert_eq!(distinct(65_537, 131_073), 8);
+        assert_eq!(distinct(65_537, 131_073), 1);
+        // A CUA session growing from 16K to 27K keys records once.
+        assert_eq!(distinct(16_385, 27_000), 1);
     }
 }

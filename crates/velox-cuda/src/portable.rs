@@ -2434,7 +2434,7 @@ pub fn graph_params(values: &[i64]) -> Result<Option<*const i64>> {
     }
 }
 
-/// Context length a graph step sizes attention grids for: one bucket of 1024 keys, so steps
+/// Context length a graph step sizes attention grids for: its power-of-two bucket, so steps
 /// within a bucket share a recording (the model's graph keys carry the same bucket).
 pub fn kv_bucket(kv_len: usize) -> usize {
     velox_core::graph_kv_keys(kv_len)

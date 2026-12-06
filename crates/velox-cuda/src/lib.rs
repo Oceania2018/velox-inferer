@@ -2465,6 +2465,9 @@ impl Backend for CudaBackend {
         } else {
             GraphMode::Capture
         };
+        // VELOX_GRAPH_LOG: every recording (not replay) with its key and host time, to find
+        // steps that record mid-request.
+        let logged = (!replay && std::env::var_os("VELOX_GRAPH_LOG").is_some()).then(std::time::Instant::now);
         // SAFETY: slot is in the shim's range (checked above).
         let begun = unsafe {
             if replay {
@@ -2500,6 +2503,14 @@ impl Backend for CudaBackend {
             }
         };
         status(launched, "graph launch")?;
+        if let Some(t) = logged {
+            eprintln!(
+                "[graph] record {key:#018x} (static {}, kv bucket {}) {:.1} ms",
+                key & GRAPH_STATIC != 0,
+                ((key >> 24) & 0xffff) as usize * velox_core::GRAPH_KV_BUCKET,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if !replay {
             let mut g = graphs
                 .lock()
