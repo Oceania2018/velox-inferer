@@ -9,7 +9,7 @@ use velox_engine::{EngineConfig, QwenEngine};
 use velox_frontend::Frontend;
 use velox_models::qwen3_5::{
     DFlashModel, Qwen35Text, Qwen35Vision, TextConfig, TextWeights, DENSE_ARCHITECTURE,
-    MOE_ARCHITECTURE,
+    MOE_ARCHITECTURE, QWEN4_MOE_ARCHITECTURE,
 };
 use velox_serve::{ChatEngine, Config, Server, UnimplementedEngine};
 use velox_weights::Artifact;
@@ -190,6 +190,11 @@ where
         // --dflash-short N (default 7): drafts of the short block requests start with; set to
         // --dflash-drafts to draft that many every round (no adaptation).
         dflash_short: a.parse("dflash-short", velox_engine::spec::ADAPT_LOW)?,
+        // --draft-tau T (default 0, off): a lone lane verifies the drafts the drafter is sure of,
+        // the leading ones whose pick probabilities multiply to at least T. Qwen4-35B-A3B with
+        // DFlash2 gains from 0.3; Qwen3.8-27B with DSpine (15 drafts) lost 37% decode on a CUA
+        // session at 0.3, so it stays opt-in.
+        draft_tau: a.parse("draft-tau", 0.0f32)?,
         kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
         // System One rank candidates scored per forward pass, at most 256.
@@ -322,7 +327,10 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let profile = crate::select::profile(a)?.map_or("unknown", |p| p.id);
 
     let engine: Box<dyn ChatEngine> =
-        if architecture == DENSE_ARCHITECTURE || architecture == MOE_ARCHITECTURE {
+        if architecture == DENSE_ARCHITECTURE
+            || architecture == MOE_ARCHITECTURE
+            || architecture == QWEN4_MOE_ARCHITECTURE
+        {
             match crate::select::backend(a)? {
                 Selected::Cpu(b) => build(b, &art, a)?,
                 #[cfg(feature = "cuda")]

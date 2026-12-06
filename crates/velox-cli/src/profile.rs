@@ -9,8 +9,9 @@ use std::time::Instant;
 use velox_core::backend::{
     ActQuant, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape, Copy2dShape,
     DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape, GdnShape, GeluKind, HcCombineShape,
-    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, WeightView,
+    HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape,
+    PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape,
+    RopeShape, RowGateShape, StoreRowsShape, WeightView,
 };
 use velox_core::{DeviceProfile, Op, Result, StateFormat};
 
@@ -543,6 +544,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn attention_precision(&self, s: AttnShape) -> velox_core::AttnPrecision {
         self.inner.attention_precision(s)
     }
+    fn attention_sparse_precision(&self, s: &AttnShape) -> velox_core::AttnPrecision {
+        self.inner.attention_sparse_precision(s)
+    }
     fn attention_replays(&self, s: AttnShape) -> bool {
         self.inner.attention_replays(s)
     }
@@ -984,6 +988,33 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.hc_mix(xn, gate, out, rows, streams, dim)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &mut B::Buffer,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_lo", || {
+            self.inner.hc_lo(r, norm, down, inject, combine, xn, lo, s)
+        })
+    }
+    fn hc_mix_up(
+        &self,
+        xn: &B::Buffer,
+        lo: &B::Buffer,
+        up: &WeightView<'_, B::Buffer>,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
+    }
     fn hc_combine(
         &self,
         res: &mut B::Buffer,
@@ -1053,6 +1084,40 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.sigmoid_scale_rows(x, gate, s)
         })
     }
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut B::Buffer,
+        gate: &B::Buffer,
+        add: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("sigmoid_scale_rows_add", || {
+            self.inner.sigmoid_scale_rows_add(x, gate, add, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated", || {
+            self.inner
+                .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, B::Buffer>],
+        s: NormRopeShape,
+    ) -> Result<()> {
+        self.time("norm_rope", || self.inner.norm_rope(parts, s))
+    }
     fn moe_route(
         &self,
         logits: &B::Buffer,
@@ -1092,10 +1157,41 @@ impl<B: Backend> Backend for Profiled<B> {
         &self,
         raw: &B::Buffer,
         weight: &B::Buffer,
+        positions: Option<&B::Buffer>,
         pooled: &mut B::Buffer,
         s: QsaPoolShape,
     ) -> Result<()> {
-        self.time("qsa_pool", || self.inner.qsa_pool(raw, weight, pooled, s))
+        self.time("qsa_pool", || {
+            self.inner.qsa_pool(raw, weight, positions, pooled, s)
+        })
+    }
+    fn store_rows_bf16(
+        &self,
+        src: &B::Buffer,
+        dst: &mut B::Buffer,
+        s: StoreRowsShape,
+    ) -> Result<()> {
+        self.time("store_rows_bf16", || {
+            self.inner.store_rows_bf16(src, dst, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed", || {
+            self.inner
+                .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
     }
     fn qsa_select(
         &self,

@@ -16,6 +16,8 @@ use super::config::{FfnConfig, LayerKind, MoeConfig, TextConfig};
 use crate::experts::ExpertRecords;
 use velox_core::ExpertMatrix;
 
+mod qwen4_load;
+
 /// A row view into an uploaded parent object.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WDesc {
@@ -74,7 +76,70 @@ pub enum Mixer {
         output: WDesc,
         q_norm: usize,
         k_norm: usize,
+        /// Qwen4's QSA indexer (its projections are rows of `fused` when that is set).
+        qsa: Option<QsaWeights>,
     },
+}
+
+/// QSA indexer weights of a Qwen4 attention layer (docs/qwen4.md#qsa-attention).
+pub struct QsaWeights {
+    /// `[dim, hidden]`: the raw index key of each position.
+    pub index_key: WDesc,
+    /// `[heads * dim, hidden]`.
+    pub index_query: WDesc,
+    /// `[dim]` each, `1 + w` folded in.
+    pub index_key_norm: usize,
+    pub index_query_norm: usize,
+}
+
+/// One hyper-connection mixer (docs/qwen4.md#residual-streams-hyper-connections):
+/// `xn = rmsnorm_per_stream(R) * norm`, `mixed = mean_s xn[s] * sigmoid(up silu(down xn))`,
+/// `inj = 2 sigmoid(inject xn)` for the write-back.
+pub struct HcWeights {
+    /// `[streams * hidden]`, `1 + w` folded in.
+    pub norm: usize,
+    /// `[rank, streams * hidden]` with the `1 / streams` scale folded in.
+    pub down: WDesc,
+    /// `[streams * hidden, rank]`.
+    pub up: WDesc,
+    /// `[streams, streams * hidden]` with `1 / streams` folded in; `None` for the final mixer.
+    pub inject: Option<WDesc>,
+}
+
+/// The PLE block of a Qwen4 layer (docs/qwen4.md#ple): projections of the looked-up embedding,
+/// three norms (`1 + w` folded in) and the dilated convolution (`[width, streams * hidden]`).
+pub struct PleWeights {
+    /// `[streams * hidden, embed]`.
+    pub key: WDesc,
+    /// `[hidden, embed]`.
+    pub value: WDesc,
+    /// key and value as one view when adjacent in one parent.
+    pub key_value: Option<WDesc>,
+    pub norm_key: usize,
+    pub norm_query: usize,
+    pub norm_conv: usize,
+    pub conv: usize,
+}
+
+/// The PLE table (`nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` shards) in system RAM the device reads
+/// directly, with each shard's decode table and the hash controls (see `Backend::ple_embed`).
+pub struct PleTable<B: Backend> {
+    pub table: B::Buffer,
+    /// `[shards, 127, 16]` exact bf16 values as f32.
+    pub lut: B::Buffer,
+    /// `[m0, m1, m2, vocab[heads], offset[heads]]` as u64 (u32 pairs in f32 slots).
+    pub ctl: B::Buffer,
+    /// Bytes between shard starts in `table`.
+    pub shard_stride: usize,
+    pub rows_per_page: usize,
+    pub row_bytes: usize,
+}
+
+/// Qwen4's per-layer additions: the mixers around the mixer and the FFN, and the PLE block.
+pub struct LayerHc {
+    pub attn: HcWeights,
+    pub ffn: HcWeights,
+    pub ple: Option<PleWeights>,
 }
 
 /// A SwiGLU FFN `down(silu(gate(h)) * up(h))`: the Dense block FFN, or a MoE block's shared expert.
@@ -120,10 +185,13 @@ pub enum Ffn {
 }
 
 pub struct Layer {
+    /// Qwen3.5 norms (`1 + w`); Qwen4 layers have none and point at their HC norms instead.
     pub input_norm: usize,
     pub post_norm: usize,
     pub mixer: Mixer,
     pub ffn: Ffn,
+    /// Qwen4 hyper-connections and PLE.
+    pub hc: Option<LayerHc>,
 }
 
 pub struct TextWeights<B: Backend> {
@@ -139,6 +207,9 @@ pub struct TextWeights<B: Backend> {
     pub mtp: Option<MtpWeights>,
     /// The draft vocabulary head (`proposal/`): a row subset of the output head for drafting.
     pub proposal: Option<Proposal>,
+    /// Qwen4: the final hyper-connection mixer (in place of `final_norm`) and the PLE table.
+    pub final_hc: Option<HcWeights>,
+    pub ple_table: Option<PleTable<B>>,
     /// Bytes uploaded for weights (parents + decoded params).
     pub bytes: u64,
     /// Bytes placed in system RAM (see [`TextWeights::load_opts`]).
@@ -195,6 +266,10 @@ impl<B: Backend> TextWeights<B> {
         host: &[String],
         mut progress: impl FnMut(&str),
     ) -> Result<Self> {
+        if cfg.qwen4.is_some() {
+            // Every routed expert fits on a 32 GB card next to the rest (~17 GB NVFP4).
+            return qwen4_load::load(b, art, cfg, mtp, host, true, progress);
+        }
         let mut l = Loader::new(b, art);
         l.host = host.to_vec();
         let embed = l.matrix("text/token_embedding")?;
@@ -254,6 +329,8 @@ impl<B: Backend> TextWeights<B> {
             layers,
             mtp,
             proposal,
+            final_hc: None,
+            ple_table: None,
             bytes: l.bytes,
             host_bytes: l.host_bytes,
         })
@@ -511,6 +588,9 @@ impl<'a, B: Backend> Loader<'a, B> {
             gate: mat(gate.0, 0, wi, h),
             up: mat(up.0, offsets[1], wi, h),
             down: mat(down.0, offsets[2], h, wi),
+            on_device: false,
+            act: ActPolicy::AllowA8,
+            down_act: ActPolicy::AllowA8,
         });
         Ok(self.experts.len() - 1)
     }
@@ -782,6 +862,16 @@ pub struct MtpWeights {
     pub hidden_norm: usize,
     pub final_norm: usize,
     pub layer: Layer,
+    /// Qwen4 (`Qwen4MoeMTP`): the stem is `fc_embedding(norm(e)) + fc_hidden(norm(R))` over the
+    /// 4-stream residual (`input_projection` is `fc_hidden`), and a final mixer collapses it.
+    pub qwen4: Option<MtpQwen4>,
+}
+
+/// Qwen4's MTP additions (see [`MtpWeights::qwen4`]).
+pub struct MtpQwen4 {
+    /// `[hidden, hidden]`.
+    pub fc_embedding: WDesc,
+    pub final_hc: HcWeights,
 }
 
 /// Draft vocabulary head: `head` rows are the tokens `token_ids` (a subset of the vocabulary).
@@ -817,6 +907,7 @@ fn load_attention<B: Backend>(
         output: l.matrix(&p("attention/output"))?,
         q_norm: l.param(&p("attention/query_norm"), cfg.head_dim)?,
         k_norm: l.param(&p("attention/key_norm"), cfg.head_dim)?,
+        qsa: None,
     })
 }
 
@@ -842,6 +933,7 @@ fn finish_layer<B: Backend>(
         post_norm,
         mixer,
         ffn,
+        hc: None,
     })
 }
 
@@ -945,6 +1037,7 @@ fn load_mtp<B: Backend>(l: &mut Loader<'_, B>, cfg: &TextConfig) -> Result<Optio
         hidden_norm,
         final_norm,
         layer,
+        qwen4: None,
     }))
 }
 
@@ -957,12 +1050,16 @@ fn load_proposal<B: Backend>(
         return Ok(None);
     }
     let head = l.matrix("proposal/head")?;
-    let (id, _) = l.binding("proposal/token_ids")?;
-    let raw = art.read_object(&id).map_err(werr)?;
-    let token_ids: Vec<u32> = raw
-        .chunks_exact(4)
-        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32)
-        .collect();
+    // A full-vocabulary proposal head (Qwen4's) has no token map: row i is token i.
+    let token_ids: Vec<u32> = if has_binding(art, "proposal/token_ids") {
+        let (id, _) = l.binding("proposal/token_ids")?;
+        let raw = art.read_object(&id).map_err(werr)?;
+        raw.chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32)
+            .collect()
+    } else {
+        (0..head.rows as u32).collect()
+    };
     if head.k != cfg.hidden
         || token_ids.len() != head.rows
         || token_ids.iter().any(|&t| t as usize >= cfg.vocab)
