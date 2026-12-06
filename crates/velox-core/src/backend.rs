@@ -893,6 +893,47 @@ pub struct RowGateShape {
     pub gate_stride: usize,
 }
 
+/// One output of [`Backend::norm_rope`]: `tokens` rows of `heads * head_dim` values taken from
+/// columns `x_col ..` of `x` (rows of `x_ld` values), RMS-normed per head with `norm` when given
+/// ([`Backend::rms_norm`] over rows of `head_dim`), rotated when `rope` ([`Backend::rope`]), and
+/// written contiguously into `y` from slot `y_offset` on.
+pub struct NormRopePart<'x, 'y, Buf> {
+    pub x: &'x Buf,
+    pub x_ld: usize,
+    pub x_col: usize,
+    pub norm: Option<(&'x Buf, NormKind)>,
+    pub y: &'y mut Buf,
+    pub y_offset: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub rope: bool,
+}
+
+/// What every part of one [`Backend::norm_rope`] call shares: the rows, the norm's epsilon and
+/// the rotation (as [`RopeShape`]: positions `pos0 ..`, the first `rotary_dim` values of a head).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormRopeShape {
+    pub tokens: usize,
+    pub rotary_dim: usize,
+    pub pos0: usize,
+    pub theta: f32,
+    pub eps: f32,
+}
+
+impl NormRopeShape {
+    /// The [`RopeShape`] of a part of `heads` heads of `head_dim`.
+    pub fn rope(&self, heads: usize, head_dim: usize) -> RopeShape {
+        RopeShape {
+            tokens: self.tokens,
+            heads,
+            head_dim,
+            rotary_dim: self.rotary_dim,
+            pos0: self.pos0,
+            theta: self.theta,
+        }
+    }
+}
+
 /// MoE routing ([`Backend::moe_route`]) of `rows` rows of router logits (`[rows, row_len]`; the
 /// first `experts` columns are the experts', later columns belong to other heads of the same
 /// projection): softmax over the experts, the `k` most probable (ties to the lower id), their
@@ -2831,6 +2872,51 @@ pub trait Backend {
         gate: &Self::Buffer,
         shape: RowGateShape,
     ) -> Result<()>;
+    /// [`Self::sigmoid_scale_rows`] then `x += add` (`[rows, dim]`): the gated MoE shared expert
+    /// plus the routed experts' sum. Fused kernels round as the two ops do (the product, then the
+    /// sum).
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut Self::Buffer,
+        gate: &Self::Buffer,
+        add: &Self::Buffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        crate::check::row_gate(self.len(x), self.len(gate), &shape)?;
+        self.sigmoid_scale_rows(x, gate, shape)?;
+        self.add(x, add, shape.rows * shape.dim)
+    }
+    /// Sigmoid-gated RMS norm: `gate[i] = rms_norm(x)[i] * sigmoid(gate[i])` over `rows * dim`
+    /// elements ([`Self::rms_norm`] then [`Self::sigmoid_mul`], one pass where a backend fuses it;
+    /// the norm is rounded to f32 before the gate, as the two ops round it).
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        crate::check::rms_norm(self.len(x), self.len(weight), self.len(gate), rows, dim)?;
+        let n = rows * dim;
+        let mut y = self.alloc(n)?;
+        self.rms_norm(x, weight, &mut y, rows, dim, eps, kind)?;
+        self.sigmoid_mul(&mut y, gate, n)?;
+        self.copy(&y, 0, gate, 0, n)
+    }
+    /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
+    /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
+    /// `split_cols` / `rms_norm` / `rope` / `copy` per part; fused kernels round as they do.
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, Self::Buffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        norm_rope_composed(self, parts, shape)
+    }
     /// MoE routing on the device (see [`MoeRouteShape`]): `ids[r][j]` (u32 bits in f32 slots) and
     /// `weights[r][j]` for `j < k`, in descending probability. With `counts` (`[experts]`),
     /// `counts[e] += 1` for every selection of expert `e`.
@@ -3017,6 +3103,52 @@ pub fn swiglu_pair<'a, Buf>(
 /// Whether a part covers its whole destination (`linear` writes it directly).
 pub fn linear_part_whole<Buf>(part: &LinearPart<'_, Buf>, ld: usize) -> bool {
     part.col == 0 && part.w.rows == ld
+}
+
+/// [`Backend::norm_rope`] from `copy` / `split_cols`, `rms_norm` and `rope`, part by part.
+pub fn norm_rope_composed<B: Backend + ?Sized>(
+    b: &B,
+    parts: &mut [NormRopePart<'_, '_, B::Buffer>],
+    shape: NormRopeShape,
+) -> Result<()> {
+    for p in parts.iter() {
+        crate::check::norm_rope_part(
+            b.len(p.x),
+            p.norm.map(|(w, _)| b.len(w)),
+            b.len(p.y),
+            p,
+            &shape,
+        )?;
+    }
+    let t = shape.tokens;
+    for p in parts.iter_mut() {
+        let w = p.heads * p.head_dim;
+        let n = t * w;
+        let mut a = b.alloc(n)?;
+        if p.x_col == 0 && p.x_ld == w {
+            b.copy(p.x, 0, &mut a, 0, n)?;
+        } else {
+            b.split_cols(p.x, t, p.x_ld, &mut [(&mut a, p.x_col, w)])?;
+        }
+        if let Some((weight, kind)) = p.norm {
+            let mut normed = b.alloc(n)?;
+            b.rms_norm(
+                &a,
+                weight,
+                &mut normed,
+                t * p.heads,
+                p.head_dim,
+                shape.eps,
+                kind,
+            )?;
+            a = normed;
+        }
+        if p.rope {
+            b.rope(&mut a, shape.rope(p.heads, p.head_dim))?;
+        }
+        b.copy(&a, 0, p.y, p.y_offset, n)?;
+    }
+    Ok(())
 }
 
 /// [`Backend::linears`] from `linear` and `copy2d`.

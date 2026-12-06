@@ -15,9 +15,9 @@ use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape, HcPreShape, Im2colShape,
-    KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
-    QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape,
-    WeightView, GRAPH_STATIC,
+    KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
+    RowGateShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
 use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
@@ -1563,6 +1563,39 @@ pub trait CudaKernels: Send + Sync {
         portable::sigmoid_scale_rows(x, gate, shape)
     }
 
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        add: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        portable::sigmoid_scale_rows_add(x, gate, add, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        portable::rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+    }
+
+    /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, CudaBuffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        portable::norm_rope(parts, shape)
+    }
+
     fn prev_gate(
         &self,
         packed: &CudaBuffer,
@@ -2925,6 +2958,55 @@ impl Backend for CudaBackend {
         self.timed("sigmoid_scale_rows", || {
             self.kernels.sigmoid_scale_rows(x, gate, shape)
         })
+    }
+
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        add: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        check::row_gate(x.len, gate.len, &shape)?;
+        check::elementwise("sigmoid_scale_rows_add", &[add.len], shape.rows * shape.dim)?;
+        self.timed("sigmoid_scale_rows_add", || {
+            self.kernels.sigmoid_scale_rows_add(x, gate, add, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
+        self.timed("rms_norm_sigmoid_gated", || {
+            self.kernels
+                .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, CudaBuffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        for p in parts.iter() {
+            check::norm_rope_part(p.x.len, p.norm.map(|(w, _)| w.len), p.y.len, p, &shape)?;
+        }
+        // Staged: a replay refreshes the positions and output offsets.
+        match self.staged("norm_rope", || self.kernels.norm_rope(parts, shape)) {
+            Err(Error::Unsupported(_)) => {
+                velox_core::backend::norm_rope_composed(self, parts, shape)
+            }
+            r => r,
+        }
     }
 
     fn prev_gate(

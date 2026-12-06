@@ -3,9 +3,9 @@
 
 use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    FullAttnShape, GdnShape, HcCombineShape, HcPreShape, KvStoreShape, MoeRouteShape,
-    PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape,
-    RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView,
+    FullAttnShape, GdnShape, HcCombineShape, HcPreShape, KvStoreShape, MoeRouteShape, NormRopePart,
+    NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
+    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -1043,6 +1043,36 @@ pub fn conv1d_dilated(
         product(&[s.state_rows(), s.channels])?,
     )?;
     need("conv1d_dilated out", out, rows)
+}
+
+/// One part of `norm_rope`: `x` holds `tokens` rows of `x_ld` with the part's columns inside,
+/// the norm weight a head's width, `y` the part's rows from `y_offset` on.
+pub fn norm_rope_part<Buf>(
+    x: usize,
+    norm: Option<usize>,
+    y: usize,
+    p: &NormRopePart<'_, '_, Buf>,
+    s: &NormRopeShape,
+) -> Result<()> {
+    let w = product(&[p.heads, p.head_dim])?;
+    if s.tokens == 0 || w == 0 || p.x_col.checked_add(w).is_none_or(|end| end > p.x_ld) {
+        return Err(Error::Shape(format!(
+            "norm_rope: {} heads x {} at column {} of rows of {}, {} tokens",
+            p.heads, p.head_dim, p.x_col, p.x_ld, s.tokens
+        )));
+    }
+    if p.rope {
+        rope(usize::MAX, &s.rope(p.heads, p.head_dim))?;
+    }
+    need(
+        "norm_rope x",
+        x,
+        product(&[s.tokens - 1, p.x_ld])? + p.x_col + w,
+    )?;
+    if let Some(n) = norm {
+        need("norm_rope weight", n, p.head_dim)?;
+    }
+    need("norm_rope y", y, product(&[s.tokens, w])? + p.y_offset)
 }
 
 pub fn row_gate(x: usize, gate: usize, s: &RowGateShape) -> Result<()> {

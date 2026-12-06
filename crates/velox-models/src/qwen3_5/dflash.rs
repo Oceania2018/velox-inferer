@@ -23,7 +23,10 @@
 mod dspine;
 
 use serde_json::Value;
-use velox_core::backend::{Backend, BlockAttnShape, DynConvShape, NormKind, RopeShape, WeightView};
+use velox_core::backend::{
+    Backend, BlockAttnShape, DynConvShape, NormKind, NormRopePart, NormRopeShape, RopeShape,
+    WeightView,
+};
 use velox_core::format::WeightFormat;
 use velox_core::{CopySpec, Error, Result, GRAPH_STATIC};
 use velox_weights::{Artifact, ObjectKind};
@@ -810,29 +813,40 @@ impl<B: Backend> DFlashModel<B> {
             for (li, l) in self.layers.iter().enumerate() {
                 b.linear(&dw.ctx, &self.view(&l.context_key), &mut dw.kr, n)?;
                 b.linear(&dw.ctx, &self.view(&l.context_value), &mut dw.vr, n)?;
-                b.rms_norm(
-                    &dw.kr,
-                    &self.params[l.k_norm],
-                    &mut dw.kn,
-                    n * c.kv_heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Plain,
-                )?;
-                b.rope(
-                    &mut dw.kn,
-                    RopeShape {
-                        tokens: n,
-                        heads: c.kv_heads,
-                        head_dim: c.head_dim,
-                        rotary_dim: c.head_dim,
-                        pos0,
-                        theta: c.theta,
-                    },
-                )?;
-                b.copy(&dw.kn, 0, &mut st.k[li], slot * kvd, first * kvd)?;
-                b.copy(&dw.vr, 0, &mut st.v[li], slot * kvd, first * kvd)?;
-                if first < n {
+                let shape = NormRopeShape {
+                    tokens: n,
+                    rotary_dim: c.head_dim,
+                    pos0,
+                    theta: c.theta,
+                    eps: c.eps,
+                };
+                let part = |x, norm, y, y_offset| NormRopePart {
+                    x,
+                    x_ld: kvd,
+                    x_col: 0,
+                    norm,
+                    y,
+                    y_offset,
+                    heads: c.kv_heads,
+                    head_dim: c.head_dim,
+                    rope: norm.is_some(),
+                };
+                let k_norm = Some((&self.params[l.k_norm], NormKind::Plain));
+                if first == n {
+                    // k normed and rotated, v as is, straight into the ring at the slot.
+                    let (k_ring, v_ring) = (&mut st.k[li], &mut st.v[li]);
+                    b.norm_rope(
+                        &mut [
+                            part(&dw.kr, k_norm, k_ring, slot * kvd),
+                            part(&dw.vr, None, v_ring, slot * kvd),
+                        ],
+                        shape,
+                    )?;
+                } else {
+                    // The rows wrap around the ring: rotated keys staged in kn, then two copies each.
+                    b.norm_rope(&mut [part(&dw.kr, k_norm, &mut dw.kn, 0)], shape)?;
+                    b.copy(&dw.kn, 0, &mut st.k[li], slot * kvd, first * kvd)?;
+                    b.copy(&dw.vr, 0, &mut st.v[li], slot * kvd, first * kvd)?;
                     b.copy(&dw.kn, first * kvd, &mut st.k[li], 0, (n - first) * kvd)?;
                     b.copy(&dw.vr, first * kvd, &mut st.v[li], 0, (n - first) * kvd)?;
                 }
@@ -884,7 +898,6 @@ impl<B: Backend> DFlashModel<B> {
         ids[0] = anchor;
         let (head, map) = self.proposal_head(target);
         let head = tw.view(head);
-        let (qd, kvd) = (c.q_dim(), c.kv_dim());
         let k = drafts;
         // The block forward through the selector projection is one recorded step per width.
         // Static: positions are staged and block attention spans a full window of grid.
@@ -895,44 +908,17 @@ impl<B: Backend> DFlashModel<B> {
                 // Attention branch.
                 self.prepare(b, dw, l.input_norm, conv(&l.attn_conv), w, w)?;
                 b.linear(&dw.prep, &self.view(&l.qkv), &mut dw.qkv, w)?;
-                b.split_cols(
-                    &dw.qkv,
-                    w,
-                    qd + 2 * kvd,
-                    &mut [
-                        (&mut dw.q, 0, qd),
-                        (&mut dw.k, qd, kvd),
-                        (&mut dw.v, qd + kvd, kvd),
-                    ],
+                // q and k normed and rotated, v split off: one op over the qkv rows.
+                b.norm_rope(
+                    &mut self.qkv_parts(l, &dw.qkv, &mut dw.qn, &mut dw.bkn, &mut dw.v, true),
+                    NormRopeShape {
+                        tokens: w,
+                        rotary_dim: c.head_dim,
+                        pos0: st.end,
+                        theta: c.theta,
+                        eps: c.eps,
+                    },
                 )?;
-                b.rms_norm(
-                    &dw.q,
-                    &self.params[l.q_norm],
-                    &mut dw.qn,
-                    w * c.heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Plain,
-                )?;
-                b.rms_norm(
-                    &dw.k,
-                    &self.params[l.k_norm],
-                    &mut dw.bkn,
-                    w * c.kv_heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Plain,
-                )?;
-                let rope = |heads| RopeShape {
-                    tokens: w,
-                    heads,
-                    head_dim: c.head_dim,
-                    rotary_dim: c.head_dim,
-                    pos0: st.end,
-                    theta: c.theta,
-                };
-                b.rope(&mut dw.qn, rope(c.heads))?;
-                b.rope(&mut dw.bkn, rope(c.kv_heads))?;
                 b.attention_block(
                     &dw.qn,
                     &st.k[li],
@@ -1071,33 +1057,16 @@ impl<B: Backend> DFlashModel<B> {
                 // Attention branch.
                 self.prepare(b, dw, l.input_norm, conv(&l.attn_conv), rows, w)?;
                 b.linear(&dw.prep, &self.view(&l.qkv), &mut dw.qkv, rows)?;
-                b.split_cols(
-                    &dw.qkv,
-                    rows,
-                    qd + 2 * kvd,
-                    &mut [
-                        (&mut dw.q, 0, qd),
-                        (&mut dw.k, qd, kvd),
-                        (&mut dw.v, qd + kvd, kvd),
-                    ],
-                )?;
-                b.rms_norm(
-                    &dw.q,
-                    &self.params[l.q_norm],
-                    &mut dw.qn,
-                    rows * c.heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Plain,
-                )?;
-                b.rms_norm(
-                    &dw.k,
-                    &self.params[l.k_norm],
-                    &mut dw.bkn,
-                    rows * c.kv_heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Plain,
+                // q and k normed, v split off (each sequence's rotation below).
+                b.norm_rope(
+                    &mut self.qkv_parts(l, &dw.qkv, &mut dw.qn, &mut dw.bkn, &mut dw.v, false),
+                    NormRopeShape {
+                        tokens: rows,
+                        rotary_dim: c.head_dim,
+                        pos0: 0,
+                        theta: c.theta,
+                        eps: c.eps,
+                    },
                 )?;
                 for (i, st) in states.iter().enumerate() {
                     // Sequence i's block rows, staged for its rotation and context.
@@ -1209,6 +1178,37 @@ impl<B: Backend> DFlashModel<B> {
             });
         }
         Ok(out)
+    }
+
+    /// The `norm_rope` parts of a block's fused `q | k | v` rows: q and k per-head plain-normed
+    /// (rotated with `rope`) into `qn` and `kn`, v copied into `v`.
+    fn qkv_parts<'a, 'y>(
+        &'a self,
+        l: &'a DLayer,
+        qkv: &'a B::Buffer,
+        qn: &'y mut B::Buffer,
+        kn: &'y mut B::Buffer,
+        v: &'y mut B::Buffer,
+        rope: bool,
+    ) -> [NormRopePart<'a, 'y, B::Buffer>; 3] {
+        let c = &self.cfg;
+        let (qd, kvd) = (c.q_dim(), c.kv_dim());
+        let part = |x_col, norm: Option<usize>, y, heads| NormRopePart {
+            x: qkv,
+            x_ld: qd + 2 * kvd,
+            x_col,
+            norm: norm.map(|i| (&self.params[i], NormKind::Plain)),
+            y,
+            y_offset: 0,
+            heads,
+            head_dim: c.head_dim,
+            rope: rope && norm.is_some(),
+        };
+        [
+            part(0, Some(l.q_norm), qn, c.heads),
+            part(qd, Some(l.k_norm), kn, c.kv_heads),
+            part(qd + kvd, None, v, c.kv_heads),
+        ]
     }
 
     /// `prep = conv side 0 of plain_rmsnorm(x, norm)` over `w` rows in blocks of `block`, keeping

@@ -9,8 +9,9 @@ use velox_core::backend::{
     ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
-    MoeRouteShape, NormKind, PrevGateShape, ProbePoolShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopeLayout, RopePosShape, RopeShape, RowGateShape, VitLayer, VitShape, WeightView,
+    MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
+    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
+    RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
@@ -3632,6 +3633,179 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `sigmoid_scale_rows_add` against the CPU reference and, exactly, against the backend's own
+    /// `sigmoid_scale_rows` then `add`.
+    fn sigmoid_scale_rows_add(&mut self, s: RowGateShape) -> Result<()> {
+        let n = s.rows * s.dim;
+        let glen = (s.rows - 1) * s.gate_stride + s.gate_offset + 1;
+        let (x, g, a) = (
+            self.rng.vec(n, 2.0),
+            self.rng.vec(glen, 4.0),
+            self.rng.vec(n, 3.0),
+        );
+        let mut want = x.clone();
+        CpuBackend.sigmoid_scale_rows_add(&mut want, &g, &a, s)?;
+        let (gd, ad) = (self.b.upload(&g)?, self.b.upload(&a)?);
+        let mut xd = self.b.upload(&x)?;
+        self.b.sigmoid_scale_rows_add(&mut xd, &gd, &ad, s)?;
+        let got = fetch(self.b, &xd, n)?;
+        let name = format!("sigmoid_scale_rows_add {}x{}", s.rows, s.dim);
+        self.record(
+            name.clone(),
+            Some(Op::SigmoidScaleRowsAdd),
+            &got,
+            &want,
+            1e-6,
+        );
+        let mut ud = self.b.upload(&x)?;
+        self.b.sigmoid_scale_rows(&mut ud, &gd, s)?;
+        self.b.add(&mut ud, &ad, n)?;
+        let unfused = fetch(self.b, &ud, n)?;
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::SigmoidScaleRowsAdd),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `rms_norm_sigmoid_gated` against the CPU reference and, exactly, against the backend's own
+    /// `rms_norm` then `sigmoid_mul`.
+    fn rms_norm_sigmoid_gated(&mut self, rows: usize, dim: usize, kind: NormKind) -> Result<()> {
+        let n = rows * dim;
+        let (x, w, g0) = (
+            self.rng.vec(n, 2.0),
+            self.rng.vec(dim, 0.5),
+            self.rng.vec(n, 4.0),
+        );
+        let mut want = g0.clone();
+        CpuBackend.rms_norm_sigmoid_gated(&x, &w, &mut want, rows, dim, 1e-6, kind)?;
+        let (xd, wd) = (self.b.upload(&x)?, self.b.upload(&w)?);
+        let mut gd = self.b.upload(&g0)?;
+        self.b
+            .rms_norm_sigmoid_gated(&xd, &wd, &mut gd, rows, dim, 1e-6, kind)?;
+        let got = fetch(self.b, &gd, n)?;
+        let name = format!("rms_norm_sigmoid_gated {rows}x{dim} {kind:?}");
+        self.record(
+            name.clone(),
+            Some(Op::RmsNormSigmoidGated),
+            &got,
+            &want,
+            1e-5,
+        );
+        let g0d = self.b.upload(&g0)?;
+        let mut yd = self.b.alloc(n)?;
+        self.b.rms_norm(&xd, &wd, &mut yd, rows, dim, 1e-6, kind)?;
+        self.b.sigmoid_mul(&mut yd, &g0d, n)?;
+        let unfused = fetch(self.b, &yd, n)?;
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::RmsNormSigmoidGated),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `norm_rope` over `parts` column blocks `(x_ld, x_col, heads, head_dim, norm, rope)` of
+    /// per-part inputs (an extra `pad` slots before each output), against the CPU reference and,
+    /// exactly, against the backend's own split / norm / rope / copy.
+    #[allow(clippy::type_complexity)]
+    fn norm_rope(
+        &mut self,
+        parts: &[(usize, usize, usize, usize, Option<NormKind>, bool)],
+        shape: NormRopeShape,
+        pad: usize,
+    ) -> Result<()> {
+        let t = shape.tokens;
+        let mut host = Vec::new();
+        for &(ld, _, _, head_dim, _, _) in parts {
+            host.push((self.rng.vec(t * ld, 2.0), self.rng.vec(head_dim, 0.5)));
+        }
+        let outs: Vec<usize> = parts.iter().map(|p| pad + t * p.2 * p.3).collect();
+        let fill = self.rng.vec(outs.iter().copied().max().unwrap_or(1), 1.0);
+        let mut want: Vec<Vec<f32>> = outs.iter().map(|&n| fill[..n].to_vec()).collect();
+        {
+            let mut cpu: Vec<NormRopePart<'_, '_, Vec<f32>>> = Vec::new();
+            for ((&(ld, col, heads, head_dim, norm, rope), (x, w)), y) in
+                parts.iter().zip(&host).zip(want.iter_mut())
+            {
+                cpu.push(NormRopePart {
+                    x,
+                    x_ld: ld,
+                    x_col: col,
+                    norm: norm.map(|k| (w, k)),
+                    y,
+                    y_offset: pad,
+                    heads,
+                    head_dim,
+                    rope,
+                });
+            }
+            CpuBackend.norm_rope(&mut cpu, shape)?;
+        }
+        let dev: Vec<(B::Buffer, B::Buffer)> = host
+            .iter()
+            .map(|(x, w)| Ok((self.b.upload(x)?, self.b.upload(w)?)))
+            .collect::<Result<_>>()?;
+        let run = |composed: bool| -> Result<Vec<f32>> {
+            let mut ys: Vec<B::Buffer> = outs
+                .iter()
+                .map(|&n| self.b.upload(&fill[..n]))
+                .collect::<Result<_>>()?;
+            {
+                let mut ps: Vec<NormRopePart<'_, '_, B::Buffer>> = Vec::new();
+                for ((&(ld, col, heads, head_dim, norm, rope), (x, w)), y) in
+                    parts.iter().zip(&dev).zip(ys.iter_mut())
+                {
+                    ps.push(NormRopePart {
+                        x,
+                        x_ld: ld,
+                        x_col: col,
+                        norm: norm.map(|k| (w, k)),
+                        y,
+                        y_offset: pad,
+                        heads,
+                        head_dim,
+                        rope,
+                    });
+                }
+                if composed {
+                    velox_core::backend::norm_rope_composed(self.b, &mut ps, shape)?;
+                } else {
+                    self.b.norm_rope(&mut ps, shape)?;
+                }
+            }
+            let mut all = Vec::new();
+            for (y, &n) in ys.iter().zip(&outs) {
+                all.extend(fetch(self.b, y, n)?);
+            }
+            Ok(all)
+        };
+        let got = run(false)?;
+        let unfused = run(true)?;
+        let want: Vec<f32> = want.into_iter().flatten().collect();
+        let name = format!(
+            "norm_rope {} parts t={} r={} pos0={} pad={pad}",
+            parts.len(),
+            t,
+            shape.rotary_dim,
+            shape.pos0
+        );
+        self.record(name.clone(), Some(Op::NormRope), &got, &want, 1e-5);
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::NormRope),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
     /// Prefill then two decode steps through a two-layer stack, compared step by step.
     fn stack(&mut self, spec: &ModelSpec) -> Result<()> {
         let layers: Vec<HostLayer> = (0..spec.layers)
@@ -4890,6 +5064,71 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // the cases above so they keep their random inputs.
     s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 70)?;
     s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 80)?;
+    // Fused element-wise ops of the Qwen4 decode round (after the cases above so they keep their
+    // random inputs): the MoE shared gate + routed sum (router-fused gate column, a lone gate),
+    // the GDN sigmoid-gated norm (warp and block widths), and per-head norm + rotation of q, k
+    // and the QSA index q at 8 verify rows, the drafter's qkv split, its ring writes, and more
+    // parts than one launch takes.
+    s.sigmoid_scale_rows_add(RowGateShape {
+        rows: 8,
+        dim: 2048,
+        gate_offset: 256,
+        gate_stride: 257,
+    })?;
+    s.sigmoid_scale_rows_add(RowGateShape {
+        rows: 3,
+        dim: 100,
+        gate_offset: 0,
+        gate_stride: 1,
+    })?;
+    s.rms_norm_sigmoid_gated(8 * 32, 128, NormKind::Plain)?;
+    s.rms_norm_sigmoid_gated(3, 2000, NormKind::Offset)?;
+    let (off, plain) = (Some(NormKind::Offset), Some(NormKind::Plain));
+    let nr = |tokens, rotary_dim, pos0, theta| NormRopeShape {
+        tokens,
+        rotary_dim,
+        pos0,
+        theta,
+        eps: 1e-6,
+    };
+    s.norm_rope(
+        &[
+            (16 * 256, 0, 16, 256, off, true),
+            (2 * 256, 0, 2, 256, off, true),
+            (4 * 128, 0, 4, 128, plain, true),
+        ],
+        nr(8, 64, 18_000, 10_000_000.0),
+        0,
+    )?;
+    let qkv = 32 * 128 + 2 * 8 * 128;
+    s.norm_rope(
+        &[
+            (qkv, 0, 32, 128, plain, true),
+            (qkv, 32 * 128, 8, 128, plain, true),
+            (qkv, 32 * 128 + 8 * 128, 8, 128, None, false),
+        ],
+        nr(8, 128, 70_000, 10_000_000.0),
+        0,
+    )?;
+    s.norm_rope(
+        &[
+            (1024, 0, 8, 128, plain, true),
+            (1024, 0, 8, 128, None, false),
+        ],
+        nr(5, 128, 300, 1_000_000.0),
+        3 * 1024,
+    )?;
+    s.norm_rope(
+        &[
+            (40, 0, 2, 20, off, true),
+            (40, 0, 1, 40, plain, false),
+            (40, 4, 3, 12, None, true),
+            (40, 0, 5, 8, plain, true),
+            (40, 2, 1, 36, off, true),
+        ],
+        nr(3, 6, 7, 10_000.0),
+        5,
+    )?;
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);

@@ -9,9 +9,9 @@ use std::time::Instant;
 use velox_core::backend::{
     ActQuant, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape, Copy2dShape,
     DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape, GdnShape, GeluKind, HcCombineShape,
-    HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape,
-    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
-    StoreRowsShape, WeightView,
+    HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape,
+    PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape,
+    RopeShape, RowGateShape, StoreRowsShape, WeightView,
 };
 use velox_core::{DeviceProfile, Op, Result, StateFormat};
 
@@ -1083,6 +1083,40 @@ impl<B: Backend> Backend for Profiled<B> {
         self.time("sigmoid_scale_rows", || {
             self.inner.sigmoid_scale_rows(x, gate, s)
         })
+    }
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut B::Buffer,
+        gate: &B::Buffer,
+        add: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("sigmoid_scale_rows_add", || {
+            self.inner.sigmoid_scale_rows_add(x, gate, add, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated", || {
+            self.inner
+                .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, B::Buffer>],
+        s: NormRopeShape,
+    ) -> Result<()> {
+        self.time("norm_rope", || self.inner.norm_rope(parts, s))
     }
     fn moe_route(
         &self,

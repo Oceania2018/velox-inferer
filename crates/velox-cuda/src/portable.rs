@@ -9,9 +9,9 @@ use velox_core::backend::SeqsAttnShape;
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
-    Im2colShape, KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape, QsaPoolShape,
-    QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape,
-    StoreRowsShape, WeightView,
+    Im2colShape, KvStoreShape, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape,
+    RopeShape, RowGateShape, StoreRowsShape, WeightView,
 };
 use velox_core::check::{self, to_i32};
 use velox_core::kv::{hadamard_norm, KvFormat};
@@ -3378,4 +3378,179 @@ pub fn attention_sparse(
         },
         "portable attention_sparse",
     )
+}
+
+extern "C" {
+    fn velox_portable_rms_norm_sigmoid_gated(
+        x: *const f32,
+        weight: *const f32,
+        gate: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+        offset: i32,
+    ) -> i32;
+    fn velox_portable_sigmoid_scale_rows_add(
+        x: *mut f32,
+        gate: *const f32,
+        add: *const f32,
+        rows: i64,
+        dim: i32,
+        goff: i64,
+        gstride: i64,
+    ) -> i32;
+    fn velox_portable_norm_rope(
+        n: i32,
+        x: *const *const f32,
+        x_ld: *const i64,
+        x_col: *const i64,
+        w: *const *const f32,
+        offset: *const i32,
+        y: *const *mut f32,
+        y_off: *const i64,
+        heads: *const i32,
+        head_dim: *const i32,
+        rope: *const i32,
+        tokens: i32,
+        rotary_dim: i32,
+        pos0: i32,
+        theta: f32,
+        eps: f32,
+        params: *const i64,
+    ) -> i32;
+}
+
+/// `gate = rms_norm(x) * sigmoid(gate)` (see `Backend::rms_norm_sigmoid_gated`): bit-identical to
+/// [`rms_norm`] then [`sigmoid_mul`].
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_sigmoid_gated(
+    x: &CudaBuffer,
+    weight: &CudaBuffer,
+    gate: &mut CudaBuffer,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+    kind: NormKind,
+) -> Result<()> {
+    check::rms_norm(x.len(), weight.len(), gate.len(), rows, dim)?;
+    let (rows, dim) = (to_i32("rows", rows)?, to_i32("dim", dim)?);
+    let offset = i32::from(kind == NormKind::Offset);
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_rms_norm_sigmoid_gated(
+                x.as_ptr(),
+                weight.as_ptr(),
+                gate.as_mut_ptr(),
+                rows,
+                dim,
+                eps,
+                offset,
+            )
+        },
+        "portable rms_norm_sigmoid_gated",
+    )
+}
+
+/// `x = add + x * sigmoid(gate row)` (see `Backend::sigmoid_scale_rows_add`): bit-identical to
+/// [`sigmoid_scale_rows`] then [`add`].
+pub fn sigmoid_scale_rows_add(
+    x: &mut CudaBuffer,
+    gate: &CudaBuffer,
+    add: &CudaBuffer,
+    s: RowGateShape,
+) -> Result<()> {
+    check::row_gate(x.len(), gate.len(), &s)?;
+    check::elementwise("sigmoid_scale_rows_add", &[add.len()], s.rows * s.dim)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_sigmoid_scale_rows_add(
+                x.as_mut_ptr(),
+                gate.as_ptr(),
+                add.as_ptr(),
+                s.rows as i64,
+                to_i32("dim", s.dim)?,
+                s.gate_offset as i64,
+                s.gate_stride as i64,
+            )
+        },
+        "portable sigmoid_scale_rows_add",
+    )
+}
+
+/// Widest normed head [`norm_rope`] fuses: `rms_norm` takes wider rows with another sum order.
+const NORM_ROPE_MAX_DIM: usize = 1024;
+
+/// See `Backend::norm_rope`: up to four parts per launch, bit-identical to `split_cols` /
+/// [`rms_norm`] / [`rope`] / [`copy`]. `Error::Unsupported` (nothing launched) for a normed head
+/// wider than [`NORM_ROPE_MAX_DIM`].
+pub fn norm_rope(parts: &mut [NormRopePart<'_, '_, CudaBuffer>], s: NormRopeShape) -> Result<()> {
+    for p in parts.iter() {
+        check::norm_rope_part(p.x.len(), p.norm.map(|(w, _)| w.len()), p.y.len(), p, &s)?;
+        if p.norm.is_some() && p.head_dim > NORM_ROPE_MAX_DIM {
+            return Err(Error::Unsupported(format!(
+                "norm_rope: {}-wide norm",
+                p.head_dim
+            )));
+        }
+    }
+    let tokens = to_i32("tokens", s.tokens)?;
+    // The kernel forms positions as pos0 + t in i32.
+    to_i32("pos0 + tokens", s.pos0 + s.tokens)?;
+    for chunk in parts.chunks_mut(4) {
+        let n = chunk.len();
+        let mut x = [std::ptr::null::<f32>(); 4];
+        let mut w = [std::ptr::null::<f32>(); 4];
+        let mut y = [std::ptr::null_mut::<f32>(); 4];
+        let (mut x_ld, mut x_col, mut y_off) = ([0i64; 4], [0i64; 4], [0i64; 4]);
+        let (mut offset, mut heads, mut head_dim, mut rope) =
+            ([0i32; 4], [0i32; 4], [0i32; 4], [0i32; 4]);
+        for (i, p) in chunk.iter_mut().enumerate() {
+            x[i] = p.x.as_ptr();
+            x_ld[i] = p.x_ld as i64;
+            x_col[i] = p.x_col as i64;
+            if let Some((wt, kind)) = p.norm {
+                w[i] = wt.as_ptr();
+                offset[i] = i32::from(kind == NormKind::Offset);
+            }
+            y[i] = p.y.as_mut_ptr();
+            y_off[i] = p.y_offset as i64;
+            heads[i] = to_i32("heads", p.heads)?;
+            head_dim[i] = to_i32("head_dim", p.head_dim)?;
+            rope[i] = i32::from(p.rope);
+        }
+        let staged: Vec<i64> = std::iter::once(s.pos0 as i64)
+            .chain(y_off[..n].iter().copied())
+            .collect();
+        let Some(params) = graph_params(&staged)? else {
+            continue;
+        };
+        // SAFETY: every part's ranges were validated above; the kernel adds the (staged) offsets.
+        status(
+            unsafe {
+                velox_portable_norm_rope(
+                    n as i32,
+                    x.as_ptr(),
+                    x_ld.as_ptr(),
+                    x_col.as_ptr(),
+                    w.as_ptr(),
+                    offset.as_ptr(),
+                    y.as_ptr(),
+                    y_off.as_ptr(),
+                    heads.as_ptr(),
+                    head_dim.as_ptr(),
+                    rope.as_ptr(),
+                    tokens,
+                    to_i32("rotary_dim", s.rotary_dim)?,
+                    s.pos0 as i32,
+                    s.theta,
+                    s.eps,
+                    params,
+                )
+            },
+            "portable norm_rope",
+        )?;
+    }
+    Ok(())
 }

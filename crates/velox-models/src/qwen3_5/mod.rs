@@ -855,14 +855,14 @@ fn tile_v_heads<B: Backend>(
 }
 
 /// A MoE FFN's buffers: router logits (`[t, experts + 1]` with the shared gate fused), the
-/// shared gate alone otherwise, routes, `moe_experts` scratch and the gated shared output.
+/// shared gate alone otherwise, routes, `moe_experts` scratch and the routed experts' sum.
 struct MoeBufs<B: Backend> {
     logits: B::Buffer,
     score: B::Buffer,
     ids: B::Buffer,
     wts: B::Buffer,
     scratch: B::Buffer,
-    shared: B::Buffer,
+    routed: B::Buffer,
 }
 
 pub struct Workspace<B: Backend> {
@@ -1374,7 +1374,7 @@ impl<B: Backend> Qwen35Text<B> {
             ids: b.alloc(t * k)?,
             wts: b.alloc(t * k)?,
             scratch: b.alloc(scratch.max(1))?,
-            shared: b.alloc(t * self.cfg.hidden)?,
+            routed: b.alloc(t * self.cfg.hidden)?,
         }))
     }
 
@@ -2126,13 +2126,13 @@ impl<B: Backend> Qwen35Text<B> {
         let experts = self.experts.as_ref().ok_or_else(|| {
             Error::Config("MoE model: call Qwen35Text::enable_experts before running it".into())
         })?;
-        // The shared expert first (it uses the dense FFN's scratch and writes ws.y).
+        // The shared expert first (it uses the dense FFN's scratch and writes ws.y); the routed
+        // experts' sum goes to mb.routed, and one pass forms ws.y = routed + gate * shared.
         self.swiglu_ffn(b, ws, &m.shared, t, h_twin)?;
         let mb = ws
             .moe
             .as_mut()
             .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
-        b.copy(&ws.y, 0, &mut mb.shared, 0, t * hidden)?;
         // Router logits, with the shared expert's gate logit as one more column when fused.
         let fused = m.router_score.is_some();
         match &m.router_score {
@@ -2143,21 +2143,13 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         let row_len = if fused { e + 1 } else { e };
-        let (gate, gate_offset, gate_stride) = if fused {
-            (&mb.logits, e, e + 1)
-        } else {
-            (&mb.score, 0, 1)
+        let (gate_offset, gate_stride) = if fused { (e, e + 1) } else { (0, 1) };
+        let gate_shape = RowGateShape {
+            rows: t,
+            dim: hidden,
+            gate_offset,
+            gate_stride,
         };
-        b.sigmoid_scale_rows(
-            &mut mb.shared,
-            gate,
-            RowGateShape {
-                rows: t,
-                dim: hidden,
-                gate_offset,
-                gate_stride,
-            },
-        )?;
         let mut ex = experts.lock().expect("expert cache lock");
         let ex = &mut *ex;
         // Sets in the slotted cache count selections for it; the rest are not counted.
@@ -2189,12 +2181,13 @@ impl<B: Backend> Qwen35Text<B> {
             &mb.ids,
             &mb.wts,
             &bank,
-            &mut ws.y,
+            &mut mb.routed,
             &mut mb.scratch,
             t,
             k,
         )?;
-        b.add(&mut ws.y, &mb.shared, t * hidden)
+        let gate = if fused { &mb.logits } else { &mb.score };
+        b.sigmoid_scale_rows_add(&mut ws.y, gate, &mb.routed, gate_shape)
     }
 
     /// `ws.y = down(silu(gate(ws.h)) * up(ws.h))`.

@@ -119,6 +119,17 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ x, const float* __
         x[i] *= sigmoidf_(gate[goff + (i / dim) * gstride]);
 }
 
+// x = add + x * sigmoid(gate row): sigmoid_scale_rows_kernel's product, rounded, then add_kernel's
+// sum (explicit roundings: no fused multiply-add).
+__global__ void sigmoid_scale_rows_add_kernel(float* __restrict__ x, const float* __restrict__ gate,
+                                              const float* __restrict__ add, long long rows, int dim, long long goff,
+                                              long long gstride) {
+    const long long n = rows * dim;
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x)
+        x[i] = __fadd_rn(add[i], __fmul_rn(x[i], sigmoidf_(gate[goff + (i / dim) * gstride])));
+}
+
 // ---- moe_route: one warp per row; k rounds of a warp argmax (ties to the lower id) ----
 
 constexpr int kMoeKMax = 32;
@@ -1191,6 +1202,12 @@ VELOX_API int velox_portable_conv1d_dilated(const float* x, const float* w, floa
 VELOX_API int velox_portable_sigmoid_scale_rows(float* x, const float* gate, long long rows, int dim,
                                                 long long goff, long long gstride) {
     sigmoid_scale_rows_kernel<<<velox_grid_1d(rows * dim, 256), 256>>>(x, gate, rows, dim, goff, gstride);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_sigmoid_scale_rows_add(float* x, const float* gate, const float* add, long long rows,
+                                                    int dim, long long goff, long long gstride) {
+    sigmoid_scale_rows_add_kernel<<<velox_grid_1d(rows * dim, 256), 256>>>(x, gate, add, rows, dim, goff, gstride);
     return velox_launch_status();
 }
 

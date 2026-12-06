@@ -68,6 +68,9 @@ pub enum Op {
     LookupU8,
     ProbePool,
     VitLayersRope,
+    SigmoidScaleRowsAdd,
+    RmsNormSigmoidGated,
+    NormRope,
 }
 
 impl Op {
@@ -133,6 +136,9 @@ impl Op {
         Op::LookupU8,
         Op::ProbePool,
         Op::VitLayersRope,
+        Op::SigmoidScaleRowsAdd,
+        Op::RmsNormSigmoidGated,
+        Op::NormRope,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -198,6 +204,9 @@ impl Op {
             Op::LookupU8 => "lookup_u8",
             Op::ProbePool => "probe_pool",
             Op::VitLayersRope => "vit_layers_rope",
+            Op::SigmoidScaleRowsAdd => "sigmoid_scale_rows_add",
+            Op::RmsNormSigmoidGated => "rms_norm_sigmoid_gated",
+            Op::NormRope => "norm_rope",
         }
     }
 }

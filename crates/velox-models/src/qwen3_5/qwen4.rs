@@ -13,7 +13,8 @@
 //! history and n-gram context are two more entries of `Session::conv`.
 
 use velox_core::backend::{
-    DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, NormRopePart, NormRopeShape,
+    PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
 };
 
 use super::weights::{HcWeights, PleWeights, QsaWeights};
@@ -419,22 +420,30 @@ impl<B: Backend> Qwen35Text<B> {
                     }
                     let tiled = tile_v_heads(b, c, ws, t)?;
                     let rows = t * c.gdn_v_heads;
+                    let o = if tiled { &ws.conv_out } else { &ws.o };
                     if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)).
-                        let (src, dst) = if tiled {
-                            (&ws.conv_out, &mut ws.o)
-                        } else {
-                            (&ws.o, &mut ws.conv_out)
-                        };
-                        b.rms_norm(src, w.param(*norm), dst, rows, c.gdn_v_dim, c.eps, NormKind::Plain)?;
-                        b.sigmoid_mul(dst, &ws.z, t * c.gdn_v())?;
-                        let o = if tiled { &ws.o } else { &ws.conv_out };
-                        b.linear(o, &w.view(out), &mut ws.y, t)?;
+                        // y = out(plain_rmsnorm(o) * sigmoid(z)), the gated rows written over z.
+                        b.rms_norm_sigmoid_gated(
+                            o,
+                            w.param(*norm),
+                            &mut ws.z,
+                            rows,
+                            c.gdn_v_dim,
+                            c.eps,
+                            NormKind::Plain,
+                        )?;
                     } else {
-                        let o = if tiled { &ws.conv_out } else { &ws.o };
-                        b.rms_norm_gated(o, w.param(*norm), &mut ws.z, rows, c.gdn_v_dim, c.eps, NormKind::Plain)?;
-                        b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
+                        b.rms_norm_gated(
+                            o,
+                            w.param(*norm),
+                            &mut ws.z,
+                            rows,
+                            c.gdn_v_dim,
+                            c.eps,
+                            NormKind::Plain,
+                        )?;
                     }
+                    b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     gi += 1;
                 }
                 Mixer::Attention { .. } => {
@@ -688,13 +697,37 @@ impl<B: Backend> Qwen35Text<B> {
             &mut ws.fused,
             t,
         )?;
-        b.rms_norm(&ws.q, w.param(*q_norm), &mut ws.qn, t * c.heads, c.head_dim, c.eps, NormKind::Offset)?;
-        b.rms_norm(&ws.k, w.param(*k_norm), &mut ws.kn, t * c.kv_heads, c.head_dim, c.eps, NormKind::Offset)?;
-        // Rotation of the attention queries/keys and the index queries.
-        let iq_rows = t * q.qsa.heads;
-        b.rms_norm(&q4.iq, w.param(qw.index_query_norm), &mut q4.iqn, iq_rows, q.qsa.dim, c.eps, NormKind::Plain)?;
+        // Per-head norms and rotation of the attention queries/keys and the index queries.
         match rope {
             Rope::Axes(p) => {
+                let iq_rows = t * q.qsa.heads;
+                b.rms_norm(
+                    &ws.q,
+                    w.param(*q_norm),
+                    &mut ws.qn,
+                    t * c.heads,
+                    c.head_dim,
+                    c.eps,
+                    NormKind::Offset,
+                )?;
+                b.rms_norm(
+                    &ws.k,
+                    w.param(*k_norm),
+                    &mut ws.kn,
+                    t * c.kv_heads,
+                    c.head_dim,
+                    c.eps,
+                    NormKind::Offset,
+                )?;
+                b.rms_norm(
+                    &q4.iq,
+                    w.param(qw.index_query_norm),
+                    &mut q4.iqn,
+                    iq_rows,
+                    q.qsa.dim,
+                    c.eps,
+                    NormKind::Plain,
+                )?;
                 let shape = |heads, head_dim| RopePosShape {
                     tokens: t,
                     heads,
@@ -709,17 +742,47 @@ impl<B: Backend> Qwen35Text<B> {
                 b.rope_positions(&mut q4.iqn, p, shape(q.qsa.heads, q.qsa.dim))?;
             }
             Rope::At(rope_pos0) => {
-                let shape = |heads, head_dim| RopeShape {
-                    tokens: t,
+                // One op for the three (rms_norm then rope of each, as above with positions).
+                let part = |x, norm, kind, y, heads, head_dim| NormRopePart {
+                    x,
+                    x_ld: heads * head_dim,
+                    x_col: 0,
+                    norm: Some((norm, kind)),
+                    y,
+                    y_offset: 0,
                     heads,
                     head_dim,
-                    rotary_dim: c.rotary_dim,
-                    pos0: rope_pos0,
-                    theta: c.rope_theta,
+                    rope: true,
                 };
-                b.rope(&mut ws.qn, shape(c.heads, c.head_dim))?;
-                b.rope(&mut ws.kn, shape(c.kv_heads, c.head_dim))?;
-                b.rope(&mut q4.iqn, shape(q.qsa.heads, q.qsa.dim))?;
+                let (qn, kn) = (w.param(*q_norm), w.param(*k_norm));
+                b.norm_rope(
+                    &mut [
+                        part(&ws.q, qn, NormKind::Offset, &mut ws.qn, c.heads, c.head_dim),
+                        part(
+                            &ws.k,
+                            kn,
+                            NormKind::Offset,
+                            &mut ws.kn,
+                            c.kv_heads,
+                            c.head_dim,
+                        ),
+                        part(
+                            &q4.iq,
+                            w.param(qw.index_query_norm),
+                            NormKind::Plain,
+                            &mut q4.iqn,
+                            q.qsa.heads,
+                            q.qsa.dim,
+                        ),
+                    ],
+                    NormRopeShape {
+                        tokens: t,
+                        rotary_dim: c.rotary_dim,
+                        pos0: rope_pos0,
+                        theta: c.rope_theta,
+                        eps: c.eps,
+                    },
+                )?;
             }
         }
         let kv_format = s.kv_format;
