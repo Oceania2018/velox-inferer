@@ -488,20 +488,20 @@ struct MvShared {
     long long goff, gstride;
 };
 constexpr int kMvSharedK = 512;    // shared expert width the shared warps take (16 values per lane)
-constexpr int kMvSharedWarps = 2;  // extra warps of a down block that run the shared rows
+constexpr int kMvSharedWarps = 2;  // default extra warps of a down block that run the shared rows (VELOX_MV_SHARED_WARPS: 2, 4, 8)
 
 __device__ __forceinline__ float mv_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
 // Shared warp sw (of kMvSharedWarps) of a down block: dense[t][r] = (bf16(mid_t) . down_row) *
 // row scale for its R / kMvSharedWarps rows of the block's R, every token. The products bf16 x
 // E4M3 are exact in f32; the sum is f32 (as the composed linear's MMA accumulates).
-template <int R>
+template <int R, int SW>
 __device__ __forceinline__ void mv_shared_rows(const MvShared& sh, int first, int rows, int sw, int lane,
                                                float (*dense)[R]) {
     const long long scale_plane = mv_align256(sh.parent_rows * kMvSharedK);
 #pragma unroll
-    for (int q = 0; q < R / kMvSharedWarps; ++q) {
-        const int r = sw * (R / kMvSharedWarps) + q;
+    for (int q = 0; q < R / SW; ++q) {
+        const int r = sw * (R / SW) + q;
         const long long prow = sh.row_begin + first + r;
         const uint4 c = *reinterpret_cast<const uint4*>(sh.w + prow * kMvSharedK + lane * 16);
         float wf[16];
@@ -536,8 +536,8 @@ __device__ __forceinline__ void mv_shared_rows(const MvShared& sh, int first, in
 // row pairs (first + 2 q, first + 2 q + 1). SH: kMvSharedWarps more warps run the shared expert's
 // down rows meanwhile, and the epilogue writes y = routed + sigmoid(gate) * shared (the product,
 // then the sum, each rounded, as sigmoid_scale_rows_add forms them).
-template <bool A4, int CD, bool SH>
-__global__ void __launch_bounds__(kMvThreads + (SH ? kMvSharedWarps * VELOX_WARP : 0), 2)
+template <bool A4, int CD, bool SH, int SW = kMvSharedWarps>
+__global__ void __launch_bounds__(kMvThreads + (SH ? SW * VELOX_WARP : 0), 2)
     mv_down_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int rows, int k,
                    const float* __restrict__ wts, float dn, const float* __restrict__ h, const uint8_t* __restrict__ hc,
                    const uint8_t* __restrict__ hs, float* __restrict__ y, MvShared sh) {
@@ -550,7 +550,7 @@ __global__ void __launch_bounds__(kMvThreads + (SH ? kMvSharedWarps * VELOX_WARP
     for (int i = threadIdx.x; i < rows * k * R; i += blockDim.x) part[i] = 0.0f;
     pdl_wait();
     if constexpr (SH) {
-        if (warp >= kRouted) mv_shared_rows<R>(sh, first, rows, warp - kRouted, lane, dense);
+        if (warp >= kRouted) mv_shared_rows<R, SW>(sh, first, rows, warp - kRouted, lane, dense);
     }
     __syncthreads();
     const int n = warp < kRouted ? *count : 0;
@@ -697,8 +697,21 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
                            static_cast<const int*>(count), rows, k, wts, dn, static_cast<const float*>(h),
                            static_cast<const uint8_t*>(hc), static_cast<const uint8_t*>(hs), y, shared);
     };
-    if (cudaError_t e = sh ? down(mv_down_kernel<A4, CD, true>, kMvThreads + kMvSharedWarps * VELOX_WARP, *sh)
-                           : down(mv_down_kernel<A4, CD, false>, kMvThreads, none))
+    static const int shared_warps = [] {
+        const char* v = getenv("VELOX_MV_SHARED_WARPS");
+        const int n = v ? atoi(v) : kMvSharedWarps;
+        return n == 4 || n == 8 ? n : kMvSharedWarps;
+    }();
+    cudaError_t e = cudaSuccess;
+    if (!sh)
+        e = down(mv_down_kernel<A4, CD, false>, kMvThreads, none);
+    else if (shared_warps == 8)
+        e = down(mv_down_kernel<A4, CD, true, 8>, kMvThreads + 8 * VELOX_WARP, *sh);
+    else if (shared_warps == 4)
+        e = down(mv_down_kernel<A4, CD, true, 4>, kMvThreads + 4 * VELOX_WARP, *sh);
+    else
+        e = down(mv_down_kernel<A4, CD, true, kMvSharedWarps>, kMvThreads + kMvSharedWarps * VELOX_WARP, *sh);
+    if (e)
         return static_cast<int>(e);
     return velox_launch_status();
 }
