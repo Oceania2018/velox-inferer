@@ -122,6 +122,11 @@ pub struct EngineConfig {
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
+    /// A lone DFlash lane verifies only the leading drafts whose pick probabilities multiply to at
+    /// least this (see `DFlashDrafter::confident`); 0 verifies every draft. Qwen4-35B-A3B CUA
+    /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
+    /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    pub draft_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -3193,7 +3198,12 @@ impl<B: Backend> Core<B> {
         let budget = if whole {
             drafts.len()
         } else {
-            a.job.max_tokens - a.out.len()
+            let tau = self.cfg.draft_tau;
+            (a.job.max_tokens - a.out.len()).min(if tau > 0.0 {
+                d.confident(tau)
+            } else {
+                drafts.len()
+            })
         };
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(budget));

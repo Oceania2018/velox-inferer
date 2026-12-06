@@ -190,6 +190,9 @@ where
         // --dflash-short N (default 7): drafts of the short block requests start with; set to
         // --dflash-drafts to draft that many every round (no adaptation).
         dflash_short: a.parse("dflash-short", velox_engine::spec::ADAPT_LOW)?,
+        // --draft-tau T (default 0.3, 0 off): a lone lane verifies the drafts the drafter is sure
+        // of, the leading ones whose pick probabilities multiply to at least T.
+        draft_tau: a.parse("draft-tau", 0.3f32)?,
         kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
         // System One rank candidates scored per forward pass, at most 256.

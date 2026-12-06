@@ -1,5 +1,6 @@
 // C ABI over the CUDA runtime. Rust binds only to these functions, never to cudaDeviceProp,
 // whose layout changes between toolkit versions.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -622,12 +623,20 @@ VELOX_API int velox_cuda_graph_end_launch(int slot) {
         s.bytes = 0;
         size_t before = 0, after = 0, total = 0;
         cudaMemGetInfo(&before, &total);
+        auto t_inst = std::chrono::steady_clock::now();
         if (cudaError_t e = cudaGraphInstantiate(&exec, g, 0)) {
             cudaGraphDestroy(g);
             exec = nullptr;
             return static_cast<int>(e);
         }
         cudaMemGetInfo(&after, &total);
+        if (getenv("VELOX_GRAPH_DEBUG")) {
+            size_t nodes = 0;
+            cudaGraphGetNodes(g, nullptr, &nodes);
+            fprintf(stderr, "[graph] slot %d instantiate %.1f ms, %zu nodes, %zu MiB\n", slot,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_inst).count(),
+                    nodes, (before > after ? before - after : 0) >> 20);
+        }
         s.bytes = before > after ? before - after : 0;
         g_graph_bytes += s.bytes;
     }
