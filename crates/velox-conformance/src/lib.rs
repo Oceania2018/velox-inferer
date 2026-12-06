@@ -5446,6 +5446,40 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             s.moe_experts_shared(41, 512, 2048, 512, rows, 8, a4x, a4h)?;
         }
     }
+    // attention_sparse over the NVFP4 cache at Qwen4-35B-A3B's shapes (16 / 2 x 256; after the
+    // cases above so they keep their random inputs): verify widths over long contexts with a
+    // selection of the full budget plus a tail, prefill chunks at and past the tensor-core width
+    // (selections at the budget and short ones with -1 entries), and one KV head.
+    for (tokens, pos0, sel_len) in [
+        (8, 20000, 2051),
+        (16, 12000, 2051),
+        (5, 30000, 2051),
+        (31, 3000, 2051),
+        (32, 5000, 2051),
+        (64, 3000, 2051),
+        (100, 2500, 700),
+    ] {
+        let sh = AttnShape {
+            tokens,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            pos0,
+            kv: KvFormat::Nvfp4,
+        };
+        s.attention_sparse(sh, sel_len)?;
+    }
+    for tokens in [3, 40] {
+        let sh = AttnShape {
+            tokens,
+            heads: 8,
+            kv_heads: 1,
+            head_dim: 256,
+            pos0: 600,
+            kv: KvFormat::Nvfp4,
+        };
+        s.attention_sparse(sh, 150)?;
+    }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
