@@ -641,14 +641,17 @@ pub fn text_retrieve_floor() -> Option<f64> {
 }
 
 /// Candidates the chat model grades for an `exclude` question on the text route
-/// (`VELOX_TEXT_EXCLUDE_TOP`, default [`text_reason_top`], at most 256; operators only).
+/// (`VELOX_TEXT_EXCLUDE_TOP`, default [`text_reason_top`], at most 256; operators only). 0: the
+/// reranker alone, its probability unverified (as `retrieve_top` 0): with a reranker fine-tuned on
+/// exclusions the 27B's verdicts and the calibration of the rest undid its gains (live, fresh +
+/// fresh2 exclude 0.73 with the 27B vs 0.92 offline for the reranker alone; 12-06).
 pub fn text_exclude_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        env_parse("VELOX_TEXT_EXCLUDE_TOP")
-            .filter(|n: &usize| (1..=systemone::MAX_RANK_CANDIDATES).contains(n))
-            .unwrap_or_else(text_reason_top)
-    })
+    *N.get_or_init(|| exclude_top_from(env_parse("VELOX_TEXT_EXCLUDE_TOP")))
+}
+
+fn exclude_top_from(v: Option<usize>) -> usize {
+    v.filter(|n| *n <= systemone::MAX_RANK_CANDIDATES).unwrap_or_else(text_reason_top)
 }
 
 /// Candidates the chat model grades for a `reason` question on the text route: the text
@@ -1273,6 +1276,22 @@ mod tests {
         let qs = each_questions("r", &src, &many, &Class::Retrieve).unwrap();
         assert_eq!(qs.len(), 70);
         assert_eq!(qs[69].name, each_name("r", 69));
+    }
+
+    #[test]
+    fn text_exclude_top_zero_means_the_reranker_alone() {
+        assert_eq!(exclude_top_from(Some(0)), 0);
+        assert_eq!(exclude_top_from(Some(16)), 16);
+        assert_eq!(exclude_top_from(Some(100_000)), text_reason_top());
+        assert_eq!(exclude_top_from(None), text_reason_top());
+        // Nothing judged: the answer is the reranker's probability, nothing calibrated.
+        let ex = Class::Exclude { base: String::new(), excluded: "x".into() };
+        let mut p = TextPlan::with_floor(vec!["a".into(), "b".into()], vec![0.9, 0.2], &ex, true, 32, None);
+        p.judged.clear();
+        p.verifying = false;
+        let a = finish_text(&p, &json!({"similarities": {}}));
+        assert_eq!(a["similarities"]["a"].as_f64(), Some(0.9f32 as f64).map(|x| (x * 1e4).round() / 1e4));
+        assert_eq!(a["pipeline"]["verified"], false);
     }
 
     #[test]
