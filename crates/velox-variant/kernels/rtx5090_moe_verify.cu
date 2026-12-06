@@ -665,10 +665,16 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     float* h = reinterpret_cast<float*>(p + s.h);
     auto* kr = rt ? mv_route_kernel<A4, true> : mv_route_kernel<A4, false>;
     auto* kg = mv_gate_kernel<A4, CH>;
+    // Gate blocks: one resident wave (SMs x occupancy) by default; VELOX_MV_GATE_BLOCKS_PER_SM
+    // launches that many per SM instead (NInfer launches 6 per SM, one tile each; A/B knob).
     static const int gate_grid = [&] {
         int sms = 0, per = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) return 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kg, kMvThreads, 0) != cudaSuccess) return 0;
+        if (const char* v = getenv("VELOX_MV_GATE_BLOCKS_PER_SM")) {
+            const int n = atoi(v);
+            if (n > 0 && n <= 64) per = n;
+        }
         return sms * per;
     }();
     if (gate_grid <= 0) return VELOX_ERR_UNSUPPORTED;
