@@ -629,6 +629,17 @@ pub fn text_retrieve_top() -> usize {
     })
 }
 
+/// The veto floor of a `retrieve` question on the text route (`VELOX_TEXT_RETRIEVE_FLOOR`, in (0, 1];
+/// unset: off). When set, the chat model grades only the candidates of the reranker's top
+/// `retrieve_top` whose reranker probability is at least the floor, and every other candidate keeps
+/// its reranker probability (no calibration): the chat model can turn the reranker's yes into a no,
+/// never its no into a yes. On the label sets the 27B's retrieve false positives were mostly
+/// candidates the reranker had put below 0.3 (fresh 0.825 -> 0.883 at 0.3, dev unchanged; 12-06).
+pub fn text_retrieve_floor() -> Option<f64> {
+    static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| env_parse::<f64>("VELOX_TEXT_RETRIEVE_FLOOR").filter(|x| *x > 0.0 && *x <= 1.0))
+}
+
 /// Candidates the chat model grades for an `exclude` question on the text route
 /// (`VELOX_TEXT_EXCLUDE_TOP`, default [`text_reason_top`], at most 256; operators only).
 pub fn text_exclude_top() -> usize {
@@ -912,6 +923,8 @@ pub struct TextPlan {
     /// Candidates graded when stage 0 says `retrieve` (the question's `pipeline.retrieve_top`, else
     /// [`text_retrieve_top`]); echoed in the answer.
     pub retrieve_top: usize,
+    /// `retrieve` under [`text_retrieve_floor`]: the floor; the unjudged keep the reranker's probability.
+    pub veto_floor: Option<f64>,
 }
 
 impl TextPlan {
@@ -919,13 +932,24 @@ impl TextPlan {
     /// the reranker's top `retrieve_top` (`retrieve`; 0: the reranker alone), [`text_exclude_top`]
     /// (`exclude`) or [`text_reason_top`] (`reason`).
     pub fn new(keys: Vec<String>, scores: Vec<f32>, class: &Class, verifying: bool, retrieve_top: usize) -> TextPlan {
+        TextPlan::with_floor(keys, scores, class, verifying, retrieve_top, text_retrieve_floor())
+    }
+
+    /// [`TextPlan::new`] with an explicit `retrieve` veto floor (see [`text_retrieve_floor`]).
+    pub fn with_floor(keys: Vec<String>, scores: Vec<f32>, class: &Class, verifying: bool, retrieve_top: usize,
+                      floor: Option<f64>) -> TextPlan {
+        let veto_floor = if verifying && matches!(class, Class::Retrieve) { floor } else { None };
         let n = match class {
             _ if !verifying => 0,
             Class::Retrieve => retrieve_top,
             Class::Exclude { .. } => text_exclude_top(),
             Class::Reason => text_reason_top(),
         };
-        let judged: Vec<usize> = order(&scores).into_iter().take(n).collect();
+        let judged: Vec<usize> = order(&scores)
+            .into_iter()
+            .take(n)
+            .filter(|&i| veto_floor.is_none_or(|f| f64::from(scores[i]) >= f))
+            .collect();
         TextPlan {
             z: scores.iter().map(|&p| logit(p)).collect(),
             keys,
@@ -941,6 +965,7 @@ impl TextPlan {
             prefilter_ignored: false,
             each: false,
             retrieve_top,
+            veto_floor,
         }
     }
 }
@@ -966,7 +991,17 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     // (index, score, judged, calibrated)
     let mut scored: Vec<(usize, f64, bool, bool)> = Vec::with_capacity(plan.keys.len());
     let mut offset = None;
-    if plan.verifying {
+    if plan.verifying && plan.veto_floor.is_some() {
+        // veto: the judged keep the chat model's similarity, the rest the reranker's probability
+        for &i in &plan.judged {
+            scored.push((i, sims[&plan.keys[i]].as_f64().unwrap_or(0.0), true, false));
+        }
+        for i in 0..plan.keys.len() {
+            if !plan.judged.contains(&i) {
+                scored.push((i, round4(f64::from(plan.scores[i])), false, false));
+            }
+        }
+    } else if plan.verifying {
         let y: Vec<f64> = plan.judged.iter().map(|&i| sims[&plan.keys[i]].as_f64().unwrap_or(0.0)).collect();
         let zj: Vec<f32> = plan.judged.iter().map(|&i| plan.z[i]).collect();
         let b = fit_offset(&zj, &y, plan.slope);
@@ -1016,6 +1051,9 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     }
     if plan.prefilter_ignored {
         p["prefilter_ignored"] = true.into();
+    }
+    if let Some(f) = plan.veto_floor {
+        p["veto_floor"] = f.into();
     }
     let mut a = graded.clone();
     a["ranking"] = ranking.into();
@@ -1258,6 +1296,28 @@ mod tests {
         assert!(p.verifying);
         let p = text_plan(&Class::Exclude { base: String::new(), excluded: String::new() }, false);
         assert!(p.judged.is_empty() && !p.verifying);
+    }
+
+    #[test]
+    fn text_retrieve_veto_floor_only_lets_the_chat_model_say_no() {
+        let keys = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        // Reranker: a 0.6, b 0.95, c 0.05, d 0.9, e 0.3; floor 0.3 judges b, d, a, e (not c).
+        let mut p = TextPlan::with_floor(keys.clone(), vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Retrieve, true, 32, Some(0.3));
+        assert_eq!(p.judged, vec![1, 3, 0, 4]);
+        assert_eq!(p.veto_floor, Some(0.3));
+        p.threshold = 0.3;
+        let graded = json!({"similarities": {"a": 0.8, "b": 0.1, "d": 0.9, "e": 0.2}});
+        let a = finish_text(&p, &graded);
+        let sim = &a["similarities"];
+        assert_eq!(sim["b"].as_f64(), Some(0.1));      // the reranker's yes vetoed
+        assert_eq!(sim["c"].as_f64(), Some(0.05));     // the reranker's no stays, uncalibrated
+        let ranked: Vec<&str> = a["ranking"].as_array().unwrap().iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(ranked, vec!["d", "a"]);
+        assert_eq!(a["pipeline"]["veto_floor"].as_f64(), Some(0.3));
+        // other classes ignore the floor
+        let p = TextPlan::with_floor(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Reason, true, 32, Some(0.3));
+        assert_eq!(p.judged.len(), 5);
+        assert_eq!(p.veto_floor, None);
     }
 
     #[test]
