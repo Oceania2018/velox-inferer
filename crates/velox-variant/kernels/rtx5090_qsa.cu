@@ -799,3 +799,62 @@ extern "C" int velox_5090_attention_sparse_verify_nvfp4(const float* q, const un
     return attention_sparse_verify_dispatch<true>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm,
                                                   pp);
 }
+
+// ---- kv_store into an NVFP4 cache, head_dim 256 ----
+//
+// The portable kv_store_kernel's NVFP4 encoding operation for operation (so the bytes match
+// velox_core::kv::encode_row), but one warp per row instead of one per (K, V) pair and two warps per
+// CTA, one CTA per (token, KV head): at verify widths (16 rows) the portable grid ran two CTAs whose
+// warps encoded K and then V, two Hadamard transforms and 16 group scales in series.
+namespace {
+constexpr int kKsD = 256, kKsPer = kKsD / VELOX_WARP, kKsRow = 144;
+
+__global__ void __launch_bounds__(2 * VELOX_WARP)
+kv_store_nvfp4_kernel(const float* __restrict__ k, const float* __restrict__ v, unsigned char* __restrict__ kc,
+                      unsigned char* __restrict__ vc, int kv_heads, long long pos0, float norm,
+                      const long long* __restrict__ pp) {
+    if (pp != nullptr) {  // staged by a graph step: [pos0, k_cache, v_cache]
+        pos0 = pp[0];
+        kc = reinterpret_cast<unsigned char*>(pp[1]);
+        vc = reinterpret_cast<unsigned char*>(pp[2]);
+    }
+    const int unit = blockIdx.x;  // token * kv_heads + kv_head
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const float* src = (warp == 0 ? k : v) + static_cast<size_t>(unit) * kKsD;
+    unsigned char* dst = (warp == 0 ? kc : vc) + (static_cast<size_t>(pos0) * kv_heads + unit) * kKsRow;
+    float x[kKsPer];
+#pragma unroll
+    for (int p = 0; p < kKsPer; ++p) x[p] = src[lane + p * VELOX_WARP];
+    kv_hadamard<kKsPer>(x, lane, norm);  // NVFP4 rotates K and V
+    // Register p holds groups 2p (lanes 0..15) and 2p + 1 (lanes 16..31).
+#pragma unroll
+    for (int p = 0; p < kKsPer; ++p) {
+        float amax = fabsf(x[p]);
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        unsigned sc = 0, code = 0;
+        if (amax > 0.0f) {
+            sc = kv_f32_to_e4m3(fminf(448.0f, fmaxf(0x1p-9f, __fdiv_rn(amax, 6.0f))));
+            code = kv_f32_to_e2m1(__fdiv_rn(x[p], kv_e4m3_to_f32(sc)));
+        }
+        const unsigned hi = __shfl_down_sync(0xffffffffu, code, 1);
+        const int i = lane + p * VELOX_WARP;
+        if ((lane & 1) == 0) dst[i >> 1] = static_cast<unsigned char>(code | (hi << 4));
+        if ((lane & 15) == 0) dst[kKsD / 2 + (i >> 4)] = static_cast<unsigned char>(sc);
+    }
+}
+}  // namespace
+
+// kv_store into NVFP4 caches for head_dim 256 (the arguments of velox_portable_kv_store);
+// VELOX_ERR_UNSUPPORTED otherwise.
+extern "C" int velox_5090_kv_store_nvfp4(const float* k, const float* v, unsigned char* kc, unsigned char* vc,
+                                         int tokens, int kv_heads, int head_dim, long long pos0, float norm,
+                                         const long long* pp) {
+    if (head_dim != kKsD || kv_heads < 1 || tokens < 0 || kv_row_bytes(VELOX_KV_NVFP4, head_dim) != kKsRow)
+        return VELOX_ERR_UNSUPPORTED;
+    const long long units = static_cast<long long>(tokens) * kv_heads;
+    if (units == 0) return 0;
+    if (units > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
+    kv_store_nvfp4_kernel<<<static_cast<unsigned>(units), 2 * VELOX_WARP>>>(k, v, kc, vc, kv_heads, pos0, norm, pp);
+    return velox_launch_status();
+}

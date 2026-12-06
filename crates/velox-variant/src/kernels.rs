@@ -10,7 +10,7 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, LinearDst, MoeRouteShape, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
+    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
     VitShape, WeightView,
 };
 use velox_core::check::to_i32;
@@ -590,6 +590,18 @@ extern "C" {
         split: i32,
         params: *const i64,
     ) -> i32;
+    fn velox_5090_kv_store_nvfp4(
+        k: *const f32,
+        v: *const f32,
+        k_cache: *mut u8,
+        v_cache: *mut u8,
+        tokens: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i64,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
     fn velox_5090_qsa_pool(
         raw: *const f32,
         weight: *const f32,
@@ -784,6 +796,12 @@ fn sparse_kv(s: &AttnShape) -> bool {
             .get_or_init(|| std::env::var("VELOX_QSA_NVFP4").map_or(true, |v| v != "0")),
         _ => false,
     }
+}
+
+/// `VELOX_KV_STORE_NVFP4=0`: kv_store into NVFP4 caches takes the portable kernel (A/B).
+fn kv_store_nvfp4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_KV_STORE_NVFP4").map_or(true, |v| v != "0"))
 }
 
 /// Whether the NVFP4 prefill kernel runs its exact two-term products (see [`sparse_kv`]).
@@ -2477,6 +2495,53 @@ impl CudaKernels for Rtx5090Kernels {
         }
         self.linear(lo, up, gate, shape.rows)?;
         portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
+
+    /// NVFP4 caches of Qwen4-35B-A3B's shape (2 KV heads of 256): rtx5090_qsa.cu's encoder, one
+    /// warp per row (bit-exact with the portable kernel); every other shape and format (Qwen3.8-27B
+    /// included) the portable kernel.
+    fn kv_store(
+        &self,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        k_cache: &mut CudaBuffer,
+        v_cache: &mut CudaBuffer,
+        s: KvStoreShape,
+    ) -> Result<()> {
+        if s.format != KvFormat::Nvfp4
+            || s.head_dim != 256
+            || s.kv_heads != 2
+            || !kv_store_nvfp4_on()
+        {
+            return portable::kv_store(k, v, k_cache, v_cache, s);
+        }
+        velox_core::check::kv_store(k.len(), v.len(), k_cache.len(), v_cache.len(), &s)?;
+        let Some(params) = portable::graph_params(&[
+            s.pos0 as i64,
+            k_cache.as_ptr() as i64,
+            v_cache.as_ptr() as i64,
+        ])?
+        else {
+            return Ok(());
+        };
+        // SAFETY: buffer extents validated above.
+        status(
+            unsafe {
+                velox_5090_kv_store_nvfp4(
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    k_cache.as_mut_ptr().cast(),
+                    v_cache.as_mut_ptr().cast(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("kv_heads", s.kv_heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    s.pos0 as i64,
+                    velox_core::kv::hadamard_norm(s.head_dim),
+                    params,
+                )
+            },
+            "rtx5090 kv_store (nvfp4)",
+        )
     }
 
     fn qsa_pool(
