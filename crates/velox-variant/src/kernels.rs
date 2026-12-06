@@ -1749,10 +1749,12 @@ impl CudaKernels for Rtx5090Kernels {
         }
         let t = shape.rows;
         portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
-        portable::linear(xn, down, lo, t)?;
+        // Prefill widths: this branch's GEMMs under the weight's activation policy (the portable
+        // tiled kernel took 35% of a 2048-token Qwen4 chunk).
+        self.linear(xn, down, lo, t)?;
         portable::silu(lo, t * down.rows)?;
         if let Some((w, inj)) = inject {
-            portable::linear(xn, w, inj, t)?;
+            self.linear(xn, w, inj, t)?;
         }
         Ok(())
     }
@@ -1792,7 +1794,7 @@ impl CudaKernels for Rtx5090Kernels {
         if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
             return Ok(());
         }
-        portable::linear(lo, up, gate, shape.rows)?;
+        self.linear(lo, up, gate, shape.rows)?;
         portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
