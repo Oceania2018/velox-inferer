@@ -849,6 +849,72 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `linear_swiglu` of a gate | up pair of one parent against `linear_swiglu_composed` (one
+    /// linear over both halves, then swiglu) on the same backend, bit for bit: a backend may fuse
+    /// the pair only where it sums every dot product as that linear does.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_swiglu_fused_bits(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        width: usize,
+        begin: usize,
+        m: usize,
+        swap: bool,
+    ) -> Result<()> {
+        let n = (begin + 2 * width).div_ceil(128) * 128;
+        let wd = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
+        let x = self.rng.vec(m * k, 1.0);
+        let (gb, ub) = if swap { (begin + width, begin) } else { (begin, begin + width) };
+        let gate = WeightView::full(&wd, fmt, n, k).rows(gb, width);
+        let up = WeightView::full(&wd, fmt, n, k).rows(ub, width);
+        let xd = self.b.upload(&x)?;
+        let (mut want, mut got) = (self.b.alloc(m * width)?, self.b.alloc(m * width)?);
+        let mut scratch = self.b.alloc(2 * m * width)?;
+        velox_core::backend::linear_swiglu_composed(self.b, &xd, &gate, &up, &mut want, m, &mut scratch)?;
+        self.b.linear_swiglu(&xd, &gate, &up, &mut got, m, &mut scratch)?;
+        let (want, got) = (fetch(self.b, &want, m * width)?, fetch(self.b, &got, m * width)?);
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linear_swiglu fused == composed {} [{width}x2,{k}] from {begin}{} m={m} (bit mismatches {mismatches})",
+            fmt.name(),
+            if swap { " up|gate" } else { "" }
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `linear` of the first `m` rows of an input against the first `m` rows of `linear` of `m2`
+    /// rows on the same backend, bit for bit (each output row depends on its input row only; a
+    /// backend whose kernels at the two widths sum alike must agree exactly).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_rows_bits(
+        &mut self,
+        fmt: WeightFormat,
+        n: usize,
+        k: usize,
+        rows: usize,
+        m: usize,
+        m2: usize,
+    ) -> Result<()> {
+        let wd = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
+        let x = self.rng.vec(m2 * k, 1.0);
+        let w = WeightView::full(&wd, fmt, n, k).rows(0, rows);
+        let (xs, xl) = (self.b.upload(&x[..m * k])?, self.b.upload(&x)?);
+        let (mut ys, mut yl) = (self.b.alloc(m * rows)?, self.b.alloc(m2 * rows)?);
+        self.b.linear(&xs, &w, &mut ys, m)?;
+        self.b.linear(&xl, &w, &mut yl, m2)?;
+        let got = fetch(self.b, &ys, m * rows)?;
+        let want = fetch(self.b, &yl, m * rows)?;
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linear {} [{rows},{k}] m={m} == rows of m={m2} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
     /// `swiglu_down` against `linear_swiglu` then `linear` of `down` on the same backend, which it
     /// must equal bit for bit (fused or not): gate | up adjacent rows of one `[2 * width, k]`
     /// parent from row `begin`, down a `[hidden, width]` view, all in `fmt` under `policy` (down
@@ -5129,6 +5195,18 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         nr(3, 6, 7, 10_000.0),
         5,
     )?;
+    // Launch-count fusions of the Qwen4 verify round (after the cases above so they keep their
+    // random inputs): the shared expert's gate | up SwiGLU fused into one FP8 stream launch (8 and
+    // 16-token tiles, either half order, K split inside the CTA and over a cluster), bit for bit
+    // against the composed linear + swiglu; and the FP8 A16 GEMM at <= 8 tokens (activations
+    // rounded as each fragment loads) against the bf16 pre-pass width (9 tokens: same split).
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 2048, 512, 0, 13, false)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 1024, 96, 32, 5, true)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 256, 16, 0, 2, false)?;
+    s.linear_swiglu(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false, false)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 8192, 2048, 8192, 8, 9)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 6656, 1024, 6600, 3, 9)?;
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
