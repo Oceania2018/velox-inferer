@@ -567,8 +567,6 @@ impl<B: Backend> Qwen35Text<B> {
         b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_key), &mut q4.xn, t, st, hd, c.eps)?;
         b.rms_norm_groups(&q4.r, w.param(pw.norm_query), &mut q4.gate, t, st, hd, c.eps)?;
         b.ple_gate(&q4.xn, &q4.gate, &q4.ple_val, &mut q4.ple_gv, t, st, hd)?;
-        // gn -> xn, its convolution -> gate.
-        b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut q4.xn, t, st, hd, c.eps)?;
         let hist = pc.history();
         let dshape = DilatedConvShape {
             tokens: t,
@@ -579,14 +577,17 @@ impl<B: Backend> Qwen35Text<B> {
         let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
         if recording {
             // A verify window: the convolution runs on a copy of the history and its input rows
-            // are recorded for commit; the session keeps the history and context before it.
+            // (gn) go straight to the record for commit; the session keeps the history and
+            // context before it.
             let rec = s.q4_spec.as_mut().expect("verify allocates the record");
+            b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut rec.ple_gn, t, st, hd, c.eps)?;
             b.copy(&s.conv[conv_i], 0, &mut rec.ple_state, 0, hist * wide)?;
-            b.copy(&q4.xn, 0, &mut rec.ple_gn, 0, t * wide)?;
-            b.conv1d_dilated_silu(&q4.xn, w.param(pw.conv), &mut rec.ple_state, &mut q4.gate, dshape)?;
+            b.conv1d_dilated_silu(&rec.ple_gn, w.param(pw.conv), &mut rec.ple_state, &mut q4.gate, dshape)?;
             b.add(&mut q4.r, &q4.ple_gv, t * wide)?;
             return b.add(&mut q4.r, &q4.gate, t * wide);
         }
+        // gn -> xn, its convolution -> gate.
+        b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut q4.xn, t, st, hd, c.eps)?;
         let snapping = cuts.len() > 1 || snaps.iter().any(|cp| cp.pos == pos0 + t);
         if snapping {
             b.copy(&s.conv[conv_i], 0, &mut q4.ple_prev, 0, hist * wide)?;

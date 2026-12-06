@@ -93,6 +93,37 @@ __global__ void rms_norm_sigmoid_gated_warp_kernel(const float* __restrict__ x, 
     }
 }
 
+// rms_norm_sigmoid_gated_warp_kernel for dim == 32 * PER: every operand loaded into registers
+// before the reduction (one memory round trip instead of two), same sum order and expressions.
+template <int PER>
+__global__ void rms_norm_sigmoid_gated_reg_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                                                  float* __restrict__ gate, int rows, int dim, float eps,
+                                                  float offset) {
+    const int row = blockIdx.x * (blockDim.x / VELOX_WARP) + threadIdx.x / VELOX_WARP;
+    const int lane = threadIdx.x % VELOX_WARP;
+    if (row >= rows) return;
+    const float* xr = x + static_cast<size_t>(row) * dim;
+    float* gr = gate + static_cast<size_t>(row) * dim;
+    float xv[PER], gv[PER], wv[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int i = lane + j * VELOX_WARP;
+        xv[j] = xr[i];
+        gv[j] = gr[i];
+        wv[j] = weight[i];
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) ss += xv[j] * xv[j];
+    ss = velox_warp_sum(ss);
+    const float inv = rsqrtf(ss / dim + eps);
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const float y = xv[j] * inv * (offset + wv[j]);
+        gr[lane + j * VELOX_WARP] = y / (1.0f + expf(-gv[j]));
+    }
+}
+
 __global__ void rms_norm_sigmoid_gated_kernel(const float* __restrict__ x, const float* __restrict__ weight,
                                               float* __restrict__ gate, int dim, float eps, float offset) {
     __shared__ float scratch[VELOX_WARP];
@@ -298,9 +329,16 @@ VELOX_API int velox_portable_rms_norm(const float* x, const float* weight, float
 VELOX_API int velox_portable_rms_norm_sigmoid_gated(const float* x, const float* weight, float* gate, int rows,
                                                     int dim, float eps, int offset) {
     // The widths rms_norm takes each kernel at, so the norm sums in the same order.
-    if (dim <= 1024)
-        rms_norm_sigmoid_gated_warp_kernel<<<(rows + 7) / 8, 256>>>(x, weight, gate, rows, dim, eps,
-                                                                   offset ? 1.0f : 0.0f);
+    const float off = offset ? 1.0f : 0.0f;
+    const int blocks = (rows + 7) / 8;
+    if (dim == 128)
+        rms_norm_sigmoid_gated_reg_kernel<4><<<blocks, 256>>>(x, weight, gate, rows, dim, eps, off);
+    else if (dim == 256)
+        rms_norm_sigmoid_gated_reg_kernel<8><<<blocks, 256>>>(x, weight, gate, rows, dim, eps, off);
+    else if (dim == 64)
+        rms_norm_sigmoid_gated_reg_kernel<2><<<blocks, 256>>>(x, weight, gate, rows, dim, eps, off);
+    else if (dim <= 1024)
+        rms_norm_sigmoid_gated_warp_kernel<<<blocks, 256>>>(x, weight, gate, rows, dim, eps, off);
     else
         rms_norm_sigmoid_gated_kernel<<<rows, 1024>>>(x, weight, gate, dim, eps, offset ? 1.0f : 0.0f);
     return velox_launch_status();
@@ -393,9 +431,10 @@ struct NormRopeParts {
     int rope[kNormRopeParts];
 };
 
-// One block per (token, part), one warp per head. The norm is rms_norm_warp_kernel's (same sum
+// One block per (token, part, group of 8 heads), one warp per head. The norm is rms_norm_warp_kernel's (same sum
 // order and expression), stored, then rope_kernel's rotation of the stored values (each warp
 // reads back only its own head's writes). params: null, or device [pos0, y_off of each part].
+template <int HP>
 __global__ void norm_rope_kernel(NormRopeParts p, int rotary_dim, int pos0, float theta, float eps,
                                  const long long* __restrict__ params, const float2* __restrict__ table, int table_len) {
     const int t = blockIdx.x, part = blockIdx.y;
@@ -419,9 +458,46 @@ __global__ void norm_rope_kernel(NormRopeParts p, int rotary_dim, int pos0, floa
     const float* w = p.w[part];
     const float offset = p.offset[part];
     const int warps = blockDim.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
-    for (int h = threadIdx.x / VELOX_WARP; h < heads; h += warps) {
+    // Heads of up to 256 values in whole warp strides, rotated pairs in one lane (HP: half / 32):
+    // every operand in registers, one memory round trip. Otherwise through y in memory.
+    const int per = dim / VELOX_WARP;
+    const bool regs = dim % VELOX_WARP == 0 && per <= 8 && (!rope || half == HP * VELOX_WARP);
+    for (int h = blockIdx.z * warps + threadIdx.x / VELOX_WARP; h < heads; h += warps * gridDim.z) {
         const float* xr = p.x[part] + static_cast<size_t>(t) * p.x_ld[part] + p.x_col[part] + static_cast<size_t>(h) * dim;
         float* yr = p.y[part] + y_off + (static_cast<size_t>(t) * heads + h) * dim;
+        if (regs) {
+            float v[8], wv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < per) {
+                    v[j] = xr[lane + j * VELOX_WARP];
+                    if (w != nullptr) wv[j] = w[lane + j * VELOX_WARP];
+                }
+            if (w != nullptr) {
+                float ss = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (j < per) ss += v[j] * v[j];
+                ss = velox_warp_sum(ss);
+                const float inv = rsqrtf(ss / dim + eps);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (j < per) v[j] = v[j] * inv * (offset + wv[j]);
+            }
+            if (HP > 0 && rope) {
+#pragma unroll
+                for (int j = 0; j < HP; ++j) {
+                    const int i = lane + j * VELOX_WARP;
+                    const float a = v[j], b = v[j + HP], c = cs[i], s = cs[half + i];
+                    v[j] = a * c - b * s;
+                    v[j + HP] = a * s + b * c;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < per) yr[lane + j * VELOX_WARP] = v[j];
+            continue;
+        }
         if (w != nullptr) {
             float ss = 0.0f;
             for (int i = lane; i < dim; i += VELOX_WARP) ss += xr[i] * xr[i];
@@ -471,9 +547,20 @@ VELOX_API int velox_portable_norm_rope(int n, const float* const* x, const long 
     }
     // rope_kernel's angle table (velox_portable_rope covers the same positions).
     const RopeTable tab = any_rope ? rope_table(pos0 + tokens + 1024, rotary_dim, theta) : RopeTable{theta, rotary_dim, nullptr, 0};
-    const dim3 grid(tokens, n);
-    norm_rope_kernel<<<grid, 256, any_rope ? rotary_dim * sizeof(float) : 0>>>(p, rotary_dim, pos0, theta, eps, params,
-                                                                                tab.table, tab.len);
+    // One warp per head: blocks of 8 warps, head groups across grid.z.
+    int max_heads = 1;
+    for (int i = 0; i < n; ++i) max_heads = heads[i] > max_heads ? heads[i] : max_heads;
+    const dim3 grid(tokens, n, (max_heads + 7) / 8);
+    const size_t smem = any_rope ? rotary_dim * sizeof(float) : 0;
+    const int hp = rotary_dim % (2 * VELOX_WARP) == 0 ? rotary_dim / (2 * VELOX_WARP) : 0;
+    if (hp == 1)
+        norm_rope_kernel<1><<<grid, 256, smem>>>(p, rotary_dim, pos0, theta, eps, params, tab.table, tab.len);
+    else if (hp == 2)
+        norm_rope_kernel<2><<<grid, 256, smem>>>(p, rotary_dim, pos0, theta, eps, params, tab.table, tab.len);
+    else if (hp == 4)
+        norm_rope_kernel<4><<<grid, 256, smem>>>(p, rotary_dim, pos0, theta, eps, params, tab.table, tab.len);
+    else
+        norm_rope_kernel<0><<<grid, 256, smem>>>(p, rotary_dim, pos0, theta, eps, params, tab.table, tab.len);
     return velox_launch_status();
 }
 
