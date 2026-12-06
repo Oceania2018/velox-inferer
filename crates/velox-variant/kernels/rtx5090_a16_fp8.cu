@@ -8,9 +8,14 @@
 // The K-slice warps of a row group meet in shared memory, and the row's BF16 scale multiplies the
 // complete dot product. Large row tiles keep the activations' L2 traffic below the weights'; matrices
 // with few row tiles split K across blocks (partial sums reduced in split order).
+//
+// Up to 8 tokens the stages hold the f32 activations themselves (F32 = true) and each B fragment
+// is rounded to bf16 as it is read: the same RNE rounding as the bf16 pre-pass, so the products are
+// bit-identical, without the pre-pass launch (the stages still fit 99 KB).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
@@ -63,13 +68,14 @@ __device__ __forceinline__ float row_scale(const A16Args& p, int row) {
     return __uint_as_float(static_cast<uint32_t>(sp[p.row_begin + row]) << 16);
 }
 
-template <int TOK, int RW, int KS, int ST>
+template <int TOK, int RW, int KS, int ST, bool F32 = false>
 struct TileGeo {
     static constexpr int R = 16 * RW;           // weight rows per block
     static constexpr int BK = KS * kWarpK;      // K per stage
-    static constexpr int AS = BK + 8;           // bf16 activation row stride (elements): spreads banks
+    static constexpr int AS = BK + 8;           // activation row stride (elements): spreads banks
+    static constexpr int ESZ = F32 ? 4 : 2;     // activation element bytes
     static constexpr int CODE = R * BK;         // bytes
-    static constexpr int STAGE = CODE + TOK * AS * 2;
+    static constexpr int STAGE = CODE + TOK * AS * ESZ;
     static constexpr int PART = KS > 1 ? RW * KS * (TOK / 8) * 32 * 16 : 0;  // cross-warp partials
     static constexpr int SMEM = ST * STAGE > PART ? ST * STAGE : PART;
     static constexpr int THREADS = RW * KS * 32;
@@ -77,10 +83,11 @@ struct TileGeo {
 
 // Split-K: blockIdx.y takes stages [y * sps, (y + 1) * sps); with several splits it writes unscaled
 // partial sums to part[y][t][row] for reduce_kernel, else the scaled outputs.
-template <int TOK, int RW, int KS, int ST>
+// F32: xb is unused, the stages take p.x (f32) and the fragments round it.
+template <int TOK, int RW, int KS, int ST, bool F32 = false>
 __global__ void __launch_bounds__(RW * KS * 32)
     a16_fp8_tile_kernel(A16Args p, const __nv_bfloat16* __restrict__ xb, float* __restrict__ part, int sps) {
-    using G = TileGeo<TOK, RW, KS, ST>;
+    using G = TileGeo<TOK, RW, KS, ST, F32>;
     extern __shared__ __align__(128) uint8_t smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, lid = lane & 3;
@@ -98,12 +105,21 @@ __global__ void __launch_bounds__(RW * KS * 32)
             const long long wr = p.row_begin + (ok ? row0 + r : 0);
             cp_async16(cs + r * G::BK + ((c ^ (r & 7)) * 16), p.w + wr * p.k + k0 + c * 16, ok);
         }
-        // Activations: TOK rows x BK bf16 (rows past m zero-filled).
-        __nv_bfloat16* as = reinterpret_cast<__nv_bfloat16*>(cs + G::CODE);
-        for (int i = tid; i < TOK * (G::BK / 8); i += G::THREADS) {
-            const int t = i / (G::BK / 8), c = i % (G::BK / 8);
-            const bool ok = t < p.m;
-            cp_async16(as + t * G::AS + c * 8, xb + static_cast<long long>(ok ? t : 0) * p.k + k0 + c * 8, ok);
+        // Activations: TOK rows x BK bf16 (F32: f32) values (rows past m zero-filled).
+        if constexpr (F32) {
+            float* as = reinterpret_cast<float*>(cs + G::CODE);
+            for (int i = tid; i < TOK * (G::BK / 4); i += G::THREADS) {
+                const int t = i / (G::BK / 4), c = i % (G::BK / 4);
+                const bool ok = t < p.m;
+                cp_async16(as + t * G::AS + c * 4, p.x + static_cast<long long>(ok ? t : 0) * p.k + k0 + c * 4, ok);
+            }
+        } else {
+            __nv_bfloat16* as = reinterpret_cast<__nv_bfloat16*>(cs + G::CODE);
+            for (int i = tid; i < TOK * (G::BK / 8); i += G::THREADS) {
+                const int t = i / (G::BK / 8), c = i % (G::BK / 8);
+                const bool ok = t < p.m;
+                cp_async16(as + t * G::AS + c * 8, xb + static_cast<long long>(ok ? t : 0) * p.k + k0 + c * 8, ok);
+            }
         }
     };
 
@@ -120,7 +136,6 @@ __global__ void __launch_bounds__(RW * KS * 32)
         if (g + ST - 1 < stages) stage((g + ST - 1) % ST, (s0 + g + ST - 1) * G::BK);
         cp_commit();
         const uint8_t* cs = smem + (g % ST) * G::STAGE;
-        const __nv_bfloat16* as = reinterpret_cast<const __nv_bfloat16*>(cs + G::CODE);
         auto pair = [&](int rr, int c) {
             return *reinterpret_cast<const uint16_t*>(cs + rr * G::BK + (((c >> 4) ^ (rr & 7)) * 16) + (c & 15));
         };
@@ -131,9 +146,18 @@ __global__ void __launch_bounds__(RW * KS * 32)
             const uint32_t a2 = e4m3x2_bf16x2(pair(r, col + 8)), a3 = e4m3x2_bf16x2(pair(r + 8, col + 8));
 #pragma unroll
             for (int nt = 0; nt < TOK / 8; ++nt) {
-                const __nv_bfloat16* xr = as + (nt * 8 + gid) * G::AS + col;
-                mma_bf16(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(xr),
-                         *reinterpret_cast<const uint32_t*>(xr + 8));
+                uint32_t b0, b1;
+                if constexpr (F32) {
+                    const float* xr = reinterpret_cast<const float*>(cs + G::CODE) + (nt * 8 + gid) * G::AS + col;
+                    const float2 lo = *reinterpret_cast<const float2*>(xr), hi = *reinterpret_cast<const float2*>(xr + 8);
+                    const __nv_bfloat162 bl = __floats2bfloat162_rn(lo.x, lo.y), bh = __floats2bfloat162_rn(hi.x, hi.y);
+                    b0 = *reinterpret_cast<const uint32_t*>(&bl), b1 = *reinterpret_cast<const uint32_t*>(&bh);
+                } else {
+                    const __nv_bfloat16* xr =
+                        reinterpret_cast<const __nv_bfloat16*>(cs + G::CODE) + (nt * 8 + gid) * G::AS + col;
+                    b0 = *reinterpret_cast<const uint32_t*>(xr), b1 = *reinterpret_cast<const uint32_t*>(xr + 8);
+                }
+                mma_bf16(acc[nt], a0, a1, a2, a3, b0, b1);
             }
         }
     }
@@ -215,18 +239,18 @@ const __nv_bfloat16* to_bf16(const A16Args& a) {
 // Row tiles below this many get their K split across blocks (about two per SM).
 constexpr int kMinBlocks = 340;
 
-template <int TOK, int RW, int KS, int ST>
+template <int TOK, int RW, int KS, int ST, bool F32 = false>
 int launch_tile(const A16Args& a) {
-    using G = TileGeo<TOK, RW, KS, ST>;
+    using G = TileGeo<TOK, RW, KS, ST, F32>;
     if (a.k % G::BK != 0) return VELOX_ERR_UNSUPPORTED;
     static bool configured = false;
     if (!configured) {
-        cudaFuncSetAttribute(a16_fp8_tile_kernel<TOK, RW, KS, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(a16_fp8_tile_kernel<TOK, RW, KS, ST, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              G::SMEM);
         configured = true;
     }
-    const __nv_bfloat16* xb = to_bf16(a);
-    if (xb == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
+    const __nv_bfloat16* xb = F32 ? nullptr : to_bf16(a);
+    if (!F32 && xb == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     const int blocks = (a.rows + G::R - 1) / G::R, total = a.k / G::BK;
     int splits = (kMinBlocks + blocks - 1) / blocks;
     splits = splits < 1 ? 1 : splits > 8 ? 8 : splits;
@@ -240,7 +264,7 @@ int launch_tile(const A16Args& a) {
         part = static_cast<float*>(parts.get(static_cast<size_t>(splits) * a.m * a.rows * sizeof(float)));
         if (part == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     }
-    a16_fp8_tile_kernel<TOK, RW, KS, ST><<<dim3(blocks, splits), G::THREADS, G::SMEM>>>(a, xb, part, sps);
+    a16_fp8_tile_kernel<TOK, RW, KS, ST, F32><<<dim3(blocks, splits), G::THREADS, G::SMEM>>>(a, xb, part, sps);
     if (splits > 1)
         reduce_kernel<<<velox_grid_1d(static_cast<long long>(a.m) * a.rows, 256), 256>>>(a, part, splits);
     return velox_launch_status();
@@ -259,7 +283,10 @@ VELOX_API int velox_5090_linear_a16_fp8(const float* x, int m, const uint8_t* w,
     // K slices up to 16 tokens; wider batches trade K slices for row groups so stages fit. From 17
     // tokens, eight row groups (128 rows a block) halve the activations each weight row costs in
     // L2 traffic: m = 48 (us) [16384,5120] 106 -> 98, [5120,6144] 47.9 -> 43.0, [5120,17408] 103 -> 90.5.
-    if (m <= 8) return launch_tile<8, 2, 8, 3>(a);
+    // Up to 8 tokens the f32 activations go straight into the stages (no bf16 pre-pass launch;
+    // bit-identical). VELOX_A16_FP8_PREPASS keeps the pre-pass (A/B).
+    static const bool prepass = getenv("VELOX_A16_FP8_PREPASS") != nullptr;
+    if (m <= 8) return prepass ? launch_tile<8, 2, 8, 3>(a) : launch_tile<8, 2, 8, 3, true>(a);
     if (m <= 16) return launch_tile<16, 2, 8, 3>(a);
     if (m <= 32) return launch_tile<32, 8, 2, 3>(a);
     return launch_tile<64, 8, 2, 3>(a);
