@@ -1016,8 +1016,11 @@ impl<B: Backend> Suite<'_, B> {
         );
         self.record(name, Some(Op::MoeExperts), &got, &want, 2e-4);
 
-        // moe_route_experts_shared: the routes from the same logits must match moe_route's bit
-        // for bit, and y the composed ops on those routes.
+        // moe_route_experts_shared (only for operands moe_experts_shared serves): the routes from
+        // the same logits must match moe_route's bit for bit, and y the composed ops on them.
+        if !fused {
+            return Ok(());
+        }
         let route = MoeRouteShape {
             rows,
             row_len: experts + 1,
