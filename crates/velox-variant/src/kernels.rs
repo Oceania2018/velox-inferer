@@ -559,6 +559,37 @@ extern "C" {
         norm: f32,
         params: *const i64,
     ) -> i32;
+    fn velox_5090_attention_sparse_verify_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_attention_sparse_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        split: i32,
+        params: *const i64,
+    ) -> i32;
     fn velox_5090_qsa_pool(
         raw: *const f32,
         weight: *const f32,
@@ -698,13 +729,13 @@ fn verify_nvfp4(s: &AttnShape) -> bool {
         && s.kv_len() <= i32::MAX as usize
 }
 
-/// From this many query tokens QSA sparse attention over an FP8 cache (head_dim 256, 8 query heads
-/// per KV head: Qwen4-35B-A3B) uses the tensor-core kernel (AttnPrecision::F16); decode and verify
-/// widths stay on the exact portable kernel.
+/// From this many query tokens QSA sparse attention over an FP8 or NVFP4 cache (head_dim 256, 8
+/// query heads per KV head: Qwen4-35B-A3B) uses the tensor-core kernels (FP8: AttnPrecision::F16;
+/// NVFP4: see [`sparse_kv`]); decode and verify widths take the f32 kernels below.
 const SPARSE_MMA_MIN_TOKENS: usize = 32;
 
 fn sparse_mma(s: &AttnShape) -> bool {
-    s.kv == KvFormat::Fp8
+    sparse_kv(s)
         && s.head_dim == 256
         && s.heads == 8 * s.kv_heads
         && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
@@ -715,11 +746,50 @@ fn sparse_mma(s: &AttnShape) -> bool {
 /// rtx5090_qsa.cu (AttnPrecision::Exact): a cluster of 8 CTAs per (KV head, token) splits the
 /// selection, each K/V row read once for the 8 heads of its group.
 fn sparse_verify(s: &AttnShape) -> bool {
-    s.kv == KvFormat::Fp8
+    sparse_kv(s)
         && s.head_dim == 256
         && s.heads == 8 * s.kv_heads
         && (1..SPARSE_MMA_MIN_TOKENS).contains(&s.tokens)
         && s.kv_len() <= i32::MAX as usize
+}
+
+/// velox_5090_attention_sparse_verify_{fp8,nvfp4}.
+type VerifySparseFn = unsafe extern "C" fn(
+    *const f32,
+    *const u8,
+    *const u8,
+    *const f32,
+    i32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    f32,
+    *const i64,
+) -> i32;
+
+/// The caches the QSA sparse attention kernels read: FP8, and NVFP4 (Qwen4-35B-A3B with
+/// `--kv-format nvfp4`) unless `VELOX_QSA_NVFP4=0` (the portable kernel, for A/B). Over NVFP4 both
+/// widths keep the portable kernel's AttnPrecision::Exact: the verify kernel is f32 throughout and
+/// the prefill kernel carries Q and the softmax weights as two f16 terms (two MMAs per product;
+/// the cached values are exact in f16). `VELOX_QSA_NVFP4_F16=1` drops the second terms at prefill
+/// widths (AttnPrecision::F16, the FP8 kernel's rounding of Q and P; A/B only).
+fn sparse_kv(s: &AttnShape) -> bool {
+    static NVFP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match s.kv {
+        KvFormat::Fp8 => true,
+        KvFormat::Nvfp4 => *NVFP4
+            .get_or_init(|| std::env::var("VELOX_QSA_NVFP4").map_or(true, |v| v != "0")),
+        _ => false,
+    }
+}
+
+/// Whether the NVFP4 prefill kernel runs its exact two-term products (see [`sparse_kv`]).
+fn sparse_nvfp4_split() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").map_or(true, |v| v != "1"))
 }
 
 /// Up to this many queries qsa_select takes rtx5090_qsa.cu's scorer and radix select.
@@ -2513,7 +2583,7 @@ impl CudaKernels for Rtx5090Kernels {
     }
 
     fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
-        if sparse_mma(s) {
+        if sparse_mma(s) && !(s.kv == KvFormat::Nvfp4 && sparse_nvfp4_split()) {
             AttnPrecision::F16
         } else {
             AttnPrecision::Exact
@@ -2537,11 +2607,22 @@ impl CudaKernels for Rtx5090Kernels {
             else {
                 return Ok(());
             };
+            let (kernel, label) = if s.kv == KvFormat::Nvfp4 {
+                (
+                    velox_5090_attention_sparse_verify_nvfp4 as VerifySparseFn,
+                    "rtx5090 attention_sparse (nvfp4 verify)",
+                )
+            } else {
+                (
+                    velox_5090_attention_sparse_verify_fp8 as VerifySparseFn,
+                    "rtx5090 attention_sparse (fp8 verify)",
+                )
+            };
             // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected
             // positions index rows below kv_len.
             return status(
                 unsafe {
-                    velox_5090_attention_sparse_verify_fp8(
+                    kernel(
                         q.as_ptr(),
                         k.as_ptr().cast(),
                         v.as_ptr().cast(),
@@ -2557,7 +2638,7 @@ impl CudaKernels for Rtx5090Kernels {
                         params,
                     )
                 },
-                "rtx5090 attention_sparse (fp8 verify)",
+                label,
             );
         }
         if !sparse_mma(&s) {
@@ -2567,6 +2648,30 @@ impl CudaKernels for Rtx5090Kernels {
         let Some(params) = portable::graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])? else {
             return Ok(());
         };
+        if s.kv == KvFormat::Nvfp4 {
+            // SAFETY: as below.
+            return status(
+                unsafe {
+                    velox_5090_attention_sparse_nvfp4(
+                        q.as_ptr(),
+                        k.as_ptr().cast(),
+                        v.as_ptr().cast(),
+                        sel.as_ptr(),
+                        to_i32("sel_len", sel_len)?,
+                        out.as_mut_ptr(),
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("kv_heads", s.kv_heads)?,
+                        to_i32("head_dim", s.head_dim)?,
+                        s.scale(),
+                        velox_core::kv::hadamard_norm(s.head_dim),
+                        i32::from(sparse_nvfp4_split()),
+                        params,
+                    )
+                },
+                "rtx5090 attention_sparse (nvfp4)",
+            );
+        }
         // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected positions
         // index rows below kv_len.
         status(

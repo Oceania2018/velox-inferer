@@ -20,7 +20,10 @@
 //   implements the portable qsa_pick_kernel's contract (ties to the lower block), selects the same
 //   blocks: the selection is bit-identical to the portable path.
 // * attention_sparse_verify_kernel is f32 throughout (AttnPrecision::Exact); only the order of the
-//   sums differs from the portable kernels.
+//   sums differs from the portable kernels. Its NVFP4 instantiation (NV) reads the 144-byte NVFP4
+//   rows instead: each value is e2m1(code) * e4m3(group scale), formed exactly (in f16, then f32)
+//   as the portable kv_load_lane forms it, and the output is rotated back by H (NVFP4 V rows are
+//   Hadamard-rotated) after the normalisation, as the portable kernel does.
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -291,7 +294,7 @@ int qsa_score_launch(const float* q, const unsigned short* pooled, float* scratc
 // them in warp order; CTA rank r then combines heads r * 8 / CS .. of the cluster's CTAs through
 // distributed shared memory, in rank order: deterministic.
 
-constexpr int kAvD = 256, kAvG = 8, kAvRow = 272;
+constexpr int kAvD = 256, kAvG = 8, kAvRow = 272, kAvRowNv = 144;  // FP8 / NVFP4 row bytes
 constexpr int kAvWarps = 8, kAvThreads = kAvWarps * VELOX_WARP;
 constexpr float kAvLog2e = 1.4426950408889634f;
 constexpr int kAvSmem = (kAvWarps + 1) * kAvG * kAvD * 4;  // warp partials + the CTA's output
@@ -305,6 +308,25 @@ __device__ __forceinline__ float2 av_e4m3x2(unsigned two) {  // low 16 bits: two
 __device__ __forceinline__ void av_decode8(uint2 w, float (&x)[8]) {
     float2 a = av_e4m3x2(w.x), b = av_e4m3x2(w.x >> 16), c = av_e4m3x2(w.y), d = av_e4m3x2(w.y >> 16);
     x[0] = a.x, x[1] = a.y, x[2] = b.x, x[3] = b.y, x[4] = c.x, x[5] = c.y, x[6] = d.x, x[7] = d.y;
+}
+
+// Eight NVFP4 values (four code bytes, element 2i in the low nibble, and their group's E4M3 scale)
+// as f32: e2m1 and e4m3 are exact in f16 and so is their product (|x| in [2^-10, 2688]), so x is
+// exactly the portable kv_load_lane's e2m1(code) * e4m3(scale).
+__device__ __forceinline__ void av_decode8_nv(unsigned codes, unsigned scale, float (&x)[8]) {
+    unsigned h[4], s2;
+    asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\ncvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\ncvt.rn.f16x2.e2m1x2 %3, b3;\n}"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(codes));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(static_cast<unsigned short>(scale * 0x101u)));
+    const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), sc));
+        x[2 * i] = f.x, x[2 * i + 1] = f.y;
+    }
 }
 
 // Sum over the warp of 8 values per lane; lane l ends with the sum of v[l / 4] (9 shuffles).
@@ -337,7 +359,8 @@ struct AvState {
 };
 
 // KC selection entries list[i .. i + KC) (KC <= 32; entries past `end` are unused slots).
-template <int KC>
+// NV: NVFP4 rows (lane l: code bytes 4l .. 4l + 3, scale byte kAvD / 2 + l / 2; no row scale).
+template <int KC, bool NV>
 __device__ __forceinline__ void av_chunk(AvState& st, const float* __restrict__ list, int i, int end,
                                          const unsigned char* __restrict__ kb, const unsigned char* __restrict__ vb,
                                          size_t stride, int lane) {
@@ -358,17 +381,27 @@ __device__ __forceinline__ void av_chunk(AvState& st, const float* __restrict__ 
         ks[c] = vs[c] = 0.0f;
         if (j[c] >= 0) {
             const size_t off = static_cast<size_t>(j[c]) * stride;
-            kr[c] = __ldg(reinterpret_cast<const uint2*>(kb + off + 8 * lane));
-            vr[c] = __ldg(reinterpret_cast<const uint2*>(vb + off + 8 * lane));
-            ks[c] = __ldg(reinterpret_cast<const float*>(kb + off + kAvD));
-            vs[c] = __ldg(reinterpret_cast<const float*>(vb + off + kAvD));
+            if constexpr (NV) {
+                kr[c].x = __ldg(reinterpret_cast<const unsigned*>(kb + off + 4 * lane));
+                vr[c].x = __ldg(reinterpret_cast<const unsigned*>(vb + off + 4 * lane));
+                kr[c].y = __ldg(kb + off + kAvD / 2 + lane / 2);
+                vr[c].y = __ldg(vb + off + kAvD / 2 + lane / 2);
+            } else {
+                kr[c] = __ldg(reinterpret_cast<const uint2*>(kb + off + 8 * lane));
+                vr[c] = __ldg(reinterpret_cast<const uint2*>(vb + off + 8 * lane));
+                ks[c] = __ldg(reinterpret_cast<const float*>(kb + off + kAvD));
+                vs[c] = __ldg(reinterpret_cast<const float*>(vb + off + kAvD));
+            }
         }
     }
     float sc[KC], mx = -INFINITY;
 #pragma unroll
     for (int c = 0; c < KC; ++c) {
         float kx[8], d[kAvG];
-        av_decode8(kr[c], kx);
+        if constexpr (NV)
+            av_decode8_nv(kr[c].x, kr[c].y, kx);
+        else
+            av_decode8(kr[c], kx);
 #pragma unroll
         for (int h = 0; h < kAvG; ++h) {
             float s = 0.0f;
@@ -376,7 +409,8 @@ __device__ __forceinline__ void av_chunk(AvState& st, const float* __restrict__ 
             for (int e = 0; e < 8; ++e) s = fmaf(st.qr[h][e], kx[e], s);
             d[h] = s;
         }
-        const float s = av_warp_sums8(d, lane) * ks[c];
+        float s = av_warp_sums8(d, lane);
+        if constexpr (!NV) s *= ks[c];
         sc[c] = j[c] >= 0 ? s : -INFINITY;
         mx = fmaxf(mx, sc[c]);
     }
@@ -401,8 +435,11 @@ __device__ __forceinline__ void av_chunk(AvState& st, const float* __restrict__ 
 #pragma unroll
     for (int c = 0; c < KC; ++c) {
         float vx[8];
-        av_decode8(vr[c], vx);
-        const float pv = p[c] * vs[c];
+        if constexpr (NV)
+            av_decode8_nv(vr[c].x, vr[c].y, vx);
+        else
+            av_decode8(vr[c], vx);
+        const float pv = NV ? p[c] : p[c] * vs[c];
 #pragma unroll
         for (int h = 0; h < kAvG; ++h) {
             const float ph = __shfl_sync(0xffffffffu, pv, 4 * h);
@@ -412,7 +449,7 @@ __device__ __forceinline__ void av_chunk(AvState& st, const float* __restrict__ 
     }
 }
 
-template <int CS>
+template <int CS, bool NV>
 __global__ void __cluster_dims__(CS, 1, 1) __launch_bounds__(kAvThreads, 1)
 attention_sparse_verify_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
                                const unsigned char* __restrict__ v, const float* __restrict__ sel, int sel_len,
@@ -462,17 +499,18 @@ attention_sparse_verify_kernel(const float* __restrict__ q, const unsigned char*
     const int base = sel_len / units, rem = sel_len % units;
     const int i0 = unit * base + min(unit, rem), i1 = i0 + base + (unit < rem ? 1 : 0);
     const float* list = sel + static_cast<size_t>(t) * sel_len;
-    const size_t stride = static_cast<size_t>(kv_heads) * kAvRow;
-    const unsigned char* kb = k + static_cast<size_t>(kvh) * kAvRow;
-    const unsigned char* vb = v + static_cast<size_t>(kvh) * kAvRow;
+    constexpr int row = NV ? kAvRowNv : kAvRow;
+    const size_t stride = static_cast<size_t>(kv_heads) * row;
+    const unsigned char* kb = k + static_cast<size_t>(kvh) * row;
+    const unsigned char* vb = v + static_cast<size_t>(kvh) * row;
     int i = i0;
 #pragma unroll 1
-    for (; i + 8 <= i1; i += 8) av_chunk<8>(st, list, i, i1, kb, vb, stride, lane);
+    for (; i + 8 <= i1; i += 8) av_chunk<8, NV>(st, list, i, i1, kb, vb, stride, lane);
     if (i + 4 <= i1) {
-        av_chunk<4>(st, list, i, i1, kb, vb, stride, lane);
+        av_chunk<4, NV>(st, list, i, i1, kb, vb, stride, lane);
         i += 4;
     }
-    if (i < i1) av_chunk<4>(st, list, i, i1, kb, vb, stride, lane);
+    if (i < i1) av_chunk<4, NV>(st, list, i, i1, kb, vb, stride, lane);
     // Warps -> CTA: a common maximum per head, the rescaled partials, summed in warp order.
     if (lane % 4 == 0) {
         wm[warp][lane / 4] = st.m;
@@ -529,23 +567,59 @@ attention_sparse_verify_kernel(const float* __restrict__ q, const unsigned char*
             float o = 0.0f;
 #pragma unroll
             for (int c = 0; c < CS; ++c) o += wgt[c] * cluster.map_shared_rank(os, c)[h * kAvD + d];
-            out[(head0 + h) * kAvD + d] = o * inv;
+            if constexpr (NV)
+                slab[hh * kAvD + d] = o * inv;  // the warp partials are consumed: os holds their sum
+            else
+                out[(head0 + h) * kAvD + d] = o * inv;
+        }
+    }
+    if constexpr (NV) {
+        // NVFP4 V rows are rotated: the output is H times the normalised accumulator.
+        __syncthreads();
+        if (warp < HPR) {
+            float x[kAvD / VELOX_WARP];
+#pragma unroll
+            for (int p = 0; p < kAvD / VELOX_WARP; ++p) x[p] = slab[warp * kAvD + lane + p * VELOX_WARP];
+            kv_hadamard<kAvD / VELOX_WARP>(x, lane, norm);
+            const int h = rank * HPR + warp;
+#pragma unroll
+            for (int p = 0; p < kAvD / VELOX_WARP; ++p) out[(head0 + h) * kAvD + lane + p * VELOX_WARP] = x[p];
         }
     }
     cluster.sync();  // peers' shared memory stays alive until every rank has read it
 }
 
-template <int CS>
+template <int CS, bool NV>
 int attention_sparse_verify_launch(const float* q, const unsigned char* k, const unsigned char* v, const float* sel,
                                    int sel_len, float* out, int tokens, int heads, int kv_heads, float scale,
                                    float norm, const long long* pp) {
     static std::once_flag once;
     std::call_once(once, [] {
-        cudaFuncSetAttribute(attention_sparse_verify_kernel<CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAvSmem);
+        cudaFuncSetAttribute(attention_sparse_verify_kernel<CS, NV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kAvSmem);
     });
-    attention_sparse_verify_kernel<CS><<<dim3(CS * kv_heads, tokens), kAvThreads, kAvSmem>>>(
+    attention_sparse_verify_kernel<CS, NV><<<dim3(CS * kv_heads, tokens), kAvThreads, kAvSmem>>>(
         q, k, v, sel, sel_len, out, heads, kv_heads, scale, norm, pp);
     return velox_launch_status();
+}
+
+// The cluster size keeps the grid near one wave of one CTA per SM.
+template <bool NV>
+int attention_sparse_verify_dispatch(const float* q, const unsigned char* k, const unsigned char* v,
+                                     const float* sel, int sel_len, float* out, int tokens, int heads, int kv_heads,
+                                     float scale, float norm, const long long* pp) {
+    static int sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        return n > 0 ? n : 170;
+    }();
+    const int pairs = tokens * kv_heads;
+    if (pairs * 8 <= sms)
+        return attention_sparse_verify_launch<8, NV>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
+    if (pairs * 4 <= sms)
+        return attention_sparse_verify_launch<4, NV>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
+    return attention_sparse_verify_launch<2, NV>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
 }
 
 // ---- qsa_pool over bf16 caches ----
@@ -709,14 +783,19 @@ extern "C" int velox_5090_attention_sparse_verify_fp8(const float* q, const unsi
     if (head_dim != kAvD || kv_heads < 1 || heads != kAvG * kv_heads || tokens < 1 || tokens > 31 || sel_len < 1 ||
         kv_row_bytes(VELOX_KV_FP8, head_dim) != kAvRow)
         return VELOX_ERR_UNSUPPORTED;
-    static int sms = [] {
-        int dev = 0, n = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        return n > 0 ? n : 170;
-    }();
-    const int pairs = tokens * kv_heads;
-    if (pairs * 8 <= sms) return attention_sparse_verify_launch<8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
-    if (pairs * 4 <= sms) return attention_sparse_verify_launch<4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
-    return attention_sparse_verify_launch<2>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm, pp);
+    return attention_sparse_verify_dispatch<false>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm,
+                                                   pp);
+}
+
+// The same over an NVFP4 cache (K and V rows Hadamard-rotated, E4M3 scale per 16 values),
+// AttnPrecision::Exact.
+extern "C" int velox_5090_attention_sparse_verify_nvfp4(const float* q, const unsigned char* k,
+                                                        const unsigned char* v, const float* sel, int sel_len,
+                                                        float* out, int tokens, int heads, int kv_heads, int head_dim,
+                                                        float scale, float norm, const long long* pp) {
+    if (head_dim != kAvD || kv_heads < 1 || heads != kAvG * kv_heads || tokens < 1 || tokens > 31 || sel_len < 1 ||
+        kv_row_bytes(VELOX_KV_NVFP4, head_dim) != kAvRowNv)
+        return VELOX_ERR_UNSUPPORTED;
+    return attention_sparse_verify_dispatch<true>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, scale, norm,
+                                                  pp);
 }

@@ -234,6 +234,280 @@ sparse_attn_fp8_kernel(const float* __restrict__ q, const unsigned char* __restr
     }
 }
 
+// ---- NVFP4 cache ----
+//
+// The same schedule over an NVFP4 cache (144-byte rows: 128 code bytes, element 2i in the low nibble,
+// then one E4M3 scale per 16 values; K and V Hadamard-rotated). A cached value e2m1(code) *
+// e4m3(scale) is exact in f16 (|x| in [2^-10, 2688], at most 6 significant bits), so both products
+// read the cache exactly. With SPLIT (the default, AttnPrecision::Exact) the f32 operands are carried
+// as two f16 terms, hi = f16(x) and lo = f16(x - hi), so each product is two MMAs and only the f32
+// accumulation order differs from the portable kernel: Q per head times 2^e (amax below 2^14, the
+// score times 2^-e after the MMAs; powers of two are exact) and the softmax weights times 2^8 (the
+// output times 2^-8) keep the lo terms clear of f16 subnormals. Without SPLIT (VELOX_QSA_NVFP4_F16=1,
+// AttnPrecision::F16) only the hi terms run, as the FP8 kernel rounds Q and P.
+//
+// Score product: lane (g, qd) holds K rows g and g + 8 and reads channels 64 qd .. 64 qd + 63 of
+// each (32 code bytes, 4 scale bytes); channel step i takes channels 64 qd + 4 i + 0..3 (A's k 2qd,
+// 2qd + 1 and 2qd + 8, 2qd + 9), and Q follows the same order. Value product: as the FP8 kernel,
+// output row r of tile mt is channel 32 (r % 8) + 2 mt + r / 8, i.e. byte mt of the 16 code bytes
+// 16 g .. 16 g + 15 lane g reads of V rows 2q, 2q + 1, 2q + 8, 2q + 9 (low nibble: row g, high:
+// row g + 8). The accumulated output is rotated back by H (V rows are rotated) before the store.
+constexpr int kSpRowNv = 144;
+
+// Eight E2M1 codes (even element in the low nibble) as four f16x2 words, in element order.
+__device__ __forceinline__ void sp_e2m1x8(uint32_t x, uint32_t (&h)[4]) {
+    asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\ncvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\ncvt.rn.f16x2.e2m1x2 %3, b3;\n}"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(x));
+}
+
+// x * 2^e for an integer e in [-126, 127] (exact unless the result leaves the normal range).
+__device__ __forceinline__ float sp_pow2(int e) { return __uint_as_float(static_cast<uint32_t>(127 + e) << 23); }
+
+// f16x2 of (lo, hi) and of the remainders (lo - f16(lo), hi - f16(hi)) (exact in f32).
+__device__ __forceinline__ void sp_split(float lo, float hi, uint32_t& h, uint32_t& l) {
+    const __half2 x = __floats2half2_rn(lo, hi);
+    const float2 r = __half22float2(x);
+    h = *reinterpret_cast<const uint32_t*>(&x);
+    l = sp_pack(lo - r.x, hi - r.y);
+}
+
+template <bool SPLIT>
+__global__ void __launch_bounds__(kSpThreads, 2)
+sparse_attn_nvfp4_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
+                         const unsigned char* __restrict__ v, const float* __restrict__ sel, int sel_len,
+                         float* __restrict__ out, int heads, int kv_heads, float scale, float norm,
+                         const long long* __restrict__ pp) {
+    __shared__ float4 qs4[kSpG * kSpD / 4];
+    __shared__ float os[kSpG * kSpOPad];
+    __shared__ float wm[kSpWarps][kSpG], wl[kSpWarps][kSpG];
+    __shared__ int qe[kSpG];
+    if (pp != nullptr) {
+        k = reinterpret_cast<const unsigned char*>(pp[0]);
+        v = reinterpret_cast<const unsigned char*>(pp[1]);
+    }
+    float* qs = reinterpret_cast<float*>(qs4);
+    const int kvh = blockIdx.x, t = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP;
+    const int g = lane / 4, qd = lane % 4;
+    const size_t head0 = static_cast<size_t>(t) * heads + static_cast<size_t>(kvh) * kSpG;
+    // The group's queries, rotated as the cache's K, times scale * log2(e); per head the power of
+    // two that brings its largest magnitude just below 2^14.
+    for (int h = warp; h < kSpG; h += kSpWarps) {
+        float x[kSpD / VELOX_WARP];
+#pragma unroll
+        for (int p = 0; p < kSpD / VELOX_WARP; ++p) x[p] = q[(head0 + h) * kSpD + lane + p * VELOX_WARP] * scale;
+        kv_hadamard<kSpD / VELOX_WARP>(x, lane, norm);
+        float amax = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kSpD / VELOX_WARP; ++p) {
+            x[p] *= kLog2e;
+            qs[h * kSpD + lane + p * VELOX_WARP] = x[p];
+            amax = fmaxf(amax, fabsf(x[p]));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (lane == 0) {
+            int e = 0;
+            if (SPLIT && amax > 0.0f && amax < INFINITY) {
+                int ex;
+                frexpf(amax, &ex);  // amax < 2^ex
+                e = max(-100, min(100, 14 - ex));
+            }
+            qe[h] = e;
+        }
+    }
+    __syncthreads();
+    uint32_t qh[16][2], ql[16][2];
+    {
+        const float sg = sp_pow2(qe[g]);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 x = *reinterpret_cast<const float4*>(qs + g * kSpD + 64 * qd + 4 * i);
+            if (SPLIT) {
+                sp_split(x.x * sg, x.y * sg, qh[i][0], ql[i][0]);
+                sp_split(x.z * sg, x.w * sg, qh[i][1], ql[i][1]);
+            } else {
+                qh[i][0] = sp_pack(x.x, x.y);
+                qh[i][1] = sp_pack(x.z, x.w);
+                ql[i][0] = ql[i][1] = 0u;
+            }
+        }
+    }
+    // Score columns: heads 2 qd, 2 qd + 1.
+    const float u0 = sp_pow2(-qe[2 * qd]), u1 = sp_pow2(-qe[2 * qd + 1]);
+    constexpr float kPScale = SPLIT ? 256.0f : 1.0f;
+    float o[16][4];
+#pragma unroll
+    for (int mt = 0; mt < 16; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;  // heads 2 qd, 2 qd + 1
+    const float* list = sel + static_cast<size_t>(t) * sel_len;
+    const size_t stride = static_cast<size_t>(kv_heads) * kSpRowNv;
+    const unsigned char* kb = k + static_cast<size_t>(kvh) * kSpRowNv;
+    const unsigned char* vb = v + static_cast<size_t>(kvh) * kSpRowNv;
+    for (int base = warp * 16; base < sel_len; base += kSpWarps * 16) {
+        const int mine = base + (lane & 15) < sel_len ? static_cast<int>(__float_as_uint(list[base + (lane & 15)])) : -1;
+        const int jk0 = __shfl_sync(0xffffffffu, mine, g), jk1 = __shfl_sync(0xffffffffu, mine, g + 8);
+        int jv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) jv[e] = __shfl_sync(0xffffffffu, mine, 2 * qd + (e & 1) + 8 * (e >> 1));
+        // Every byte this lane needs, requested at once.
+        uint4 kr[2][2], vr[4];
+        uint32_t ksc[2], vsc[4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int j = r == 0 ? jk0 : jk1;
+            const unsigned char* row = kb + static_cast<size_t>(j < 0 ? 0 : j) * stride;
+            const uint4* p = reinterpret_cast<const uint4*>(row + 32 * qd);
+            kr[r][0] = j >= 0 ? __ldg(p) : make_uint4(0u, 0u, 0u, 0u);
+            kr[r][1] = j >= 0 ? __ldg(p + 1) : make_uint4(0u, 0u, 0u, 0u);
+            ksc[r] = j >= 0 ? __ldg(reinterpret_cast<const uint32_t*>(row + kSpD / 2 + 4 * qd)) : 0u;
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const unsigned char* row = vb + static_cast<size_t>(jv[e] < 0 ? 0 : jv[e]) * stride;
+            vr[e] = jv[e] >= 0 ? __ldg(reinterpret_cast<const uint4*>(row + 16 * g)) : make_uint4(0u, 0u, 0u, 0u);
+            vsc[e] = jv[e] >= 0 ? __ldg(reinterpret_cast<const unsigned short*>(row + kSpD / 2 + 2 * g)) : 0u;
+        }
+        // Scores (log2 domain): rows keys g / g + 8, columns heads 2 qd, 2 qd + 1.
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int gi = 0; gi < 4; ++gi) {  // scale group 4 qd + gi: channel steps 4 gi .. 4 gi + 3
+            const uint32_t s0 = sp_e4m3x2(((ksc[0] >> (8 * gi)) & 0xffu) * 0x101u);
+            const uint32_t s1 = sp_e4m3x2(((ksc[1] >> (8 * gi)) & 0xffu) * 0x101u);
+#pragma unroll
+            for (int hw = 0; hw < 2; ++hw) {  // code word 2 gi + hw: channel steps 4 gi + 2 hw, + 1
+                const int w = 2 * gi + hw;
+                const uint32_t w0 = reinterpret_cast<const uint32_t*>(&kr[0][w / 4])[w % 4];
+                const uint32_t w1 = reinterpret_cast<const uint32_t*>(&kr[1][w / 4])[w % 4];
+                uint32_t c0[4], c1[4];
+                sp_e2m1x8(w0, c0);
+                sp_e2m1x8(w1, c1);
+#pragma unroll
+                for (int ii = 0; ii < 2; ++ii) {
+                    const int i = 2 * w + ii;
+                    const uint32_t a0 = sp_hmul2(c0[2 * ii], s0), a1 = sp_hmul2(c1[2 * ii], s1);
+                    const uint32_t a2 = sp_hmul2(c0[2 * ii + 1], s0), a3 = sp_hmul2(c1[2 * ii + 1], s1);
+                    sp_mma(s, a0, a1, a2, a3, qh[i][0], qh[i][1]);
+                    if (SPLIT) sp_mma(s, a0, a1, a2, a3, ql[i][0], ql[i][1]);
+                }
+            }
+        }
+        s[0] = jk0 >= 0 ? s[0] * u0 : -INFINITY;
+        s[1] = jk0 >= 0 ? s[1] * u1 : -INFINITY;
+        s[2] = jk1 >= 0 ? s[2] * u0 : -INFINITY;
+        s[3] = jk1 >= 0 ? s[3] * u1 : -INFINITY;
+        float x0 = fmaxf(s[0], s[2]), x1 = fmaxf(s[1], s[3]);
+#pragma unroll
+        for (int off = 4; off < VELOX_WARP; off <<= 1) {
+            x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, off));
+            x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, off));
+        }
+        const float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1);
+        const float z0 = n0 == -INFINITY ? 0.0f : n0, z1 = n1 == -INFINITY ? 0.0f : n1;
+        const float c0 = exp2f(m0 - z0), c1 = exp2f(m1 - z1);
+        m0 = n0, m1 = n1;
+        const float p0 = exp2f(s[0] - z0), p1 = exp2f(s[1] - z1), p2 = exp2f(s[2] - z0), p3 = exp2f(s[3] - z1);
+        l0 = l0 * c0 + p0 + p2;
+        l1 = l1 * c1 + p1 + p3;
+#pragma unroll
+        for (int mt = 0; mt < 16; ++mt) {
+            o[mt][0] *= c0, o[mt][1] *= c1, o[mt][2] *= c0, o[mt][3] *= c1;
+        }
+        // P^T in the B layout: keys 2 qd, 2 qd + 1 (and + 8) of head g.
+        uint32_t ph01, ph23, pl01 = 0u, pl23 = 0u;
+        if (SPLIT) {
+            sp_split(p0 * kPScale, p1 * kPScale, ph01, pl01);
+            sp_split(p2 * kPScale, p3 * kPScale, ph23, pl23);
+        } else {
+            ph01 = sp_pack(p0, p1);
+            ph23 = sp_pack(p2, p3);
+        }
+        const uint32_t bh0 = sp_trans(ph01), bh1 = sp_trans(ph23);
+        const uint32_t bl0 = SPLIT ? sp_trans(pl01) : 0u, bl1 = SPLIT ? sp_trans(pl23) : 0u;
+        // Scales of keys (2q, 2q + 1) and (2q + 8, 2q + 9) for channel groups 2 g and 2 g + 1.
+        uint32_t sc01[2], sc23[2];
+#pragma unroll
+        for (int gi = 0; gi < 2; ++gi) {
+            sc01[gi] = sp_e4m3x2(((vsc[0] >> (8 * gi)) & 0xffu) | (((vsc[1] >> (8 * gi)) & 0xffu) << 8));
+            sc23[gi] = sp_e4m3x2(((vsc[2] >> (8 * gi)) & 0xffu) | (((vsc[3] >> (8 * gi)) & 0xffu) << 8));
+        }
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {  // code bytes 4 w .. 4 w + 3: tiles mt = 4 w ..
+            const uint32_t v0 = reinterpret_cast<const uint32_t*>(&vr[0])[w];
+            const uint32_t v1 = reinterpret_cast<const uint32_t*>(&vr[1])[w];
+            const uint32_t v2 = reinterpret_cast<const uint32_t*>(&vr[2])[w];
+            const uint32_t v3 = reinterpret_cast<const uint32_t*>(&vr[3])[w];
+            // Byte b of lo*: low nibble from the first key, high nibble from the second (row g);
+            // hi*: their high nibbles (row g + 8).
+            uint32_t lo01[4], hi01[4], lo23[4], hi23[4];
+            sp_e2m1x8((v0 & 0x0f0f0f0fu) | ((v1 << 4) & 0xf0f0f0f0u), lo01);
+            sp_e2m1x8(((v0 >> 4) & 0x0f0f0f0fu) | (v1 & 0xf0f0f0f0u), hi01);
+            sp_e2m1x8((v2 & 0x0f0f0f0fu) | ((v3 << 4) & 0xf0f0f0f0u), lo23);
+            sp_e2m1x8(((v2 >> 4) & 0x0f0f0f0fu) | (v3 & 0xf0f0f0f0u), hi23);
+            const uint32_t s01 = sc01[w / 2], s23 = sc23[w / 2];  // group 2 g + mt / 8
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int mt = 4 * w + b;
+                const uint32_t a0 = sp_hmul2(lo01[b], s01), a1 = sp_hmul2(hi01[b], s01);
+                const uint32_t a2 = sp_hmul2(lo23[b], s23), a3 = sp_hmul2(hi23[b], s23);
+                sp_mma(o[mt], a0, a1, a2, a3, bh0, bh1);
+                if (SPLIT) sp_mma(o[mt], a0, a1, a2, a3, bl0, bl1);
+            }
+        }
+    }
+    // Merge the warps in order: a common maximum per head, then the rescaled sums.
+#pragma unroll
+    for (int off = 4; off < VELOX_WARP; off <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, off);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, off);
+    }
+    if (g == 0) {
+        wm[warp][2 * qd] = m0, wm[warp][2 * qd + 1] = m1;
+        wl[warp][2 * qd] = l0, wl[warp][2 * qd + 1] = l1;
+    }
+    __syncthreads();
+    float mx0 = -INFINITY, mx1 = -INFINITY, lt0 = 0.0f, lt1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kSpWarps; ++w) mx0 = fmaxf(mx0, wm[w][2 * qd]), mx1 = fmaxf(mx1, wm[w][2 * qd + 1]);
+    const float v0 = mx0 == -INFINITY ? 0.0f : mx0, v1 = mx1 == -INFINITY ? 0.0f : mx1;
+#pragma unroll
+    for (int w = 0; w < kSpWarps; ++w) {
+        lt0 += wl[w][2 * qd] * exp2f(wm[w][2 * qd] - v0);
+        lt1 += wl[w][2 * qd + 1] * exp2f(wm[w][2 * qd + 1] - v1);
+    }
+    constexpr float kPInv = 1.0f / kPScale;
+    const float f0 = exp2f(m0 - v0) / (lt0 > 0.0f ? lt0 : 1.0f) * kPInv;
+    const float f1 = exp2f(m1 - v1) / (lt1 > 0.0f ? lt1 : 1.0f) * kPInv;
+    for (int w = 0; w < kSpWarps; ++w) {
+        if (warp == w) {
+#pragma unroll
+            for (int mt = 0; mt < 16; ++mt) {
+                const int d = 32 * g + 2 * mt;
+                float* h0 = os + (2 * qd) * kSpOPad + d;
+                float* h1 = os + (2 * qd + 1) * kSpOPad + d;
+                if (w == 0) {
+                    h0[0] = o[mt][0] * f0, h1[0] = o[mt][1] * f1, h0[1] = o[mt][2] * f0, h1[1] = o[mt][3] * f1;
+                } else {
+                    h0[0] += o[mt][0] * f0, h1[0] += o[mt][1] * f1, h0[1] += o[mt][2] * f0, h1[1] += o[mt][3] * f1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // V rows are rotated: the output is H times the normalised accumulator.
+    for (int h = warp; h < kSpG; h += kSpWarps) {
+        float x[kSpD / VELOX_WARP];
+#pragma unroll
+        for (int p = 0; p < kSpD / VELOX_WARP; ++p) x[p] = os[h * kSpOPad + lane + p * VELOX_WARP];
+        kv_hadamard<kSpD / VELOX_WARP>(x, lane, norm);
+#pragma unroll
+        for (int p = 0; p < kSpD / VELOX_WARP; ++p) out[(head0 + h) * kSpD + lane + p * VELOX_WARP] = x[p];
+    }
+}
+
 }  // namespace
 
 // attention_sparse over an FP8 cache (rows rotated as velox_core::kv describes) for head_dim 256
@@ -248,5 +522,24 @@ extern "C" int velox_5090_attention_sparse_fp8(const float* q, const unsigned ch
         return VELOX_ERR_UNSUPPORTED;
     sparse_attn_fp8_kernel<<<dim3(kv_heads, tokens), kSpThreads>>>(q, k, v, sel, sel_len, out, heads, kv_heads, scale,
                                                                    norm, pp);
+    return velox_launch_status();
+}
+
+// attention_sparse over an NVFP4 cache for head_dim 256 and heads == 8 * kv_heads (Qwen4-35B-A3B's
+// QSA layers at prefill widths); anything else is VELOX_ERR_UNSUPPORTED. `split`: the exact
+// two-term products (AttnPrecision::Exact), else f16 Q and P (AttnPrecision::F16). pp, when not
+// null, holds the staged cache pointers (graph steps).
+extern "C" int velox_5090_attention_sparse_nvfp4(const float* q, const unsigned char* k, const unsigned char* v,
+                                                 const float* sel, int sel_len, float* out, int tokens, int heads,
+                                                 int kv_heads, int head_dim, float scale, float norm, int split,
+                                                 const long long* pp) {
+    if (head_dim != kSpD || kv_heads < 1 || heads != kSpG * kv_heads || tokens < 1 || tokens > 65535 ||
+        sel_len < 1 || kv_row_bytes(VELOX_KV_NVFP4, head_dim) != kSpRowNv)
+        return VELOX_ERR_UNSUPPORTED;
+    const dim3 grid(kv_heads, tokens);
+    if (split)
+        sparse_attn_nvfp4_kernel<true><<<grid, kSpThreads>>>(q, k, v, sel, sel_len, out, heads, kv_heads, scale, norm, pp);
+    else
+        sparse_attn_nvfp4_kernel<false><<<grid, kSpThreads>>>(q, k, v, sel, sel_len, out, heads, kv_heads, scale, norm, pp);
     return velox_launch_status();
 }
