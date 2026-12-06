@@ -21,11 +21,12 @@ The two KV formats score the same on a 12-session regression set.
 
 Also new:
 - `tool_choice` "required" or a named function forces the call tag;
-- `--draft-tau`;
+- `--draft-tau` (opt-in; 0.3 for Qwen4, off by default);
 - power-of-two KV graph buckets;
 - `serve` defaults `CUDA_MODULE_LOADING=EAGER`.
 
-Qwen3.8-27B outputs are unchanged.
+Qwen3.8-27B: same accuracy and speed on a replay A/B against the rtx-5090-32g tip. Outputs differ
+only at rounding level, because the graph KV buckets now round up to a power of two.
 
 ## 2026-11-30 · #82 · feat: the System One log line shows the depth
 `[systemone] answered in X ms` (printed with `VELOX_DEBUG_PREFIX`) now ends with the decoder layers

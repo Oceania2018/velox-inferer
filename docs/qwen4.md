@@ -16,7 +16,7 @@ velox serves `Qwen4MoeForCausalLM` (Qwen4-35B-A3B) from NInfer's converted artif
 ```
 velox serve --artifact /models/qwen4_35b_a3b.ninfer --model-id qwen4-35b-a3b \
   --max-context 131072 --max-concurrency 2 --kv-format nvfp4 --dflash-drafts 7 \
-  --host-context-mib 8192
+  --host-context-mib 8192 --draft-tau 0.3
 ```
 
 Set `VELOX_WARM_LONG=1 VELOX_GRAPH_REUSE=1` in the environment. They record the decode graphs at
@@ -62,7 +62,8 @@ What moved it:
   into the route kernel, and the shared down projection runs inside the routed down kernel. A
   verify round launches 919 kernels, down from 1,395.
 - **Graphs.** Power-of-two KV buckets: one recording per 16-32K of context.
-- **`--draft-tau 0.3`.** Verifies only the drafts the drafter is confident of.
+- **`--draft-tau 0.3`.** Verifies only the drafts the drafter is confident of. It is off by default:
+  on Qwen3.8-27B with DSpine it cost one CUA session 37% of its decode rate.
 
 ## Accuracy
 
