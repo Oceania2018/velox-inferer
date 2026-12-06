@@ -193,6 +193,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // A server loads every kernel at CUDA init. With lazy loading (the default) the first launch
+    // of a kernel loads its module mid-request; under WSL, on a device the attention pool has
+    // nearly filled, that allocation stalled one Qwen4 CUA step for 16 s (a 42-token prefill
+    // chunk was the first to pick the small MoE tile). Must precede CUDA init; an explicit
+    // setting wins.
+    if args.command.as_deref() == Some("serve")
+        && std::env::var_os("CUDA_MODULE_LOADING").is_none()
+    {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
     match run(&args) {
         Ok(code) => code,
         Err(e) => {

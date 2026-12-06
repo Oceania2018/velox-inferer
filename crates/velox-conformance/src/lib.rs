@@ -2848,14 +2848,48 @@ impl<B: Backend> Suite<'_, B> {
         policy: ActPolicy,
         down_policy: ActPolicy,
     ) -> Result<()> {
+        self.moe_experts_in(
+            gate_fmt,
+            down_fmt,
+            experts,
+            width,
+            hidden,
+            rows,
+            k,
+            policy,
+            down_policy,
+            false,
+        )
+    }
+
+    /// [`Self::moe_experts`] with the records in system RAM (packed matrices), or with
+    /// `device_records` in device memory with each matrix 256-aligned in its record (the Qwen4
+    /// loader's layout).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_in(
+        &mut self,
+        gate_fmt: WeightFormat,
+        down_fmt: WeightFormat,
+        experts: usize,
+        width: usize,
+        hidden: usize,
+        rows: usize,
+        k: usize,
+        policy: ActPolicy,
+        down_policy: ActPolicy,
+        device_records: bool,
+    ) -> Result<()> {
         let gb = gate_fmt.payload_bytes(width, hidden);
         let db = down_fmt.payload_bytes(hidden, width);
-        let record_bytes = (2 * gb + db).div_ceil(16) * 16;
+        let al = |x: usize| if device_records { x.div_ceil(256) * 256 } else { x };
+        let offs = [0, al(gb), 2 * al(gb)];
+        let record_bytes = (offs[2] + db).div_ceil(16) * 16;
         let mut records = vec![0u8; experts * record_bytes];
         for rec in records.chunks_exact_mut(record_bytes) {
             rec[..gb].copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
-            rec[gb..2 * gb].copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
-            rec[2 * gb..2 * gb + db].copy_from_slice(&random_weight(
+            rec[offs[1]..offs[1] + gb]
+                .copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
+            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(
                 &mut self.rng,
                 down_fmt,
                 hidden,
@@ -2894,12 +2928,16 @@ impl<B: Backend> Suite<'_, B> {
             k,
         };
         let (gate, up, down) = (
-            mat(gate_fmt, 0, width, hidden),
-            mat(gate_fmt, gb, width, hidden),
-            mat(down_fmt, 2 * gb, hidden, width),
+            mat(gate_fmt, offs[0], width, hidden),
+            mat(gate_fmt, offs[1], width, hidden),
+            mat(down_fmt, offs[2], hidden, width),
         );
         let (rd, sd, md) = (
-            self.b.upload_bytes_host(&records)?,
+            if device_records {
+                self.b.upload_bytes(&records)?
+            } else {
+                self.b.upload_bytes_host(&records)?
+            },
             self.b.upload_bytes(&slots)?,
             self.b.upload(&map)?,
         );
@@ -2940,9 +2978,10 @@ impl<B: Backend> Suite<'_, B> {
             .moe_experts(&xd, &idd, &wd, &bank, &mut yd, &mut scratch, rows, k)?;
         let got = fetch(self.b, &yd, rows * hidden)?;
         let name = format!(
-            "moe_experts {}/{} experts={experts} [{width},{hidden}] rows={rows} k={k}{}",
+            "moe_experts {}/{} experts={experts} [{width},{hidden}] rows={rows} k={k}{}{}",
             gate_fmt.name(),
             down_fmt.name(),
+            if device_records { " device records" } else { "" },
             if act == ActQuant::Exact {
                 ""
             } else {
@@ -3644,16 +3683,23 @@ fn moe_reference(
             .sum()
     };
     let mut y = vec![0.0f32; rows * hidden];
+    // Each expert decoded once (prefill cases route thousands of pairs).
+    let experts = records.len() / record_bytes;
+    let mut decoded: Vec<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> = vec![None; experts];
     for r in 0..rows {
         let mut xq = x[r * hidden..(r + 1) * hidden].to_vec();
         quantize_activations(&mut xq, hidden, act);
         let mut acc = vec![0f64; hidden];
         for j in 0..k {
             let e = ids[r * k + j].to_bits() as usize;
-            let rec = &records[e * record_bytes..(e + 1) * record_bytes];
-            let dec =
-                |m: &ExpertMatrix| decode_rows(m.format, &rec[m.offset..], m.rows, m.k, 0, m.rows);
-            let (g, u, dn) = (dec(&gate)?, dec(&up)?, dec(&down)?);
+            if decoded[e].is_none() {
+                let rec = &records[e * record_bytes..(e + 1) * record_bytes];
+                let dec = |m: &ExpertMatrix| {
+                    decode_rows(m.format, &rec[m.offset..], m.rows, m.k, 0, m.rows)
+                };
+                decoded[e] = Some((dec(&gate)?, dec(&up)?, dec(&down)?));
+            }
+            let (g, u, dn) = decoded[e].as_ref().unwrap();
             let mut h: Vec<f32> = (0..width)
                 .map(|i| {
                     let a = dot(&xq, &g[i * hidden..(i + 1) * hidden]);
@@ -4656,6 +4702,15 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             s.moe_experts(Nvfp4, Nvfp4, 41, 512, 2048, rows, 8, a4x, a4h)?;
         }
         s.moe_experts(Nvfp4, Nvfp4, 41, 1024, 1024, 7, 10, a4x, a4h)?;
+        // The same in device records (every expert device-resident, some through slots): prefill
+        // widths take the native FP4 x FP4 grouped GEMMs (32-, 64- and 128-pair jobs), up to a
+        // whole 2048-token chunk over all 256 experts.
+        for rows in [16, 17, 40, 300] {
+            s.moe_experts_in(Nvfp4, Nvfp4, 41, 512, 2048, rows, 8, a4x, a4h, true)?;
+        }
+        for rows in [520, 2048] {
+            s.moe_experts_in(Nvfp4, Nvfp4, 256, 512, 2048, rows, 8, a4x, a4h, true)?;
+        }
         // The MTP head's IQ4_NL experts at decode, verify and prefill widths.
         use velox_core::ggml::GgmlType::Iq4Nl;
         for rows in [1, 2, 4, 16, 40] {
