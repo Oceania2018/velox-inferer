@@ -430,6 +430,7 @@ extern "C" {
         y: *mut f32,
     ) -> i32;
     fn velox_5090_linears_a4(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxA4Part) -> i32;
+    fn velox_5090_linears_stream(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxStreamPart) -> i32;
     fn velox_5090_swiglu_down_a4(
         x: *const f32,
         m: i32,
@@ -823,6 +824,39 @@ struct VeloxA4Part {
     rows: i32,
     input_divisor: f32,
     y: *mut f32,
+}
+
+/// One FP8 projection of `velox_5090_linears_stream` (C layout `VeloxStreamPart`).
+#[repr(C)]
+struct VeloxStreamPart {
+    w: *const u8,
+    parent_rows: i64,
+    row_begin: i64,
+    rows: i32,
+    y: *mut f32,
+    ld: i64,
+}
+
+/// Projections one `velox_5090_linears_stream` launch takes (rtx5090_stream_group.cu's table).
+const STREAM_GROUP_MAX_PARTS: usize = 8;
+
+/// Whether a `linears` part joins the grouped FP8 stream launch at `m` tokens: an FP8 row-scaled
+/// view `linear` would run with bf16 activations (the a16-FP8 or stream kernel), at the stream
+/// kernel's widths. Grouping the projections of one input fills the GPU where each alone is too
+/// small to (Qwen4 attention: q, gate, k, v and the indexer's two, 9856 rows of K 2048, m=8: 29.5
+/// us in six launches). Gated to K <= `STREAM_GROUP_MAX_K` (Qwen4's hidden 2048 and its 4096-wide
+/// inputs): Qwen3.8-27B's projections (K 5120) keep their measured kernels. `VELOX_NO_STREAM_GROUP`
+/// keeps one launch per projection (A/B).
+const STREAM_GROUP_MAX_K: usize = 4096;
+
+fn stream_group(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_GROUP").is_none())
+        && act == ActQuant::Bf16
+        && w.format == WeightFormat::Fp8RowBf16
+        && (2..=STREAM_MAX_M).contains(&m)
+        && w.k % 64 == 0
+        && w.k <= STREAM_GROUP_MAX_K
 }
 
 /// VELOX_LINEARS_A4=0: every NVFP4 projection of a `linears` call quantizes x itself (A/B; one
@@ -2431,10 +2465,19 @@ impl CudaKernels for Rtx5090Kernels {
                             && matches!(self.linear_act(&p.w, m), ActQuant::Nvfp4 { .. })
                     })
                     .count()
-                    > 1);
+                    > 1)
+            // FP8 projections at decode / verify widths: one grouped stream launch.
+            || parts()
+                .filter(|(p, _)| stream_group(self.linear_act(&p.w, m), &p.w, m))
+                .count()
+                > 1;
         let ranges = parts().any(|(p, ld)| !linear_part_whole(p, ld));
         (shared || ranges)
-            && parts().all(|(p, ld)| linears_in_place(&p.w, m) || linear_part_whole(p, ld))
+            && parts().all(|(p, ld)| {
+                linears_in_place(&p.w, m)
+                    || linear_part_whole(p, ld)
+                    || stream_group(self.linear_act(&p.w, m), &p.w, m)
+            })
     }
 
     fn linears(
@@ -2613,6 +2656,43 @@ impl CudaKernels for Rtx5090Kernels {
             )?;
         } else {
             a4_done.clear();
+        }
+        // FP8 parts at decode / verify widths: one grouped stream launch per K (up to 8 parts each),
+        // each part into its columns.
+        let mut groups: Vec<(usize, Vec<VeloxStreamPart>)> = Vec::new();
+        for (di, d) in dsts.iter_mut().enumerate() {
+            let ld = d.ld;
+            for (pi, p) in d.parts.iter().enumerate() {
+                let w = &p.w;
+                if a4_done.contains(&(di, pi)) || !stream_group(self.linear_act(w, m), w, m) {
+                    continue;
+                }
+                // SAFETY: the destination holds m * ld values and col + rows <= ld (checked).
+                let part = VeloxStreamPart {
+                    w: w.buf.as_ptr().cast::<u8>(),
+                    parent_rows: w.parent_rows as i64,
+                    row_begin: w.row_begin as i64,
+                    rows: to_i32("rows", w.rows)?,
+                    y: unsafe { d.y.as_mut_ptr().add(p.col) },
+                    ld: ld as i64,
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(k, g)| *k == w.k && g.len() < STREAM_GROUP_MAX_PARTS)
+                {
+                    Some((_, g)) => g.push(part),
+                    None => groups.push((w.k, vec![part])),
+                }
+                a4_done.push((di, pi));
+            }
+        }
+        for (k, g) in &groups {
+            // SAFETY: every part's view and destination were checked by CudaBackend::linears (x
+            // holds m rows of the parts' common K).
+            status(
+                unsafe { velox_5090_linears_stream(x.as_ptr(), mi, *k as i64, g.len() as i32, g.as_ptr()) },
+                "rtx5090 linears stream",
+            )?;
         }
         for (di, d) in dsts.iter_mut().enumerate() {
             let ld = d.ld;
