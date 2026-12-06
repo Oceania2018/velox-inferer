@@ -1750,7 +1750,8 @@ impl Server {
                 // and its empty answer collects their P(true) (see `systemone_value`).
                 let texts: Vec<&str> = plan.judged.iter().map(|&j| src[j].1.as_str()).collect();
                 let src_q = q.rank.as_ref().expect("a rank question");
-                extra.extend(pipeline::each_questions(&q.name, src_q, &texts)?);
+                extra.extend(pipeline::each_questions(&q.name, src_q, &texts, &class)?);
+                plan.reason_wording = pipeline::text_reason_wording() && matches!(class, pipeline::Class::Reason);
                 answers.insert(q.name.clone(), systemone::rank_answer(q, &vec![0.0; q.keys.len()]));
                 plan.each = true;
                 done.push(i);

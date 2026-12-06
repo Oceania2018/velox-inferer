@@ -826,6 +826,26 @@ pub fn text_judge_rules() -> Option<&'static str> {
         .then_some(EACH_RULES_F)
 }
 
+/// Wording `r2` of the `each` form for a stage-0 `reason` question, in place of [`EACH_RULES_F`]: a
+/// reason description names a property a record must have (a kind of cause, a part, a kind of fix,
+/// a circumstance), which the same-item, same-problem test of `f` contradicts. On the labelled sets
+/// (reason pairs, chosen on dev, held-out read once) the 27B's AUC went 0.67 -> 0.89 and the
+/// pipeline's reason accuracy 0.79 -> 0.83 at threshold 0.3 (qwen-llm-inferencer
+/// image-relevance/pipeline_eval/reason_wording.py).
+pub const EACH_RULES_REASON: &str = "Judge each candidate record below on its own. This request does not ask     for records similar to one problem: it names a property a record must have, such as a kind of cause, a part,     a kind of fix or a circumstance. Here that property replaces the same-item, same-problem test of the task     above: the item or system does not need to match. A record matches when what was reported together with what     the technician found shows that property, including what those facts clearly imply about cause and location     even if the record does not use the request's words. A record that is only on a related topic, or about a     similar item, does not match. If the record does not show the property, or the property cannot be known from     one record, it does not match.";
+
+/// Whether a stage-0 `reason` question's `each` form uses [`EACH_RULES_REASON`]
+/// (`VELOX_TEXT_REASON_WORDING=r2`; unset: the wording of every class, [`text_judge_rules`]).
+pub fn text_reason_wording() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("VELOX_TEXT_REASON_WORDING").is_ok_and(|v| v.eq_ignore_ascii_case("r2")))
+}
+
+/// The `each` form's rules for a question of stage-0 class `class` (see [`text_reason_wording`]).
+pub fn each_rules(class: &Class, reason_wording: bool) -> Option<&'static str> {
+    if reason_wording && matches!(class, Class::Reason) { Some(EACH_RULES_REASON) } else { text_judge_rules() }
+}
+
 /// The name of the `each` form's question `k` of rank question `name` (never a request's: it holds
 /// a control character).
 pub fn each_name(name: &str, k: usize) -> String {
@@ -835,9 +855,10 @@ pub fn each_name(name: &str, k: usize) -> String {
 /// The `each` form: one noul question per text of `texts` (the judged candidates, in order), named
 /// [`each_name`]. Every prompt is the rank question's system and state, then "Question:" with its
 /// instructions (a prefix all of them share, fed once), then "Candidate record: <text>" and
-/// [`EACH_QUESTION`]; the similarity is P(true).
-pub fn each_questions(name: &str, src: &systemone::RankSource, texts: &[&str]) -> Result<Vec<Question>, ApiError> {
-    each_questions_with(name, src, texts, text_judge_rules())
+/// [`EACH_QUESTION`]; the similarity is P(true). The rules come from [`each_rules`].
+pub fn each_questions(name: &str, src: &systemone::RankSource, texts: &[&str], class: &Class)
+    -> Result<Vec<Question>, ApiError> {
+    each_questions_with(name, src, texts, each_rules(class, text_reason_wording()))
 }
 
 /// [`each_questions`] with `rules` (see [`text_judge_rules`]) between the instructions and the
@@ -925,6 +946,8 @@ pub struct TextPlan {
     pub retrieve_top: usize,
     /// `retrieve` under [`text_retrieve_floor`]: the floor; the unjudged keep the reranker's probability.
     pub veto_floor: Option<f64>,
+    /// The judged were graded with [`EACH_RULES_REASON`] (stage-0 `reason`, [`text_reason_wording`]).
+    pub reason_wording: bool,
 }
 
 impl TextPlan {
@@ -966,6 +989,7 @@ impl TextPlan {
             each: false,
             retrieve_top,
             veto_floor,
+            reason_wording: false,
         }
     }
 }
@@ -1054,6 +1078,9 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     }
     if let Some(f) = plan.veto_floor {
         p["veto_floor"] = f.into();
+    }
+    if plan.reason_wording {
+        p["judge_wording"] = "r2".into();
     }
     let mut a = graded.clone();
     a["ranking"] = ranking.into();
@@ -1243,9 +1270,29 @@ mod tests {
         assert_eq!(text_judge_rules(), Some(EACH_RULES_F));
         // More than one parse's worth.
         let many: Vec<&str> = vec!["x"; 70];
-        let qs = each_questions("r", &src, &many).unwrap();
+        let qs = each_questions("r", &src, &many, &Class::Retrieve).unwrap();
         assert_eq!(qs.len(), 70);
         assert_eq!(qs[69].name, each_name("r", 69));
+    }
+
+    #[test]
+    fn text_reason_wording_only_changes_reason_questions() {
+        let ex = Class::Exclude { base: String::new(), excluded: "x".into() };
+        // Off (the default): every class gets the shared wording.
+        assert_eq!(each_rules(&Class::Reason, false), text_judge_rules());
+        // On: only reason switches.
+        assert_eq!(each_rules(&Class::Reason, true), Some(EACH_RULES_REASON));
+        assert_eq!(each_rules(&Class::Retrieve, true), text_judge_rules());
+        assert_eq!(each_rules(&ex, true), text_judge_rules());
+        assert!(!text_reason_wording());
+        // Echoed in the answer.
+        let mut p = TextPlan::with_floor(vec!["a".into(), "b".into()], vec![0.9, 0.2], &Class::Reason, true, 32, None);
+        p.each = true;
+        p.reason_wording = true;
+        let g = json!({"similarities": {"a": 0.8, "b": 0.1}});
+        assert_eq!(finish_text(&p, &g)["pipeline"]["judge_wording"], "r2");
+        p.reason_wording = false;
+        assert!(finish_text(&p, &g)["pipeline"].get("judge_wording").is_none());
     }
 
     #[test]
