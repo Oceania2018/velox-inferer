@@ -488,7 +488,9 @@ struct MvShared {
     long long goff, gstride;
 };
 constexpr int kMvSharedK = 512;    // shared expert width the shared warps take (16 values per lane)
-constexpr int kMvSharedWarps = 2;  // default extra warps of a down block that run the shared rows (VELOX_MV_SHARED_WARPS: 2, 4, 8)
+// Extra warps of a down block that run the shared rows, one row each (VELOX_MV_SHARED_WARPS 2 or 4
+// for A/B). 8 measured faster than 2: mv_down 15.6 -> 13.6 us at 4 rows, 24.7 -> 22.2 us at 8 rows.
+constexpr int kMvSharedWarps = 8;
 
 __device__ __forceinline__ float mv_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
@@ -700,13 +702,13 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     static const int shared_warps = [] {
         const char* v = getenv("VELOX_MV_SHARED_WARPS");
         const int n = v ? atoi(v) : kMvSharedWarps;
-        return n == 4 || n == 8 ? n : kMvSharedWarps;
+        return n == 2 || n == 4 ? n : kMvSharedWarps;
     }();
     cudaError_t e = cudaSuccess;
     if (!sh)
         e = down(mv_down_kernel<A4, CD, false>, kMvThreads, none);
-    else if (shared_warps == 8)
-        e = down(mv_down_kernel<A4, CD, true, 8>, kMvThreads + 8 * VELOX_WARP, *sh);
+    else if (shared_warps == 2)
+        e = down(mv_down_kernel<A4, CD, true, 2>, kMvThreads + 2 * VELOX_WARP, *sh);
     else if (shared_warps == 4)
         e = down(mv_down_kernel<A4, CD, true, 4>, kMvThreads + 4 * VELOX_WARP, *sh);
     else
