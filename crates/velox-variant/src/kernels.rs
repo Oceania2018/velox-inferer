@@ -10,7 +10,7 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, LinearDst, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
+    GeluKind, HcCombineIn, HcPreShape, LinearDst, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
     VitShape, WeightView,
 };
 use velox_core::check::to_i32;
@@ -1568,10 +1568,71 @@ extern "C" {
         y: *mut f32,
         scratch: *mut f32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_5090_moe_verify_shared(
+        x: *const f32,
+        ids: *const f32,
+        wts: *const f32,
+        records: *const u8,
+        slots: *const u8,
+        map: *const f32,
+        record_bytes: i64,
+        slot_bytes: i64,
+        gate_off: i64,
+        up_off: i64,
+        down_off: i64,
+        width: i32,
+        hidden: i32,
+        rows: i32,
+        k: i32,
+        experts: i32,
+        a4: i32,
+        gate_up_divisor: f32,
+        down_divisor: f32,
+        shared_w: *const u8,
+        shared_parent_rows: i64,
+        shared_row_begin: i64,
+        shared_k: i32,
+        mid: *const f32,
+        gate: *const f32,
+        goff: i64,
+        gstride: i64,
+        y: *mut f32,
+        scratch: *mut f32,
+    ) -> i32;
 }
 
 /// Most route slots per row rtx5090_moe_verify.cu takes.
 const MOE_VERIFY_MAX_K: usize = 64;
+
+/// The shared expert width rtx5090_moe_verify.cu's shared warps take (Qwen4, Qwen3.6-A3B: 512).
+const MOE_SHARED_K: usize = 512;
+
+/// Whether `moe_experts_shared` runs fused for these operands: the verify kernel serves the bank
+/// (moe_verify, at most MOE_VERIFY_MAX_K slots) and the shared down is an FP8 row-scaled
+/// [hidden, 512] view that `linear` would run with bf16 activations at `rows` (what the shared warps
+/// round mid to). The shared expert's down then runs in two more warps of each routed down block
+/// (NInfer's vector_down with DecodeSharedDown) instead of its own launch, and the gated sum in
+/// the down epilogue. `VELOX_NO_MOE_SHARED` keeps the composed ops (A/B).
+fn moe_shared(
+    down_act: ActQuant,
+    bank: &ExpertBank<'_, CudaBuffer>,
+    shared: &MoeSharedDown<'_, CudaBuffer>,
+    rows: usize,
+    k: usize,
+) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let d = &shared.down;
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_MOE_SHARED").is_none())
+        && moe_verify(bank, rows).is_some()
+        && k <= MOE_VERIFY_MAX_K
+        && d.format == WeightFormat::Fp8RowBf16
+        && d.k == MOE_SHARED_K
+        && d.rows == bank.hidden()
+        && down_act == ActQuant::Bf16
+        && shared.shape.rows == rows
+        && shared.shape.dim == bank.hidden()
+}
 
 /// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
 /// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
@@ -1813,6 +1874,78 @@ impl CudaKernels for Rtx5090Kernels {
             }
         };
         portable.max((bytes as usize).div_ceil(4))
+    }
+
+    fn serves_moe_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        moe_shared(self.linear_act(&shared.down, rows), bank, shared, rows, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let Some(act) = moe_verify(bank, rows) else {
+            return Err(Error::Unsupported("moe_experts_shared bank".into()));
+        };
+        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+            _ => (0, 0.0, 0.0),
+        };
+        let d = &shared.down;
+        // SAFETY: CudaBackend validated the bank, the shared operands and the extents
+        // (check::moe_experts, check::linear, check::row_gate) and serves_moe_experts_shared the
+        // shapes; the scratch holds moe_scratch_len slots for this row count.
+        status(
+            unsafe {
+                velox_5090_moe_verify_shared(
+                    x.as_ptr(),
+                    ids.as_ptr(),
+                    weights.as_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    a4,
+                    divisor,
+                    down_divisor,
+                    d.buf.as_ptr().cast(),
+                    d.parent_rows as i64,
+                    d.row_begin as i64,
+                    to_i32("shared k", d.k)?,
+                    shared.mid.as_ptr(),
+                    shared.gate.as_ptr(),
+                    shared.shape.gate_offset as i64,
+                    shared.shape.gate_stride as i64,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                )
+            },
+            "rtx5090 moe_experts_shared (verify)",
+        )
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {

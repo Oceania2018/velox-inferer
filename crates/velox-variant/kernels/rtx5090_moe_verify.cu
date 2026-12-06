@@ -25,6 +25,7 @@
 // that three xor-shuffles over the diagonal lanes sum (NInfer's PackedRowPair). Otherwise
 // activations and the product stay f32 (ActQuant::Exact): codes x scales expand in registers and
 // multiply on the FP32 pipes, same tiling, same weight stream.
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
@@ -409,24 +410,85 @@ __global__ void __launch_bounds__(kMvThreads, 2)
     }
 }
 
+// A gated shared expert's down projection beside the routed experts (moe_experts_shared, NInfer's
+// DecodeSharedDown in vector_down): FP8 E4M3 row-scaled [hidden, 512] rows row_begin.., the
+// shared SwiGLU product mid [rows, 512] (f32, rounded to bf16 as linear rounds it), and the gate
+// logit of token t at gate[goff + t * gstride].
+struct MvShared {
+    const uint8_t* w;
+    long long parent_rows, row_begin;
+    const float* mid;
+    const float* gate;
+    long long goff, gstride;
+};
+constexpr int kMvSharedK = 512;    // shared expert width the shared warps take (16 values per lane)
+constexpr int kMvSharedWarps = 2;  // extra warps of a down block that run the shared rows
+
+__device__ __forceinline__ float mv_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+// Shared warp sw (of kMvSharedWarps) of a down block: dense[t][r] = (bf16(mid_t) . down_row) *
+// row scale for its R / kMvSharedWarps rows of the block's R, every token. The products bf16 x
+// E4M3 are exact in f32; the sum is f32 (as the composed linear's MMA accumulates).
+template <int R>
+__device__ __forceinline__ void mv_shared_rows(const MvShared& sh, int first, int rows, int sw, int lane,
+                                               float (*dense)[R]) {
+    const long long scale_plane = mv_align256(sh.parent_rows * kMvSharedK);
+#pragma unroll
+    for (int q = 0; q < R / kMvSharedWarps; ++q) {
+        const int r = sw * (R / kMvSharedWarps) + q;
+        const long long prow = sh.row_begin + first + r;
+        const uint4 c = *reinterpret_cast<const uint4*>(sh.w + prow * kMvSharedK + lane * 16);
+        float wf[16];
+        const uint32_t words[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wf[4 * i + j] = mv_from_e4m3((words[i] >> (8 * j)) & 0xffu);
+        const unsigned short sb = *reinterpret_cast<const unsigned short*>(sh.w + scale_plane + 2 * prow);
+        const float scale = __uint_as_float(static_cast<uint32_t>(sb) << 16);
+        for (int t = 0; t < rows; ++t) {
+            const float4* mp =
+                reinterpret_cast<const float4*>(sh.mid + static_cast<long long>(t) * kMvSharedK + lane * 16);
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 m = __ldg(mp + i);
+                s = fmaf(mv_bf16(m.x), wf[4 * i], s);
+                s = fmaf(mv_bf16(m.y), wf[4 * i + 1], s);
+                s = fmaf(mv_bf16(m.z), wf[4 * i + 2], s);
+                s = fmaf(mv_bf16(m.w), wf[4 * i + 3], s);
+            }
+            s = velox_warp_sum(s);
+            if (lane == 0) dense[t][r] = s * scale;
+        }
+    }
+}
+
 // Down of output rows first .. first + R - 1 (R = kMvDownRows): warp w takes routed experts w,
 // w + 8, ...; part[pair][r] = weight * (down_r . h[pair]); y[t][r] = sum over j of part[t k + j][r]
 // in route order. Exact: half-warp per row (rows first + 2 q + lane / 16). A4: diagonal MMAs over
-// row pairs (first + 2 q, first + 2 q + 1).
-template <bool A4, int CD>
-__global__ void __launch_bounds__(kMvThreads, 2)
+// row pairs (first + 2 q, first + 2 q + 1). SH: kMvSharedWarps more warps run the shared expert's
+// down rows meanwhile, and the epilogue writes y = routed + sigmoid(gate) * shared (the product,
+// then the sum, each rounded, as sigmoid_scale_rows_add forms them).
+template <bool A4, int CD, bool SH>
+__global__ void __launch_bounds__(kMvThreads + (SH ? kMvSharedWarps * VELOX_WARP : 0), 2)
     mv_down_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int rows, int k,
                    const float* __restrict__ wts, float dn, const float* __restrict__ h, const uint8_t* __restrict__ hc,
-                   const uint8_t* __restrict__ hs, float* __restrict__ y) {
+                   const uint8_t* __restrict__ hs, float* __restrict__ y, MvShared sh) {
     constexpr int W = CD * 512, R = kMvDownRows;
+    constexpr int kRouted = kMvThreads / VELOX_WARP;
     extern __shared__ float part[];  // [rows * k][R]
+    __shared__ float dense[SH ? kMvMaxRows : 1][R];
     const int H = d.hidden, first = blockIdx.x * R;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     for (int i = threadIdx.x; i < rows * k * R; i += blockDim.x) part[i] = 0.0f;
     pdl_wait();
+    if constexpr (SH) {
+        if (warp >= kRouted) mv_shared_rows<R>(sh, first, rows, warp - kRouted, lane, dense);
+    }
     __syncthreads();
-    const int n = *count;
-    for (int gi = warp; gi < n; gi += kMvThreads / VELOX_WARP) {
+    const int n = warp < kRouted ? *count : 0;
+    for (int gi = warp; gi < n; gi += kRouted) {
         const MvGroup grp = groups[gi];
         const MvMat m = mv_mat(mv_record(d, grp.expert) + d.off[2], H, W);
         if constexpr (A4) {
@@ -478,6 +540,10 @@ __global__ void __launch_bounds__(kMvThreads, 2)
         const int t = i / R, r = i % R;
         float v = 0.0f;
         for (int j = 0; j < k; ++j) v += part[(t * k + j) * R + r];
+        if constexpr (SH) {
+            const float g = sh.gate[sh.goff + static_cast<long long>(t) * sh.gstride];
+            v = __fadd_rn(v, __fmul_rn(dense[t][r], 1.0f / (1.0f + expf(-g))));
+        }
         y[static_cast<long long>(t) * H + first + r] = v;
     }
 }
@@ -485,10 +551,10 @@ __global__ void __launch_bounds__(kMvThreads, 2)
 // Launches `kernel` on the per-thread stream; `pdl` lets it start while its predecessor drains (it
 // waits in-kernel before reading the predecessor's outputs).
 template <class... P, class... A>
-cudaError_t mv_launch(void (*kernel)(P...), unsigned grid, size_t smem, bool pdl, A&&... args) {
+cudaError_t mv_launch_n(void (*kernel)(P...), unsigned grid, unsigned threads, size_t smem, bool pdl, A&&... args) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(grid);
-    cfg.blockDim = dim3(kMvThreads);
+    cfg.blockDim = dim3(threads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = cudaStreamPerThread;
     cudaLaunchAttribute attr[1];
@@ -524,7 +590,7 @@ bool mv_supported(int rows, int k, int width, int hidden, int experts) {
 
 template <bool A4, int CH, int CD>
 int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu, float dn,
-           float* y, uint8_t* p) {
+           float* y, uint8_t* p, const MvShared* sh) {
     const int W = d.width, H = d.hidden, E = d.experts, pairs = rows * k;
     const MvScratch s(rows, k, W, H, E, A4);
     auto* count = reinterpret_cast<int*>(p + s.count);
@@ -533,7 +599,6 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     float* h = reinterpret_cast<float*>(p + s.h);
     auto* kr = mv_route_kernel<A4>;
     auto* kg = mv_gate_kernel<A4, CH>;
-    auto* kd = mv_down_kernel<A4, CD>;
     static const int gate_grid = [&] {
         int sms = 0, per = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) return 0;
@@ -546,36 +611,42 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     const size_t route_smem = 2 * sizeof(int) * E, down_smem = sizeof(float) * pairs * kMvDownRows;
     // The route kernel launches without PDL (conservative: the op's predecessor in a captured graph
     // may be a copy node); the edges inside the op are kernel to kernel.
-    if (cudaError_t e = mv_launch(kr, 1 + qblocks, route_smem, false, ids, pairs, k, E, groups, count, x, rows, H, gu, xc, xs))
+    if (cudaError_t e = mv_launch_n(kr, 1 + qblocks, kMvThreads, route_smem, false, ids, pairs, k, E, groups, count, x,
+                                    rows, H, gu, xc, xs))
         return static_cast<int>(e);
-    if (cudaError_t e = mv_launch(kg, max_tiles < gate_grid ? max_tiles : gate_grid, 0, true, d,
-                                  static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
-                                  static_cast<const uint8_t*>(xc), static_cast<const uint8_t*>(xs), gu, dn, h, hc, hs))
+    if (cudaError_t e = mv_launch_n(kg, max_tiles < gate_grid ? max_tiles : gate_grid, kMvThreads, 0, true, d,
+                                    static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
+                                    static_cast<const uint8_t*>(xc), static_cast<const uint8_t*>(xs), gu, dn, h, hc, hs))
         return static_cast<int>(e);
-    if (cudaError_t e = mv_launch(kd, H / kMvDownRows, down_smem, true, d, static_cast<const MvGroup*>(groups),
-                                  static_cast<const int*>(count), rows, k, wts, dn, static_cast<const float*>(h),
-                                  static_cast<const uint8_t*>(hc), static_cast<const uint8_t*>(hs), y))
+    const MvShared none{};
+    const auto down = [&](auto kernel, unsigned threads, const MvShared& shared) {
+        return mv_launch_n(kernel, H / kMvDownRows, threads, down_smem, true, d, static_cast<const MvGroup*>(groups),
+                           static_cast<const int*>(count), rows, k, wts, dn, static_cast<const float*>(h),
+                           static_cast<const uint8_t*>(hc), static_cast<const uint8_t*>(hs), y, shared);
+    };
+    if (cudaError_t e = sh ? down(mv_down_kernel<A4, CD, true>, kMvThreads + kMvSharedWarps * VELOX_WARP, *sh)
+                           : down(mv_down_kernel<A4, CD, false>, kMvThreads, none))
         return static_cast<int>(e);
     return velox_launch_status();
 }
 
 template <bool A4, int CD>
 int mv_dispatch_h(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu,
-                  float dn, float* y, uint8_t* p) {
+                  float dn, float* y, uint8_t* p, const MvShared* sh) {
     switch (d.hidden / 1024) {
-        case 1: return mv_run<A4, 1, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
-        case 2: return mv_run<A4, 2, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
-        case 3: return mv_run<A4, 3, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
-        case 4: return mv_run<A4, 4, CD>(d, x, ids, wts, rows, k, gu, dn, y, p);
+        case 1: return mv_run<A4, 1, CD>(d, x, ids, wts, rows, k, gu, dn, y, p, sh);
+        case 2: return mv_run<A4, 2, CD>(d, x, ids, wts, rows, k, gu, dn, y, p, sh);
+        case 3: return mv_run<A4, 3, CD>(d, x, ids, wts, rows, k, gu, dn, y, p, sh);
+        case 4: return mv_run<A4, 4, CD>(d, x, ids, wts, rows, k, gu, dn, y, p, sh);
         default: return VELOX_ERR_UNSUPPORTED;
     }
 }
 
 template <bool A4>
 int mv_dispatch(const MvDesc& d, const float* x, const float* ids, const float* wts, int rows, int k, float gu, float dn,
-                float* y, uint8_t* p) {
-    return d.width == 512 ? mv_dispatch_h<A4, 1>(d, x, ids, wts, rows, k, gu, dn, y, p)
-                          : mv_dispatch_h<A4, 2>(d, x, ids, wts, rows, k, gu, dn, y, p);
+                float* y, uint8_t* p, const MvShared* sh) {
+    return d.width == 512 ? mv_dispatch_h<A4, 1>(d, x, ids, wts, rows, k, gu, dn, y, p, sh)
+                          : mv_dispatch_h<A4, 2>(d, x, ids, wts, rows, k, gu, dn, y, p, sh);
 }
 
 }  // namespace
@@ -586,6 +657,25 @@ VELOX_API long long velox_5090_moe_verify_scratch(int rows, int k, int width, in
     return MvScratch(rows, k, width, hidden, experts, a4 != 0).total;
 }
 
+namespace {
+
+int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* records, const uint8_t* slots,
+             const float* map, long long record_bytes, long long slot_bytes, long long gate_off, long long up_off,
+             long long down_off, int width, int hidden, int rows, int k, int experts, int a4, float gate_up_divisor,
+             float down_divisor, float* y, void* scratch, const MvShared* sh) {
+    if (!mv_supported(rows, k, width, hidden, experts) || (gate_off | up_off | down_off) % 4 != 0 ||
+        (record_bytes | slot_bytes) % 16 != 0 || reinterpret_cast<uintptr_t>(scratch) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(records) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(slots) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
+    auto* p = static_cast<uint8_t*>(scratch);
+    return a4 ? mv_dispatch<true>(d, x, ids, wts, rows, k, gate_up_divisor, down_divisor, y, p, sh)
+              : mv_dispatch<false>(d, x, ids, wts, rows, k, 0.0f, 0.0f, y, p, sh);
+}
+
+}  // namespace
+
 // moe_experts at verify widths for NVFP4 gate, up and down at the given record offsets: hidden a
 // multiple of 1024 up to 4096, width 512 or 1024, rows <= 16, k <= 64, experts <= 4096. a4: x and
 // the SwiGLU product quantized to NVFP4 with divisors gate_up_divisor and down_divisor
@@ -595,13 +685,29 @@ VELOX_API int velox_5090_moe_verify(const float* x, const float* ids, const floa
                                     long long gate_off, long long up_off, long long down_off, int width, int hidden,
                                     int rows, int k, int experts, int a4, float gate_up_divisor, float down_divisor,
                                     float* y, void* scratch) {
-    if (!mv_supported(rows, k, width, hidden, experts) || (gate_off | up_off | down_off) % 4 != 0 ||
-        (record_bytes | slot_bytes) % 16 != 0 || reinterpret_cast<uintptr_t>(scratch) % 16 != 0 ||
-        reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(records) % 16 != 0 ||
-        reinterpret_cast<uintptr_t>(slots) % 16 != 0)
+    return mv_entry(x, ids, wts, records, slots, map, record_bytes, slot_bytes, gate_off, up_off, down_off, width,
+                    hidden, rows, k, experts, a4, gate_up_divisor, down_divisor, y, scratch, nullptr);
+}
+
+// velox_5090_moe_verify plus a gated shared expert's down projection in the down kernel (two more
+// warps per block): y = routed + sigmoid(gate[goff + t * gstride]) * (bf16(mid_t) . W_r) * scale_r
+// for the FP8 E4M3 row-scaled shared down W (rows row_begin.. of [parent_rows, 512], one row per
+// hidden output), mid [rows, 512] f32. The product, then the sum, rounded as linear then
+// sigmoid_scale_rows_add round them. VELOX_ERR_UNSUPPORTED for other shapes.
+VELOX_API int velox_5090_moe_verify_shared(const float* x, const float* ids, const float* wts,
+                                           const uint8_t* records, const uint8_t* slots, const float* map,
+                                           long long record_bytes, long long slot_bytes, long long gate_off,
+                                           long long up_off, long long down_off, int width, int hidden, int rows,
+                                           int k, int experts, int a4, float gate_up_divisor, float down_divisor,
+                                           const uint8_t* shared_w, long long shared_parent_rows,
+                                           long long shared_row_begin, int shared_k, const float* mid,
+                                           const float* gate, long long goff, long long gstride, float* y,
+                                           void* scratch) {
+    if (shared_k != kMvSharedK || shared_row_begin < 0 || shared_row_begin + hidden > shared_parent_rows ||
+        reinterpret_cast<uintptr_t>(shared_w) % 16 != 0 || reinterpret_cast<uintptr_t>(mid) % 16 != 0 ||
+        goff < 0 || gstride < 0)
         return VELOX_ERR_UNSUPPORTED;
-    const MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
-    auto* p = static_cast<uint8_t*>(scratch);
-    return a4 ? mv_dispatch<true>(d, x, ids, wts, rows, k, gate_up_divisor, down_divisor, y, p)
-              : mv_dispatch<false>(d, x, ids, wts, rows, k, 0.0f, 0.0f, y, p);
+    const MvShared sh{shared_w, shared_parent_rows, shared_row_begin, mid, gate, goff, gstride};
+    return mv_entry(x, ids, wts, records, slots, map, record_bytes, slot_bytes, gate_off, up_off, down_off, width,
+                    hidden, rows, k, experts, a4, gate_up_divisor, down_divisor, y, scratch, &sh);
 }
