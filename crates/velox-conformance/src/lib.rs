@@ -5480,6 +5480,12 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         };
         s.attention_sparse(sh, 150)?;
     }
+    // kv_store into NVFP4 caches at Qwen4-35B-A3B's shape (2 KV heads of 256), bit-exact: a
+    // decode row, a verify window and a prefill chunk (after the cases above so they keep their
+    // random inputs).
+    for (pos0, tokens) in [(4000, 1), (300, 8), (70, 300)] {
+        s.kv_store(KvFormat::Nvfp4, 2, 256, pos0, tokens)?;
+    }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
