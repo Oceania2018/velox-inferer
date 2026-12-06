@@ -3759,6 +3759,10 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.linear(WeightFormat::Fp8RowBf16, 64, 512, 0, 64, 90)?;
     // m >= 16 takes the tiled path, with ragged edges in every dimension.
     s.linear(WeightFormat::Fp8RowBf16, 200, 300, 17, 150, 70)?;
+    // k = 256 (Qwen4's HC up) past 64 rows: the tail blocks (6, 16 rows) take the narrow tiles,
+    // which need a K that k = 256 is not a multiple of. Was a 500 on a CUA prefill chunk.
+    s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 70)?;
+    s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 80)?;
     s.linear(WeightFormat::Nvfp4, 256, 320, 0, 256, 33)?;
     s.linear(WeightFormat::Bf16, 90, 70, 0, 90, 16)?;
     // Verify and draft sizes with K a multiple of 128 (GDN gate projection, a row view).
