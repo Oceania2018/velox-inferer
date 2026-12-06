@@ -893,6 +893,17 @@ pub struct RowGateShape {
     pub gate_stride: usize,
 }
 
+/// A gated shared expert's down projection beside the routed experts
+/// ([`Backend::moe_experts_shared`]): `mid` (`[shape.rows, down.k]`) is the shared expert's SwiGLU
+/// product, `down` its projection to `shape.dim` (the hidden size) rows, and the gate of row `r` is
+/// `gate[shape.gate_offset + r * shape.gate_stride]` as [`Backend::sigmoid_scale_rows`] reads it.
+pub struct MoeSharedDown<'a, Buf> {
+    pub mid: &'a Buf,
+    pub down: WeightView<'a, Buf>,
+    pub gate: &'a Buf,
+    pub shape: RowGateShape,
+}
+
 /// One output of [`Backend::norm_rope`]: `tokens` rows of `heads * head_dim` values taken from
 /// columns `x_col ..` of `x` (rows of `x_ld` values), RMS-normed per head with `norm` when given
 /// ([`Backend::rms_norm`] over rows of `head_dim`), rotated when `rope` ([`Backend::rope`]), and
@@ -2957,6 +2968,36 @@ pub trait Backend {
     /// SwiGLU product for down) at `rows` rows: `Exact`, or a rounding `bank.act` permits.
     fn moe_experts_act(&self, _bank: &ExpertBank<'_, Self::Buffer>, _rows: usize) -> ActQuant {
         ActQuant::Exact
+    }
+    /// Whether [`Self::moe_experts_shared`] serves these operands as one fused op. Callers that get
+    /// `false` compose it (`moe_experts`, `linear`, `sigmoid_scale_rows_add`).
+    fn serves_moe_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+    /// The routed experts' sum plus a gated shared expert's down projection, as one op:
+    /// `y = moe_experts(x) + sigmoid(gate) · (mid · down^T)` (see [`MoeSharedDown`]), rounded as
+    /// the composed ops round: `mid` as [`Self::linear_act`] reports for `down`, the gated product,
+    /// then the sum. Only for operands [`Self::serves_moe_experts_shared`] accepts.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        _x: &Self::Buffer,
+        _ids: &Self::Buffer,
+        _weights: &Self::Buffer,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _y: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_shared".into()))
     }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).

@@ -9,7 +9,7 @@ use velox_core::backend::{
     ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
-    MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
+    MoeRouteShape, MoeSharedDown, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
     RowGateShape, VitLayer, VitShape, WeightView,
 };
@@ -881,6 +881,140 @@ impl<B: Backend> Suite<'_, B> {
             if swap { " up|gate" } else { "" }
         );
         self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `moe_experts_shared` against the composed ops on the same backend (`moe_experts`, `linear`
+    /// of the shared product by an FP8 down projection `[hidden, shared_width]`, then
+    /// `sigmoid_scale_rows_add` with the gate in the router's extra column): Qwen4's NVFP4 experts
+    /// under AllowA4 in device records, some through slots. Backends that do not fuse these
+    /// operands compose the op; the case then only checks that they say so.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &mut self,
+        experts: usize,
+        width: usize,
+        hidden: usize,
+        shared_width: usize,
+        rows: usize,
+        k: usize,
+        policy: ActPolicy,
+        down_policy: ActPolicy,
+    ) -> Result<()> {
+        let fmt = WeightFormat::Nvfp4;
+        let gb = fmt.payload_bytes(width, hidden);
+        let db = fmt.payload_bytes(hidden, width);
+        let al = |x: usize| x.div_ceil(256) * 256;
+        let offs = [0, al(gb), 2 * al(gb)];
+        let record_bytes = (offs[2] + db).div_ceil(16) * 16;
+        let mut records = vec![0u8; experts * record_bytes];
+        for rec in records.chunks_exact_mut(record_bytes) {
+            rec[..gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
+            rec[offs[1]..offs[1] + gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
+            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(&mut self.rng, fmt, hidden, width));
+        }
+        let resident: Vec<usize> = (0..experts).filter(|e| e % 3 == 1).rev().collect();
+        let slot_bytes = record_bytes + 48;
+        let mut slots = vec![0u8; resident.len().max(1) * slot_bytes];
+        let mut map = vec![f32::from_bits(-1i32 as u32); experts];
+        for (i, &e) in resident.iter().enumerate() {
+            slots[i * slot_bytes..i * slot_bytes + record_bytes]
+                .copy_from_slice(&records[e * record_bytes..(e + 1) * record_bytes]);
+            map[e] = f32::from_bits(i as u32);
+        }
+        let mut ids = Vec::with_capacity(rows * k);
+        let mut weights = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            let start = (r * 7 + (self.rng.next_u64() % experts as u64) as usize) % experts;
+            let w: Vec<f32> = (0..k).map(|_| self.rng.uniform().abs() + 0.1).collect();
+            let sum: f32 = w.iter().sum();
+            for (j, wj) in w.into_iter().enumerate() {
+                ids.push(f32::from_bits(((start + 5 * j) % experts) as u32));
+                weights.push(wj / sum);
+            }
+        }
+        let x = self.rng.vec(rows * hidden, 0.1);
+        let mid = self.rng.vec(rows * shared_width, 0.1);
+        // Router logits with the shared gate as one more column (gate offset experts, stride
+        // experts + 1), as Qwen4's fused router writes them.
+        let logits = self.rng.vec(rows * (experts + 1), 2.0);
+        let down_w = random_weight(&mut self.rng, WeightFormat::Fp8RowBf16, hidden, shared_width);
+        let mat = |format, offset, rows, k| ExpertMatrix {
+            format,
+            offset,
+            rows,
+            k,
+        };
+        let (rd, sd, md) = (
+            self.b.upload_bytes(&records)?,
+            self.b.upload_bytes(&slots)?,
+            self.b.upload(&map)?,
+        );
+        let bank = ExpertBank {
+            records: &rd,
+            slots: &sd,
+            map: &md,
+            experts,
+            slot_count: resident.len(),
+            slot_bytes,
+            record_bytes,
+            gate: mat(fmt, offs[0], width, hidden),
+            up: mat(fmt, offs[1], width, hidden),
+            down: mat(fmt, offs[2], hidden, width),
+            act: policy,
+            down_act: down_policy,
+        };
+        let (xd, idd, wd) = (self.b.upload(&x)?, self.b.upload(&ids)?, self.b.upload(&weights)?);
+        let (mid_d, gate_d, down_d) = (
+            self.b.upload(&mid)?,
+            self.b.upload(&logits)?,
+            self.b.upload_bytes(&down_w)?,
+        );
+        let down = WeightView::full(&down_d, WeightFormat::Fp8RowBf16, hidden, shared_width)
+            .with_act(ActPolicy::AllowA8);
+        let shape = RowGateShape {
+            rows,
+            dim: hidden,
+            gate_offset: experts,
+            gate_stride: experts + 1,
+        };
+        let sd_op = MoeSharedDown {
+            mid: &mid_d,
+            down,
+            gate: &gate_d,
+            shape,
+        };
+        let mut scratch = self.b.alloc(self.b.moe_scratch_len(&bank, rows, k))?;
+        let (mut routed, mut want_d) = (self.b.alloc(rows * hidden)?, self.b.alloc(rows * hidden)?);
+        self.b
+            .moe_experts(&xd, &idd, &wd, &bank, &mut routed, &mut scratch, rows, k)?;
+        self.b.linear(&mid_d, &down, &mut want_d, rows)?;
+        self.b
+            .sigmoid_scale_rows_add(&mut want_d, &gate_d, &routed, shape)?;
+        let want = fetch(self.b, &want_d, rows * hidden)?;
+        let fused = self.b.serves_moe_experts_shared(&bank, &sd_op, rows, k);
+        let got = if fused {
+            let mut got_d = self.b.alloc(rows * hidden)?;
+            self.b.moe_experts_shared(
+                &xd,
+                &idd,
+                &wd,
+                &bank,
+                &sd_op,
+                &mut got_d,
+                &mut scratch,
+                rows,
+                k,
+            )?;
+            fetch(self.b, &got_d, rows * hidden)?
+        } else {
+            want.clone()
+        };
+        let name = format!(
+            "moe_experts_shared {} == composed experts={experts} [{width},{hidden}] shared [{hidden},{shared_width}] rows={rows} k={k}",
+            if fused { "fused" } else { "(composed on this backend)" }
+        );
+        self.record(name, Some(Op::MoeExperts), &got, &want, 2e-4);
         Ok(())
     }
 
@@ -5242,6 +5376,18 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         s.linears(ranges, 1024, 5, ActPolicy::AllowA8, true)?;
         let one: &[(WeightFormat, usize, usize, usize)] = &[(F8, 48, 0, 48)];
         s.linears(&[one; 9], 512, 3, ActPolicy::AllowA8, false)?;
+    }
+    // The MoE shared expert's down projection fused into the routed experts' op (Qwen4: 256
+    // experts in the model, 41 here; shared width 512), at decode and verify widths, against the
+    // composed ops on the same backend.
+    {
+        let (a4x, a4h) = (
+            ActPolicy::AllowA4 { divisor: 3.25 },
+            ActPolicy::AllowA4 { divisor: 0.75 },
+        );
+        for rows in [1, 2, 4, 5, 8, 16] {
+            s.moe_experts_shared(41, 512, 2048, 512, rows, 8, a4x, a4h)?;
+        }
     }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;

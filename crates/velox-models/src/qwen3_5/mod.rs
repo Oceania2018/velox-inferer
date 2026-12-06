@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use velox_core::backend::{
     AttnShape, Backend, ConvShape, Copy2dShape, GdnReplayLayer, GdnShape, LinearDst, LinearPart,
-    NormKind, RopeLayout, RopePosShape, RopeShape, WeightView,
+    MoeSharedDown, NormKind, RopeLayout, RopePosShape, RopeShape, WeightView,
 };
 use velox_core::{
     CopySpec, Error, KvFormat, KvStoreShape, MoeRouteShape, Result, RowGateShape, StateFormat,
@@ -2126,22 +2126,7 @@ impl<B: Backend> Qwen35Text<B> {
         let experts = self.experts.as_ref().ok_or_else(|| {
             Error::Config("MoE model: call Qwen35Text::enable_experts before running it".into())
         })?;
-        // The shared expert first (it uses the dense FFN's scratch and writes ws.y); the routed
-        // experts' sum goes to mb.routed, and one pass forms ws.y = routed + gate * shared.
-        self.swiglu_ffn(b, ws, &m.shared, t, h_twin)?;
-        let mb = ws
-            .moe
-            .as_mut()
-            .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
-        // Router logits, with the shared expert's gate logit as one more column when fused.
         let fused = m.router_score.is_some();
-        match &m.router_score {
-            Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
-            None => {
-                b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
-                b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
-            }
-        }
         let row_len = if fused { e + 1 } else { e };
         let (gate_offset, gate_stride) = if fused { (e, e + 1) } else { (0, 1) };
         let gate_shape = RowGateShape {
@@ -2159,6 +2144,44 @@ impl<B: Backend> Qwen35Text<B> {
         } else {
             (&mut ex.rest, m.experts - ex.main, false)
         };
+        // A backend that fuses the shared expert's down projection into the routed experts' op
+        // (moe_experts_shared) takes it over from the plain SwiGLU path: the shared product stays
+        // in ws.mg and one op forms ws.y = routed + gate * down(product).
+        let shared_ffn = ffn_at(&m.shared, t);
+        let shared_down = self.w.view(&shared_ffn.down);
+        let fuse_shared = self.swiglu_plain(b, ws, &m.shared, t, h_twin) && {
+            let mb = ws
+                .moe
+                .as_ref()
+                .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            b.serves_moe_experts_shared(&cache.bank(l, &self.w.experts[m.experts]), &sd, t, k)
+        };
+        // The shared expert first (it uses the dense FFN's scratch and writes ws.y, or only its
+        // product ws.mg when fused); the routed experts' sum goes to mb.routed, and one pass forms
+        // ws.y = routed + gate * shared.
+        if fuse_shared {
+            self.swiglu_mid(b, ws, shared_ffn, t, shared_ffn.gate.rows)?;
+        } else {
+            self.swiglu_ffn(b, ws, &m.shared, t, h_twin)?;
+        }
+        let mb = ws
+            .moe
+            .as_mut()
+            .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+        // Router logits, with the shared expert's gate logit as one more column when fused.
+        match &m.router_score {
+            Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+            None => {
+                b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
+                b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+            }
+        }
         b.moe_route(
             &mb.logits,
             &mut mb.ids,
@@ -2176,6 +2199,25 @@ impl<B: Backend> Qwen35Text<B> {
             },
         )?;
         let bank = cache.bank(l, &self.w.experts[m.experts]);
+        if fuse_shared {
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            return b.moe_experts_shared(
+                &ws.h,
+                &mb.ids,
+                &mb.wts,
+                &bank,
+                &sd,
+                &mut ws.y,
+                &mut mb.scratch,
+                t,
+                k,
+            );
+        }
         b.moe_experts(
             &ws.h,
             &mb.ids,
@@ -2227,16 +2269,42 @@ impl<B: Backend> Qwen35Text<B> {
             // Prefill on a backend that fuses this width: no scratch is touched, and the down
             // projection may run fused with it (its input never written as f32).
             return b.swiglu_down(&ws.h, &gate, &up, &down, &mut ws.mg, &mut ws.y, t, &mut ws.mu);
-        } else if t <= FUSE_MAX_TOKENS && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
+        }
+        self.swiglu_mid(b, ws, d, t, width)?;
+        b.linear(&ws.mg, &down, &mut ws.y, t)
+    }
+
+    /// Whether [`Self::swiglu_ffn`] takes its plain path for `d` at `t` tokens: the SwiGLU product
+    /// into `ws.mg` ([`Self::swiglu_mid`]), then the down projection (which an op such as
+    /// `moe_experts_shared` may take over).
+    fn swiglu_plain(&self, b: &B, ws: &Workspace<B>, d: &DenseFfn, t: usize, h_twin: HTwin) -> bool {
+        let w = &self.w;
+        let d = ffn_at(d, t);
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
+        let q8 = match (h_twin.q8, ws.twins.as_ref().and_then(|tw| tw.hq.as_ref())) {
+            (Some(layout), Some(_)) => {
+                b.int8_twin_layout(&gate, t) == Some(layout) && b.fuses_swiglu(&gate, &up, t)
+            }
+            _ => false,
+        };
+        !twin && !q8 && !(t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t))
+    }
+
+    /// `ws.mg = silu(gate(ws.h)) * up(ws.h)`: [`Self::swiglu_ffn`]'s plain path before its down
+    /// projection (`d` already resolved for `t` tokens by `ffn_at`).
+    fn swiglu_mid(&self, b: &B, ws: &mut Workspace<B>, d: &DenseFfn, t: usize, width: usize) -> Result<()> {
+        let w = &self.w;
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        if t <= FUSE_MAX_TOKENS && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
             // Decode and verify: the fused projection (ws.gu is the composed op's scratch), from
             // the concatenated gate_up weight or from separate parents the backend fuses (GGUF).
-            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.gu)?;
+            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.gu)
         } else {
             b.linear(&ws.h, &gate, &mut ws.mg, t)?;
             b.linear(&ws.h, &up, &mut ws.mu, t)?;
-            b.silu_mul(&mut ws.mg, &ws.mu, t * width)?;
+            b.silu_mul(&mut ws.mg, &ws.mu, t * width)
         }
-        b.linear(&ws.mg, &down, &mut ws.y, t)
     }
 
     /// [`Self::advance`] that also hands every chunk's rows to `on_chunk` (with `ws.keep_rows`

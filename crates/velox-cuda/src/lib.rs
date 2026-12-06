@@ -19,7 +19,7 @@ use velox_core::backend::{
     PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
     RowGateShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
-use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
+use velox_core::backend::{MoeSharedDown, ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
     check, profile, DeviceProfile, Error, GpuArch, KvFormat, Op, Result, StateFormat, VariantInfo,
 };
@@ -1652,6 +1652,35 @@ pub trait CudaKernels: Send + Sync {
         ActQuant::Exact
     }
 
+    /// See [`Backend::serves_moe_experts_shared`].
+    fn serves_moe_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::moe_experts_shared`]; called only for operands `serves_moe_experts_shared`
+    /// accepted (CudaBackend validated the extents).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        _x: &CudaBuffer,
+        _ids: &CudaBuffer,
+        _weights: &CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_shared".into()))
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
@@ -3081,6 +3110,51 @@ impl Backend for CudaBackend {
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
         self.kernels.moe_experts_act(bank, rows)
+    }
+
+    fn serves_moe_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.kernels.serves_moe_experts_shared(bank, shared, rows, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        let s = &shared.shape;
+        if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
+            return Err(Error::Shape(format!(
+                "moe_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
+                shared.down.rows,
+                shared.down.k,
+                bank.hidden()
+            )));
+        }
+        check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
+        check::row_gate(y.len, shared.gate.len, s)?;
+        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+            return Err(Error::Unsupported("moe_experts_shared operands".into()));
+        }
+        self.timed("moe_experts_shared", || {
+            self.kernels
+                .moe_experts_shared(x, ids, weights, bank, shared, y, scratch, rows, k)
+        })
     }
 
     fn qsa_pool(
