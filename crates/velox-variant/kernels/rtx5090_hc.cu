@@ -66,8 +66,10 @@ __device__ __forceinline__ float h5_sigmoid(float x) { return 1.0f / (1.0f + exp
 
 // Programmatic dependent launch: wait for the predecessor grid (a no-op without PDL), then let the
 // successor's CTAs start.
-__device__ __forceinline__ void h5_pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
-__device__ __forceinline__ void h5_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory"); }
+__device__ __forceinline__ void h5_pdl_wait() { asm volatile("griddepcontrol.wait;
+" ::: "memory"); }
+__device__ __forceinline__ void h5_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;
+" ::: "memory"); }
 
 __device__ __forceinline__ uint32_t h5_e4m3x2(uint32_t two) {
     uint32_t r;
