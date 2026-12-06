@@ -10,7 +10,8 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, LinearDst, NormKind, VitLayer, VitShape, WeightView,
+    GeluKind, HcCombineIn, HcPreShape, LinearDst, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
+    VitShape, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -542,6 +543,60 @@ extern "C" {
         norm: f32,
         params: *const i64,
     ) -> i32;
+    fn velox_5090_attention_sparse_verify_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_qsa_pool(
+        raw: *const f32,
+        weight: *const f32,
+        positions: *const f32,
+        pooled: *mut f32,
+        block0: i32,
+        blocks: i32,
+        ratio: i32,
+        dim: i32,
+        rotary_dim: i32,
+        theta: f32,
+        eps: f32,
+        raw_offset: i64,
+        raw_stride: i64,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        pos_delta: i64,
+        axes: i32,
+        params: *const i64,
+        capturing: i32,
+    ) -> i32;
+    fn velox_5090_qsa_select(
+        q: *const f32,
+        pooled: *const f32,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        grid_blocks: i32,
+        params: *const i64,
+    ) -> i32;
     fn velox_5090_attention_prefill_kvnvfp4(
         q: *const f32,
         k_cache: *const u8,
@@ -653,6 +708,37 @@ fn sparse_mma(s: &AttnShape) -> bool {
         && s.heads == 8 * s.kv_heads
         && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
         && s.kv_len() <= i32::MAX as usize
+}
+
+/// Below `SPARSE_MMA_MIN_TOKENS` (decode, speculative verify) the same shapes take the f32 kernel of
+/// rtx5090_qsa.cu (AttnPrecision::Exact): a cluster of 8 CTAs per (KV head, token) splits the
+/// selection, each K/V row read once for the 8 heads of its group.
+fn sparse_verify(s: &AttnShape) -> bool {
+    s.kv == KvFormat::Fp8
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (1..SPARSE_MMA_MIN_TOKENS).contains(&s.tokens)
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// Up to this many queries qsa_select takes rtx5090_qsa.cu's scorer and radix select.
+const QSA_VERIFY_MAX_TOKENS: usize = 16;
+/// Blocks the radix select keeps in registers (32 per thread of a 1024-thread CTA).
+const QSA_VERIFY_MAX_BLOCKS: usize = 32 * 1024;
+
+/// qsa_select at decode / verify widths for Qwen4-35B-A3B's indexer (4 heads of 128 channels over
+/// a bf16 pooled cache whose rows are 16-byte aligned); `blocks` bounds the blocks of the call (in
+/// a graph step: of every replay of the recording).
+fn qsa_verify(s: &QsaSelectShape, blocks: usize) -> bool {
+    (1..=QSA_VERIFY_MAX_TOKENS).contains(&s.tokens)
+        && s.heads == 4
+        && s.dim == 128
+        && s.bf16
+        && s.pooled_offset % 8 == 0
+        && s.pooled_stride % 8 == 0
+        && s.ratio >= 1
+        && s.budget >= s.ratio
+        && blocks <= QSA_VERIFY_MAX_BLOCKS
 }
 
 /// From this many tokens groupwise-integer weights (vision tower, draft models) use the bf16
@@ -1798,6 +1884,109 @@ impl CudaKernels for Rtx5090Kernels {
         portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
+    fn qsa_pool(
+        &self,
+        raw: &CudaBuffer,
+        weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
+        pooled: &mut CudaBuffer,
+        s: QsaPoolShape,
+    ) -> Result<()> {
+        // rtx5090_qsa.cu: the portable bf16 kernel with its f64 pow per pair from a table.
+        if !s.bf16 || s.dim > 1024 || s.rotary_dim / 2 > 512 {
+            return portable::qsa_pool(raw, weight, positions, pooled, s);
+        }
+        to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
+        let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
+        // Graph steps stage what the portable kernel stages: the first block, the block count (0
+        // included), the caches and the positions.
+        let Some(params) = portable::graph_params(&[
+            s.block0 as i64,
+            raw.as_ptr() as i64,
+            pooled.as_ptr() as i64,
+            s.pos_delta,
+            pos as i64,
+            s.blocks as i64,
+        ])?
+        else {
+            return Ok(());
+        };
+        // SAFETY: extents validated by CudaBackend (check::qsa_pool).
+        status(
+            unsafe {
+                velox_5090_qsa_pool(
+                    raw.as_ptr(),
+                    weight.as_ptr(),
+                    pos,
+                    pooled.as_mut_ptr(),
+                    s.block0 as i32,
+                    to_i32("blocks", s.blocks)?,
+                    to_i32("ratio", s.ratio)?,
+                    to_i32("dim", s.dim)?,
+                    to_i32("rotary_dim", s.rotary_dim)?,
+                    s.theta,
+                    s.eps,
+                    s.raw_offset as i64,
+                    s.raw_stride as i64,
+                    s.pooled_offset as i64,
+                    s.pooled_stride as i64,
+                    i32::from(s.bf16),
+                    s.pos_delta,
+                    to_i32("axes", s.axes.max(1))?,
+                    params,
+                    i32::from(graph_mode() != GraphMode::None),
+                )
+            },
+            "rtx5090 qsa_pool",
+        )
+    }
+
+    fn qsa_select(
+        &self,
+        q: &CudaBuffer,
+        pooled: &CudaBuffer,
+        sel: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        s: QsaSelectShape,
+    ) -> Result<()> {
+        // Graph steps size the grids for the step's KV bucket and read the position (hence the
+        // block count) from the staged values, as the portable kernels do.
+        let grid_blocks = match graph_mode() {
+            GraphMode::None => s.complete_blocks(s.tokens - 1),
+            _ => portable::kv_grid(s.pos0 + s.tokens) / s.ratio,
+        };
+        if !qsa_verify(&s, grid_blocks) {
+            return portable::qsa_select(q, pooled, sel, scratch, s);
+        }
+        to_i32("positions", s.pos0 + s.tokens)?;
+        let Some(params) = portable::graph_params(&[s.pos0 as i64, pooled.as_ptr() as i64])? else {
+            return Ok(());
+        };
+        // SAFETY: extents validated by CudaBackend (check::qsa_select).
+        status(
+            unsafe {
+                velox_5090_qsa_select(
+                    q.as_ptr(),
+                    pooled.as_ptr(),
+                    sel.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("dim", s.dim)?,
+                    s.pos0 as i32,
+                    to_i32("ratio", s.ratio)?,
+                    to_i32("budget", s.budget)?,
+                    s.pooled_offset as i64,
+                    s.pooled_stride as i64,
+                    i32::from(s.bf16),
+                    to_i32("grid blocks", grid_blocks)?,
+                    params,
+                )
+            },
+            "rtx5090 qsa_select",
+        )
+    }
+
     fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
         if sparse_mma(s) {
             AttnPrecision::F16
@@ -1817,6 +2006,35 @@ impl CudaKernels for Rtx5090Kernels {
         out: &mut CudaBuffer,
         s: AttnShape,
     ) -> Result<()> {
+        if sparse_verify(&s) {
+            // Graph steps stage the caches, as the portable kernel does.
+            let Some(params) = portable::graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])?
+            else {
+                return Ok(());
+            };
+            // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected
+            // positions index rows below kv_len.
+            return status(
+                unsafe {
+                    velox_5090_attention_sparse_verify_fp8(
+                        q.as_ptr(),
+                        k.as_ptr().cast(),
+                        v.as_ptr().cast(),
+                        sel.as_ptr(),
+                        to_i32("sel_len", sel_len)?,
+                        out.as_mut_ptr(),
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("kv_heads", s.kv_heads)?,
+                        to_i32("head_dim", s.head_dim)?,
+                        s.scale(),
+                        velox_core::kv::hadamard_norm(s.head_dim),
+                        params,
+                    )
+                },
+                "rtx5090 attention_sparse (fp8 verify)",
+            );
+        }
         if !sparse_mma(&s) {
             return portable::attention_sparse(q, k, v, sel, sel_len, out, s);
         }
