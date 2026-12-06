@@ -1048,6 +1048,11 @@ pub fn finish_text(plan: &TextPlan, graded: &Value) -> Value {
     scored.sort_by(|x, y| y.1.total_cmp(&x.1).then(rank[x.0].cmp(&rank[y.0])));
     let mut similarities = Map::new();
     let mut ranking = Vec::new();
+    // sorted on the unrounded scores (the 27B's order among near-certain matches is kept); every
+    // similarity is reported and compared with the threshold at 4 decimals, like the reranker's
+    for s in &mut scored {
+        s.1 = round4(s.1);
+    }
     for &(i, s, judged, calibrated) in &scored {
         similarities.insert(plan.keys[i].clone(), s.into());
         if s >= plan.threshold && plan.limit.is_none_or(|l| ranking.len() < l) {
@@ -1384,6 +1389,21 @@ mod tests {
         let p = TextPlan::with_floor(keys, vec![0.6, 0.95, 0.05, 0.9, 0.3], &Class::Reason, true, 32, Some(0.3));
         assert_eq!(p.judged.len(), 5);
         assert_eq!(p.veto_floor, None);
+    }
+
+    #[test]
+    fn text_judged_similarities_are_reported_at_four_decimals_in_the_27b_order() {
+        let keys: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let mut p = TextPlan::with_floor(keys, vec![0.99, 0.98, 0.5], &Class::Retrieve, true, 32, Some(0.3));
+        p.threshold = 0.3;
+        // b is the 27B's surer match though the reranker put a first; both round to 1
+        let graded = json!({"similarities": {"a": 0.99999, "b": 0.9999998, "c": 0.123456789}});
+        let a = finish_text(&p, &graded);
+        assert_eq!(a["similarities"]["b"].as_f64(), Some(1.0));
+        assert_eq!(a["similarities"]["c"].as_f64(), Some(0.1235));
+        let ranked: Vec<&str> = a["ranking"].as_array().unwrap().iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(ranked, vec!["b", "a"]);
+        assert_eq!(a["ranking"][0]["similarity"].as_f64(), Some(1.0));
     }
 
     #[test]
