@@ -10,7 +10,7 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, LinearDst, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
+    GeluKind, HcCombineIn, HcPreShape, LinearDst, MoeRouteShape, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
     VitShape, WeightView,
 };
 use velox_core::check::to_i32;
@@ -1599,6 +1599,8 @@ extern "C" {
         gstride: i64,
         y: *mut f32,
         scratch: *mut f32,
+        logits: *const f32,
+        row_len: i32,
     ) -> i32;
 }
 
@@ -1633,6 +1635,21 @@ fn moe_shared(
         && shared.shape.rows == rows
         && shared.shape.dim == bank.hidden()
 }
+
+/// Whether the fused op also routes (rtx5090_moe_verify.cu's route kernel ranks the logits as
+/// moe_route does, bit for bit): experts <= 512, k <= 32, besides moe_shared.
+/// `VELOX_NO_MOE_ROUTE_FUSE` keeps moe_route as its own launch (A/B).
+fn moe_route_fused(route: MoeRouteShape) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_MOE_ROUTE_FUSE").is_none())
+        && route.experts <= MOE_ROUTE_FUSE_MAX_EXPERTS
+        && route.k <= MOE_ROUTE_FUSE_MAX_K
+        && route.row_len >= route.experts
+}
+
+/// Experts and route slots rtx5090_moe_verify.cu's in-kernel top-k takes (16 logits per lane).
+const MOE_ROUTE_FUSE_MAX_EXPERTS: usize = 512;
+const MOE_ROUTE_FUSE_MAX_K: usize = 32;
 
 /// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
 /// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
@@ -1942,9 +1959,89 @@ impl CudaKernels for Rtx5090Kernels {
                     shared.shape.gate_stride as i64,
                     y.as_mut_ptr(),
                     scratch.as_mut_ptr(),
+                    std::ptr::null(),
+                    0,
                 )
             },
             "rtx5090 moe_experts_shared (verify)",
+        )
+    }
+
+    fn serves_moe_route_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        route: MoeRouteShape,
+    ) -> bool {
+        moe_route_fused(route) && self.serves_moe_experts_shared(bank, shared, route.rows, route.k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        let (rows, k) = (route.rows, route.k);
+        let Some(act) = moe_verify(bank, rows) else {
+            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
+        };
+        if route.experts != bank.experts {
+            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
+        }
+        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+            _ => (0, 0.0, 0.0),
+        };
+        let d = &shared.down;
+        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
+        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
+        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
+        // this row count. The kernel writes ids and weights (moe_route's outputs).
+        status(
+            unsafe {
+                velox_5090_moe_verify_shared(
+                    x.as_ptr(),
+                    ids.as_mut_ptr(),
+                    weights.as_mut_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    a4,
+                    divisor,
+                    down_divisor,
+                    d.buf.as_ptr().cast(),
+                    d.parent_rows as i64,
+                    d.row_begin as i64,
+                    to_i32("shared k", d.k)?,
+                    shared.mid.as_ptr(),
+                    shared.gate.as_ptr(),
+                    shared.shape.gate_offset as i64,
+                    shared.shape.gate_stride as i64,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    logits.as_ptr(),
+                    to_i32("row_len", route.row_len)?,
+                )
+            },
+            "rtx5090 moe_route_experts_shared (verify)",
         )
     }
 
