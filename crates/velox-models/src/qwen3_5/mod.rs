@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod hf;
 mod mtp;
 mod paging;
+mod qwen4;
 mod vision;
 mod weights;
 
@@ -15,7 +16,7 @@ use std::sync::Mutex;
 
 use velox_core::backend::{
     AttnShape, Backend, ConvShape, Copy2dShape, GdnReplayLayer, GdnShape, LinearDst, LinearPart,
-    NormKind, RopeLayout, RopePosShape, RopeShape, WeightView,
+    MoeSharedDown, NormKind, RopeLayout, RopePosShape, RopeShape, WeightView,
 };
 use velox_core::{
     CopySpec, Error, KvFormat, KvStoreShape, MoeRouteShape, Result, RowGateShape, StateFormat,
@@ -27,6 +28,7 @@ use crate::experts::ExpertCache;
 pub use crate::experts::CacheReport;
 pub use config::{
     FfnConfig, LayerKind, MoeConfig, TextConfig, DENSE_ARCHITECTURE, MOE_ARCHITECTURE,
+    QWEN4_MOE_ARCHITECTURE,
 };
 pub use dflash::{
     BlockCandidates, DFlashConfig, DFlashModel, DFlashState, DFlashWorkspace, DraftContext,
@@ -63,6 +65,10 @@ pub struct Session<B: Backend> {
     /// (`VELOX_SYSTEMONE_LAYERS`): the final norm and the head read the residual stream after layer
     /// `n - 1`, and the caches of layers `n..` are left as they were.
     pub layers: Option<usize>,
+    /// Qwen4's host-side state (see `qwen4`).
+    q4: qwen4::Q4Session,
+    /// Qwen4's speculative-verify record (allocated with the first verify).
+    q4_spec: Option<Box<qwen4::Q4Spec<B>>>,
 }
 
 /// Up to this many tokens (decode, verify) adjacent projections run as one fused linear; larger
@@ -722,6 +728,10 @@ impl<B: Backend> Session<B> {
             for gi in 0..self.ssm.len() {
                 cp.put_layer(b, gi, &self.conv[gi], &self.ssm[gi])?;
             }
+            // Qwen4's PLE entries follow the GDN layers' convolution rows.
+            for i in self.ssm.len()..self.conv.len() {
+                b.copy(&self.conv[i], 0, &mut cp.conv[i], 0, b.len(&self.conv[i]))?;
+            }
         }
         cp.pos = self.pos;
         cp.rope_delta = self.rope_delta;
@@ -845,14 +855,14 @@ fn tile_v_heads<B: Backend>(
 }
 
 /// A MoE FFN's buffers: router logits (`[t, experts + 1]` with the shared gate fused), the
-/// shared gate alone otherwise, routes, `moe_experts` scratch and the gated shared output.
+/// shared gate alone otherwise, routes, `moe_experts` scratch and the routed experts' sum.
 struct MoeBufs<B: Backend> {
     logits: B::Buffer,
     score: B::Buffer,
     ids: B::Buffer,
     wts: B::Buffer,
     scratch: B::Buffer,
-    shared: B::Buffer,
+    routed: B::Buffer,
 }
 
 pub struct Workspace<B: Backend> {
@@ -916,6 +926,8 @@ pub struct Workspace<B: Backend> {
     /// `emb` / `rows_hidden` hold `max_tokens` rows (MTP drafting reads them); without, they are
     /// placeholders and `keep_rows` does not fill them.
     rows: bool,
+    /// Qwen4's residual streams, PLE and QSA buffers.
+    q4: Option<qwen4::Q4Bufs<B>>,
     /// Physical memory the per-phase buffers share (see [`overlay`]); empty without virtual
     /// memory. Declared last, so the buffers mapping it drop first.
     backing: Vec<B::Chunk>,
@@ -1116,6 +1128,10 @@ impl<B: Backend> Qwen35Text<B> {
         };
         let mut e = e.lock().expect("expert cache lock");
         let e = &mut *e;
+        if e.cache.capacity == 0 {
+            // Every expert is read in place (device-resident records): nothing to move.
+            return Ok(());
+        }
         if e.pending >= e.policy.interval {
             let moves = if e.pending >= e.policy.prompt {
                 usize::MAX
@@ -1187,18 +1203,23 @@ impl<B: Backend> Qwen35Text<B> {
                 }
             }
         }
+        let kv_row = c.kv_heads * kv_format.row_slots(c.head_dim);
+        self.q4_check_kv_row(kv_row)?;
+        self.q4_session_state(b, kv_len, paged, &mut kv, &mut conv)?;
         Ok(Session {
             pos: 0,
             capacity,
             rope_delta: 0,
             kv_format,
             kv,
-            kv_row: c.kv_heads * kv_format.row_slots(c.head_dim),
+            kv_row,
             conv,
             ssm,
             spec: None,
             id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             layers: None,
+            q4: qwen4::Q4Session::default(),
+            q4_spec: None,
             paging: paged.then(|| {
                 let chunk = b.vm_chunk_len();
                 paging::KvPaging::new(chunk, kv_len.div_ceil(chunk))
@@ -1330,6 +1351,7 @@ impl<B: Backend> Qwen35Text<B> {
             spec_rows: None,
             spec_state: None,
             rows,
+            q4: self.q4_bufs(b, t)?,
             backing,
         })
     }
@@ -1352,7 +1374,7 @@ impl<B: Backend> Qwen35Text<B> {
             ids: b.alloc(t * k)?,
             wts: b.alloc(t * k)?,
             scratch: b.alloc(scratch.max(1))?,
-            shared: b.alloc(t * self.cfg.hidden)?,
+            routed: b.alloc(t * self.cfg.hidden)?,
         }))
     }
 
@@ -1428,9 +1450,13 @@ impl<B: Backend> Qwen35Text<B> {
             | u64::from(ws.keep_rows) << 10
             | 1 << 11;
         let key = graph_key(GRAPH_ADVANCE, shape, s, Some(s.pos + 1));
-        b.graph(key, &mut || {
-            self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])
-        })?;
+        if self.cfg.qwen4.is_some() {
+            self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])?;
+        } else {
+            b.graph(key, &mut || {
+                self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])
+            })?;
+        }
         ws.last_row = 0;
         Ok(())
     }
@@ -1496,6 +1522,7 @@ impl<B: Backend> Qwen35Text<B> {
             && snaps.is_empty()
             // Recorded steps run every layer; an early-exit session runs eagerly.
             && s.layers.is_none()
+            && self.cfg.qwen4.is_none()
         {
             // Decode and verify steps repeat with the same structure: one recorded graph per shape.
             let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
@@ -1536,6 +1563,9 @@ impl<B: Backend> Qwen35Text<B> {
         inserts: &[EmbedInsert<'_, B::Buffer>],
         snaps: &mut [Checkpoint<B>],
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            return self.chunk_qwen4(b, s, ws, ids, base, positions, inserts, snaps);
+        }
         let c = &self.cfg;
         let w = &self.w;
         let t = ids.len();
@@ -1868,6 +1898,7 @@ impl<B: Backend> Qwen35Text<B> {
             output,
             q_norm,
             k_norm,
+            qsa: _,
         } = mixer
         else {
             return Err(Error::Config("attention_mixer on a GDN layer".into()));
@@ -2095,15 +2126,55 @@ impl<B: Backend> Qwen35Text<B> {
         let experts = self.experts.as_ref().ok_or_else(|| {
             Error::Config("MoE model: call Qwen35Text::enable_experts before running it".into())
         })?;
-        // The shared expert first (it uses the dense FFN's scratch and writes ws.y).
-        self.swiglu_ffn(b, ws, &m.shared, t, h_twin)?;
+        let fused = m.router_score.is_some();
+        let row_len = if fused { e + 1 } else { e };
+        let (gate_offset, gate_stride) = if fused { (e, e + 1) } else { (0, 1) };
+        let gate_shape = RowGateShape {
+            rows: t,
+            dim: hidden,
+            gate_offset,
+            gate_stride,
+        };
+        let mut ex = experts.lock().expect("expert cache lock");
+        let ex = &mut *ex;
+        // Sets in the slotted cache count selections for it; the rest are not counted.
+        let (cache, l, counts) = if m.experts < ex.main {
+            let slotted = ex.cache.capacity > 0;
+            (&mut ex.cache, m.experts, slotted)
+        } else {
+            (&mut ex.rest, m.experts - ex.main, false)
+        };
+        // A backend that fuses the shared expert's down projection into the routed experts' op
+        // (moe_experts_shared) takes it over from the plain SwiGLU path: the shared product stays
+        // in ws.mg and one op forms ws.y = routed + gate * down(product).
+        let shared_ffn = ffn_at(&m.shared, t);
+        let shared_down = self.w.view(&shared_ffn.down);
+        let fuse_shared = self.swiglu_plain(b, ws, &m.shared, t, h_twin) && {
+            let mb = ws
+                .moe
+                .as_ref()
+                .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            b.serves_moe_experts_shared(&cache.bank(l, &self.w.experts[m.experts]), &sd, t, k)
+        };
+        // The shared expert first (it uses the dense FFN's scratch and writes ws.y, or only its
+        // product ws.mg when fused); the routed experts' sum goes to mb.routed, and one pass forms
+        // ws.y = routed + gate * shared.
+        if fuse_shared {
+            self.swiglu_mid(b, ws, shared_ffn, t, shared_ffn.gate.rows)?;
+        } else {
+            self.swiglu_ffn(b, ws, &m.shared, t, h_twin)?;
+        }
         let mb = ws
             .moe
             .as_mut()
             .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
-        b.copy(&ws.y, 0, &mut mb.shared, 0, t * hidden)?;
         // Router logits, with the shared expert's gate logit as one more column when fused.
-        let fused = m.router_score.is_some();
         match &m.router_score {
             Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
             None => {
@@ -2111,30 +2182,33 @@ impl<B: Backend> Qwen35Text<B> {
                 b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
             }
         }
-        let row_len = if fused { e + 1 } else { e };
-        let (gate, gate_offset, gate_stride) = if fused {
-            (&mb.logits, e, e + 1)
-        } else {
-            (&mb.score, 0, 1)
+        let route = MoeRouteShape {
+            rows: t,
+            row_len,
+            experts: e,
+            k,
         };
-        b.sigmoid_scale_rows(
-            &mut mb.shared,
-            gate,
-            RowGateShape {
-                rows: t,
-                dim: hidden,
-                gate_offset,
-                gate_stride,
-            },
-        )?;
-        let mut ex = experts.lock().expect("expert cache lock");
-        let ex = &mut *ex;
-        // Sets in the slotted cache count selections for it; the rest are not counted.
-        let (cache, l, counts) = if m.experts < ex.main {
-            (&mut ex.cache, m.experts, true)
-        } else {
-            (&mut ex.rest, m.experts - ex.main, false)
-        };
+        // Without selection counts the fused op may route as well (moe_route_experts_shared).
+        if fuse_shared && !counts {
+            let bank = cache.bank(l, &self.w.experts[m.experts]);
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            return b.moe_route_experts_shared(
+                &ws.h,
+                &mb.logits,
+                &mut mb.ids,
+                &mut mb.wts,
+                &bank,
+                &sd,
+                &mut ws.y,
+                &mut mb.scratch,
+                route,
+            );
+        }
         b.moe_route(
             &mb.logits,
             &mut mb.ids,
@@ -2144,25 +2218,40 @@ impl<B: Backend> Qwen35Text<B> {
             } else {
                 None
             },
-            MoeRouteShape {
-                rows: t,
-                row_len,
-                experts: e,
-                k,
-            },
+            route,
         )?;
         let bank = cache.bank(l, &self.w.experts[m.experts]);
+        if fuse_shared {
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            return b.moe_experts_shared(
+                &ws.h,
+                &mb.ids,
+                &mb.wts,
+                &bank,
+                &sd,
+                &mut ws.y,
+                &mut mb.scratch,
+                t,
+                k,
+            );
+        }
         b.moe_experts(
             &ws.h,
             &mb.ids,
             &mb.wts,
             &bank,
-            &mut ws.y,
+            &mut mb.routed,
             &mut mb.scratch,
             t,
             k,
         )?;
-        b.add(&mut ws.y, &mb.shared, t * hidden)
+        let gate = if fused { &mb.logits } else { &mb.score };
+        b.sigmoid_scale_rows_add(&mut ws.y, gate, &mb.routed, gate_shape)
     }
 
     /// `ws.y = down(silu(gate(ws.h)) * up(ws.h))`.
@@ -2202,16 +2291,42 @@ impl<B: Backend> Qwen35Text<B> {
             // Prefill on a backend that fuses this width: no scratch is touched, and the down
             // projection may run fused with it (its input never written as f32).
             return b.swiglu_down(&ws.h, &gate, &up, &down, &mut ws.mg, &mut ws.y, t, &mut ws.mu);
-        } else if t <= FUSE_MAX_TOKENS && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
+        }
+        self.swiglu_mid(b, ws, d, t, width)?;
+        b.linear(&ws.mg, &down, &mut ws.y, t)
+    }
+
+    /// Whether [`Self::swiglu_ffn`] takes its plain path for `d` at `t` tokens: the SwiGLU product
+    /// into `ws.mg` ([`Self::swiglu_mid`]), then the down projection (which an op such as
+    /// `moe_experts_shared` may take over).
+    fn swiglu_plain(&self, b: &B, ws: &Workspace<B>, d: &DenseFfn, t: usize, h_twin: HTwin) -> bool {
+        let w = &self.w;
+        let d = ffn_at(d, t);
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
+        let q8 = match (h_twin.q8, ws.twins.as_ref().and_then(|tw| tw.hq.as_ref())) {
+            (Some(layout), Some(_)) => {
+                b.int8_twin_layout(&gate, t) == Some(layout) && b.fuses_swiglu(&gate, &up, t)
+            }
+            _ => false,
+        };
+        !twin && !q8 && !(t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t))
+    }
+
+    /// `ws.mg = silu(gate(ws.h)) * up(ws.h)`: [`Self::swiglu_ffn`]'s plain path before its down
+    /// projection (`d` already resolved for `t` tokens by `ffn_at`).
+    fn swiglu_mid(&self, b: &B, ws: &mut Workspace<B>, d: &DenseFfn, t: usize, width: usize) -> Result<()> {
+        let w = &self.w;
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        if t <= FUSE_MAX_TOKENS && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
             // Decode and verify: the fused projection (ws.gu is the composed op's scratch), from
             // the concatenated gate_up weight or from separate parents the backend fuses (GGUF).
-            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.gu)?;
+            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.gu)
         } else {
             b.linear(&ws.h, &gate, &mut ws.mg, t)?;
             b.linear(&ws.h, &up, &mut ws.mu, t)?;
-            b.silu_mul(&mut ws.mg, &ws.mu, t * width)?;
+            b.silu_mul(&mut ws.mg, &ws.mu, t * width)
         }
-        b.linear(&ws.mg, &down, &mut ws.y, t)
     }
 
     /// [`Self::advance`] that also hands every chunk's rows to `on_chunk` (with `ws.keep_rows`
@@ -2262,6 +2377,9 @@ impl<B: Backend> Qwen35Text<B> {
         limit: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         self.expert_tick(b, ids.len())?;
+        if self.cfg.qwen4.is_some() {
+            return self.verify_qwen4(b, s, ws, ids, k, limit);
+        }
         let t = ids.len();
         if t == 0 || t > VERIFY_MAX || t > ws.max_tokens {
             return Err(Error::Shape(format!(
@@ -2324,6 +2442,10 @@ impl<B: Backend> Qwen35Text<B> {
         ws: &mut Workspace<B>,
         keep: usize,
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            let _ = ws;
+            return self.commit_qwen4(b, s, keep);
+        }
         let c = &self.cfg;
         // Static, and no attention (bucket 0).
         let key = graph_key(GRAPH_COMMIT, keep as u64, s, Some(0));
@@ -2503,6 +2625,9 @@ impl<B: Backend> Qwen35Text<B> {
         limit: usize,
     ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
         self.expert_tick(b, windows.iter().map(|w| w.len()).sum())?;
+        if self.cfg.qwen4.is_some() {
+            return self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, 0);
+        }
         let n = windows.len();
         if bw.scoring {
             return Err(Error::Config(
@@ -2598,6 +2723,9 @@ impl<B: Backend> Qwen35Text<B> {
         bw: &BatchWorkspace<B>,
         keep: usize,
     ) -> Result<()> {
+        if self.cfg.qwen4.is_some() {
+            return self.commit_qwen4(b, s, keep);
+        }
         let c = &self.cfg;
         let Session {
             spec,
@@ -3012,6 +3140,9 @@ impl<B: Backend> Qwen35Text<B> {
             b,
             prefill.ids.len() + windows.iter().map(|w| w.len()).sum::<usize>(),
         )?;
+        if self.cfg.qwen4.is_some() {
+            return self.mixed_step_qwen4(b, prefill, sessions, ws, windows, k, limit);
+        }
         let (c, w) = (&self.cfg, &self.w);
         let n = windows.len();
         let tp = prefill.ids.len();
@@ -3517,6 +3648,7 @@ impl<B: Backend> Qwen35Text<B> {
             output,
             q_norm,
             k_norm,
+            qsa: _,
         } = mixer
         else {
             return Err(Error::Config("attention_batch on a GDN layer".into()));
@@ -3785,6 +3917,11 @@ impl<B: Backend> Qwen35Text<B> {
     fn head(&self, b: &B, ws: &mut Workspace<B>) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
         let row = ws.last_row;
+        if c.qwen4.is_some() {
+            // The final hyper-connection mixer is the final norm.
+            self.q4_final_row(b, ws, row)?;
+            return b.linear(&ws.last_n, &w.view(&w.head), &mut ws.logits, 1);
+        }
         b.copy(&ws.x, row * c.hidden, &mut ws.last, 0, c.hidden)?;
         b.rms_norm(
             &ws.last,

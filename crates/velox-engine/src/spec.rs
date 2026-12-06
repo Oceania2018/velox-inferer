@@ -252,6 +252,9 @@ pub struct DFlashDrafter<B: Backend> {
     accepted: f32,
     state: DFlashState<B>,
     rng: Rng,
+    /// Per draft of the last block, the drafter's probability of its pick among the column's
+    /// candidates (softmax of their scores): what [`Self::confident`] cuts the window by.
+    conf: Vec<f32>,
 }
 
 impl<B: Backend> DFlashDrafter<B> {
@@ -273,6 +276,7 @@ impl<B: Backend> DFlashDrafter<B> {
             accepted: low as f32,
             state: dm.state(b)?,
             rng: Rng::new(0x5eed_df1a),
+            conf: Vec::new(),
         })
     }
 
@@ -453,18 +457,80 @@ impl<B: Backend> DFlashDrafter<B> {
             st.end = frontier;
         }
         let bc = dm.propose(b, target, st, dw, anchor, self.drafts, limit)?;
-        let rng = &mut self.rng;
+        let (rng, conf) = (&mut self.rng, &mut self.conf);
+        conf.clear();
         Ok(dm.select(
             &bc,
             anchor,
-            &mut |scored, drafts| sampler.proposal(scored, drafts),
+            &mut |scored, drafts| {
+                let q = sampler.proposal(scored, drafts);
+                conf.push(pick_probability(scored, &q));
+                q
+            },
             &mut || rng.uniform() * 0.5 + 0.5,
         ))
     }
+
+    /// How many leading drafts of the last block to verify: while the product of their pick
+    /// probabilities stays at least `tau` (at least one). A window cut where the drafter is unsure
+    /// verifies fewer rows (fewer distinct experts read) for few lost acceptances.
+    pub fn confident(&self, tau: f32) -> usize {
+        confident_len(&self.conf, tau)
+    }
+}
+
+/// Leading entries of `conf` whose product stays at least `tau`; at least one.
+fn confident_len(conf: &[f32], tau: f32) -> usize {
+    let mut p = 1.0f32;
+    let mut n = 0;
+    for &c in conf {
+        p *= c;
+        if n > 0 && p < tau {
+            break;
+        }
+        n += 1;
+    }
+    n.max(1)
+}
+
+/// The drafter's probability of the proposal's most likely pick among `scored` (id, logit-scale
+/// score): the softmax over the column's candidates.
+fn pick_probability(scored: &[(u32, f32)], q: &[(u32, f32)]) -> f32 {
+    let Some(&(pick, _)) = q.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return 0.0;
+    };
+    let m = scored.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+    let (mut z, mut p) = (0.0f32, 0.0f32);
+    for &(id, x) in scored {
+        let e = (x - m).exp();
+        z += e;
+        if id == pick {
+            p = e;
+        }
+    }
+    if z > 0.0 { p / z } else { 0.0 }
 }
 
 /// The main lane's draft model.
 pub enum Drafter<B: Backend> {
     Mtp(MtpDrafter<B>),
     DFlash(DFlashDrafter<B>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{confident_len, pick_probability};
+
+    #[test]
+    fn confident_drafts_stop_where_the_product_drops_below_tau() {
+        assert_eq!(confident_len(&[0.9, 0.8, 0.3, 0.9], 0.3), 2);
+        assert_eq!(confident_len(&[0.9, 0.9, 0.9], 0.3), 3);
+        // The first draft always goes.
+        assert_eq!(confident_len(&[0.1, 0.9], 0.3), 1);
+        assert_eq!(confident_len(&[], 0.3), 1);
+        let scored = [(5u32, 2.0f32), (7, 0.0)];
+        let p = pick_probability(&scored, &[(5, 1.0)]);
+        assert!((p - 1.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
+        assert_eq!(pick_probability(&scored, &[]), 0.0);
+    }
 }
