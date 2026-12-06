@@ -402,6 +402,17 @@ extern "C" {
         fmt: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_linear_swiglu_stream(
+        x: *const f32,
+        m: i32,
+        w: *const u8,
+        parent_rows: i64,
+        k: i64,
+        gate_begin: i64,
+        up_begin: i64,
+        width: i32,
+        y: *mut f32,
+    ) -> i32;
     fn velox_5090_matmul_small_m(x: *const f32, w: *const f32, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn velox_5090_matmul_tiled(x: *const f32, w: *const f32, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn velox_5090_linear_a4(
@@ -807,6 +818,25 @@ fn stream_format(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<i32> {
         return None;
     }
     (w.format == WeightFormat::Fp8RowBf16 && w.k % 64 == 0 && w.rows <= STREAM_MAX_ROWS).then_some(0)
+}
+
+/// A decode / verify SwiGLU whose gate and up are one FP8 parent range the stream kernel serves
+/// as a whole (linear_swiglu_composed's single linear): the stream kernel with SwiGLU in its
+/// epilogue, bit-identical to that linear then the swiglu kernel, one launch instead of two.
+/// Returns (gate_begin, up_begin). `VELOX_NO_STREAM_SWIGLU` keeps the two launches (A/B).
+fn stream_swiglu(
+    gate: &WeightView<'_, CudaBuffer>,
+    up: &WeightView<'_, CudaBuffer>,
+    m: usize,
+) -> Option<(usize, usize)> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_SWIGLU").is_some()) || gate.rows % 16 != 0 {
+        return None;
+    }
+    let (both, _, _) = velox_core::backend::swiglu_pair(gate, up)?;
+    stream_format(&both, m)
+        .filter(|&f| f == 0)
+        .map(|_| (gate.row_begin, up.row_begin))
 }
 
 /// NVFP4 A4 linears up to this many tokens run the rtx5060 kernel, above it this branch's GEMM.
@@ -3050,6 +3080,9 @@ impl CudaKernels for Rtx5090Kernels {
         {
             return Some(act);
         }
+        if stream_swiglu(gate, up, m).is_some() {
+            return Some(ActQuant::Bf16);
+        }
         // GGML gate / up at prefill widths (one of them may be IQ3_XXS): the int8 prefill kernels,
         // one quantization, the GGML GEMM's epilogue forming silu(gate) * up in place.
         if gate.k == up.k && gate.rows == up.rows && ggml_q8_pair(gate, up, m) {
@@ -3088,6 +3121,26 @@ impl CudaKernels for Rtx5090Kernels {
         out: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
+        if let Some((gb, ub)) = stream_swiglu(gate, up, m) {
+            // SAFETY: both views and the output were validated by CudaBackend (check::linear);
+            // stream_swiglu checked they are one parent's adjacent halves.
+            return status(
+                unsafe {
+                    velox_5090_linear_swiglu_stream(
+                        x.as_ptr(),
+                        to_i32("m", m)?,
+                        gate.buf.as_ptr().cast(),
+                        gate.parent_rows as i64,
+                        gate.k as i64,
+                        gb as i64,
+                        ub as i64,
+                        to_i32("rows", gate.rows)?,
+                        out.as_mut_ptr(),
+                    )
+                },
+                "rtx5090 linear_swiglu stream",
+            );
+        }
         let launch = match self.linear_swiglu_act(gate, up, m) {
             None => return Err(Error::Unsupported("linear_swiglu shape".into())),
             Some(ActQuant::Int8G32) => {
