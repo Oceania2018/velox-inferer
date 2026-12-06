@@ -5207,6 +5207,42 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.linear_swiglu(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false, false)?;
     s.linear_rows_bits(WeightFormat::Fp8RowBf16, 8192, 2048, 8192, 8, 9)?;
     s.linear_rows_bits(WeightFormat::Fp8RowBf16, 6656, 1024, 6600, 3, 9)?;
+    // Grouped FP8 projections of one input at verify widths (one stream launch for a linears
+    // call; after the cases above so they keep their random inputs): Qwen4's attention q / gate /
+    // k / v / index key / index query and its GDN qkv / z with the bf16 a|b beside them, a K 4096
+    // pair, column ranges of one parent with ragged row counts, and more parts than one launch
+    // takes.
+    {
+        use WeightFormat::{Bf16, Fp8RowBf16 as F8};
+        let attn: &[&[(WeightFormat, usize, usize, usize)]] = &[
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 128, 0, 128)],
+            &[(F8, 512, 0, 512)],
+        ];
+        for m in [4, 8] {
+            s.linears(attn, 2048, m, ActPolicy::AllowA8, false)?;
+        }
+        let gdn: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 8192, 0, 8192)], &[(F8, 4096, 0, 4096)], &[(Bf16, 64, 0, 64)]];
+        for m in [2, 16] {
+            s.linears(gdn, 2048, m, ActPolicy::A16Only, false)?;
+        }
+        let out: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 2048, 0, 2048)], &[(F8, 256, 0, 256)]];
+        for m in [7, 16] {
+            s.linears(out, 4096, m, ActPolicy::AllowA8, false)?;
+        }
+        let ranges: &[&[(WeightFormat, usize, usize, usize)]] = &[
+            &[(F8, 300, 0, 40), (F8, 300, 40, 130), (F8, 300, 170, 130)],
+            &[(F8, 96, 0, 96)],
+        ];
+        s.linears(ranges, 1024, 5, ActPolicy::AllowA8, true)?;
+        let one: &[(WeightFormat, usize, usize, usize)] = &[(F8, 48, 0, 48)];
+        s.linears(&[one; 9], 512, 3, ActPolicy::AllowA8, false)?;
+    }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
