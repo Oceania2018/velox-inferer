@@ -2182,6 +2182,33 @@ impl<B: Backend> Qwen35Text<B> {
                 b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
             }
         }
+        let route = MoeRouteShape {
+            rows: t,
+            row_len,
+            experts: e,
+            k,
+        };
+        // Without selection counts the fused op may route as well (moe_route_experts_shared).
+        if fuse_shared && !counts {
+            let bank = cache.bank(l, &self.w.experts[m.experts]);
+            let sd = MoeSharedDown {
+                mid: &ws.mg,
+                down: shared_down,
+                gate: if fused { &mb.logits } else { &mb.score },
+                shape: gate_shape,
+            };
+            return b.moe_route_experts_shared(
+                &ws.h,
+                &mb.logits,
+                &mut mb.ids,
+                &mut mb.wts,
+                &bank,
+                &sd,
+                &mut ws.y,
+                &mut mb.scratch,
+                route,
+            );
+        }
         b.moe_route(
             &mb.logits,
             &mut mb.ids,
@@ -2191,12 +2218,7 @@ impl<B: Backend> Qwen35Text<B> {
             } else {
                 None
             },
-            MoeRouteShape {
-                rows: t,
-                row_len,
-                experts: e,
-                k,
-            },
+            route,
         )?;
         let bank = cache.bank(l, &self.w.experts[m.experts]);
         if fuse_shared {

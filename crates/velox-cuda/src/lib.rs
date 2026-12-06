@@ -1681,6 +1681,34 @@ pub trait CudaKernels: Send + Sync {
         Err(Error::Unsupported("moe_experts_shared".into()))
     }
 
+    /// See [`Backend::serves_moe_route_experts_shared`].
+    fn serves_moe_route_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _route: MoeRouteShape,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::moe_route_experts_shared`]; called only for operands
+    /// `serves_moe_route_experts_shared` accepted (CudaBackend validated the extents).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        _x: &CudaBuffer,
+        _logits: &CudaBuffer,
+        _ids: &mut CudaBuffer,
+        _weights: &mut CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _route: MoeRouteShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_route_experts_shared".into()))
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
@@ -3154,6 +3182,59 @@ impl Backend for CudaBackend {
         self.timed("moe_experts_shared", || {
             self.kernels
                 .moe_experts_shared(x, ids, weights, bank, shared, y, scratch, rows, k)
+        })
+    }
+
+    fn serves_moe_route_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        route: MoeRouteShape,
+    ) -> bool {
+        self.kernels.serves_moe_route_experts_shared(bank, shared, route)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
+            self.moe_route(logits, ids, weights, None, route)?;
+            return self.moe_experts_shared(
+                x, ids, weights, bank, shared, y, scratch, route.rows, route.k,
+            );
+        }
+        let (rows, k) = (route.rows, route.k);
+        check::moe_route(logits.len, ids.len, weights.len, None, &route)?;
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        let s = &shared.shape;
+        if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
+            return Err(Error::Shape(format!(
+                "moe_route_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
+                shared.down.rows,
+                shared.down.k,
+                bank.hidden()
+            )));
+        }
+        check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
+        check::row_gate(y.len, shared.gate.len, s)?;
+        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+            return Err(Error::Unsupported("moe_route_experts_shared operands".into()));
+        }
+        self.timed("moe_route_experts_shared", || {
+            self.kernels.moe_route_experts_shared(
+                x, logits, ids, weights, bank, shared, y, scratch, route,
+            )
         })
     }
 

@@ -2999,6 +2999,35 @@ pub trait Backend {
     ) -> Result<()> {
         Err(Error::Unsupported("moe_experts_shared".into()))
     }
+    /// Whether [`Self::moe_route_experts_shared`] routes inside the fused experts' op (one launch
+    /// fewer) for these operands. Callers may call it either way: it composes otherwise.
+    fn serves_moe_route_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _route: MoeRouteShape,
+    ) -> bool {
+        false
+    }
+    /// [`Self::moe_route`] (no counts) then [`Self::moe_experts_shared`]: `ids` and `weights`
+    /// receive the routes as `moe_route` writes them, bit for bit. Only for operands
+    /// [`Self::serves_moe_experts_shared`] accepts at `route.rows`, `route.k`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &Self::Buffer,
+        logits: &Self::Buffer,
+        ids: &mut Self::Buffer,
+        weights: &mut Self::Buffer,
+        bank: &ExpertBank<'_, Self::Buffer>,
+        shared: &MoeSharedDown<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        self.moe_route(logits, ids, weights, None, route)?;
+        self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
+    }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(

@@ -1015,6 +1015,60 @@ impl<B: Backend> Suite<'_, B> {
             if fused { "fused" } else { "(composed on this backend)" }
         );
         self.record(name, Some(Op::MoeExperts), &got, &want, 2e-4);
+
+        // moe_route_experts_shared: the routes from the same logits must match moe_route's bit
+        // for bit, and y the composed ops on those routes.
+        let route = MoeRouteShape {
+            rows,
+            row_len: experts + 1,
+            experts,
+            k,
+        };
+        let (mut rid, mut rwt) = (self.b.alloc(rows * k)?, self.b.alloc(rows * k)?);
+        self.b.moe_route(&gate_d, &mut rid, &mut rwt, None, route)?;
+        let (want_ids, want_wts) = (fetch(self.b, &rid, rows * k)?, fetch(self.b, &rwt, rows * k)?);
+        self.b
+            .moe_experts(&xd, &rid, &rwt, &bank, &mut routed, &mut scratch, rows, k)?;
+        self.b.linear(&mid_d, &down, &mut want_d, rows)?;
+        self.b
+            .sigmoid_scale_rows_add(&mut want_d, &gate_d, &routed, shape)?;
+        let want = fetch(self.b, &want_d, rows * hidden)?;
+        let fused = self.b.serves_moe_route_experts_shared(&bank, &sd_op, route);
+        let (mut gid, mut gwt, mut got_d) = (
+            self.b.alloc(rows * k)?,
+            self.b.alloc(rows * k)?,
+            self.b.alloc(rows * hidden)?,
+        );
+        self.b.moe_route_experts_shared(
+            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route,
+        )?;
+        let got = fetch(self.b, &got_d, rows * hidden)?;
+        let (got_ids, got_wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);
+        // Ids are u32 bits in f32 slots: compare them as numbers.
+        let bits = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as f32).collect() };
+        let tag = if fused { "fused" } else { "(composed on this backend)" };
+        let dims = format!("experts={experts} [{width},{hidden}] rows={rows} k={k}");
+        self.record(
+            format!("moe_route_experts_shared {tag} ids == moe_route {dims}"),
+            Some(Op::MoeRoute),
+            &bits(&got_ids),
+            &bits(&want_ids),
+            0.0,
+        );
+        self.record(
+            format!("moe_route_experts_shared {tag} weights == moe_route {dims}"),
+            Some(Op::MoeRoute),
+            &got_wts,
+            &want_wts,
+            0.0,
+        );
+        self.record(
+            format!("moe_route_experts_shared {tag} y == composed {dims}"),
+            Some(Op::MoeExperts),
+            &got,
+            &want,
+            2e-4,
+        );
         Ok(())
     }
 
