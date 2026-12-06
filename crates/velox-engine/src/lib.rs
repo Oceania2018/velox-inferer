@@ -122,6 +122,11 @@ pub struct EngineConfig {
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
+    /// A lone DFlash lane verifies only the leading drafts whose pick probabilities multiply to at
+    /// least this (see `DFlashDrafter::confident`); 0 verifies every draft. Qwen4-35B-A3B CUA
+    /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
+    /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    pub draft_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -846,6 +851,17 @@ fn thinking_budget(req: &Value) -> Option<usize> {
 }
 
 /// The request's `tool_preamble` (see [`Preamble`]): `Some(max)` for a number or `true`.
+/// Whether the request's OpenAI `tool_choice` demands a call: `"required"`, or an object naming a
+/// function. Either forces the opening tag like `--force-tool-call` (a thinking request still
+/// thinks first, and `tool_preamble` still overrides it).
+fn tool_choice_forces(req: &Value) -> bool {
+    match req.get("tool_choice") {
+        Some(Value::String(s)) => s == "required",
+        Some(Value::Object(o)) => o.get("type").and_then(Value::as_str) == Some("function"),
+        _ => false,
+    }
+}
+
 fn preamble_tokens(req: &Value) -> Option<usize> {
     match req.get("tool_preamble")? {
         Value::Bool(true) => Some(DEFAULT_PREAMBLE_TOKENS),
@@ -3182,7 +3198,12 @@ impl<B: Backend> Core<B> {
         let budget = if whole {
             drafts.len()
         } else {
-            a.job.max_tokens - a.out.len()
+            let tau = self.cfg.draft_tau;
+            (a.job.max_tokens - a.out.len()).min(if tau > 0.0 {
+                d.confident(tau)
+            } else {
+                drafts.len()
+            })
         };
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(budget));
@@ -4124,7 +4145,7 @@ impl<B: Backend> Core<B> {
             ToolRequest {
                 offers_tools,
                 thinking,
-                force: self.cfg.force_tool_call,
+                force: self.cfg.force_tool_call || tool_choice_forces(req),
                 preamble: preamble_tokens(req),
                 budget: thinking_budget(req),
             },
@@ -5487,6 +5508,17 @@ Click it.",
             ..tool_request(true, true, Some(64))
         };
         assert_eq!(tool_steering(&s, no_tools), (None, false));
+    }
+
+    #[test]
+    fn tool_choice_required_or_named_forces_a_call() {
+        assert!(!tool_choice_forces(&json!({})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "auto"})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "none"})));
+        assert!(tool_choice_forces(&json!({"tool_choice": "required"})));
+        assert!(tool_choice_forces(&json!({
+            "tool_choice": {"type": "function", "function": {"name": "click"}}
+        })));
     }
 
     #[test]
