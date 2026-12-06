@@ -768,7 +768,16 @@ fn a16_fp8(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_A16FP8").is_none())
         && w.format == WeightFormat::Fp8RowBf16
         && (2..=A16_FP8_MAX_M).contains(&m)
-        && w.k % a16_fp8_bk(m) == 0
+        && a16_fp8_blocks(m).all(|mb| w.k % a16_fp8_bk(mb) == 0)
+}
+
+/// Row counts of the launches `m` rows split into (blocks of A16_FP8_BLOCK_M, then the rest).
+/// Each block picks its own tile, so the K check must hold for every one of them: at m = 70 the
+/// 6-row tail takes the m <= 16 tile, which refuses Qwen4's k = 256 HC up (a 500 mid-CUA).
+fn a16_fp8_blocks(m: usize) -> impl Iterator<Item = usize> {
+    (0..m)
+        .step_by(A16_FP8_BLOCK_M)
+        .map(move |r0| (m - r0).min(A16_FP8_BLOCK_M))
 }
 
 /// K per stage of the tile rtx5090_a16_fp8.cu launches for `m` rows (KS x kWarpK = 64): the
