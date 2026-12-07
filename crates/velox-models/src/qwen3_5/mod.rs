@@ -336,6 +336,9 @@ pub struct BatchWorkspace<B: Backend> {
     /// windows carries an image ([`Qwen35Text::score_windows`] with [`WindowMedia`]); `None`:
     /// every window is text at the positions after the prompt.
     win_positions: Option<Vec<u32>>,
+    /// Qwen4 scoring: the session's state before a window that runs as a prompt chunk (see
+    /// `score_windows_qwen4`), allocated with the first one.
+    q4_checkpoint: Option<Checkpoint<B>>,
 }
 
 /// An image inside a scoring window ([`Qwen35Text::score_windows`]): its vision embeddings
@@ -2604,6 +2607,7 @@ impl<B: Backend> Qwen35Text<B> {
             o: b.alloc(rows * c.gdn_v())?,
             ride_rows: 0,
             win_positions: None,
+            q4_checkpoint: None,
         })
     }
 
@@ -2823,6 +2827,7 @@ impl<B: Backend> Qwen35Text<B> {
             o: b.alloc(ride * c.gdn_v())?,
             ride_rows: ride,
             win_positions: None,
+            q4_checkpoint: None,
         })
     }
 
@@ -2887,6 +2892,11 @@ impl<B: Backend> Qwen35Text<B> {
                 "{} + {longest} tokens exceed session capacity {}",
                 s.pos, s.capacity
             )));
+        }
+        // The batched window pass below is the Qwen3.5 forward (input norms, plain attention,
+        // one residual stream); Qwen4 needs its own.
+        if self.cfg.qwen4.is_some() {
+            return self.score_windows_qwen4(b, s, ws, sw, windows, media, targets, limit);
         }
         // Passes: the windows longest first, each pass padded to its own first (longest) window,
         // so windows of very different lengths (System One questions) do not all pay for the
@@ -2997,7 +3007,14 @@ impl<B: Backend> Qwen35Text<B> {
     ) -> bool {
         let longest = windows.iter().map(|w| w.len()).max().unwrap_or(0);
         let v = windows.len() * longest;
-        if !sw.scoring || t == 0 || v == 0 || windows.iter().any(|w| w.is_empty()) {
+        // The mixed pass is the Qwen3.5 forward: a Qwen4 chunk would advance the session through
+        // the wrong architecture, so Qwen4 scores its windows after the chunk (`score_windows`).
+        if self.cfg.qwen4.is_some()
+            || !sw.scoring
+            || t == 0
+            || v == 0
+            || windows.iter().any(|w| w.is_empty())
+        {
             return false;
         }
         // Backends that feed int8 twins of the normed rows at this width do so only on the
