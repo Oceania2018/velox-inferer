@@ -74,8 +74,50 @@ fn raise_exception(msg: String) -> std::result::Result<JValue, JinjaError> {
     Err(JinjaError::new(ErrorKind::InvalidOperation, msg))
 }
 
+/// Rewrites the Python list mutation `{% set _ = ns.attr.append(x) %}` (Qwen4's template collects
+/// tool results that way) as `{% set ns.attr = ns.attr + [x] %}`: minijinja values are immutable,
+/// so `append` has no effect there; assigning to a namespace attribute does the same. Other tags
+/// are left as they are.
+fn rewrite_appends(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(open) = rest.find("{%") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("%}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let inner = &after[..close];
+        out.push_str(&rewrite_append_tag(inner).unwrap_or_else(|| format!("{{%{inner}%}}")));
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One tag's body (between `{%` and `%}`, whitespace control included) rewritten, when it is
+/// `set _ = <name>.<attr>.append(<expr>)`.
+fn rewrite_append_tag(inner: &str) -> Option<String> {
+    let lead = if inner.starts_with('-') || inner.starts_with('+') { &inner[..1] } else { "" };
+    let trail = if inner.ends_with('-') || inner.ends_with('+') { &inner[inner.len() - 1..] } else { "" };
+    let body = inner[lead.len()..inner.len() - trail.len()].trim();
+    let rhs = body.strip_prefix("set")?.trim_start().strip_prefix('_')?.trim_start().strip_prefix('=')?;
+    let rhs = rhs.trim();
+    let call = rhs.find(".append(")?;
+    let target = &rhs[..call];
+    let arg = rhs[call + ".append(".len()..].strip_suffix(')')?;
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let (ns, attr) = target.split_once('.')?;
+    if !ident(ns) || !ident(attr) {
+        return None;
+    }
+    Some(format!("{{%{lead} set {target} = {target} + [{arg}] {trail}%}}"))
+}
+
 impl ChatTemplate {
     pub fn new(source: String) -> Result<Self> {
+        let source = rewrite_appends(&source);
         let mut env = Environment::new();
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
@@ -183,6 +225,21 @@ mod tests {
             py_json(&v),
             r#"{"type": "function", "f": {"name": "click", "d": "a<b> & \"q\" é"}, "n": [1, 2.5, true, null]}"#
         );
+    }
+
+    #[test]
+    fn namespace_appends_become_assignments() {
+        let src = "{%- set ns = namespace(xs=[]) -%}{%- for m in messages -%}\
+                   {%- set _ = ns.xs.append({'r': m.role, 'c': m.get('content')}) -%}{%- endfor -%}\
+                   {%- for x in ns.xs %}{{ x.r }}={{ x.c }};{% endfor %}";
+        assert!(rewrite_appends(src).contains("{%- set ns.xs = ns.xs + [{'r': m.role, 'c': m.get('content')}] -%}"));
+        let t = ChatTemplate::new(src.into()).unwrap();
+        let out = t
+            .render(&json!([{"role": "user", "content": "a"}, {"role": "tool", "content": "b"}]), None, false, false)
+            .unwrap();
+        assert_eq!(out, "user=a;tool=b;");
+        // Other tags pass through untouched.
+        assert_eq!(rewrite_appends("{% if x %}y{% endif %}"), "{% if x %}y{% endif %}");
     }
 
     #[test]

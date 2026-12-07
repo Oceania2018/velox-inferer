@@ -671,6 +671,26 @@ confidence 0.85) question first and 22-24/50 (0.53) question last; with filler w
 caused it, and repeating the answer format after the question did not help (24/50). The question
 stays before its criteria (ninfer's order); measure a lookup-heavy set before reordering again.
 
+## Qwen4-35B-A3B (2026-12-06)
+
+Qwen4 scores every window with its own forward (hyper-connection streams, PLE, QSA). Windows are
+scored one at a time:
+- Text windows of up to 16 tokens replay the recorded verify step, which leaves the lane state
+  untouched.
+- Longer windows and image windows run as a prompt chunk, and the state is restored from a
+  checkpoint afterwards.
+
+The prompt's last chunk does not ride with the windows (`rides_score` is false). Early exit is off:
+`layers` must be the full 40, and `VELOX_SYSTEMONE_LAYERS` is ignored.
+
+Before #90, windows ran the Qwen3.5 forward on Qwen4 weights. Several questions asked together
+disagreed with the same questions asked alone (4-8 of 15 top answers), rank top-1 was wrong, and
+the ride left that wrong state in the lane. A single question was unaffected: it is read off the
+prompt's last row.
+
+Cost: rank with 50 candidates takes about 330 ms on the RTX 5090, against about 170 ms on
+Qwen3.8-27B, which batches its windows.
+
 ## Early exit (2026-11-30)
 
 System One reads a few candidate log-probabilities, so it does not need every decoder layer. A

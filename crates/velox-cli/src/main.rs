@@ -45,6 +45,11 @@ COMMANDS:
       --kv-bits <n>         KV cache bits per element        (default 16)
       --sequences <n>       concurrent sequences             (default 1)
   selftest                Conformance suite against the CPU reference
+                          [--suite qwen4-ops] (only the Qwen4 QSA cache / PLE op cases)
+  bench-qsa               qsa_select + attention_sparse at prefill/decode widths
+      --tokens 1,2048 --pos0 12288 --budget 2048 --kv-format fp8
+  bench-hc                hyper-connection pre-mix: unfused ops vs fused hc_lo + hc_mix_up
+      --tokens 1,8,16 --streams 4 --dim 2048 --rank 256 --iters 100 (best of 7 rounds)
   bench                   Synthetic decoder-stack benchmark
       --model <name>        shape preset (default llama-3.1-8b)
       --layers <n>          layers to instantiate (default 2)
@@ -209,6 +214,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // A server loads every kernel at CUDA init. With lazy loading (the default) the first launch
+    // of a kernel loads its module mid-request; under WSL, on a device the attention pool has
+    // nearly filled, that allocation stalled one Qwen4 CUA step for 16 s (a 42-token prefill
+    // chunk was the first to pick the small MoE tile). Must precede CUDA init; an explicit
+    // setting wins.
+    if args.command.as_deref() == Some("serve")
+        && std::env::var_os("CUDA_MODULE_LOADING").is_none()
+    {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
     match run(&args) {
         Ok(code) => code,
         Err(e) => {
@@ -239,6 +254,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("bench-gdn") => bench_gdn(a),
         Some("bench-moe") => bench_moe(a),
         Some("bench-attn") => bench_attn(a),
+        Some("bench-qsa") => bench_qsa(a),
+        Some("bench-hc") => bench_hc(a),
         Some("bench-pool-attn") => bench_pool_attn(a),
         Some("bench-verify") => bench_verify::run(a),
         Some("inspect") => weights::inspect(a),
@@ -422,8 +439,20 @@ fn plan_cmd(a: &Args) -> Result<ExitCode> {
 fn selftest(a: &Args) -> Result<ExitCode> {
     let sel = select::backend(a)?;
     println!("backend {}", sel.with(|b| b.describe()));
+    let qwen4_ops = match a.get("suite").unwrap_or("all") {
+        "all" => false,
+        "qwen4-ops" => true,
+        other => {
+            return Err(velox_core::Error::Config(format!(
+                "unknown --suite {other} (all, qwen4-ops)"
+            )))
+        }
+    };
     let results = match &sel {
+        Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         Selected::Cpu(b) => velox_conformance::run(b)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => velox_conformance::run(b)?,
     };
@@ -583,6 +612,61 @@ fn bench_pool_attn(a: &Args) -> Result<ExitCode> {
         Selected::Cpu(b) => bench::run_pool_attn(b, &cfg)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => bench::run_pool_attn(b, &cfg)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_qsa(a: &Args) -> Result<ExitCode> {
+    let tokens = a
+        .get("tokens")
+        .unwrap_or("1,2048")
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| velox_core::Error::Config("--tokens takes comma-separated integers".into()))?;
+    let cfg = bench::QsaBenchConfig {
+        tokens,
+        pos0: a.parse("pos0", 12288)?,
+        qsa_heads: a.parse("qsa-heads", 4)?,
+        dim: a.parse("dim", 128)?,
+        budget: a.parse("budget", 2048)?,
+        heads: a.parse("heads", 16)?,
+        kv_heads: a.parse("kv-heads", 2)?,
+        head_dim: a.parse("head-dim", 256)?,
+        kv: velox_core::KvFormat::parse(a.get("kv-format").unwrap_or("fp8"))?,
+        conv_width: a.parse("conv-width", 4)?,
+        conv_dilation: a.parse("conv-dilation", 4)?,
+        iters: a.parse("iters", 10)?,
+    };
+    let sel = select::backend(a)?;
+    match &sel {
+        Selected::Cpu(b) => bench::run_qsa(b, &cfg)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => bench::run_qsa(b, &cfg)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_hc(a: &Args) -> Result<ExitCode> {
+    let tokens = a
+        .get("tokens")
+        .unwrap_or("1,8,16")
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| velox_core::Error::Config("--tokens takes comma-separated integers".into()))?;
+    let cfg = bench::HcBenchConfig {
+        tokens,
+        streams: a.parse("streams", 4)?,
+        dim: a.parse("dim", 2048)?,
+        rank: a.parse("rank", 256)?,
+        iters: a.parse("iters", 100)?,
+    };
+    let sel = select::backend(a)?;
+    match &sel {
+        Selected::Cpu(b) => bench::run_hc(b, &cfg)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => bench::run_hc(b, &cfg)?,
     }
     Ok(ExitCode::SUCCESS)
 }

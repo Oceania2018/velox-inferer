@@ -184,21 +184,15 @@ pub const GRAPH_STATIC: u64 = 1 << 63;
 /// backend sizes attention grids for the bucket and reads the actual length on the device.
 pub const GRAPH_KV_BUCKET: usize = 1024;
 
-/// Keys a static graph step's KV bucket covers for `kv` keys (always a multiple of
-/// [`GRAPH_KV_BUCKET`], at least `kv`): 1024-key buckets up to 8K keys, then the largest power of
-/// two at most `kv / 8`, so a grid sized for the bucket overshoots the actual length by under 1/8
-/// (kernels stop at the actual length) and 64K-128K keys take 8 buckets instead of 64. Every new
-/// bucket records a new graph, and instantiating one at long context under WSL/WDDM spent 2.5-46 s
-/// in the driver's allocation (RTX 5090 Laptop, 124K keys): with 1024-key buckets, every long
-/// prompt of a slightly different length paid that again.
+/// Keys a static graph step's KV bucket covers for `kv` keys: the next power of two, at least
+/// [`GRAPH_KV_BUCKET`]. Every new bucket records a new graph, and instantiating one under WSL/WDDM
+/// spent 0.9-1.8 s at 22-27K keys (RTX 5090, Qwen4-35B-A3B verify) and 2.5-46 s at 124K keys (RTX
+/// 5090 Laptop): with 2K-key buckets past 16K, a CUA session growing from 16K to 27K keys stalled
+/// three times. Grids sized for the bucket overshoot the actual length by up to 2x, but kernels
+/// stop at the actual length: verify at 20K keys under a 32K bucket measured the same as under a
+/// 22.5K one (7.5 ms a round).
 pub fn graph_kv_keys(kv: usize) -> usize {
-    let step = if kv <= 8 * GRAPH_KV_BUCKET {
-        GRAPH_KV_BUCKET
-    } else {
-        let eighth = kv / 8;
-        (1usize << (usize::BITS - 1 - eighth.leading_zeros())).max(GRAPH_KV_BUCKET)
-    };
-    kv.max(1).div_ceil(step) * step
+    kv.max(1).next_power_of_two().max(GRAPH_KV_BUCKET)
 }
 
 /// The bucket index a static graph key carries in bits 24..40 for `kv` keys (see
@@ -888,6 +882,56 @@ pub struct HcCombineShape {
     pub inject_col: usize,
 }
 
+/// Fused hyper-connection pre-mix ([`Backend::hc_lo`], [`Backend::hc_mix_up`]) over `rows` rows of
+/// `streams` residual streams of `dim` (`[rows, streams * dim]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HcPreShape {
+    pub rows: usize,
+    pub streams: usize,
+    pub dim: usize,
+    /// RMS-norm epsilon of the per-stream norm.
+    pub eps: f32,
+}
+
+impl HcPreShape {
+    /// Width of a residual row, `streams * dim`.
+    pub fn wide(&self) -> usize {
+        self.streams * self.dim
+    }
+}
+
+/// The previous block's hyper-connection write-back, folded into [`Backend::hc_lo`]: before
+/// anything else `r[t][s][d] += y[t][d] · 2 sigmoid(inject[t·inject_ld + inject_col + s])`, as
+/// [`Backend::hc_combine`] does. `inject` holds the previous mixer's logits; it is a separate
+/// buffer from the `inj` the call writes.
+pub struct HcCombineIn<'a, Buf> {
+    pub y: &'a Buf,
+    pub inject: &'a Buf,
+    pub inject_ld: usize,
+    pub inject_col: usize,
+}
+
+impl<Buf> Clone for HcCombineIn<'_, Buf> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Buf> Copy for HcCombineIn<'_, Buf> {}
+
+impl<Buf> HcCombineIn<'_, Buf> {
+    /// The [`HcCombineShape`] of this write-back over `s`'s rows.
+    pub fn shape(&self, s: &HcPreShape) -> HcCombineShape {
+        HcCombineShape {
+            rows: s.rows,
+            streams: s.streams,
+            dim: s.dim,
+            inject_ld: self.inject_ld,
+            inject_col: self.inject_col,
+        }
+    }
+}
+
 /// `x[r][..dim] *= sigmoid(gate[gate_offset + r * gate_stride])` for `rows` rows of `x`
 /// (`[rows, dim]`): one scalar gate per row, e.g. a column of a wider projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -896,6 +940,58 @@ pub struct RowGateShape {
     pub dim: usize,
     pub gate_offset: usize,
     pub gate_stride: usize,
+}
+
+/// A gated shared expert's down projection beside the routed experts
+/// ([`Backend::moe_experts_shared`]): `mid` (`[shape.rows, down.k]`) is the shared expert's SwiGLU
+/// product, `down` its projection to `shape.dim` (the hidden size) rows, and the gate of row `r` is
+/// `gate[shape.gate_offset + r * shape.gate_stride]` as [`Backend::sigmoid_scale_rows`] reads it.
+pub struct MoeSharedDown<'a, Buf> {
+    pub mid: &'a Buf,
+    pub down: WeightView<'a, Buf>,
+    pub gate: &'a Buf,
+    pub shape: RowGateShape,
+}
+
+/// One output of [`Backend::norm_rope`]: `tokens` rows of `heads * head_dim` values taken from
+/// columns `x_col ..` of `x` (rows of `x_ld` values), RMS-normed per head with `norm` when given
+/// ([`Backend::rms_norm`] over rows of `head_dim`), rotated when `rope` ([`Backend::rope`]), and
+/// written contiguously into `y` from slot `y_offset` on.
+pub struct NormRopePart<'x, 'y, Buf> {
+    pub x: &'x Buf,
+    pub x_ld: usize,
+    pub x_col: usize,
+    pub norm: Option<(&'x Buf, NormKind)>,
+    pub y: &'y mut Buf,
+    pub y_offset: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub rope: bool,
+}
+
+/// What every part of one [`Backend::norm_rope`] call shares: the rows, the norm's epsilon and
+/// the rotation (as [`RopeShape`]: positions `pos0 ..`, the first `rotary_dim` values of a head).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormRopeShape {
+    pub tokens: usize,
+    pub rotary_dim: usize,
+    pub pos0: usize,
+    pub theta: f32,
+    pub eps: f32,
+}
+
+impl NormRopeShape {
+    /// The [`RopeShape`] of a part of `heads` heads of `head_dim`.
+    pub fn rope(&self, heads: usize, head_dim: usize) -> RopeShape {
+        RopeShape {
+            tokens: self.tokens,
+            heads,
+            head_dim,
+            rotary_dim: self.rotary_dim,
+            pos0: self.pos0,
+            theta: self.theta,
+        }
+    }
 }
 
 /// MoE routing ([`Backend::moe_route`]) of `rows` rows of router logits (`[rows, row_len]`; the
@@ -941,7 +1037,10 @@ pub struct ExpertBank<'a, Buf> {
     pub gate: ExpertMatrix,
     pub up: ExpertMatrix,
     pub down: ExpertMatrix,
+    /// Policy of gate and up's input (`x`).
     pub act: ActPolicy,
+    /// Policy of down's input (the SwiGLU product): an `AllowA4` here carries its own divisor.
+    pub down_act: ActPolicy,
 }
 
 impl<Buf> ExpertBank<'_, Buf> {
@@ -954,13 +1053,43 @@ impl<Buf> ExpertBank<'_, Buf> {
     pub fn hidden(&self) -> usize {
         self.gate.k
     }
+
+    /// How down's input is rounded when [`Backend::moe_experts_act`] reports `act` (the rounding
+    /// of `x`): NVFP4 takes down's own divisor; every other rounding applies to both inputs.
+    pub fn down_quant(&self, act: ActQuant) -> ActQuant {
+        match (act, self.down_act) {
+            (ActQuant::Nvfp4 { .. }, ActPolicy::AllowA4 { divisor }) => ActQuant::Nvfp4 { divisor },
+            _ => act,
+        }
+    }
 }
 
 /// Pooled index keys of the QSA indexer ([`Backend::qsa_pool`]) for blocks `block0 .. block0 +
-/// blocks`: block `b` is the mean of raw keys `b·ratio .. (b + 1)·ratio` (rows of `[positions,
-/// dim]`), plain-RMS-normalised with `weight`, then rotated rotate-half over its first
-/// `rotary_dim` dims at position `b·ratio` (pair `i` by `theta^(-2i/rotary_dim)`), into row `b` of
-/// the pooled cache.
+/// blocks`: block `b` is the mean of raw keys `b·ratio .. (b + 1)·ratio`, plain-RMS-normalised
+/// with `weight` (the effective per-dim gain, NInfer's `1 + w`), then rotated rotate-half over its
+/// first `rotary_dim` dims (pair `(i, i + rotary_dim/2)` by `pos_axis(i) · theta^(-2i/rotary_dim)`),
+/// into the pooled row of block `b`.
+///
+/// Cache addressing, in cache elements (f32, or bf16 with `bf16`: two per f32 slot, low half
+/// first): raw key of position `p` at `raw_offset + p·raw_stride`, pooled row of block `b` at
+/// `pooled_offset + b·pooled_stride`, each `dim` contiguous elements. The dense f32 caches are
+/// `raw_offset = pooled_offset = 0`, `raw_stride = pooled_stride = dim`, `bf16 = false`.
+///
+/// Positions: without a positions buffer every axis of block `b` is at `b·ratio + pos_delta`
+/// (`pos_delta` is `rope_delta` for text after images); with one (`[axes, blocks]` i32 bits in f32
+/// slots, axis-major: entry `a·blocks + i` is axis `a` of block `block0 + i`'s first token), pair
+/// `i` uses axis `i % axes` (interleaved MRoPE, as [`RopeLayout::Interleaved`]) and `pos_delta`
+/// is ignored. Positions must be non-negative.
+///
+/// `blocks` may be 0 (a no-op). In a recorded graph step `block0`, `blocks`, `pos_delta` and the
+/// buffers are staged per call, so a recording serves any of them (a replay may pool 0, 1 or more
+/// blocks than the recording did); every other field is the step's shape.
+///
+/// `bf16` mirrors NInfer's indexer exactly up to the f32 rounding of its rotation: the f32 mean
+/// (`acc += x · (1/ratio)` over the rows in order) is rounded to bf16, normalised in f32
+/// (`(x · rsqrt(mean(x²) + eps)) · weight`), rotated with `(sin, cos)` of the f64 phase reduced
+/// to `[-π, π]` then rounded to f32, and stored as bf16 (RNE). Without it the computation is the
+/// f64 reference rounded to f32.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QsaPoolShape {
     pub block0: usize,
@@ -970,6 +1099,45 @@ pub struct QsaPoolShape {
     pub rotary_dim: usize,
     pub theta: f32,
     pub eps: f32,
+    pub raw_offset: usize,
+    pub raw_stride: usize,
+    pub pooled_offset: usize,
+    pub pooled_stride: usize,
+    pub bf16: bool,
+    pub pos_delta: i64,
+    /// Axes of an explicit positions buffer (ignored without one).
+    pub axes: usize,
+}
+
+impl QsaPoolShape {
+    /// Dense f32 caches (`raw [positions, dim]`, `pooled [blocks, dim]`) at 1-D positions
+    /// `b·ratio`.
+    pub fn dense(
+        block0: usize,
+        blocks: usize,
+        ratio: usize,
+        dim: usize,
+        rotary_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Self {
+        QsaPoolShape {
+            block0,
+            blocks,
+            ratio,
+            dim,
+            rotary_dim,
+            theta,
+            eps,
+            raw_offset: 0,
+            raw_stride: dim,
+            pooled_offset: 0,
+            pooled_stride: dim,
+            bf16: false,
+            pos_delta: 0,
+            axes: 1,
+        }
+    }
 }
 
 /// QSA token selection ([`Backend::qsa_select`]) for `tokens` queries at positions `pos0 + t`,
@@ -978,6 +1146,9 @@ pub struct QsaPoolShape {
 /// selection is the members of the `min(budget / ratio, nc)` best blocks (ties to the lower
 /// block) and the tail `nc·ratio ..= pos0 + t`, as ascending positions padded with -1 to
 /// [`Self::sel_len`] (i32 bits in f32 slots).
+///
+/// The pooled row of block `b` starts at element `pooled_offset + b·pooled_stride` of the cache
+/// (bf16 elements with `bf16`, as [`QsaPoolShape`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsaSelectShape {
     pub tokens: usize,
@@ -986,9 +1157,132 @@ pub struct QsaSelectShape {
     pub pos0: usize,
     pub ratio: usize,
     pub budget: usize,
+    pub pooled_offset: usize,
+    pub pooled_stride: usize,
+    pub bf16: bool,
+}
+
+/// Rows written as bf16 into a strided cache ([`Backend::store_rows_bf16`]): row `t <
+/// rows` of a dense `[rows, dim]` f32 source goes to bf16 elements `offset + (row0 + t)·stride ..`
+/// `+ dim` of the destination (RNE, two elements per f32 slot, low half first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreRowsShape {
+    pub rows: usize,
+    pub dim: usize,
+    pub row0: usize,
+    pub stride: usize,
+    pub offset: usize,
+}
+
+/// Qwen4 per-layer-embedding lookup ([`Backend::ple_embed`]): n-gram hashes of the token ids
+/// (ngram 3) select one NF4 row per head of a sharded, row-paged table.
+///
+/// For token `t` with id `x`, previous id `p` and the one before `o` (from `hist_in` before the
+/// first ids), `o' = eos` when `p == eos`, else `o`; `u2 = x·m0 ^ p·m1`, `u3 = u2 ^ o'·m2` (u64
+/// wrapping). Head `h < heads_per_ngram` uses `u2`, the next `heads_per_ngram` heads `u3`; its
+/// global row is `offset[h] + pmod(u as i64, vocab[h])` (the non-negative remainder of the signed
+/// value, as NInfer). Row `r` lives in shard `r / shard_rows` (rows past `shards · shard_rows`
+/// read as +0) at local row `l = r % shard_rows`, at byte `s·shard_stride + (l / rows_per_page)·
+/// 4096 + (l % rows_per_page)·row_bytes` of the table: `row_dim / 2` code bytes (low nibble the
+/// even element) then `row_dim / 16` E4M3 scale bytes (0..=126; larger read as 126). Element `i`
+/// of a row in shard `s` is `lut[(s·127 + scale[i/16])·16 + code_i]`
+/// ([`crate::format::nf4_lut`] per shard). Head `h` fills columns `h·row_dim ..` of the token's
+/// `[2·heads_per_ngram·row_dim]` output row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PleEmbedShape {
+    pub tokens: usize,
+    pub heads_per_ngram: usize,
+    pub row_dim: usize,
+    pub eos: u32,
+    pub shards: usize,
+    pub shard_rows: usize,
+    /// Bytes between consecutive shards' first pages.
+    pub shard_stride: usize,
+    pub rows_per_page: usize,
+    pub row_bytes: usize,
+}
+
+impl PleEmbedShape {
+    /// Bytes of a 4K page of the `row_paged_g16_4k_v1` layout.
+    pub const PAGE: usize = 4096;
+
+    pub fn heads(&self) -> usize {
+        2 * self.heads_per_ngram
+    }
+
+    /// Output columns per token.
+    pub fn width(&self) -> usize {
+        self.heads() * self.row_dim
+    }
+
+    /// `row_bytes` and `rows_per_page` of the `nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` layout
+    /// for `row_dim` values per row.
+    pub fn nf4_geometry(row_dim: usize) -> (usize, usize) {
+        let row_bytes = row_dim / 2 + row_dim / 16;
+        (row_bytes, Self::PAGE / row_bytes.max(1))
+    }
+
+    /// Bytes one shard's pages take (`shard_rows` rows, whole pages).
+    pub fn shard_page_bytes(&self) -> usize {
+        self.shard_rows.div_ceil(self.rows_per_page.max(1)) * Self::PAGE
+    }
+}
+
+/// The hash controls [`Backend::ple_embed`] reads: `[m0, m1, m2, vocab[0..H], offset[0..H]]`, each
+/// u64 stored as its low then high u32 (bits in f32 slots), `(3 + 2H)·2` slots.
+pub fn ple_hash_ctl(multipliers: [u64; 3], vocab: &[u64], offsets: &[u64]) -> Vec<f32> {
+    multipliers
+        .iter()
+        .chain(vocab)
+        .chain(offsets)
+        .flat_map(|&v| [f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32)])
+        .collect()
+}
+
+/// The u64 at index `i` of [`ple_hash_ctl`] slots.
+pub fn ple_ctl_word(ctl: &[f32], i: usize) -> u64 {
+    u64::from(ctl[2 * i].to_bits()) | u64::from(ctl[2 * i + 1].to_bits()) << 32
+}
+
+/// NInfer's PLE head index: the non-negative remainder of `u` read as a signed i64, modulo
+/// `vocab` (0 when `vocab` is 0).
+pub fn ple_head_index(u: u64, vocab: u64) -> u64 {
+    if vocab == 0 {
+        return 0;
+    }
+    let negative = u >> 63 != 0;
+    let magnitude = if negative { u.wrapping_neg() } else { u };
+    let index = magnitude % vocab;
+    if negative && index != 0 {
+        vocab - index
+    } else {
+        index
+    }
 }
 
 impl QsaSelectShape {
+    /// Dense f32 pooled cache `[blocks, dim]`.
+    pub fn dense_cache(
+        tokens: usize,
+        heads: usize,
+        dim: usize,
+        pos0: usize,
+        ratio: usize,
+        budget: usize,
+    ) -> Self {
+        QsaSelectShape {
+            tokens,
+            heads,
+            dim,
+            pos0,
+            ratio,
+            budget,
+            pooled_offset: 0,
+            pooled_stride: dim,
+            bf16: false,
+        }
+    }
+
     /// Entries per query: the budget plus the longest tail.
     pub fn sel_len(&self) -> usize {
         self.budget + self.ratio - 1
@@ -1960,6 +2254,11 @@ pub trait Backend {
     fn attention_precision(&self, _shape: AttnShape) -> AttnPrecision {
         AttnPrecision::Exact
     }
+    /// The operand precision `attention_sparse` uses for this shape, as
+    /// [`Self::attention_precision`] reports it for `attention`.
+    fn attention_sparse_precision(&self, _shape: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
     /// Whether `attention` of this shape may run inside a replayed graph step (its kernel reads
     /// the per-call position and caches from staged values). Batched speculative windows stay
     /// within the widths this allows.
@@ -2559,6 +2858,74 @@ pub trait Backend {
         inject: &Self::Buffer,
         shape: HcCombineShape,
     ) -> Result<()>;
+    /// Hyper-connection pre-mix, first half: with `combine`, first the previous block's
+    /// write-back into `r` ([`HcCombineIn`]); then `xn = rms_norm_groups(r, norm)` (`[rows, wide]`,
+    /// one norm per stream), `lo = silu(linear(xn, down))` (`[rows, down.rows]`) and, with
+    /// `inject`, `inj = linear(xn, inject)` (`[rows, inject.rows]`). The default runs those ops in
+    /// sequence (activations rounded as `linear` rounds them); fused kernels keep activations
+    /// exact.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &mut Self::Buffer,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        crate::check::hc_lo(
+            self.len(r),
+            self.len(norm),
+            down,
+            self.len(down.buf),
+            inject
+                .as_ref()
+                .map(|(w, inj)| (*w, self.len(w.buf), self.len(inj))),
+            combine.map(|c| (self.len(c.y), self.len(c.inject), c.shape(&shape))),
+            self.len(xn),
+            self.len(lo),
+            &shape,
+        )?;
+        let t = shape.rows;
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        self.linear(xn, down, lo, t)?;
+        self.silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            self.linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+    /// Hyper-connection pre-mix, second half: `gate = linear(lo, up)` (`[rows, wide]`), then
+    /// `h = hc_mix(xn, gate)` (`[rows, dim]`). `gate` is scratch the default (the two ops in
+    /// sequence) writes; fused kernels (exact activations) may leave it untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_up(
+        &self,
+        xn: &Self::Buffer,
+        lo: &Self::Buffer,
+        up: &WeightView<'_, Self::Buffer>,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        crate::check::hc_mix_up(
+            self.len(xn),
+            self.len(lo),
+            up,
+            self.len(up.buf),
+            self.len(gate),
+            self.len(h),
+            &shape,
+        )?;
+        self.linear(lo, up, gate, shape.rows)?;
+        self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.
@@ -2590,6 +2957,51 @@ pub trait Backend {
         gate: &Self::Buffer,
         shape: RowGateShape,
     ) -> Result<()>;
+    /// [`Self::sigmoid_scale_rows`] then `x += add` (`[rows, dim]`): the gated MoE shared expert
+    /// plus the routed experts' sum. Fused kernels round as the two ops do (the product, then the
+    /// sum).
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut Self::Buffer,
+        gate: &Self::Buffer,
+        add: &Self::Buffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        crate::check::row_gate(self.len(x), self.len(gate), &shape)?;
+        self.sigmoid_scale_rows(x, gate, shape)?;
+        self.add(x, add, shape.rows * shape.dim)
+    }
+    /// Sigmoid-gated RMS norm: `gate[i] = rms_norm(x)[i] * sigmoid(gate[i])` over `rows * dim`
+    /// elements ([`Self::rms_norm`] then [`Self::sigmoid_mul`], one pass where a backend fuses it;
+    /// the norm is rounded to f32 before the gate, as the two ops round it).
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        crate::check::rms_norm(self.len(x), self.len(weight), self.len(gate), rows, dim)?;
+        let n = rows * dim;
+        let mut y = self.alloc(n)?;
+        self.rms_norm(x, weight, &mut y, rows, dim, eps, kind)?;
+        self.sigmoid_mul(&mut y, gate, n)?;
+        self.copy(&y, 0, gate, 0, n)
+    }
+    /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
+    /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
+    /// `split_cols` / `rms_norm` / `rope` / `copy` per part; fused kernels round as they do.
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, Self::Buffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        norm_rope_composed(self, parts, shape)
+    }
     /// MoE routing on the device (see [`MoeRouteShape`]): `ids[r][j]` (u32 bits in f32 slots) and
     /// `weights[r][j]` for `j < k`, in descending probability. With `counts` (`[experts]`),
     /// `counts[e] += 1` for every selection of expert `e`.
@@ -2631,14 +3043,101 @@ pub trait Backend {
     fn moe_experts_act(&self, _bank: &ExpertBank<'_, Self::Buffer>, _rows: usize) -> ActQuant {
         ActQuant::Exact
     }
-    /// QSA pooled keys of completed blocks; see [`QsaPoolShape`]. `raw` is `[positions, dim]`,
-    /// `pooled` is `[blocks, dim]`, `weight` is `[dim]`.
+    /// Whether [`Self::moe_experts_shared`] serves these operands as one fused op. Callers that get
+    /// `false` compose it (`moe_experts`, `linear`, `sigmoid_scale_rows_add`).
+    fn serves_moe_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+    /// The routed experts' sum plus a gated shared expert's down projection, as one op:
+    /// `y = moe_experts(x) + sigmoid(gate) · (mid · down^T)` (see [`MoeSharedDown`]), rounded as
+    /// the composed ops round: `mid` as [`Self::linear_act`] reports for `down`, the gated product,
+    /// then the sum. Only for operands [`Self::serves_moe_experts_shared`] accepts.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        _x: &Self::Buffer,
+        _ids: &Self::Buffer,
+        _weights: &Self::Buffer,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _y: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_shared".into()))
+    }
+    /// Whether [`Self::moe_route_experts_shared`] routes inside the fused experts' op (one launch
+    /// fewer) for these operands. Callers may call it either way: it composes otherwise.
+    fn serves_moe_route_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _route: MoeRouteShape,
+    ) -> bool {
+        false
+    }
+    /// [`Self::moe_route`] (no counts) then [`Self::moe_experts_shared`]: `ids` and `weights`
+    /// receive the routes as `moe_route` writes them, bit for bit. Only for operands
+    /// [`Self::serves_moe_experts_shared`] accepts at `route.rows`, `route.k`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &Self::Buffer,
+        logits: &Self::Buffer,
+        ids: &mut Self::Buffer,
+        weights: &mut Self::Buffer,
+        bank: &ExpertBank<'_, Self::Buffer>,
+        shared: &MoeSharedDown<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        self.moe_route(logits, ids, weights, None, route)?;
+        self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
+    }
+    /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
+    /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(
         &self,
         raw: &Self::Buffer,
         weight: &Self::Buffer,
+        positions: Option<&Self::Buffer>,
         pooled: &mut Self::Buffer,
         shape: QsaPoolShape,
+    ) -> Result<()>;
+    /// Writes f32 rows into a strided bf16 cache (RNE); see [`StoreRowsShape`]. Used for the QSA
+    /// raw index keys of a paged cache.
+    fn store_rows_bf16(
+        &self,
+        src: &Self::Buffer,
+        dst: &mut Self::Buffer,
+        shape: StoreRowsShape,
+    ) -> Result<()>;
+    /// Qwen4 PLE n-gram lookup; see [`PleEmbedShape`]. `table` holds the shards' bytes (usually
+    /// [`Self::alloc_host`] memory the device reads directly), `lut` is `[shards, 127, 16]` f32
+    /// ([`crate::format::nf4_lut`] of each shard's divisor), `ctl` is [`ple_hash_ctl`]. `ids`
+    /// holds `tokens` u32 ids (bits in f32 slots) from slot `ids_offset`; `hist_in` the two ids
+    /// before them, oldest first (`eos`: none). `hist_out` (not `hist_in`) receives the last two
+    /// ids of `hist_in ++ ids`. `out` is `[tokens, 2·heads_per_ngram·row_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &Self::Buffer,
+        lut: &Self::Buffer,
+        ctl: &Self::Buffer,
+        ids: &Self::Buffer,
+        ids_offset: usize,
+        hist_in: &Self::Buffer,
+        hist_out: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: PleEmbedShape,
     ) -> Result<()>;
     /// QSA selection; see [`QsaSelectShape`]. `q` is `[tokens, heads, dim]`, `pooled` holds at
     /// least the complete blocks of the last query, `sel` is `[tokens, sel_len]` and `scratch`
@@ -2653,7 +3152,8 @@ pub trait Backend {
     ) -> Result<()>;
     /// [`Self::attention`] in which token `t` attends only to the cache positions listed in
     /// `sel[t·sel_len ..][.. sel_len]` (i32 bits; negative entries are skipped), each below
-    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_precision`] reports for `shape`.
+    /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_sparse_precision`] reports for
+    /// `shape`.
     #[allow(clippy::too_many_arguments)]
     fn attention_sparse(
         &self,
@@ -2747,6 +3247,52 @@ pub fn swiglu_pair<'a, Buf>(
 /// Whether a part covers its whole destination (`linear` writes it directly).
 pub fn linear_part_whole<Buf>(part: &LinearPart<'_, Buf>, ld: usize) -> bool {
     part.col == 0 && part.w.rows == ld
+}
+
+/// [`Backend::norm_rope`] from `copy` / `split_cols`, `rms_norm` and `rope`, part by part.
+pub fn norm_rope_composed<B: Backend + ?Sized>(
+    b: &B,
+    parts: &mut [NormRopePart<'_, '_, B::Buffer>],
+    shape: NormRopeShape,
+) -> Result<()> {
+    for p in parts.iter() {
+        crate::check::norm_rope_part(
+            b.len(p.x),
+            p.norm.map(|(w, _)| b.len(w)),
+            b.len(p.y),
+            p,
+            &shape,
+        )?;
+    }
+    let t = shape.tokens;
+    for p in parts.iter_mut() {
+        let w = p.heads * p.head_dim;
+        let n = t * w;
+        let mut a = b.alloc(n)?;
+        if p.x_col == 0 && p.x_ld == w {
+            b.copy(p.x, 0, &mut a, 0, n)?;
+        } else {
+            b.split_cols(p.x, t, p.x_ld, &mut [(&mut a, p.x_col, w)])?;
+        }
+        if let Some((weight, kind)) = p.norm {
+            let mut normed = b.alloc(n)?;
+            b.rms_norm(
+                &a,
+                weight,
+                &mut normed,
+                t * p.heads,
+                p.head_dim,
+                shape.eps,
+                kind,
+            )?;
+            a = normed;
+        }
+        if p.rope {
+            b.rope(&mut a, shape.rope(p.heads, p.head_dim))?;
+        }
+        b.copy(&a, 0, p.y, p.y_offset, n)?;
+    }
+    Ok(())
 }
 
 /// [`Backend::linears`] from `linear` and `copy2d`.
@@ -2863,6 +3409,30 @@ pub fn log_softmax_gather_row(row: &[f32], ids: &[u32]) -> Vec<f32> {
 }
 
 #[cfg(test)]
+mod ple_tests {
+    use super::{ple_ctl_word, ple_hash_ctl, ple_head_index};
+
+    #[test]
+    fn ple_head_index_is_the_signed_positive_remainder() {
+        assert_eq!(ple_head_index(17, 5), 2);
+        // u = -3 as i64: pmod(-3, 5) = 2, where the unsigned (2^64 - 3) % 5 would be 3.
+        assert_eq!(ple_head_index(3u64.wrapping_neg(), 5), 2);
+        assert_eq!(ple_head_index(10u64.wrapping_neg(), 5), 0);
+        assert_eq!(ple_head_index(1 << 63, 7), 7 - (1u64 << 63) % 7);
+        assert_eq!(ple_head_index(u64::MAX, 1), 0);
+        assert_eq!(ple_head_index(123, 0), 0);
+    }
+
+    #[test]
+    fn ple_ctl_round_trips_u64_words() {
+        let ctl = ple_hash_ctl([u64::MAX, 1 << 40, 3], &[5, 6], &[7, 1 << 33]);
+        assert_eq!(ctl.len(), (3 + 2 * 2) * 2);
+        let words: Vec<u64> = (0..7).map(|i| ple_ctl_word(&ctl, i)).collect();
+        assert_eq!(words, [u64::MAX, 1 << 40, 3, 5, 6, 7, 1 << 33]);
+    }
+}
+
+#[cfg(test)]
 mod graph_kv_tests {
     use super::{graph_kv_index, graph_kv_keys, GRAPH_KV_BUCKET};
 
@@ -2875,14 +3445,8 @@ mod graph_kv_tests {
             assert_eq!(keys % GRAPH_KV_BUCKET, 0, "{kv} -> {keys}");
             assert!(keys >= last, "not monotone at {kv}");
             last = keys;
-            if kv <= 8 * GRAPH_KV_BUCKET {
-                assert_eq!(keys, kv.div_ceil(GRAPH_KV_BUCKET) * GRAPH_KV_BUCKET);
-            } else {
-                assert!(
-                    (keys - kv) * 8 < kv,
-                    "{kv} -> {keys} overshoots by 1/8 or more"
-                );
-            }
+            assert!(keys.is_power_of_two(), "{kv} -> {keys}");
+            assert!(keys < 2 * kv.max(GRAPH_KV_BUCKET / 2) + 1, "{kv} -> {keys}");
             assert_eq!(graph_kv_index(kv) as usize * GRAPH_KV_BUCKET, keys);
         }
         // Long prompts a few hundred keys apart share one recording.
@@ -2892,6 +3456,8 @@ mod graph_kv_tests {
             v.dedup();
             v.len()
         };
-        assert_eq!(distinct(65_537, 131_073), 8);
+        assert_eq!(distinct(65_537, 131_073), 1);
+        // A CUA session growing from 16K to 27K keys records once.
+        assert_eq!(distinct(16_385, 27_000), 1);
     }
 }

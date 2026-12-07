@@ -124,6 +124,11 @@ pub struct EngineConfig {
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
+    /// A lone DFlash lane verifies only the leading drafts whose pick probabilities multiply to at
+    /// least this (see `DFlashDrafter::confident`); 0 verifies every draft. Qwen4-35B-A3B CUA
+    /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
+    /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    pub draft_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -179,6 +184,16 @@ fn score_ride() -> bool {
 /// Fewest decoder layers a System One request may ask for (`layers`): on Qwen3.8-27B 48 layers
 /// already turns answers around (2026-11-30 sweep), 52 stays close to all 64.
 const MIN_SYSTEMONE_LAYERS: usize = 52;
+
+/// Fewest decoder layers System One may score after on a model of `full` layers. Qwen4's forward
+/// has no early exit (and `VELOX_SYSTEMONE_LAYERS`' prod value is Qwen3.8-27B's), so every layer.
+fn min_systemone_layers(full: usize, qwen4: bool) -> usize {
+    if qwen4 {
+        full
+    } else {
+        MIN_SYSTEMONE_LAYERS
+    }
+}
 
 fn systemone_layers() -> Option<usize> {
     std::env::var("VELOX_SYSTEMONE_LAYERS")
@@ -878,6 +893,17 @@ fn thinking_budget(req: &Value) -> Option<usize> {
 }
 
 /// The request's `tool_preamble` (see [`Preamble`]): `Some(max)` for a number or `true`.
+/// Whether the request's OpenAI `tool_choice` demands a call: `"required"`, or an object naming a
+/// function. Either forces the opening tag like `--force-tool-call` (a thinking request still
+/// thinks first, and `tool_preamble` still overrides it).
+fn tool_choice_forces(req: &Value) -> bool {
+    match req.get("tool_choice") {
+        Some(Value::String(s)) => s == "required",
+        Some(Value::Object(o)) => o.get("type").and_then(Value::as_str) == Some("function"),
+        _ => false,
+    }
+}
+
 fn preamble_tokens(req: &Value) -> Option<usize> {
     match req.get("tool_preamble")? {
         Value::Bool(true) => Some(DEFAULT_PREAMBLE_TOKENS),
@@ -1242,7 +1268,8 @@ where
         // What `Qwen35Text::score_windows` takes per pass, so per window.
         let score_cap = (sw.max_seqs() * SCORE_WINDOW).min(ws.max_tokens());
         let model_layers = model.cfg.layers.len();
-        let score_layers = systemone_layers().filter(|&n| n < model_layers);
+        // Qwen4 has no early exit (the prod default is Qwen3.8-27B's): every layer.
+        let score_layers = systemone_layers().filter(|&n| n < model_layers && model.cfg.qwen4.is_none());
         if let Some(n) = score_layers {
             eprintln!("System One scores after {n} of {model_layers} decoder layers (VELOX_SYSTEMONE_LAYERS)");
         }
@@ -3355,7 +3382,12 @@ impl<B: Backend> Core<B> {
         let budget = if whole {
             drafts.len()
         } else {
-            a.job.max_tokens - a.out.len()
+            let tau = self.cfg.draft_tau;
+            (a.job.max_tokens - a.out.len()).min(if tau > 0.0 {
+                d.confident(tau)
+            } else {
+                drafts.len()
+            })
         };
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(budget));
@@ -4297,7 +4329,7 @@ impl<B: Backend> Core<B> {
             ToolRequest {
                 offers_tools,
                 thinking,
-                force: self.cfg.force_tool_call,
+                force: self.cfg.force_tool_call || tool_choice_forces(req),
                 preamble: preamble_tokens(req),
                 budget: thinking_budget(req),
             },
@@ -5399,10 +5431,11 @@ where
         let t0 = Instant::now();
         // Early exit: the request's `layers`, else the server default, else every layer.
         let full = self.core.model.cfg.layers.len();
+        let min = min_systemone_layers(full, self.core.model.cfg.qwen4.is_some());
         let layers = match queries.first().and_then(|q| q.layers) {
-            Some(n) if !(MIN_SYSTEMONE_LAYERS..=full).contains(&n) => {
+            Some(n) if !(min..=full).contains(&n) => {
                 return Err(ApiError::invalid(format!(
-                    "layers must be between {MIN_SYSTEMONE_LAYERS} and {full}"
+                    "layers must be between {min} and {full}"
                 )))
             }
             Some(n) => n,
@@ -5590,6 +5623,14 @@ mod tests {
     fn prefix_length() {
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4, 5]), 2);
         assert_eq!(common_prefix(&[], &[1]), 0);
+    }
+
+    #[test]
+    fn systemone_early_exit_bounds_per_model() {
+        // Qwen3.8-27B (64 layers, Qwen3.5 stack): 52..=64, as before.
+        assert_eq!(min_systemone_layers(64, false), MIN_SYSTEMONE_LAYERS);
+        // Qwen4-35B-A3B (40 layers): no early exit, only its full depth.
+        assert_eq!(min_systemone_layers(40, true), 40);
     }
 
     #[test]
@@ -5810,6 +5851,17 @@ Click it.",
             ..tool_request(true, true, Some(64))
         };
         assert_eq!(tool_steering(&s, no_tools), (None, false));
+    }
+
+    #[test]
+    fn tool_choice_required_or_named_forces_a_call() {
+        assert!(!tool_choice_forces(&json!({})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "auto"})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "none"})));
+        assert!(tool_choice_forces(&json!({"tool_choice": "required"})));
+        assert!(tool_choice_forces(&json!({
+            "tool_choice": {"type": "function", "function": {"name": "click"}}
+        })));
     }
 
     #[test]
