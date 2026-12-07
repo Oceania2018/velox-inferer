@@ -1029,11 +1029,17 @@ impl<B: Backend> Qwen35Text<B> {
         limit: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let c = &self.cfg;
+        self.verify_logits_qwen4(b, s, ws, ids)?;
+        b.top_k(&ws.logits_rows, ids.len(), c.vocab, limit.min(c.vocab), k)
+    }
+
+    /// The forward pass of a verify window and the head over its rows, into `ws.logits_rows`
+    /// (one recorded step when [`Self::q4_graphable`]).
+    fn verify_logits_qwen4(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>, ids: &[u32]) -> Result<()> {
         let t = ids.len();
         if !self.q4_graphable(b, s, ws, t)? {
             self.verify_rows_qwen4(b, s, ws, ids)?;
-            b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)?;
-            return b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k);
+            return b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t);
         }
         self.verify_prep_qwen4(b, s, ws, ids)?;
         let qsa = self.q4().qsa;
@@ -1046,8 +1052,74 @@ impl<B: Backend> Qwen35Text<B> {
             b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t)
         });
         ws.q4.as_mut().expect("Qwen4 workspace").graph_step = false;
-        r?;
-        b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k)
+        r
+    }
+
+    /// [`Self::score_windows`] of a Qwen4 model: every window runs the Qwen4 forward
+    /// (hyper-connections, PLE, QSA) from the session's state, one window at a time, and the
+    /// session is left as it was. A text window of up to [`VERIFY_MAX`] tokens is a verify
+    /// window (its recurrences advance into scratch, the session keeps its state; a recorded step
+    /// when it can be); a longer one or one carrying an image runs as a prompt chunk, the state
+    /// put back from a checkpoint taken before it (kept in `sw` for the next request).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_windows_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sw: &mut BatchWorkspace<B>,
+        windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
+        targets: &[u32],
+        limit: usize,
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let n = targets.len();
+        let (pos0, q4s) = (s.pos, s.q4);
+        let mut saved = false;
+        let mut out = vec![0f32; windows.len() * n];
+        for (wi, win) in windows.iter().enumerate() {
+            let t = win.len();
+            let m = media.get(wi).and_then(Option::as_ref);
+            let scores = if m.is_none() && t <= VERIFY_MAX.min(ws.max_tokens) {
+                let r = self.verify_logits_qwen4(b, s, ws, win);
+                // Nothing is committed: the window's rows past the prompt hold nothing.
+                s.pos = pos0;
+                s.q4 = q4s;
+                r?;
+                let rows = b.log_softmax_gather(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), targets)?;
+                rows[(t - 1) * n..].to_vec()
+            } else {
+                if !saved {
+                    match sw.q4_checkpoint.as_mut() {
+                        Some(cp) => s.snapshot_into(b, cp)?,
+                        None => sw.q4_checkpoint = Some(s.checkpoint(b)?),
+                    }
+                    saved = true;
+                }
+                let inserts: Vec<EmbedInsert<'_, B::Buffer>> = m
+                    .map(|m| EmbedInsert {
+                        token: m.start,
+                        rows: m.rows,
+                        buf: m.embeds,
+                        row_offset: m.row_offset,
+                    })
+                    .into_iter()
+                    .collect();
+                let r = s.prepare_kv(b, pos0, pos0 + t).and_then(|_| {
+                    self.chunk_qwen4(b, s, ws, Ids::Host(win), 0, m.map(|m| m.positions), &inserts, &mut [])
+                });
+                let cp = sw.q4_checkpoint.as_ref().expect("taken above");
+                s.restore(b, cp)?;
+                s.q4 = q4s;
+                r?;
+                self.q4_final_row(b, ws, t - 1)?;
+                b.linear(&ws.last_n, &self.w.view(&self.w.head), &mut ws.logits, 1)?;
+                b.log_softmax_gather(&ws.logits, 1, c.vocab, limit.min(c.vocab), targets)?
+            };
+            out[wi * n..(wi + 1) * n].copy_from_slice(&scores);
+        }
+        Ok(out)
     }
 
     /// Whether a `t`-token verify of `s` can be a recorded step (allocating the step's fixed
