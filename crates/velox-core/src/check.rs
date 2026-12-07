@@ -3,9 +3,9 @@
 
 use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    FullAttnShape, GdnShape, HcCombineShape, KvStoreShape, MoeRouteShape, PrevGateShape,
-    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
-    VitShape, WeightView,
+    FullAttnShape, GdnShape, HcCombineShape, HcPreShape, KvStoreShape, MoeRouteShape, NormRopePart,
+    NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
+    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -732,6 +732,43 @@ pub fn attention_causal_seqs(
     need("attention_causal_seqs v", v, kn)
 }
 
+/// `attention_prefix_seqs`: a valid geometry, sequences covering `0 .. tokens` in order, each
+/// prefix ending at or before its sequence's start.
+pub fn attention_prefix_seqs(
+    q: usize,
+    k: usize,
+    v: usize,
+    out: usize,
+    seqs: &[crate::backend::PrefixSeq],
+    s: &crate::backend::SeqsAttnShape,
+) -> Result<()> {
+    if s.tokens == 0 || s.kv_heads == 0 || s.head_dim == 0 || s.heads % s.kv_heads != 0 {
+        return Err(Error::Shape(format!("attention_prefix_seqs: {s:?}")));
+    }
+    let mut at = 0u32;
+    for (i, sq) in seqs.iter().enumerate() {
+        let prefix_end = u64::from(sq.prefix_start) + u64::from(sq.prefix_len);
+        if sq.start != at || sq.end <= sq.start || prefix_end > u64::from(sq.start) {
+            return Err(Error::Shape(format!(
+                "attention_prefix_seqs: sequence {i} {sq:?} (expected to start at {at}, after its prefix)"
+            )));
+        }
+        at = sq.end;
+    }
+    if at as usize != s.tokens {
+        return Err(Error::Shape(format!(
+            "attention_prefix_seqs: sequences end at {at}, {} tokens",
+            s.tokens
+        )));
+    }
+    let qn = product(&[s.tokens, s.heads, s.head_dim])?;
+    let kn = product(&[s.tokens, s.kv_heads, s.head_dim])?;
+    need("attention_prefix_seqs q", q, qn)?;
+    need("attention_prefix_seqs out", out, qn)?;
+    need("attention_prefix_seqs k", k, kn)?;
+    need("attention_prefix_seqs v", v, kn)
+}
+
 /// `im2col_3x3s2`: the NHWC input and the patch matrix fit their buffers.
 pub fn im2col_3x3s2(x: usize, y: usize, s: &crate::backend::Im2colShape) -> Result<()> {
     if s.images == 0 || s.h == 0 || s.w == 0 || s.c == 0 {
@@ -923,6 +960,67 @@ pub fn hc_mix(xn: usize, gate: usize, out: usize, rows: usize, s: usize, dim: us
     need("hc_mix out", out, product(&[rows, dim])?)
 }
 
+/// [`crate::Backend::hc_lo`]: `r`, `xn` of `[rows, wide]`, `norm` of `[wide]`, `down` and `inject`
+/// reading `wide` columns. `inject` is `(view, view slots, inj slots)`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_lo<B>(
+    r: usize,
+    norm: usize,
+    down: &WeightView<'_, B>,
+    down_slots: usize,
+    inject: Option<(&WeightView<'_, B>, usize, usize)>,
+    combine: Option<(usize, usize, HcCombineShape)>,
+    xn: usize,
+    lo: usize,
+    s: &HcPreShape,
+) -> Result<()> {
+    let wide = streams("hc_lo", s.rows, s.streams, s.dim)?;
+    need("hc_lo r", r, wide)?;
+    if let Some((y, inj, c)) = combine {
+        hc_combine(r, y, inj, &c)?;
+    }
+    need("hc_lo norm", norm, s.wide())?;
+    for (what, w) in [("down", Some(down)), ("inject", inject.map(|i| i.0))] {
+        if let Some(w) = w {
+            if w.k != s.wide() {
+                return Err(Error::Shape(format!(
+                    "hc_lo {what} reads {} columns, the residual has {}",
+                    w.k,
+                    s.wide()
+                )));
+            }
+        }
+    }
+    linear(xn, down, down_slots, lo, s.rows)?;
+    if let Some((w, slots, inj)) = inject {
+        linear(xn, w, slots, inj, s.rows)?;
+    }
+    need("hc_lo xn", xn, wide)
+}
+
+/// [`crate::Backend::hc_mix_up`]: `up` maps a `lo` row to a `wide` gate row.
+pub fn hc_mix_up<B>(
+    xn: usize,
+    lo: usize,
+    up: &WeightView<'_, B>,
+    up_slots: usize,
+    gate: usize,
+    h: usize,
+    s: &HcPreShape,
+) -> Result<()> {
+    let wide = streams("hc_mix_up", s.rows, s.streams, s.dim)?;
+    if up.rows != s.wide() {
+        return Err(Error::Shape(format!(
+            "hc_mix_up: up has {} rows, the residual is {} wide",
+            up.rows,
+            s.wide()
+        )));
+    }
+    linear(lo, up, up_slots, gate, s.rows)?;
+    need("hc_mix_up xn", xn, wide)?;
+    need("hc_mix_up h", h, product(&[s.rows, s.dim])?)
+}
+
 pub fn hc_combine(res: usize, y: usize, inject: usize, s: &HcCombineShape) -> Result<()> {
     let wide = streams("hc_combine", s.rows, s.streams, s.dim)?;
     if s.inject_col + s.streams > s.inject_ld {
@@ -982,6 +1080,36 @@ pub fn conv1d_dilated(
         product(&[s.state_rows(), s.channels])?,
     )?;
     need("conv1d_dilated out", out, rows)
+}
+
+/// One part of `norm_rope`: `x` holds `tokens` rows of `x_ld` with the part's columns inside,
+/// the norm weight a head's width, `y` the part's rows from `y_offset` on.
+pub fn norm_rope_part<Buf>(
+    x: usize,
+    norm: Option<usize>,
+    y: usize,
+    p: &NormRopePart<'_, '_, Buf>,
+    s: &NormRopeShape,
+) -> Result<()> {
+    let w = product(&[p.heads, p.head_dim])?;
+    if s.tokens == 0 || w == 0 || p.x_col.checked_add(w).is_none_or(|end| end > p.x_ld) {
+        return Err(Error::Shape(format!(
+            "norm_rope: {} heads x {} at column {} of rows of {}, {} tokens",
+            p.heads, p.head_dim, p.x_col, p.x_ld, s.tokens
+        )));
+    }
+    if p.rope {
+        rope(usize::MAX, &s.rope(p.heads, p.head_dim))?;
+    }
+    need(
+        "norm_rope x",
+        x,
+        product(&[s.tokens - 1, p.x_ld])? + p.x_col + w,
+    )?;
+    if let Some(n) = norm {
+        need("norm_rope weight", n, p.head_dim)?;
+    }
+    need("norm_rope y", y, product(&[s.tokens, w])? + p.y_offset)
 }
 
 pub fn row_gate(x: usize, gate: usize, s: &RowGateShape) -> Result<()> {
@@ -1099,11 +1227,45 @@ pub fn moe_experts<B>(
     need("moe_experts y", y, wide)
 }
 
-pub fn qsa_pool(raw: usize, weight: usize, pooled: usize, s: &QsaPoolShape) -> Result<()> {
-    if s.blocks == 0 || s.ratio == 0 || s.dim == 0 {
+/// f32 slots a strided cache needs for `rows` rows of `dim` elements (`bf16`: two per slot).
+fn strided_slots(
+    what: &str,
+    rows: usize,
+    dim: usize,
+    offset: usize,
+    stride: usize,
+    bf16: bool,
+) -> Result<usize> {
+    if stride < dim {
+        return Err(Error::Shape(format!(
+            "{what}: row stride {stride} is below the row width {dim}"
+        )));
+    }
+    let elems = match rows {
+        0 => 0,
+        _ => product(&[rows - 1, stride])?
+            .checked_add(offset)
+            .and_then(|e| e.checked_add(dim))
+            .ok_or_else(|| Error::Shape(format!("{what}: extent overflows")))?,
+    };
+    Ok(if bf16 { elems.div_ceil(2) } else { elems })
+}
+
+pub fn qsa_pool(
+    raw: usize,
+    weight: usize,
+    positions: Option<usize>,
+    pooled: usize,
+    s: &QsaPoolShape,
+) -> Result<()> {
+    if s.ratio == 0 || s.dim == 0 {
         return Err(Error::Shape(format!(
             "qsa_pool dims must be non-zero: {s:?}"
         )));
+    }
+    if s.blocks == 0 {
+        // Nothing to pool (a graph step that completes no block this time).
+        return need("qsa_pool weight", weight, s.dim);
     }
     if s.rotary_dim > s.dim || !s.rotary_dim.is_multiple_of(2) {
         return Err(Error::Shape(format!(
@@ -1111,9 +1273,109 @@ pub fn qsa_pool(raw: usize, weight: usize, pooled: usize, s: &QsaPoolShape) -> R
         )));
     }
     let end = s.block0 + s.blocks;
-    need("qsa_pool raw", raw, product(&[end, s.ratio, s.dim])?)?;
+    let raw_rows = product(&[end, s.ratio])?;
+    let raw_need = strided_slots(
+        "qsa_pool raw",
+        raw_rows,
+        s.dim,
+        s.raw_offset,
+        s.raw_stride,
+        s.bf16,
+    )?;
+    need("qsa_pool raw", raw, raw_need)?;
     need("qsa_pool weight", weight, s.dim)?;
-    need("qsa_pool pooled", pooled, product(&[end, s.dim])?)
+    let pooled_need = strided_slots(
+        "qsa_pool pooled",
+        end,
+        s.dim,
+        s.pooled_offset,
+        s.pooled_stride,
+        s.bf16,
+    )?;
+    need("qsa_pool pooled", pooled, pooled_need)?;
+    match positions {
+        Some(len) => {
+            if s.axes == 0 {
+                return Err(Error::Shape(format!(
+                    "qsa_pool positions need axes > 0: {s:?}"
+                )));
+            }
+            need("qsa_pool positions", len, product(&[s.axes, s.blocks])?)
+        }
+        None => {
+            let first = (s.block0 * s.ratio) as i128 + i128::from(s.pos_delta);
+            let last = ((end - 1) * s.ratio) as i128 + i128::from(s.pos_delta);
+            if first < 0 || last > i128::from(i32::MAX) {
+                return Err(Error::Shape(format!(
+                    "qsa_pool positions {first}..={last} leave 0..=i32::MAX: {s:?}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn store_rows_bf16(src: usize, dst: usize, s: &StoreRowsShape) -> Result<()> {
+    if s.rows == 0 || s.dim == 0 {
+        return Err(Error::Shape(format!(
+            "store_rows_bf16 dims must be non-zero: {s:?}"
+        )));
+    }
+    need("store_rows_bf16 src", src, product(&[s.rows, s.dim])?)?;
+    let rows = s
+        .row0
+        .checked_add(s.rows)
+        .ok_or_else(|| Error::Shape(format!("store_rows_bf16 rows overflow: {s:?}")))?;
+    let slots = strided_slots("store_rows_bf16 dst", rows, s.dim, s.offset, s.stride, true)?;
+    need("store_rows_bf16 dst", dst, slots)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed(
+    table: usize,
+    lut: usize,
+    ctl: usize,
+    ids: usize,
+    ids_offset: usize,
+    hist_in: usize,
+    hist_out: usize,
+    out: usize,
+    s: &PleEmbedShape,
+) -> Result<()> {
+    let bad = |why: &str| Err(Error::Shape(format!("ple_embed {why}: {s:?}")));
+    if s.tokens == 0 || s.heads_per_ngram == 0 || s.shards == 0 || s.shard_rows == 0 {
+        return bad("dims must be non-zero");
+    }
+    if s.row_dim == 0 || !s.row_dim.is_multiple_of(16) {
+        return bad("row_dim must be a non-zero multiple of 16");
+    }
+    if s.row_bytes != s.row_dim / 2 + s.row_dim / 16 {
+        return bad("row_bytes must be row_dim / 2 + row_dim / 16");
+    }
+    if s.rows_per_page == 0 || s.rows_per_page * s.row_bytes > PleEmbedShape::PAGE {
+        return bad("rows_per_page rows must fit a 4096-byte page");
+    }
+    if s.shards > 1 && s.shard_stride < s.shard_page_bytes() {
+        return bad("shards overlap (shard_stride below their pages)");
+    }
+    let rows = product(&[s.shards, s.shard_rows])?;
+    if rows > 1 << 32 {
+        return bad("more rows than the u32 row domain");
+    }
+    let last = s.shard_rows - 1;
+    let table_bytes = product(&[s.shards - 1, s.shard_stride])?
+        + (last / s.rows_per_page) * PleEmbedShape::PAGE
+        + (last % s.rows_per_page + 1) * s.row_bytes;
+    need("ple_embed table", table, table_bytes.div_ceil(4))?;
+    need("ple_embed lut", lut, product(&[s.shards, 127, 16])?)?;
+    need("ple_embed ctl", ctl, (3 + 2 * s.heads()) * 2)?;
+    let ids_end = ids_offset
+        .checked_add(s.tokens)
+        .ok_or_else(|| Error::Shape("ple_embed ids offset overflows".into()))?;
+    need("ple_embed ids", ids, ids_end)?;
+    need("ple_embed hist_in", hist_in, 2)?;
+    need("ple_embed hist_out", hist_out, 2)?;
+    need("ple_embed out", out, product(&[s.tokens, s.width()])?)
 }
 
 pub fn qsa_select(
@@ -1135,7 +1397,15 @@ pub fn qsa_select(
     }
     let blocks = s.complete_blocks(s.tokens - 1);
     need("qsa_select q", q, product(&[s.tokens, s.heads, s.dim])?)?;
-    need("qsa_select pooled", pooled, product(&[blocks, s.dim])?)?;
+    let pooled_need = strided_slots(
+        "qsa_select pooled",
+        blocks,
+        s.dim,
+        s.pooled_offset,
+        s.pooled_stride,
+        s.bf16,
+    )?;
+    need("qsa_select pooled", pooled, pooled_need)?;
     need("qsa_select sel", sel, product(&[s.tokens, s.sel_len()])?)?;
     need("qsa_select scratch", scratch, product(&[s.tokens, blocks])?)
 }

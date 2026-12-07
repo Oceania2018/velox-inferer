@@ -8,12 +8,14 @@ use velox_core::backend::ProbePoolShape;
 use velox_core::backend::{
     log_softmax_gather_row, top_k_row, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnShape,
-    GeluKind, HcCombineShape, KvStoreShape, MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape,
-    QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape, WeightView,
+    GeluKind, HcCombineShape, KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape,
+    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
+    StoreRowsShape, WeightView,
 };
 use velox_core::format::decode_rows;
+use velox_core::format::{bf16_to_f32, f32_to_bf16};
 use velox_core::kv::{decode_cache, decode_row, encode_row, KvFormat};
-use velox_core::{check, DeviceProfile, Op, Result, StateFormat};
+use velox_core::{check, ple_ctl_word, ple_head_index, DeviceProfile, Op, Result, StateFormat};
 
 #[derive(Default, Clone, Copy)]
 pub struct CpuBackend;
@@ -1167,37 +1169,171 @@ impl Backend for CpuBackend {
         &self,
         raw: &Vec<f32>,
         weight: &Vec<f32>,
+        positions: Option<&Vec<f32>>,
         pooled: &mut Vec<f32>,
         s: QsaPoolShape,
     ) -> Result<()> {
-        check::qsa_pool(raw.len(), weight.len(), pooled.len(), &s)?;
+        check::qsa_pool(
+            raw.len(),
+            weight.len(),
+            positions.map(Vec::len),
+            pooled.len(),
+            &s,
+        )?;
         let (d, half) = (s.dim, s.rotary_dim / 2);
-        for b in s.block0..s.block0 + s.blocks {
-            let mean: Vec<f64> = (0..d)
-                .map(|c| {
-                    (0..s.ratio)
-                        .map(|i| f64::from(raw[(b * s.ratio + i) * d + c]))
-                        .sum::<f64>()
-                        / s.ratio as f64
-                })
-                .collect();
-            let ms = mean.iter().map(|v| v * v).sum::<f64>() / d as f64;
-            let inv = 1.0 / (ms + f64::from(s.eps)).sqrt();
-            let mut v: Vec<f64> = (0..d)
-                .map(|c| mean[c] * inv * f64::from(weight[c]))
-                .collect();
-            let pos = (b * s.ratio) as f64;
-            for i in 0..half {
-                let freq = f64::from(s.theta).powf(-2.0 * i as f64 / s.rotary_dim as f64);
-                let (sin, cos) = (pos * freq).sin_cos();
-                let (a, c) = (v[i], v[i + half]);
-                v[i] = a * cos - c * sin;
-                v[i + half] = a * sin + c * cos;
+        for (i, b) in (s.block0..s.block0 + s.blocks).enumerate() {
+            // Position of pair j's axis.
+            let pos = |j: usize| -> i64 {
+                match positions {
+                    Some(p) => i64::from(p[(j % s.axes) * s.blocks + i].to_bits() as i32),
+                    None => (b * s.ratio) as i64 + s.pos_delta,
+                }
+            };
+            if let Some(p) = positions {
+                for a in 0..s.axes {
+                    if (p[a * s.blocks + i].to_bits() as i32) < 0 {
+                        return Err(velox_core::Error::Shape(format!(
+                            "qsa_pool: block {b} has a negative position"
+                        )));
+                    }
+                }
             }
-            for (c, val) in v.into_iter().enumerate() {
-                pooled[b * d + c] = val as f32;
+            let row = |p: usize| s.raw_offset + p * s.raw_stride;
+            let out = s.pooled_offset + b * s.pooled_stride;
+            if s.bf16 {
+                // NInfer's indexer: f32 mean, bf16, f32 norm, f32 rotation, bf16.
+                let inv_ratio = 1.0f32 / s.ratio as f32;
+                let mut x: Vec<f32> = (0..d)
+                    .map(|c| {
+                        let mut acc = 0.0f32;
+                        for i in 0..s.ratio {
+                            acc += cache_at(raw, row(b * s.ratio + i) + c, true) * inv_ratio;
+                        }
+                        bf16_to_f32(f32_to_bf16(acc))
+                    })
+                    .collect();
+                let ss: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let variance = ss as f32 * (1.0 / d as f32);
+                let inv = (1.0 / f64::from(variance + s.eps).sqrt()) as f32;
+                for (c, v) in x.iter_mut().enumerate() {
+                    *v = (*v * inv) * weight[c];
+                }
+                for j in 0..half {
+                    let (sin, cos) = qsa_sincos(s.theta, j, half, pos(j));
+                    let (a, c) = (x[j], x[j + half]);
+                    x[j] = a * cos - c * sin;
+                    x[j + half] = c * cos + a * sin;
+                }
+                for (c, v) in x.into_iter().enumerate() {
+                    set_bf16(pooled, out + c, v);
+                }
+            } else {
+                let mean: Vec<f64> = (0..d)
+                    .map(|c| {
+                        (0..s.ratio)
+                            .map(|i| f64::from(cache_at(raw, row(b * s.ratio + i) + c, false)))
+                            .sum::<f64>()
+                            / s.ratio as f64
+                    })
+                    .collect();
+                let ms = mean.iter().map(|v| v * v).sum::<f64>() / d as f64;
+                let inv = 1.0 / (ms + f64::from(s.eps)).sqrt();
+                let mut v: Vec<f64> = (0..d)
+                    .map(|c| mean[c] * inv * f64::from(weight[c]))
+                    .collect();
+                for j in 0..half {
+                    let freq = f64::from(s.theta).powf(-2.0 * j as f64 / s.rotary_dim as f64);
+                    let (sin, cos) = (pos(j) as f64 * freq).sin_cos();
+                    let (a, c) = (v[j], v[j + half]);
+                    v[j] = a * cos - c * sin;
+                    v[j + half] = a * sin + c * cos;
+                }
+                for (c, val) in v.into_iter().enumerate() {
+                    pooled[out + c] = val as f32;
+                }
             }
         }
+        Ok(())
+    }
+
+    fn store_rows_bf16(&self, src: &Vec<f32>, dst: &mut Vec<f32>, s: StoreRowsShape) -> Result<()> {
+        check::store_rows_bf16(src.len(), dst.len(), &s)?;
+        for t in 0..s.rows {
+            let at = s.offset + (s.row0 + t) * s.stride;
+            for c in 0..s.dim {
+                set_bf16(dst, at + c, src[t * s.dim + c]);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &Vec<f32>,
+        lut: &Vec<f32>,
+        ctl: &Vec<f32>,
+        ids: &Vec<f32>,
+        ids_offset: usize,
+        hist_in: &Vec<f32>,
+        hist_out: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        check::ple_embed(
+            table.len(),
+            lut.len(),
+            ctl.len(),
+            ids.len(),
+            ids_offset,
+            hist_in.len(),
+            hist_out.len(),
+            out.len(),
+            &s,
+        )?;
+        let bytes = as_bytes(table);
+        let heads = s.heads();
+        let m = [0, 1, 2].map(|i| ple_ctl_word(ctl, i));
+        // hist ++ ids, as u64.
+        let seq: Vec<u64> = hist_in[..2]
+            .iter()
+            .chain(&ids[ids_offset..ids_offset + s.tokens])
+            .map(|v| u64::from(v.to_bits()))
+            .collect();
+        let eos = u64::from(s.eos);
+        let rows = (s.shards * s.shard_rows) as u64;
+        for t in 0..s.tokens {
+            let (o, p, x) = (seq[t], seq[t + 1], seq[t + 2]);
+            let o = if p == eos { eos } else { o };
+            let u2 = x.wrapping_mul(m[0]) ^ p.wrapping_mul(m[1]);
+            let u3 = u2 ^ o.wrapping_mul(m[2]);
+            for h in 0..heads {
+                let u = if h < s.heads_per_ngram { u2 } else { u3 };
+                let vocab = ple_ctl_word(ctl, 3 + h);
+                let offset = ple_ctl_word(ctl, 3 + heads + h);
+                let r = offset.wrapping_add(ple_head_index(u, vocab));
+                let dst = &mut out[t * s.width() + h * s.row_dim..][..s.row_dim];
+                if r >= rows {
+                    dst.fill(0.0);
+                    continue;
+                }
+                let (shard, l) = (
+                    (r / s.shard_rows as u64) as usize,
+                    (r % s.shard_rows as u64) as usize,
+                );
+                let at = shard * s.shard_stride
+                    + (l / s.rows_per_page) * PleEmbedShape::PAGE
+                    + (l % s.rows_per_page) * s.row_bytes;
+                let row = &bytes[at..at + s.row_bytes];
+                for (i, v) in dst.iter_mut().enumerate() {
+                    let code = (row[i / 2] >> (4 * (i % 2))) & 15;
+                    let scale = row[s.row_dim / 2 + i / 16].min(126);
+                    *v = lut[(shard * 127 + usize::from(scale)) * 16 + usize::from(code)];
+                }
+            }
+        }
+        hist_out[0] = f32::from_bits(seq[s.tokens] as u32);
+        hist_out[1] = f32::from_bits(seq[s.tokens + 1] as u32);
         Ok(())
     }
 
@@ -1212,14 +1348,19 @@ impl Backend for CpuBackend {
         check::qsa_select(q.len(), pooled.len(), sel.len(), scratch.len(), &s)?;
         let (d, len) = (s.dim, s.sel_len());
         let top_blocks = s.budget / s.ratio;
+        let nblocks = s.complete_blocks(s.tokens - 1);
+        let rows: Vec<Vec<f32>> = (0..nblocks)
+            .map(|b| {
+                let at = s.pooled_offset + b * s.pooled_stride;
+                (0..d).map(|c| cache_at(pooled, at + c, s.bf16)).collect()
+            })
+            .collect();
         for t in 0..s.tokens {
             let nc = s.complete_blocks(t);
             let mut scored: Vec<(f64, usize)> = (0..nc)
                 .map(|b| {
                     let sum: f64 = (0..s.heads)
-                        .map(|h| {
-                            dot(&q[(t * s.heads + h) * d..][..d], &pooled[b * d..][..d]).max(0.0)
-                        })
+                        .map(|h| dot(&q[(t * s.heads + h) * d..][..d], &rows[b]).max(0.0))
                         .sum();
                     (sum / (d as f64).sqrt(), b)
                 })
@@ -1305,6 +1446,43 @@ impl Backend for CpuBackend {
 }
 
 /// `1 / sqrt(mean(x²) + eps)` in f64.
+/// Element `i` of a cache of f32 elements, or of bf16 elements (two per slot, low half first).
+fn cache_at(buf: &[f32], i: usize, bf16: bool) -> f32 {
+    if bf16 {
+        let w = buf[i / 2].to_bits();
+        bf16_to_f32((w >> (16 * (i % 2))) as u16)
+    } else {
+        buf[i]
+    }
+}
+
+/// Stores `v` as bf16 (RNE) at element `i` of a bf16 cache.
+fn set_bf16(buf: &mut [f32], i: usize, v: f32) {
+    let w = buf[i / 2].to_bits();
+    let sh = 16 * (i % 2);
+    let w = (w & !(0xffff << sh)) | u32::from(f32_to_bf16(v)) << sh;
+    buf[i / 2] = f32::from_bits(w);
+}
+
+/// NInfer's QSA indexer rotation coefficients of pair `j` (of `half`) at `pos`: the f64 phase
+/// `pos · theta^(-j/half)` reduced to [-π, π] (ties-to-even multiple of 2π), rounded to f32, then
+/// its sine and cosine rounded to f32 (f64 sin/cos of the phase past the i32 range).
+pub fn qsa_sincos(theta: f32, j: usize, half: usize, pos: i64) -> (f32, f32) {
+    // The f64 values of NInfer's literals (the nearest doubles to 1/2π and 2π).
+    const INV_TWO_PI: f64 = std::f64::consts::FRAC_1_PI * 0.5;
+    const TWO_PI: f64 = std::f64::consts::TAU;
+    let freq = f64::from(theta).powf(-(j as f64) / half as f64);
+    let phase = pos as f64 * freq;
+    if phase <= 2_147_483_647.0 {
+        let reduced = (phase - (phase * INV_TWO_PI).round_ties_even() * TWO_PI) as f32;
+        let (s, c) = f64::from(reduced).sin_cos();
+        (s as f32, c as f32)
+    } else {
+        let (s, c) = phase.sin_cos();
+        (s as f32, c as f32)
+    }
+}
+
 fn rms_inv(x: &[f32], eps: f32) -> f64 {
     let ms = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
     1.0 / (ms + f64::from(eps)).sqrt()
