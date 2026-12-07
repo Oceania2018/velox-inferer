@@ -35,15 +35,9 @@ const GRAPH_MTP: u64 = 1 << 18;
 /// The static graph key of a `t`-row step of `kind` at `pos0` when its attention is dense (one
 /// recording per KV bucket and whether the step completes a QSA block), or `None`.
 fn static_key(c: &Qwen4Config, kind: u64, pos0: usize, t: usize) -> Option<u64> {
-    let dense = QsaSelectShape {
-        tokens: t,
-        heads: c.qsa_heads,
-        dim: c.qsa_dim,
-        pos0,
-        ratio: c.qsa_ratio,
-        budget: c.qsa_budget,
-    }
-    .dense();
+    let dense =
+        QsaSelectShape::dense_cache(t, c.qsa_heads, c.qsa_dim, pos0, c.qsa_ratio, c.qsa_budget)
+            .dense();
     if !dense || t > VERIFY_MAX {
         return None;
     }
@@ -883,16 +877,17 @@ impl<B: Backend> Qwen4Exp<B> {
             b.qsa_pool(
                 raw,
                 &qw.index_k_norm,
+                None,
                 pooled,
-                QsaPoolShape {
-                    block0: b0,
-                    blocks: b1 - b0,
-                    ratio: c.qsa_ratio,
-                    dim: di,
-                    rotary_dim: c.rotary_dim,
-                    theta: c.rope_theta,
-                    eps: c.eps,
-                },
+                QsaPoolShape::dense(
+                    b0,
+                    b1 - b0,
+                    c.qsa_ratio,
+                    di,
+                    c.rotary_dim,
+                    c.rope_theta,
+                    c.eps,
+                ),
             )?;
         }
         let shape = AttnShape {
@@ -903,14 +898,7 @@ impl<B: Backend> Qwen4Exp<B> {
             pos0,
             kv,
         };
-        let sel = QsaSelectShape {
-            tokens: t,
-            heads: c.qsa_heads,
-            dim: di,
-            pos0,
-            ratio: c.qsa_ratio,
-            budget: c.qsa_budget,
-        };
+        let sel = QsaSelectShape::dense_cache(t, c.qsa_heads, di, pos0, c.qsa_ratio, c.qsa_budget);
         // q is normalised and rotated in ws.att; the output goes to ws.q.
         if sel.dense() {
             b.attention(&ws.att, kc, vc, &mut ws.q, shape)?;

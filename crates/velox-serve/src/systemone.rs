@@ -81,6 +81,20 @@ pub struct Prefilter {
     /// [`DEFAULT_RANK_INSTRUCTION`]). A short task statement ranks better than the question's
     /// full instructions.
     pub instruction: String,
+    /// each_image with the reranker: the sampled cutoff instead of a fixed `top_k` (which is then
+    /// `max_keep`); see [`Probe`].
+    pub probe: Option<Probe>,
+}
+
+/// The sampled cutoff of an each_image prefilter (extension; reranker-judged questions): the
+/// image-text model ranks every image, the ranked list is cut into `segments` equal segments,
+/// the reranker scores each segment's first image, and the segments are kept from the top until
+/// two consecutive heads score below `min` (the first segment always; at most `max_keep` images).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probe {
+    pub segments: usize,
+    pub min: f32,
+    pub max_keep: usize,
 }
 
 /// The instruction of a rank prefilter's query embedding when the request gives none.
@@ -102,6 +116,67 @@ pub struct RankSource {
     /// The request's images, which come first in the user turn.
     pub images: Vec<Value>,
 }
+
+/// Who judges a question (`"judge"`: `"chat"` or `"rerank"` / `"reranker"`, extension). Without
+/// the field: the server's default (`VELOX_SYSTEMONE_JUDGE`; unset, the reranker when the server
+/// has one) for a question the reranker judges ([`Question::rerankable`]), else the chat model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judge {
+    /// The chat model, always (A/B against the reranker).
+    Chat,
+    /// The reranker (`--rerank-artifact`); a 400 on a server without one or for a question it
+    /// does not judge.
+    Reranker,
+}
+
+/// Where an each_image prompt puts its image (`"each_image_layout"`, extension; choice and score
+/// questions). Defaults, measured on production against the plain single-image question at 512 px
+/// (30 COCO images each): choice [`EachImageLayout::ImageFirst`] (29/30; question_first 27,
+/// legacy 23), score [`EachImageLayout::Legacy`] (27/30, mean |d score| 0.21; question_first 25 /
+/// 0.28, image_first 25 / 0.32). `noul` questions always use [`EachImageLayout::Legacy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EachImageLayout {
+    /// The state and the question, then the image, then the options or scale and the answer
+    /// format: the state and question stay a prefix every image shares.
+    QuestionFirst,
+    /// The image, then the whole text: the plain single-image prompt (no shared prefix; the
+    /// choice default).
+    ImageFirst,
+    /// Everything but the answer format (state, question, options or scale), then the image,
+    /// then the answer format (the score default). Choice answers lean on the option order this
+    /// way (a polar bear read as "dog", the first option, 0.77).
+    Legacy,
+}
+
+/// `"pipeline"` on a reranker-judged question (extension; see `crate::pipeline`): every field
+/// optional, the server's defaults otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PipelineOpts {
+    /// K of the chat model's verification (`reasoning_top_k`; `k` is accepted too): the top K the
+    /// caller reads. 0: the chat model never runs (nor stage 0); `"verify": false` means 0 too.
+    pub reasoning_top_k: Option<usize>,
+    /// Candidates the chat model verifies, as a factor of K.
+    pub verify: Option<f64>,
+    /// Whether the description is classified first (stage 0).
+    pub understand: Option<bool>,
+    /// Candidates the chat model grades when stage 0 says `retrieve`. Text route (see
+    /// `crate::pipeline::TextPlan`): 0..=[`MAX_RETRIEVE_TOP`], 0 the reranker alone, `None` the
+    /// server's `VELOX_TEXT_RETRIEVE_TOP`. FG-CLIP route (each_image noul): FG-CLIP's top images
+    /// the chat model anchors on, 0..=[`MAX_IMAGE_RETRIEVE_TOP`], 0 FG-CLIP alone, `None` the
+    /// server's `VELOX_PIPELINE_ANCHOR_TOP`.
+    pub retrieve_top: Option<usize>,
+    /// FG-CLIP route only: FG-CLIP's top images the chat model judges for `exclude` / `reason`
+    /// (0..=[`MAX_REASON_TOP`]; 0: FG-CLIP alone, exclusions unchecked); `None`: the server's
+    /// `VELOX_PIPELINE_REASON_TOP`. The text route ignores it.
+    pub reason_top: Option<usize>,
+}
+
+/// The largest `pipeline.retrieve_top` a request may ask for (text route).
+pub const MAX_RETRIEVE_TOP: usize = 64;
+/// The largest `pipeline.retrieve_top` of an each_image question.
+pub const MAX_IMAGE_RETRIEVE_TOP: usize = 16;
+/// The largest `pipeline.reason_top`.
+pub const MAX_REASON_TOP: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -134,6 +209,9 @@ pub struct Question {
     pub legend: Vec<String>,
     /// rank: minimum similarity listed in the ranking.
     pub threshold: f64,
+    /// rank: whether the request set `threshold` (else it is the default 0.5; the text route
+    /// then uses its own default).
+    pub threshold_given: bool,
     /// rank: maximum ranking length.
     pub limit: Option<usize>,
     /// The chat request to score: system, user (images, then the text), and the assistant prefill
@@ -152,6 +230,29 @@ pub struct Question {
     pub prefilter: Option<Prefilter>,
     /// rank: the inputs of the prompt, to rebuild it over fewer candidates.
     pub rank: Option<RankSource>,
+    /// The `judge` field (`None`: the server's default, see [`Judge`]).
+    pub judge: Option<Judge>,
+    /// The question's `instructions` as given (rendered), and the request's state: what a
+    /// reranker reads.
+    pub instructions: String,
+    pub state: String,
+    /// `"pipeline"` (see [`PipelineOpts`]).
+    pub pipeline: PipelineOpts,
+    /// The text the request ranks images against (an each_image `prefilter.query` given
+    /// explicitly): the description stage 0 reads; `None`: the instructions.
+    pub description: Option<String>,
+}
+
+impl Question {
+    /// Whether a reranker can judge this question: a `rank` question of a request without images
+    /// (one score per candidate text), or an `each_image` `noul` question (one score per image).
+    pub fn rerankable(&self) -> bool {
+        match self.kind {
+            Kind::Rank => self.rank.as_ref().is_some_and(|r| r.images.is_empty()),
+            Kind::Noul => self.image.is_some(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -467,7 +568,9 @@ fn parse_rank(
         )));
     };
     let prefiltered = item.get("prefilter").is_some_and(|p| !p.is_null());
-    let most = if prefiltered { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
+    // A question asking for the reranker may list more: the text route scores them all (the
+    // server rejects it when the chat model would have to grade them all instead).
+    let most = if prefiltered || q.judge == Some(Judge::Reranker) { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
     if map.is_empty() || map.len() > most {
         return Err(with_code(
             format!(
@@ -487,7 +590,10 @@ fn parse_rank(
     candidates.sort();
     if let Some(t) = item.get("threshold").filter(|t| !t.is_null()) {
         match t.as_f64() {
-            Some(v) if (0.0..=1.0).contains(&v) => q.threshold = v,
+            Some(v) if (0.0..=1.0).contains(&v) => {
+                q.threshold = v;
+                q.threshold_given = true;
+            }
             _ => {
                 return Err(bad_request(format!(
                     "{param}.threshold must be a number in [0, 1]"
@@ -810,6 +916,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             keys: Vec::new(),
             legend: Vec::new(),
             threshold: 0.5,
+            threshold_given: false,
             limit: None,
             request: Value::Null,
             candidates: Vec::new(),
@@ -817,6 +924,21 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             image: None,
             prefilter: None,
             rank: None,
+            judge: match item.get("judge") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some("chat") => Some(Judge::Chat),
+                    Some("rerank" | "reranker") => Some(Judge::Reranker),
+                    _ => return Err(bad_request(format!("{param}.judge must be \"chat\" or \"rerank\""))),
+                },
+            },
+            instructions: instructions.clone(),
+            state: state.clone(),
+            pipeline: parse_pipeline(item.get("pipeline"), &param)?,
+            description: item
+                .pointer("/prefilter/query")
+                .and_then(Value::as_str)
+                .map(String::from),
         };
         let (kind, build): (Kind, BuildFn) = match kind.as_str() {
             "choice" => (Kind::Choice, parse_choice),
@@ -846,29 +968,92 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         if each_image && images.is_empty() {
             return Err(bad_request(format!("{param}.each_image needs images")));
         }
+        let layout = match item.get("each_image_layout") {
+            None | Some(Value::Null) => None,
+            Some(v) => match (v.as_str(), kind) {
+                (_, Kind::Noul | Kind::Rank) => {
+                    return Err(bad_request(format!(
+                        "{param}.each_image_layout applies to each_image choice and score questions"
+                    )))
+                }
+                (Some("question_first"), _) => Some(EachImageLayout::QuestionFirst),
+                (Some("image_first"), _) => Some(EachImageLayout::ImageFirst),
+                (Some("legacy"), _) => Some(EachImageLayout::Legacy),
+                _ => {
+                    return Err(bad_request(format!(
+                        "{param}.each_image_layout must be question_first, image_first or legacy"
+                    )))
+                }
+            },
+        };
+        if each_image && q.pipeline.retrieve_top.is_some_and(|n| n > MAX_IMAGE_RETRIEVE_TOP) {
+            return Err(bad_request(format!(
+                "{param}.pipeline.retrieve_top must be an integer in [0, {MAX_IMAGE_RETRIEVE_TOP}] for each_image questions"
+            )));
+        }
+        if layout.is_some() && !each_image {
+            return Err(bad_request(format!("{param}.each_image_layout needs each_image")));
+        }
         q.prefilter = parse_prefilter(item, &param, &state, each_image, kind)?;
         q.kind = kind;
         build(item, &param, &state, &instructions, &system, &mut q)?;
+        if q.judge == Some(Judge::Reranker) {
+            if let Some(src) = q.rank.as_mut() {
+                src.images = images.clone();
+            }
+            q.image = each_image.then_some(0);
+            if !q.rerankable() {
+                return Err(bad_request(format!(
+                    "{param}.judge \"rerank\" applies to rank questions without images and each_image noul questions"
+                )));
+            }
+            q.image = None;
+            if let Some(src) = q.rank.as_mut() {
+                src.images.clear();
+            }
+        }
         if each_image {
-            // A prefiltered question judges at most top_k images.
-            expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
+            // A prefiltered question judges at most top_k images. Only questions that ask for the
+            // chat model count here: a reranker may judge the others, and the server, which
+            // knows, counts what the chat model can be asked of them (`Server::check_each_image`).
+            if q.judge == Some(Judge::Chat) {
+                expanded += q.prefilter.as_ref().map_or(images.len(), |p| p.top_k.min(images.len()));
+            }
             if expanded > MAX_EACH_IMAGE_PROMPTS {
                 return Err(bad_request(format!(
                     "each_image questions times images must be at most {MAX_EACH_IMAGE_PROMPTS}"
                 )));
             }
-            // One prompt per image: the state and the question first (the same for every image,
-            // so the engine feeds it once), then the image, then the answer format.
+            // One prompt per image (see [`EachImageLayout`]): noul and (by default) score the text
+            // up to the answer format, then the image, then the format (a shared prefix the engine
+            // feeds once); choice by default the image, then the whole text.
             let text = q.request["messages"][1]["content"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let (head, tail) = text.rsplit_once("\n\n").unwrap_or((&text, ""));
+            let layout = match kind {
+                Kind::Choice => layout.unwrap_or(EachImageLayout::ImageFirst),
+                Kind::Score => layout.unwrap_or(EachImageLayout::Legacy),
+                _ => EachImageLayout::Legacy,
+            };
+            let question = format!("{state}\n\nQuestion: {instructions}");
+            let (head, tail) = match layout {
+                EachImageLayout::QuestionFirst if text.starts_with(&question) && text.len() > question.len() => {
+                    (question.as_str(), text[question.len()..].trim_start_matches('\n'))
+                }
+                EachImageLayout::ImageFirst => ("", text.as_str()),
+                _ => text.rsplit_once("\n\n").unwrap_or((&text, "")),
+            };
             for (i, image) in images.iter().enumerate() {
                 let mut one = q.clone();
-                let mut parts = vec![json!({"type": "text", "text": format!("{head}\n\n")}), image.clone()];
+                let mut parts = Vec::with_capacity(3);
+                if !head.is_empty() {
+                    parts.push(json!({"type": "text", "text": format!("{head}\n\n")}));
+                }
+                parts.push(image.clone());
                 if !tail.is_empty() {
-                    parts.push(json!({"type": "text", "text": format!("\n{tail}")}));
+                    let sep = if head.is_empty() { "" } else { "\n" };
+                    parts.push(json!({"type": "text", "text": format!("{sep}{tail}")}));
                 }
                 one.request["messages"][1]["content"] = Value::Array(parts);
                 one.image = Some(i);
@@ -898,6 +1083,94 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         layers,
         images,
     })
+}
+
+fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiError> {
+    let p = match v {
+        None | Some(Value::Null) => return Ok(PipelineOpts::default()),
+        Some(p @ Value::Object(_)) => p,
+        Some(_) => return Err(bad_request(format!("{param}.pipeline must be an object"))),
+    };
+    let mut o = PipelineOpts::default();
+    for key in ["k", "reasoning_top_k"] {
+        match p.get(key) {
+            None | Some(Value::Null) => {}
+            Some(k) => {
+                o.reasoning_top_k = Some(
+                    k.as_u64()
+                        .filter(|n| *n <= MAX_RANK_CANDIDATES as u64)
+                        .ok_or_else(|| bad_request(format!("{param}.pipeline.{key} must be an integer in [0, 256]")))?
+                        as usize,
+                )
+            }
+        }
+    }
+    match p.get("verify") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(false)) => o.reasoning_top_k = Some(0),
+        Some(f) => {
+            o.verify = Some(f.as_f64().filter(|x| (1.0..=16.0).contains(x)).ok_or_else(|| {
+                bad_request(format!("{param}.pipeline.verify must be false or a number in [1, 16]"))
+            })?)
+        }
+    }
+    match p.get("understand") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => o.understand = Some(*b),
+        Some(_) => return Err(bad_request(format!("{param}.pipeline.understand must be a boolean"))),
+    }
+    match p.get("retrieve_top") {
+        None | Some(Value::Null) => {}
+        Some(n) => {
+            o.retrieve_top = Some(
+                n.as_u64()
+                    .filter(|n| *n <= MAX_RETRIEVE_TOP as u64)
+                    .ok_or_else(|| {
+                        bad_request(format!("{param}.pipeline.retrieve_top must be an integer in [0, {MAX_RETRIEVE_TOP}]"))
+                    })? as usize,
+            )
+        }
+    }
+    match p.get("reason_top") {
+        None | Some(Value::Null) => {}
+        Some(n) => {
+            o.reason_top = Some(
+                n.as_u64()
+                    .filter(|n| *n <= MAX_REASON_TOP as u64)
+                    .ok_or_else(|| {
+                        bad_request(format!("{param}.pipeline.reason_top must be an integer in [0, {MAX_REASON_TOP}]"))
+                    })? as usize,
+            )
+        }
+    }
+    Ok(o)
+}
+
+/// Replaces `from` with `to` in what a question retrieves by: the instructions, the state, the
+/// description and the prefilter's query, which the coarse model and the reranker read. The chat
+/// model's prompt (`request`) is left as it is: it judges the original. Returns whether `from`
+/// was found anywhere. Stage 0 retrieves an exclusion ("a street without cars") by its base ("a
+/// street") this way.
+pub fn replace_description(q: &mut Question, from: &str, to: &str) -> bool {
+    if from.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    let mut sub = |t: &mut String| {
+        if t.contains(from) {
+            *t = t.replace(from, to);
+            found = true;
+        }
+    };
+    sub(&mut q.instructions);
+    sub(&mut q.state);
+    if let Some(d) = q.description.as_mut() {
+        sub(d);
+    }
+    if let Some(p) = q.prefilter.as_mut() {
+        sub(&mut p.query);
+    }
+    found
 }
 
 fn parse_prefilter(
@@ -943,8 +1216,19 @@ fn parse_prefilter(
         }
     };
     let most = if rank { MAX_RANK_CANDIDATES } else { MAX_EACH_IMAGE_PROMPTS };
-    let top_k = int("top_k", 1, most as u64)?
-        .ok_or_else(|| bad_request(format!("{param}.top_k is required")))?;
+    let probe = match p.get("probe") {
+        None | Some(Value::Null) => None,
+        Some(_) if rank => return Err(bad_request(format!("{param}.probe applies to each_image questions"))),
+        Some(v) => Some(parse_probe(v, &format!("{param}.probe"))?),
+    };
+    let top_k = match (int("top_k", 1, most as u64)?, probe) {
+        (Some(_), Some(_)) => {
+            return Err(bad_request(format!("{param}: top_k and probe exclude each other")));
+        }
+        (Some(k), None) => k,
+        (None, Some(pr)) => pr.max_keep,
+        (None, None) => return Err(bad_request(format!("{param}.top_k is required"))),
+    };
     let max_patches = int("max_num_patches", 64, 4096)?.unwrap_or(256);
     // A sigmoid score in [0, 1] for images; a cosine in [-1, 1] for rank candidates.
     let floor = if rank { -1.0 } else { 0.0 };
@@ -969,7 +1253,48 @@ fn parse_prefilter(
         min_score,
         max_patches,
         instruction,
+        probe,
     }))
+}
+
+/// The defaults of the sampled cutoff (`VELOX_RERANK_PROBE_SEGMENTS` 10, `_MIN` 0.3, `_MAX_KEEP` 64).
+pub fn default_probe() -> Probe {
+    fn env<T: std::str::FromStr>(k: &str) -> Option<T> {
+        std::env::var(k).ok().and_then(|v| v.parse().ok())
+    }
+    static P: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
+    *P.get_or_init(|| Probe {
+        segments: env("VELOX_RERANK_PROBE_SEGMENTS").filter(|n| (2..=64).contains(n)).unwrap_or(10),
+        min: env("VELOX_RERANK_PROBE_MIN").filter(|x: &f32| (0.0..=1.0).contains(x)).unwrap_or(0.3),
+        max_keep: env("VELOX_RERANK_PROBE_MAX_KEEP").filter(|n| (1..=MAX_EACH_IMAGE_PROMPTS).contains(n)).unwrap_or(64),
+    })
+}
+
+/// `prefilter.probe`: `{"segments": 2..64, "min": 0..1, "max_keep": 1..256}`, each optional.
+fn parse_probe(v: &Value, param: &str) -> Result<Probe, ApiError> {
+    if !v.is_object() {
+        return Err(bad_request(format!("{param} must be an object")));
+    }
+    let mut pr = default_probe();
+    if let Some(x) = v.get("segments").filter(|x| !x.is_null()) {
+        pr.segments = x
+            .as_u64()
+            .filter(|n| (2..=64).contains(n))
+            .ok_or_else(|| bad_request(format!("{param}.segments must be an integer in [2, 64]")))? as usize;
+    }
+    if let Some(x) = v.get("min").filter(|x| !x.is_null()) {
+        pr.min = x
+            .as_f64()
+            .filter(|m| (0.0..=1.0).contains(m))
+            .ok_or_else(|| bad_request(format!("{param}.min must be a number in [0, 1]")))? as f32;
+    }
+    if let Some(x) = v.get("max_keep").filter(|x| !x.is_null()) {
+        pr.max_keep = x
+            .as_u64()
+            .filter(|n| (1..=MAX_EACH_IMAGE_PROMPTS as u64).contains(n))
+            .ok_or_else(|| bad_request(format!("{param}.max_keep must be an integer in [1, 256]")))? as usize;
+    }
+    Ok(pr)
 }
 
 /// The encoded bytes of an image part of [`Request::images`]: a base64 data URL, or a reference
@@ -1134,30 +1459,59 @@ pub fn answer(q: &Question, logprobs: &[f32]) -> Result<Value, ApiError> {
         Kind::Rank => {
             let levels = q.legend.len();
             // Similarity is the expected level over the rating distribution, scaled to [0, 1].
-            let mut scored: Vec<(f64, usize)> = (0..q.keys.len())
+            let similarities: Vec<f64> = (0..q.keys.len())
                 .map(|id| {
                     let p = normalized(&logprobs[id * levels..(id + 1) * levels]);
                     let expected: f64 = p.iter().enumerate().map(|(l, v)| l as f64 * v).sum();
-                    (expected / (levels - 1) as f64, id)
+                    expected / (levels - 1) as f64
                 })
                 .collect();
-            // Most similar first; equal similarities keep the sorted key order.
-            scored.sort_by(|x, y| y.0.total_cmp(&x.0));
-            let mut ranking = Vec::new();
-            let mut similarities = Map::new();
-            for &(similarity, id) in &scored {
-                similarities.insert(q.keys[id].clone(), similarity.into());
-                if similarity >= q.threshold && q.limit.is_none_or(|l| ranking.len() < l) {
-                    ranking.push(json!({"key": q.keys[id], "similarity": similarity}));
-                }
-            }
-            a.insert("ranking".into(), ranking.into());
-            a.insert("similarities".into(), similarities.into());
-            a.insert("legend".into(), legend(q).into());
-            a.insert("threshold".into(), q.threshold.into());
+            return Ok(rank_answer(q, &similarities));
         }
     }
     Ok(Value::Object(a))
+}
+
+/// A rank question's answer from one similarity in [0, 1] per candidate (`q.keys` order):
+/// `ranking` (most similar first, at least `threshold`, at most `limit`), `similarities`,
+/// `legend`, `threshold`. The chat model's similarity is the expected rating level; a reranker's
+/// is its score.
+pub fn rank_answer(q: &Question, similarities: &[f64]) -> Value {
+    let mut scored: Vec<(f64, usize)> = similarities.iter().copied().zip(0..).collect();
+    // Most similar first; equal similarities keep the sorted key order.
+    scored.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let mut ranking = Vec::new();
+    let mut sims = Map::new();
+    for &(similarity, id) in &scored {
+        sims.insert(q.keys[id].clone(), similarity.into());
+        if similarity >= q.threshold && q.limit.is_none_or(|l| ranking.len() < l) {
+            ranking.push(json!({"key": q.keys[id], "similarity": similarity}));
+        }
+    }
+    let legend: Map<String, Value> = q
+        .legend
+        .iter()
+        .enumerate()
+        .map(|(l, d)| (l.to_string(), d.clone().into()))
+        .collect();
+    json!({"type": "rank", "ranking": ranking, "similarities": sims, "legend": legend, "threshold": q.threshold})
+}
+
+/// A `noul` answer from P(true) (a reranker's score).
+pub fn noul_answer(p: f64) -> Value {
+    json!({"type": "noul", "noul": p})
+}
+
+/// The candidate texts of a rank question's prompt (`q.keys` order).
+pub fn rank_texts(q: &Question) -> Vec<&str> {
+    let src = q.rank.as_ref().map(|r| r.candidates.as_slice()).unwrap_or_default();
+    q.keys
+        .iter()
+        .map(|k| {
+            src.binary_search_by(|(key, _)| key.as_str().cmp(k.as_str()))
+                .map_or("", |i| src[i].1.as_str())
+        })
+        .collect()
 }
 
 /// Internal scoring positions a question consumes (`usage.output_tokens`).
@@ -1386,6 +1740,53 @@ mod tests {
         assert_eq!(order, vec![1, 3, 0, 2]);
         assert_eq!(picked, vec![1, 3]);
         assert_eq!(candidates(&logits, 3, Some(0.6)).1, vec![1, 3]);
+    }
+
+    #[test]
+    fn each_image_choice_and_score_put_the_image_before_their_options() {
+        let body = |kind: &str, layout: Value| {
+            let mut q = json!({"type": kind, "instructions": "Which animal?", "each_image": true,
+                               "each_image_layout": layout});
+            q["criteria"] = if kind == "choice" { json!({"A": "cat", "B": "bear"}) } else { json!(["no", "yes"]) };
+            json!({"state": "Photos.", "images": ["iVBORw0KGgoAAAA=", "/9j/4AAQ"], "questions": {"q": q}})
+        };
+        let parts = |b: Value| -> Vec<Value> {
+            let q = parse(&b).unwrap().questions.remove(0);
+            q.request["messages"][1]["content"].as_array().unwrap().clone()
+        };
+        // question_first: state and question, the image, then the options / scale and the format.
+        for (kind, list) in [("choice", "Options:"), ("score", "Scale (lowest first):")] {
+            let p = parts(body(kind, "question_first".into()));
+            assert_eq!(p[0]["text"], "Photos.\n\nQuestion: Which animal?\n\n", "{kind}");
+            assert!(p[1]["image_url"].is_object());
+            let tail = p[2]["text"].as_str().unwrap();
+            assert!(tail.starts_with(&format!("\n{list}")) && tail.contains("Answer with"), "{tail}");
+        }
+        // Choice defaults to image_first: the image, then the whole text, as a plain single-image
+        // question.
+        for layout in [Value::Null, "image_first".into()] {
+            let p = parts(body("choice", layout));
+            assert_eq!(p.len(), 2);
+            assert!(p[0]["image_url"].is_object());
+            assert!(p[1]["text"].as_str().unwrap().starts_with("Photos.\n\nQuestion: Which animal?\n\nOptions:"));
+        }
+        // Score defaults to legacy: the scale before the image, the format after it.
+        for (kind, layout) in [("choice", Value::from("legacy")), ("score", Value::Null)] {
+            let p = parts(body(kind, layout));
+            let head = p[0]["text"].as_str().unwrap();
+            assert!(head.contains("Options:") || head.contains("Scale (lowest first):"), "{kind}: {head}");
+            assert!(p[1]["image_url"].is_object());
+            assert!(p[2]["text"].as_str().unwrap().starts_with("\nAnswer with"), "{kind}");
+        }
+        // noul keeps its layout and takes no layout field; the field needs each_image.
+        let mut noul = body("choice", "image_first".into());
+        noul["questions"]["q"]["type"] = "noul".into();
+        noul["questions"]["q"].as_object_mut().unwrap().remove("criteria");
+        assert!(parse(&noul).is_err());
+        let mut plain = body("choice", "image_first".into());
+        plain["questions"]["q"]["each_image"] = false.into();
+        assert!(parse(&plain).is_err());
+        assert!(parse(&body("choice", "middle".into())).is_err());
     }
 
     #[test]
@@ -1708,5 +2109,76 @@ mod tests {
         let (order, picked) = top_k_above(&[0.2, 0.9, -0.1, 0.5], 3, |x| x >= 0.3);
         assert_eq!(order, vec![1, 3, 0, 2]);
         assert_eq!(picked, vec![1, 3]);
+    }
+
+    #[test]
+    fn judge_is_parsed_and_checked() {
+        let mut body = rank_body(json!({"b": "tap drips", "a": "door sticks"}));
+        let r = parse(&body).unwrap();
+        let q = &r.questions[0];
+        assert_eq!(q.judge, None);
+        assert!(q.rerankable());
+        assert_eq!(q.instructions, "Rate how similar each past work order is to the new request:");
+        assert_eq!(q.state, "New request: kitchen faucet leaking");
+        // The candidate texts in the prompt's (sorted key) order.
+        assert_eq!(rank_texts(q), vec!["door sticks", "tap drips"]);
+        body["questions"]["similar"]["judge"] = "chat".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Chat));
+        body["questions"]["similar"]["judge"] = "reranker".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
+        body["questions"]["similar"]["judge"] = "rerank".into();
+        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
+        body["questions"]["similar"]["judge"] = "27b".into();
+        assert!(parse(&body).is_err());
+        // A rank question over images is the chat model's.
+        body["questions"]["similar"]["judge"] = Value::Null;
+        body["images"] = json!(["iVBORw0KGgo="]);
+        assert!(!parse(&body).unwrap().questions[0].rerankable());
+        body["questions"]["similar"]["judge"] = "reranker".into();
+        assert!(parse(&body).is_err());
+    }
+
+    #[test]
+    fn each_image_noul_is_rerankable_and_choice_is_not() {
+        let body = |kind: &str, each: bool, judge: Value| {
+            let mut q = json!({"type": kind, "instructions": "Is it a dog?", "each_image": each, "judge": judge});
+            if kind == "choice" {
+                q["criteria"] = json!({"a": "yes", "b": "no"});
+            }
+            json!({"state": "photos", "images": ["iVBORw0KGgo=", "iVBORw0KGgo="], "questions": {"dog": q}})
+        };
+        let r = parse(&body("noul", true, Value::Null)).unwrap();
+        assert_eq!(r.questions.len(), 2);
+        assert!(r.questions.iter().all(Question::rerankable));
+        assert_eq!(r.questions[1].image, Some(1));
+        assert!(parse(&body("noul", true, "reranker".into())).is_ok());
+        // Plain noul and each_image choice stay on the chat model, and cannot ask for the reranker.
+        assert!(!parse(&body("noul", false, Value::Null)).unwrap().questions[0].rerankable());
+        assert!(parse(&body("noul", false, "reranker".into())).is_err());
+        assert!(!parse(&body("choice", true, Value::Null)).unwrap().questions[0].rerankable());
+        assert!(parse(&body("choice", true, "reranker".into())).is_err());
+    }
+
+    #[test]
+    fn rank_answer_from_similarities_matches_the_chat_format() {
+        let mut body = rank_body(json!({"a": "x", "b": "y", "c": "z"}));
+        body["questions"]["similar"]["threshold"] = 0.4.into();
+        body["questions"]["similar"]["limit"] = 1.into();
+        let q = &parse(&body).unwrap().questions[0];
+        let a = rank_answer(q, &[0.3, 0.9, 0.5]);
+        assert_eq!(a["type"], "rank");
+        assert_eq!(a["ranking"], json!([{"key": "b", "similarity": 0.9}]));
+        assert_eq!(a["similarities"], json!({"b": 0.9, "c": 0.5, "a": 0.3}));
+        assert_eq!(a["threshold"], 0.4);
+        assert_eq!(a["legend"]["4"], DEFAULT_RANK_SCALE[4]);
+        // The chat model's path builds the same object from rating log-probabilities.
+        let levels = q.legend.len();
+        let mut lp = vec![f32::NEG_INFINITY; 3 * levels];
+        lp[0] = 0.0; // a: level 0
+        lp[levels + levels - 1] = 0.0; // b: top level
+        lp[2 * levels + 2] = 0.0; // c: level 2 of 0..4
+        let chat = answer(q, &lp).unwrap();
+        assert_eq!(chat, rank_answer(q, &[0.0, 1.0, 0.5]));
+        assert_eq!(noul_answer(0.25), json!({"type": "noul", "noul": 0.25}));
     }
 }

@@ -1,5 +1,6 @@
 // C ABI over the CUDA runtime. Rust binds only to these functions, never to cudaDeviceProp,
 // whose layout changes between toolkit versions.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -412,6 +413,37 @@ int prepare_slot(int slot) {
 }
 }  // namespace
 
+namespace {
+// The scratch arena (velox_cuda_scratch_reserve): never freed, like the scratch it serves.
+struct ScratchArena {
+    std::mutex mu;
+    char* base  = nullptr;
+    size_t cap  = 0;
+    size_t used = 0;
+} g_arena;
+}  // namespace
+
+// Sets aside `bytes` of device memory that VeloxScratch growth bump-allocates from (once; later
+// calls do nothing).
+VELOX_API int velox_cuda_scratch_reserve(size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_arena.mu);
+    if (g_arena.base != nullptr || bytes == 0) return 0;
+    void* p = nullptr;
+    if (cudaError_t e = cudaMalloc(&p, bytes)) return static_cast<int>(e);
+    g_arena.base = static_cast<char*>(p);
+    g_arena.cap  = bytes;
+    return 0;
+}
+
+VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_arena.mu);
+    const size_t n = (bytes + 255) / 256 * 256;
+    if (g_arena.base == nullptr || g_arena.used + n > g_arena.cap) return nullptr;
+    void* p = g_arena.base + g_arena.used;
+    g_arena.used += n;
+    return p;
+}
+
 VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
     std::lock_guard<std::mutex> lock(g_stage.mu);
     if (g_region >= 0) {
@@ -591,12 +623,20 @@ VELOX_API int velox_cuda_graph_end_launch(int slot) {
         s.bytes = 0;
         size_t before = 0, after = 0, total = 0;
         cudaMemGetInfo(&before, &total);
+        auto t_inst = std::chrono::steady_clock::now();
         if (cudaError_t e = cudaGraphInstantiate(&exec, g, 0)) {
             cudaGraphDestroy(g);
             exec = nullptr;
             return static_cast<int>(e);
         }
         cudaMemGetInfo(&after, &total);
+        if (getenv("VELOX_GRAPH_DEBUG")) {
+            size_t nodes = 0;
+            cudaGraphGetNodes(g, nullptr, &nodes);
+            fprintf(stderr, "[graph] slot %d instantiate %.1f ms, %zu nodes, %zu MiB\n", slot,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_inst).count(),
+                    nodes, (before > after ? before - after : 0) >> 20);
+        }
         s.bytes = before > after ? before - after : 0;
         g_graph_bytes += s.bytes;
     }

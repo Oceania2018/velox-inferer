@@ -25,6 +25,9 @@ pub struct VisionConfig {
     pub pos_side: usize,
     /// Output width (the text hidden size).
     pub out_hidden: usize,
+    /// DeepStack (Qwen3-VL `deepstack_visual_indexes`): the layers whose output also goes through
+    /// a merger of its own, one feature set per layer; empty for Qwen3.5.
+    pub deepstack: Vec<usize>,
 }
 
 impl VisionConfig {
@@ -55,8 +58,15 @@ impl VisionConfig {
             merge: f("spatial_merge_size")?,
             pos_side,
             out_hidden,
+            deepstack: v["deepstack_visual_indexes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|x| x as usize)
+                .collect(),
         };
-        if cfg.hidden % cfg.heads != 0 || cfg.merge != 2 {
+        if cfg.hidden % cfg.heads != 0 || cfg.merge != 2 || cfg.deepstack.iter().any(|&l| l >= cfg.depth) {
             return Err(Error::Unsupported(format!("vision geometry {cfg:?}")));
         }
         Ok(cfg)
@@ -99,8 +109,18 @@ struct VLayer {
     fc2: (WDesc, usize),
 }
 
+/// A DeepStack merger: LayerNorm over the merged token (`4 * hidden`), then fc1, GELU (erf), fc2
+/// (Qwen3-VL's `Qwen3VLVisionPatchMerger(use_postshuffle_norm=True)`).
+struct DeepMerger {
+    norm: (usize, usize),
+    fc1: (WDesc, usize),
+    fc2: (WDesc, usize),
+}
+
 pub struct Qwen35Vision<B: Backend> {
     pub cfg: VisionConfig,
+    /// One per [`VisionConfig::deepstack`] layer.
+    deep: Vec<DeepMerger>,
     parents: Vec<B::Buffer>,
     params: Vec<B::Buffer>,
     /// `[pos_side * pos_side, hidden]`, interpolated on the host per image grid.
@@ -269,9 +289,19 @@ impl<B: Backend> Qwen35Vision<B> {
             "vision/merger/fc2_bias",
             text_hidden,
         )?;
+        let mut deep = Vec::with_capacity(cfg.deepstack.len());
+        for j in 0..cfg.deepstack.len() {
+            let p = |s: &str| format!("vision/deepstack/{j}/{s}");
+            deep.push(DeepMerger {
+                norm: (l.param(&p("norm_weight"), merged)?, l.param(&p("norm_bias"), merged)?),
+                fc1: lin(&mut l, &p("fc1"), &p("fc1_bias"), merged)?,
+                fc2: lin(&mut l, &p("fc2"), &p("fc2_bias"), text_hidden)?,
+            });
+        }
         let (parents, params, bytes) = l.finish();
         Ok(Qwen35Vision {
             cfg,
+            deep,
             parents,
             params,
             pos_table,
@@ -453,6 +483,21 @@ impl<B: Backend> Qwen35Vision<B> {
         count: usize,
         shared: &[B::Chunk],
     ) -> Result<B::Buffer> {
+        self.encode_deep(b, patches, gh, gw, count, shared).map(|(out, _)| out)
+    }
+
+    /// [`Self::encode_in`] that also returns the DeepStack features ([`VisionConfig::deepstack`]):
+    /// per listed layer, `[gh * gw / 4 * count, out_hidden]` from that layer's output through its
+    /// own merger (none for a tower without DeepStack).
+    pub fn encode_deep(
+        &self,
+        b: &B,
+        patches: &[f32],
+        gh: usize,
+        gw: usize,
+        count: usize,
+        shared: &[B::Chunk],
+    ) -> Result<(B::Buffer, Vec<B::Buffer>)> {
         let c = &self.cfg;
         // Patches of all `count` images; each image's are contiguous.
         let n = gh * gw * count;
@@ -605,12 +650,22 @@ impl<B: Backend> Qwen35Vision<B> {
         let table = b.rope_table(&positions, rope)?;
         let t_rope = t_all.elapsed().as_secs_f64() * 1e3;
         mark("rope_table")?;
+        let tokens = n / 4;
+        let mut deep_out: Vec<B::Buffer> = Vec::with_capacity(self.deep.len());
         if self.fused_for(n) {
-            // The whole stack in one call (fused kernels where the backend has them), then the
-            // merger's layer norm the per-op path fuses into the last residual add.
+            // The whole stack in one call (fused kernels where the backend has them; one call per
+            // segment between DeepStack layers), then the merger's layer norm the per-op path
+            // fuses into the last residual add.
             let layers = self.vit_layers();
+            let mut from = 0;
+            for (j, &at) in c.deepstack.iter().enumerate() {
+                let r = VitRope { table: &table, positions: &positions, shape: rope };
+                b.vit_layers_rope(x, &layers[from..=at], self.vit_shape(n, count), r, vit)?;
+                deep_out.push(self.deep_merge(b, j, x, attn, m, tokens)?);
+                from = at + 1;
+            }
             let r = VitRope { table: &table, positions: &positions, shape: rope };
-            b.vit_layers_rope(x, &layers, self.vit_shape(n, count), r, vit)?;
+            b.vit_layers_rope(x, &layers[from..], self.vit_shape(n, count), r, vit)?;
             b.layer_norm(
                 x,
                 &self.params[self.merger_norm.0],
@@ -682,6 +737,11 @@ impl<B: Backend> Qwen35Vision<B> {
                 h,
                 eps,
             )?;
+            // DeepStack reads the residual stream after this layer (x); hbuf, the next layer's
+            // norm of it, is left alone.
+            if let Some(j) = c.deepstack.iter().position(|&at| at == i) {
+                deep_out.push(self.deep_merge(b, j, x, attn, m, tokens)?);
+            }
         }
         }
         if self.layers.is_empty() {
@@ -698,7 +758,6 @@ impl<B: Backend> Qwen35Vision<B> {
         mark("layers")?;
         // Merger (hbuf holds its layer norm): patches are merge-group ordered, so [n, h] is
         // already [n/4, 4h].
-        let tokens = n / 4;
         self.linear_bias(b, hbuf, &self.merger_fc1, m, tokens)?;
         b.gelu(m, tokens * self.merger_fc1.0.rows, GeluKind::Erf)?;
         mark("merger_fc1")?;
@@ -722,6 +781,27 @@ impl<B: Backend> Qwen35Vision<B> {
                 t_all.elapsed().as_secs_f64() * 1e3
             );
         }
+        Ok((out, deep_out))
+    }
+
+    /// DeepStack merger `j` over the residual stream `x` (`[tokens * 4, hidden]`, merge-group
+    /// ordered, so `[tokens, 4 * hidden]`): `norm` and `mid` are scratch.
+    fn deep_merge(
+        &self,
+        b: &B,
+        j: usize,
+        x: &B::Buffer,
+        norm: &mut B::Buffer,
+        mid: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<B::Buffer> {
+        let d = &self.deep[j];
+        let merged = 4 * self.cfg.hidden;
+        b.layer_norm(x, &self.params[d.norm.0], &self.params[d.norm.1], norm, tokens, merged, 1e-6)?;
+        self.linear_bias(b, norm, &d.fc1, mid, tokens)?;
+        b.gelu(mid, tokens * d.fc1.0.rows, GeluKind::Erf)?;
+        let mut out = b.alloc(tokens * d.fc2.0.rows)?;
+        self.linear_bias(b, mid, &d.fc2, &mut out, tokens)?;
         Ok(out)
     }
 }
