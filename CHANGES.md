@@ -54,7 +54,7 @@ Also new:
 Qwen3.8-27B: same accuracy and speed on a replay A/B against the rtx-5090-32g tip. Outputs differ
 only at rounding level, because the graph KV buckets now round up to a power of two.
 
-## 2026-12-05 · #TBD · feat: text route for rank questions (Qwen3-Reranker + the chat model)
+## 2026-12-06 · #96 · feat: text route for rank questions (Qwen3-Reranker + the chat model)
 `--text-rerank-artifact` (Qwen3-Reranker-0.6B, `velox import-qwen3-reranker`, FP8 with BF16 down
 projections: 0.53 GB on the device, 0.31 GB system RAM) gives rank questions asking for `"judge":
 "rerank"` a routed path without the embedding model: the text reranker scores every candidate (at
@@ -89,7 +89,7 @@ echoed in the answer; absent fields keep the defaults and the 256-prompt cap sti
 P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
 -> 0.95 / 0.82.
 
-## 2026-12-05 · #TBD · fix: each_image choice puts the image first
+## 2026-12-06 · #96 · fix: each_image choice puts the image first
 An each_image choice prompt was state, question and the whole option list, then the image, then the
 answer format, and its answers leaned on the option order (a polar bear read as "dog", the first
 option). Choice now uses the plain single-image prompt (image, then the text); score keeps its
@@ -98,7 +98,7 @@ layout. Production, 30 COCO images each vs the plain single-image question at 51
 25 (0.28) and image_first 25 (0.32). `"each_image_layout": "image_first" | "legacy" |
 "question_first"` overrides per question; noul is unchanged.
 
-## 2026-12-05 · #TBD · feat: FG-CLIP route retrieve: the chat model anchors a calibrated score
+## 2026-12-06 · #96 · feat: FG-CLIP route retrieve: the chat model anchors a calibrated score
 On the FG-CLIP + chat model route a `retrieve` description is no longer FG-CLIP's bare order: the chat
 model judges FG-CLIP's top 2 (`VELOX_PIPELINE_ANCHOR_TOP`), the higher P is the anchor, and every other
 image scores `sigmoid(logit(P_a) + 1.2 * (z - z_a))` from its raw FG-CLIP logit
@@ -106,7 +106,7 @@ image scores `sigmoid(logit(P_a) + 1.2 * (z - z_a))` from its raw FG-CLIP logit
 40 COCO descriptions vs the chat model on all 256 images: precision@8 0.91 / recall@8 0.88 against
 0.88 / 0.68 for FG-CLIP's top 8. Operators only; the limit counts 2 prompts per retrieve question.
 
-## 2026-12-05 · #TBD · feat: each_image without a reranker: FG-CLIP order, the chat model for exclusions and reasoning
+## 2026-12-06 · #96 · feat: each_image without a reranker: FG-CLIP order, the chat model for exclusions and reasoning
 On a server without a reranker (or `VELOX_PIPELINE_IMAGES=clip27`), each_image noul questions asking
 for the reranker are understood by the chat model (stage 0) and ordered by FG-CLIP: `retrieve` answers
 FG-CLIP's top K unverified (no chat model), `exclude` / `reason` have the chat model judge the
@@ -114,7 +114,7 @@ original description on FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (16; operators
 field changes it). Rank questions asking for the reranker go to the chat model; `"judge": "rerank"`
 without a reranker is no longer a 400.
 
-## 2026-12-05 · #TBD · feat: System One routes reranker-judged questions by what the description asks
+## 2026-12-06 · #96 · feat: System One routes reranker-judged questions by what the description asks
 An each_image question the reranker judges is first understood by the chat model (one scoring pass,
 36-96 ms; for an exclusion a 24-token split into what to show and what to exclude, ~120 ms; cached by
 text across requests, bounded by `VELOX_PIPELINE_UNDERSTAND_MS`). `retrieve`: the reranker alone, its
@@ -128,7 +128,7 @@ reranker alone unless `reasoning_top_k` > 0. `"pipeline": {"reasoning_top_k", "v
 reranker scores each head, segments kept until two consecutive heads score below 0.3 (at most 64
 images; `VELOX_RERANK_PROBE_SEGMENTS` / `_MIN` / `_MAX_KEEP`, request `prefilter.probe`).
 
-## 2026-12-05 · #TBD · feat: Qwen3-VL-Reranker judges System One rank and each_image noul (`--rerank-artifact`)
+## 2026-12-06 · #96 · feat: Qwen3-VL-Reranker judges System One rank and each_image noul (`--rerank-artifact`)
 `velox import-qwen3-vl-reranker` makes a standalone .vi of Qwen3-VL-Reranker-2B (FP8 rows, MLP down
 projections BF16: 2.81 GB; 2.47 GB on the device, 0.62 GB in system RAM). With
 `--rerank-artifact` System One scores rank candidates and each_image noul images with it (pairs
