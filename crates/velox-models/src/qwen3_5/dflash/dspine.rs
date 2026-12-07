@@ -186,6 +186,7 @@ pub(super) fn config(v: &Value) -> Result<DFlashConfig> {
         eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
         theta,
         window: field(v, "sliding_window")?,
+        causal: false,
         target_layers,
         mask_token: field(d, "mask_token_id")? as u32,
         conv_group: 0,
