@@ -92,6 +92,9 @@ hybrid GDN/attention stack and differ only in each block's FFN, so they are one 
   all reach the FFN through it. The engine, sessions, KV cache, context store and speculative
   decoding see no difference between the two.
 
+`Qwen4MoeForCausalLM` (Qwen4-35B-A3B, [qwen4.md](qwen4.md)) runs on this stack
+(`qwen3_5/qwen4.rs`): hyper-connections, PLE, QSA sparse attention and a DFlash2 drafter.
+
 `Qwen4ExpForConditionalGeneration` (Qwen3.8-Flash-Next) is a separate model,
 `velox_models::qwen4_exp` ([qwen4_exp.md](qwen4_exp.md)): hyper-connection residual streams,
 QSA sparse attention and a per-layer n-gram embedding change the stack itself, not just the FFN.
