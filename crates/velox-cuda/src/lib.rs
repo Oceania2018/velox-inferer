@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 
 use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
-use velox_core::backend::SeqsAttnShape;
-use velox_core::backend::{ProbePoolShape, VitLayer, VitShape};
+use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
-    GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape, KvStoreShape, LinearDst,
-    MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopePosShape, RopeShape, RowGateShape, WeightView, GRAPH_STATIC,
+    GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape, HcPreShape, Im2colShape,
+    KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
+    RowGateShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
+use velox_core::backend::{MoeSharedDown, ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
     check, profile, DeviceProfile, Error, GpuArch, KvFormat, Op, Result, StateFormat, VariantInfo,
 };
@@ -85,6 +86,7 @@ mod ffi {
         pub fn velox_cuda_graph_abort() -> i32;
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
+        pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
     }
 }
 
@@ -947,6 +949,11 @@ pub trait CudaKernels: Send + Sync {
         AttnPrecision::Exact
     }
 
+    /// The operand precision of `attention_sparse`; see [`Backend::attention_sparse_precision`].
+    fn attention_sparse_precision(&self, _s: &AttnShape) -> AttnPrecision {
+        AttnPrecision::Exact
+    }
+
     /// Whether `attention` of this shape may run in a replayed graph step; see
     /// [`Backend::attention_replays`]. The portable kernels stage their position and caches for
     /// any shape, but a variant that routes some shapes to kernels taking them by value must
@@ -1405,6 +1412,20 @@ pub trait CudaKernels: Send + Sync {
         portable::attention_causal_seqs(q, k, v, out, starts, shape)
     }
 
+    /// [`Backend::attention_prefix_seqs`]; the default is the portable tiled kernel. `Ok(false)`:
+    /// no kernel for the shape (the backend then runs the host reference).
+    fn attention_prefix_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        seqs: &[PrefixSeq],
+        shape: SeqsAttnShape,
+    ) -> Result<bool> {
+        portable::attention_prefix_seqs(q, k, v, out, seqs, shape)
+    }
+
     fn dyn_conv(
         &self,
         x: &CudaBuffer,
@@ -1460,6 +1481,58 @@ pub trait CudaKernels: Send + Sync {
         portable::hc_mix(xn, gate, out, rows, streams, dim)
     }
 
+    /// [`Backend::hc_lo`]: the fused portable kernel for rows <= 16 (exact activations), otherwise
+    /// the ops in sequence (activations rounded as `linear` rounds them).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        // The portable fused kernel reads r from every CTA, so the write-back runs first.
+        if let Some(c) = combine {
+            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
+        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
+            return Ok(());
+        }
+        // Prefill widths: the ops in sequence through this implementation's own `linear`, so a
+        // variant's tuned GEMMs (and the weight's activation policy) serve the projections.
+        let t = shape.rows;
+        self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        self.linear(xn, down, lo, t)?;
+        self.silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            self.linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::hc_mix_up`]: the fused portable kernel for rows <= 16 (`gate` untouched),
+    /// otherwise `linear` into `gate` and `hc_mix`.
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
+            return Ok(());
+        }
+        self.linear(lo, up, gate, shape.rows)?;
+        self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -1502,6 +1575,39 @@ pub trait CudaKernels: Send + Sync {
         shape: RowGateShape,
     ) -> Result<()> {
         portable::sigmoid_scale_rows(x, gate, shape)
+    }
+
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        add: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        portable::sigmoid_scale_rows_add(x, gate, add, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        portable::rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+    }
+
+    /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, CudaBuffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        portable::norm_rope(parts, shape)
     }
 
     fn prev_gate(
@@ -1560,14 +1666,99 @@ pub trait CudaKernels: Send + Sync {
         ActQuant::Exact
     }
 
+    /// See [`Backend::serves_moe_experts_shared`].
+    fn serves_moe_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::moe_experts_shared`]; called only for operands `serves_moe_experts_shared`
+    /// accepted (CudaBackend validated the extents).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        _x: &CudaBuffer,
+        _ids: &CudaBuffer,
+        _weights: &CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_shared".into()))
+    }
+
+    /// See [`Backend::serves_moe_route_experts_shared`].
+    fn serves_moe_route_experts_shared(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _route: MoeRouteShape,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::moe_route_experts_shared`]; called only for operands
+    /// `serves_moe_route_experts_shared` accepted (CudaBackend validated the extents).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        _x: &CudaBuffer,
+        _logits: &CudaBuffer,
+        _ids: &mut CudaBuffer,
+        _weights: &mut CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _route: MoeRouteShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_route_experts_shared".into()))
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
         weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
         shape: QsaPoolShape,
     ) -> Result<()> {
-        portable::qsa_pool(raw, weight, pooled, shape)
+        portable::qsa_pool(raw, weight, positions, pooled, shape)
+    }
+
+    fn store_rows_bf16(
+        &self,
+        src: &CudaBuffer,
+        dst: &mut CudaBuffer,
+        shape: StoreRowsShape,
+    ) -> Result<()> {
+        portable::store_rows_bf16(src, dst, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        portable::ple_embed(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
     }
 
     fn qsa_select(
@@ -1643,6 +1834,10 @@ struct GraphStep {
     /// last segment first.
     adopted: Vec<i32>,
 }
+
+/// Default size of the kernel scratch arena (`VELOX_SCRATCH_ARENA_MIB`): Qwen4-35B-A3B's CUA
+/// replay grew 340 MiB of scratch in all.
+const SCRATCH_ARENA_MIB: usize = 512;
 
 /// Bits 24..40 of a static step's key: its KV bucket (see `velox_core::graph_kv_index`).
 const GRAPH_KV_BITS: u64 = 0xffff << 24;
@@ -1863,6 +2058,18 @@ impl CudaBackend {
             unsafe { ffi::velox_cuda_set_device(device.index) },
             "cudaSetDevice",
         )?;
+        // Kernel scratch grows from an arena set aside now, while the device is still empty:
+        // under WSL a cudaMalloc once the attention pool has filled the device took up to 11 s
+        // mid-request (Qwen4 CUA prefill). VELOX_SCRATCH_ARENA_MIB sizes it (0: none).
+        let arena_mib = std::env::var("VELOX_SCRATCH_ARENA_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(SCRATCH_ARENA_MIB);
+        // SAFETY: plain value argument; the arena is optional, so a failure only logs.
+        let code = unsafe { ffi::velox_cuda_scratch_reserve(arena_mib << 20) };
+        if code != 0 {
+            eprintln!("cuda: scratch arena of {arena_mib} MiB not reserved (code {code})");
+        }
         let timing = timing::Timing::from_env();
         Ok(CudaBackend {
             device,
@@ -2362,6 +2569,9 @@ impl Backend for CudaBackend {
         } else {
             GraphMode::Capture
         };
+        // VELOX_GRAPH_LOG: every recording (not replay) with its key and host time, to find
+        // steps that record mid-request.
+        let logged = (!replay && std::env::var_os("VELOX_GRAPH_LOG").is_some()).then(std::time::Instant::now);
         // SAFETY: slot is in the shim's range (checked above).
         let begun = unsafe {
             if replay {
@@ -2397,6 +2607,14 @@ impl Backend for CudaBackend {
             }
         };
         status(launched, "graph launch")?;
+        if let Some(t) = logged {
+            eprintln!(
+                "[graph] record {key:#018x} (static {}, kv bucket {}) {:.1} ms",
+                key & GRAPH_STATIC != 0,
+                ((key >> 24) & 0xffff) as usize * velox_core::GRAPH_KV_BUCKET,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if !replay {
             let mut g = graphs
                 .lock()
@@ -2604,6 +2822,33 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn attention_prefix_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        seqs: &[PrefixSeq],
+        shape: SeqsAttnShape,
+    ) -> Result<()> {
+        check::attention_prefix_seqs(q.len, k.len, v.len, out.len, seqs, &shape)?;
+        if self.staged("attention_prefix_seqs", || {
+            self.kernels.attention_prefix_seqs(q, k, v, out, seqs, shape)
+        })? {
+            return Ok(());
+        }
+        // No kernel for this head size: the host reference.
+        self.synchronize()?;
+        let fetch = |b: &CudaBuffer| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; b.len];
+            self.download(b, &mut h)?;
+            Ok(h)
+        };
+        let (qh, kh, vh) = (fetch(q)?, fetch(k)?, fetch(v)?);
+        let o = velox_core::backend::attention_prefix_seqs_host(&qh, &kh, &vh, seqs, shape);
+        self.write_at(out, 0, &o)
+    }
+
     fn dyn_conv(
         &self,
         x: &CudaBuffer,
@@ -2710,6 +2955,50 @@ impl Backend for CudaBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        self.timed("hc_lo", || {
+            self.kernels
+                .hc_lo(r, norm, down, inject, combine, xn, lo, shape)
+        })
+    }
+
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        self.timed("hc_mix_up", || {
+            self.kernels.hc_mix_up(xn, lo, up, gate, h, shape)
+        })
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -2767,6 +3056,55 @@ impl Backend for CudaBackend {
         self.timed("sigmoid_scale_rows", || {
             self.kernels.sigmoid_scale_rows(x, gate, shape)
         })
+    }
+
+    fn sigmoid_scale_rows_add(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        add: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        check::row_gate(x.len, gate.len, &shape)?;
+        check::elementwise("sigmoid_scale_rows_add", &[add.len], shape.rows * shape.dim)?;
+        self.timed("sigmoid_scale_rows_add", || {
+            self.kernels.sigmoid_scale_rows_add(x, gate, add, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+    ) -> Result<()> {
+        check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
+        self.timed("rms_norm_sigmoid_gated", || {
+            self.kernels
+                .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+
+    fn norm_rope(
+        &self,
+        parts: &mut [NormRopePart<'_, '_, CudaBuffer>],
+        shape: NormRopeShape,
+    ) -> Result<()> {
+        for p in parts.iter() {
+            check::norm_rope_part(p.x.len, p.norm.map(|(w, _)| w.len), p.y.len, p, &shape)?;
+        }
+        // Staged: a replay refreshes the positions and output offsets.
+        match self.staged("norm_rope", || self.kernels.norm_rope(parts, shape)) {
+            Err(Error::Unsupported(_)) => {
+                velox_core::backend::norm_rope_composed(self, parts, shape)
+            }
+            r => r,
+        }
     }
 
     fn prev_gate(
@@ -2843,17 +3181,166 @@ impl Backend for CudaBackend {
         self.kernels.moe_experts_act(bank, rows)
     }
 
+    fn serves_moe_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.kernels.serves_moe_experts_shared(bank, shared, rows, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        let s = &shared.shape;
+        if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
+            return Err(Error::Shape(format!(
+                "moe_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
+                shared.down.rows,
+                shared.down.k,
+                bank.hidden()
+            )));
+        }
+        check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
+        check::row_gate(y.len, shared.gate.len, s)?;
+        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+            return Err(Error::Unsupported("moe_experts_shared operands".into()));
+        }
+        self.timed("moe_experts_shared", || {
+            self.kernels
+                .moe_experts_shared(x, ids, weights, bank, shared, y, scratch, rows, k)
+        })
+    }
+
+    fn serves_moe_route_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        route: MoeRouteShape,
+    ) -> bool {
+        self.kernels.serves_moe_route_experts_shared(bank, shared, route)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
+            self.moe_route(logits, ids, weights, None, route)?;
+            return self.moe_experts_shared(
+                x, ids, weights, bank, shared, y, scratch, route.rows, route.k,
+            );
+        }
+        let (rows, k) = (route.rows, route.k);
+        check::moe_route(logits.len, ids.len, weights.len, None, &route)?;
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        let s = &shared.shape;
+        if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
+            return Err(Error::Shape(format!(
+                "moe_route_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
+                shared.down.rows,
+                shared.down.k,
+                bank.hidden()
+            )));
+        }
+        check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
+        check::row_gate(y.len, shared.gate.len, s)?;
+        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+            return Err(Error::Unsupported("moe_route_experts_shared operands".into()));
+        }
+        self.timed("moe_route_experts_shared", || {
+            self.kernels.moe_route_experts_shared(
+                x, logits, ids, weights, bank, shared, y, scratch, route,
+            )
+        })
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
         weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
         shape: QsaPoolShape,
     ) -> Result<()> {
-        check::qsa_pool(raw.len, weight.len, pooled.len, &shape)?;
-        // Stages its first block and caches for graph steps: runs (to stage) in replays too.
+        check::qsa_pool(
+            raw.len,
+            weight.len,
+            positions.map(|p| p.len),
+            pooled.len,
+            &shape,
+        )?;
+        // Stages its first block, caches and positions for graph steps: runs (to stage) in
+        // replays too.
         self.staged("qsa_pool", || {
-            self.kernels.qsa_pool(raw, weight, pooled, shape)
+            self.kernels.qsa_pool(raw, weight, positions, pooled, shape)
+        })
+    }
+
+    fn store_rows_bf16(
+        &self,
+        src: &CudaBuffer,
+        dst: &mut CudaBuffer,
+        shape: StoreRowsShape,
+    ) -> Result<()> {
+        check::store_rows_bf16(src.len, dst.len, &shape)?;
+        self.staged("store_rows_bf16", || {
+            self.kernels.store_rows_bf16(src, dst, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        check::ple_embed(
+            table.len,
+            lut.len,
+            ctl.len,
+            ids.len,
+            ids_offset,
+            hist_in.len,
+            hist_out.len,
+            out.len,
+            &shape,
+        )?;
+        self.staged("ple_embed", || {
+            self.kernels.ple_embed(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            )
         })
     }
 
@@ -2866,7 +3353,8 @@ impl Backend for CudaBackend {
         shape: QsaSelectShape,
     ) -> Result<()> {
         check::qsa_select(q.len, pooled.len, sel.len, scratch.len, &shape)?;
-        self.timed("qsa_select", || {
+        // Stages its position and pooled cache for graph steps: runs (to stage) in replays too.
+        self.staged("qsa_select", || {
             self.kernels.qsa_select(q, pooled, sel, scratch, shape)
         })
     }
@@ -2883,7 +3371,8 @@ impl Backend for CudaBackend {
         shape: AttnShape,
     ) -> Result<()> {
         check::attention_sparse(q.len, k.len, v.len, sel.len, sel_len, out.len, &shape)?;
-        self.timed("attention_sparse", || {
+        // Stages its caches for graph steps: runs (to stage) in replays too.
+        self.staged("attention_sparse", || {
             self.kernels
                 .attention_sparse(q, k, v, sel, sel_len, out, shape)
         })
@@ -3340,6 +3829,10 @@ impl Backend for CudaBackend {
 
     fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
         self.kernels.attention_precision(s)
+    }
+
+    fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
+        self.kernels.attention_sparse_precision(s)
     }
 
     fn attention_replays(&self, s: AttnShape) -> bool {

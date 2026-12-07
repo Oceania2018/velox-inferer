@@ -43,6 +43,8 @@ pub enum Op {
     Silu,
     HcMix,
     HcCombine,
+    HcLo,
+    HcMixUp,
     PleGate,
     Conv1dDilatedSilu,
     SigmoidScaleRows,
@@ -51,6 +53,8 @@ pub enum Op {
     QsaPool,
     QsaSelect,
     AttentionSparse,
+    StoreRowsBf16,
+    PleEmbed,
     StatePack,
     StateUnpack,
     LogSoftmaxGather,
@@ -64,6 +68,9 @@ pub enum Op {
     LookupU8,
     ProbePool,
     VitLayersRope,
+    SigmoidScaleRowsAdd,
+    RmsNormSigmoidGated,
+    NormRope,
 }
 
 impl Op {
@@ -104,6 +111,8 @@ impl Op {
         Op::Silu,
         Op::HcMix,
         Op::HcCombine,
+        Op::HcLo,
+        Op::HcMixUp,
         Op::PleGate,
         Op::Conv1dDilatedSilu,
         Op::SigmoidScaleRows,
@@ -112,6 +121,8 @@ impl Op {
         Op::QsaPool,
         Op::QsaSelect,
         Op::AttentionSparse,
+        Op::StoreRowsBf16,
+        Op::PleEmbed,
         Op::StatePack,
         Op::StateUnpack,
         Op::LogSoftmaxGather,
@@ -125,6 +136,9 @@ impl Op {
         Op::LookupU8,
         Op::ProbePool,
         Op::VitLayersRope,
+        Op::SigmoidScaleRowsAdd,
+        Op::RmsNormSigmoidGated,
+        Op::NormRope,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -165,6 +179,8 @@ impl Op {
             Op::Silu => "silu",
             Op::HcMix => "hc_mix",
             Op::HcCombine => "hc_combine",
+            Op::HcLo => "hc_lo",
+            Op::HcMixUp => "hc_mix_up",
             Op::PleGate => "ple_gate",
             Op::Conv1dDilatedSilu => "conv1d_dilated_silu",
             Op::SigmoidScaleRows => "sigmoid_scale_rows",
@@ -173,6 +189,8 @@ impl Op {
             Op::QsaPool => "qsa_pool",
             Op::QsaSelect => "qsa_select",
             Op::AttentionSparse => "attention_sparse",
+            Op::StoreRowsBf16 => "store_rows_bf16",
+            Op::PleEmbed => "ple_embed",
             Op::StatePack => "state_pack",
             Op::StateUnpack => "state_unpack",
             Op::LogSoftmaxGather => "log_softmax_gather",
@@ -186,6 +204,9 @@ impl Op {
             Op::LookupU8 => "lookup_u8",
             Op::ProbePool => "probe_pool",
             Op::VitLayersRope => "vit_layers_rope",
+            Op::SigmoidScaleRowsAdd => "sigmoid_scale_rows_add",
+            Op::RmsNormSigmoidGated => "rms_norm_sigmoid_gated",
+            Op::NormRope => "norm_rope",
         }
     }
 }

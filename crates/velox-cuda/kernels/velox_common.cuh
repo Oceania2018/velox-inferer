@@ -50,8 +50,14 @@ static inline unsigned velox_grid_1d(long long n, int block) {
 
 #include <mutex>
 
+// A bump allocation of `bytes` from the scratch arena velox_cuda_scratch_reserve set aside at
+// startup, or null (no arena, or exhausted). Defined in shim.cu.
+VELOX_API void* velox_cuda_scratch_take(size_t bytes);
+
 // Grow-only device scratch for one kernel family (engine work is serialized). Old buffers are never
 // freed: a recorded CUDA graph may still reference them, and geometric growth bounds the total.
+// Growth draws on the startup arena first: a cudaMalloc once the device is nearly full (the
+// attention pool allocated) took up to 11 s under WSL, mid-request.
 struct VeloxScratch {
     std::mutex mu;
     void* ptr = nullptr;
@@ -62,8 +68,8 @@ struct VeloxScratch {
         if (bytes > cap) {
             size_t n = cap * 2 > bytes ? cap * 2 : bytes;
             if (n < (1u << 20)) n = 1u << 20;
-            void* p = nullptr;
-            if (cudaMalloc(&p, n) != cudaSuccess) return nullptr;
+            void* p = velox_cuda_scratch_take(n);
+            if (p == nullptr && cudaMalloc(&p, n) != cudaSuccess) return nullptr;
             ptr = p;
             cap = n;
         }

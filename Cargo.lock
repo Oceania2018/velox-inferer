@@ -840,11 +840,11 @@ checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
 
 [[package]]
 name = "velox-build"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "velox-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "velox-conformance",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "velox-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "velox-core",
  "velox-cpu",
@@ -872,18 +872,18 @@ dependencies = [
 
 [[package]]
 name = "velox-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "velox-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "velox-core",
 ]
 
 [[package]]
 name = "velox-cuda"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "velox-build",
  "velox-core",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "velox-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "velox-core",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "velox-frontend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "velox-models"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "velox-core",
@@ -926,14 +926,14 @@ dependencies = [
 
 [[package]]
 name = "velox-serve"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "velox-variant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "velox-build",
  "velox-core",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "velox-weights"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde_json",

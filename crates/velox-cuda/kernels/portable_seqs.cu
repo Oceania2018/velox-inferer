@@ -1,10 +1,13 @@
 // Causal self-attention of sequences packed back to back, nothing cached
 // (velox_core::Backend::attention_causal_seqs): the prefill of many independent texts at once,
-// e.g. an embedding model's batch.
+// e.g. an embedding model's batch. A sequence may also continue a prefix packed earlier in the
+// same call (Backend::attention_prefix_seqs): its rows first attend to every row of the prefix,
+// then causally to their own.
 //
 // Block (query tile of kSqBq rows of one sequence, query head); tiles never cross sequences
-// (the host lists them). Key tiles of kSqBk rows from the sequence's start to the tile's last row
-// go through shared memory; an online softmax keeps the running max / sum per row. 256 threads:
+// (the host lists them). Key tiles of kSqBk rows (the prefix's, then from the sequence's start to
+// the tile's last row) go through shared memory; an online softmax keeps the running max / sum per
+// row. 256 threads:
 // thread t owns rows 4 * (t / 16) .. + 3 of the tile, scores keys 2 * (t % 16) .. + 1 of each key
 // tile and accumulates head dims (D / 16) * (t % 16) .. of the output, so the 16 threads of a
 // half-warp share four rows (row max / sum by shuffles within the half-warp, probabilities through
@@ -39,8 +42,9 @@ attention_seqs_kernel(const float* __restrict__ q, const float* __restrict__ k, 
     float* vs = kt + D * kSqLk;      // [kSqBk][D]
     float* pt = vs + kSqBk * D;      // [kSqBk][kSqLp]: probabilities, pt[key * kSqLp + row]
     const int tile = blockIdx.x, h = blockIdx.y, kh = h / (heads / kv_heads);
-    const int q0 = static_cast<int>(tiles[3 * tile]), q1 = static_cast<int>(tiles[3 * tile + 1]);
-    const int s0 = static_cast<int>(tiles[3 * tile + 2]);
+    const int q0 = static_cast<int>(tiles[5 * tile]), q1 = static_cast<int>(tiles[5 * tile + 1]);
+    const int s0 = static_cast<int>(tiles[5 * tile + 2]);
+    const int p0 = static_cast<int>(tiles[5 * tile + 3]), p1 = static_cast<int>(tiles[5 * tile + 4]);
     const int tid = threadIdx.x, cg = tid % 16, r0 = 4 * (tid / 16), dc = kDpt * cg;
     const long long qs = static_cast<long long>(heads) * D, ks = static_cast<long long>(kv_heads) * D;
     const int last = q1 - 1;
@@ -58,12 +62,19 @@ attention_seqs_kernel(const float* __restrict__ q, const float* __restrict__ k, 
 #pragma unroll
         for (int e = 0; e < kDpt; ++e) o[i][e] = 0.0f;
     }
-    for (int k0 = s0; k0 <= last; k0 += kSqBk) {
+    // Key tiles: the prefix's (every row sees all of them), then the sequence's own (causal).
+    const int prefix_tiles = (p1 - p0 + kSqBk - 1) / kSqBk;
+    for (int kt_i = 0;; ++kt_i) {
+        const bool own = kt_i >= prefix_tiles;
+        const int k0 = own ? s0 + (kt_i - prefix_tiles) * kSqBk : p0 + kt_i * kSqBk;
+        if (own && k0 > last) break;
+        // Keys of this tile are rows k0 .. key_end (inclusive).
+        const int key_end = own ? last : p1 - 1;
         __syncthreads();  // the previous tile's readers are done (and the Q tile is written)
         for (int i = tid; i < kSqBk * D; i += kSqThreads) {
             const int j = i / D, d = i % D, key = k0 + j;
             float kv = 0.0f, vv = 0.0f;
-            if (key <= last) {
+            if (key <= key_end) {
                 const long long at = key * ks + static_cast<long long>(kh) * D + d;
                 kv = k[at];
                 vv = v[at];
@@ -72,7 +83,7 @@ attention_seqs_kernel(const float* __restrict__ q, const float* __restrict__ k, 
             vs[j * D + d] = vv;
         }
         __syncthreads();
-        if (k0 > warp_last) continue;  // every row of this warp is before the tile: all masked
+        if (own && k0 > warp_last) continue;  // every row of this warp is before the tile: all masked
         float s[4][2];
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i][0] = s[i][1] = 0.0f;
@@ -92,14 +103,14 @@ attention_seqs_kernel(const float* __restrict__ q, const float* __restrict__ k, 
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const int key = k0 + 2 * cg + c;
-                if (key > row || key > last) s[i][c] = -INFINITY;
+                if (key > key_end || (own && key > row)) s[i][c] = -INFINITY;
                 mx = fmaxf(mx, s[i][c]);
             }
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
             const float mn = fmaxf(m[i], mx);
             // A row with no key yet in this tile keeps its state (mn == m, finite after the
-            // first tile, which always holds the sequence's first key).
+            // first tile, which always holds the prefix's or the sequence's first key).
             const float alpha = mn == -INFINITY ? 1.0f : __expf(m[i] - mn);
             float sum = 0.0f;
 #pragma unroll
@@ -159,7 +170,8 @@ int launch_seqs(const float* q, const float* k, const float* v, float* out, cons
 
 }  // namespace
 
-// Query tiles of kSqBq rows the host lists as (first row, end row, sequence start) triples.
+// Query tiles of kSqBq rows the host lists as (first row, end row, sequence start, prefix start,
+// prefix end) tuples; prefix start == end: no prefix.
 VELOX_API int velox_portable_attention_seqs_tile_rows() { return kSqBq; }
 
 VELOX_API int velox_portable_attention_seqs(const float* q, const float* k, const float* v, float* out,
