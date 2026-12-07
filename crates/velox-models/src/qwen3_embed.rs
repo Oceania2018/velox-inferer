@@ -14,7 +14,7 @@
 use std::sync::Mutex;
 
 use serde_json::Value;
-use velox_core::backend::{Backend, CopySpec, Fence, NormKind, QkvRopeShape, SeqsAttnShape, WeightView};
+use velox_core::backend::{Backend, CopySpec, Fence, NormKind, PrefixSeq, QkvRopeShape, SeqsAttnShape, WeightView};
 use velox_core::format::WeightFormat;
 use velox_core::{ActPolicy, Error, KvFormat, Result};
 use velox_weights::Artifact;
@@ -35,6 +35,9 @@ pub struct EmbedConfig {
     pub vocab: usize,
     pub rope_theta: f32,
     pub eps: f32,
+    /// Interleaved MRoPE sections (t, h, w rotary pairs; Qwen3-VL's `rope_scaling.mrope_section`),
+    /// `None` for a text-only model. Text rows rotate alike on every axis, which is plain RoPE.
+    pub mrope: Option<[usize; 3]>,
 }
 
 impl EmbedConfig {
@@ -57,8 +60,31 @@ impl EmbedConfig {
             vocab: f("vocab_size")?,
             rope_theta: v["rope_theta"].as_f64().unwrap_or(1e6) as f32,
             eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+            mrope: None,
         };
-        if cfg.heads % cfg.kv_heads != 0 || cfg.head_dim % 2 != 0 || !v["rope_scaling"].is_null() {
+        let mut cfg = cfg;
+        let rs = &v["rope_scaling"];
+        if !rs.is_null() {
+            // Only Qwen3-VL's interleaved MRoPE over the default rotary frequencies.
+            let section: Vec<usize> = rs["mrope_section"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|x| x as usize)
+                .collect();
+            let default = rs["rope_type"].as_str().is_none_or(|t| t == "default")
+                && rs.get("type").is_none_or(|t| t.is_null() || t == "default");
+            if !default
+                || rs["mrope_interleaved"].as_bool() != Some(true)
+                || section.len() != 3
+                || section.iter().sum::<usize>() != cfg.head_dim / 2
+            {
+                return Err(Error::Unsupported(format!("qwen3 decoder rope_scaling {rs}")));
+            }
+            cfg.mrope = Some([section[0], section[1], section[2]]);
+        }
+        if cfg.heads % cfg.kv_heads != 0 || cfg.head_dim % 2 != 0 {
             return Err(Error::Unsupported(format!("qwen3 embedding geometry {cfg:?}")));
         }
         Ok(cfg)
@@ -135,6 +161,8 @@ struct EmbedWs<B: Backend> {
 
 pub struct Qwen3Embed<B: Backend> {
     pub cfg: EmbedConfig,
+    /// Rows a pass carries at most (default [`batch_rows`]; set before [`Self::reserve`]).
+    pub rows: usize,
     parents: Vec<B::Buffer>,
     params: Vec<B::Buffer>,
     /// BF16 `[vocab, hidden]`, in system RAM the device reads (only a pass's rows are gathered).
@@ -153,18 +181,27 @@ impl<B: Backend> Qwen3Embed<B> {
             .components()
             .get(COMPONENT)
             .ok_or_else(|| Error::Unsupported(format!("artifact has no {COMPONENT} component")))?;
-        let cfg = EmbedConfig::from_json(&comp["config"])?;
+        Self::load_from(b, art, &comp["config"], "embed")
+    }
+
+    /// The decoder of config `config` (HF field names) bound under `prefix`: `{prefix}/layers/{i}/..`
+    /// (as [`crate::qwen3_5::hf::import_qwen3_embedding`] writes them), `{prefix}/token_embedding`
+    /// and `{prefix}/final_norm`. Other models built on the Qwen3 decoder (the reranker) load it
+    /// this way.
+    pub fn load_from(b: &B, art: &Artifact, config: &Value, prefix: &str) -> Result<Self> {
+        let cfg = EmbedConfig::from_json(config)?;
         let (h, hd) = (cfg.hidden, cfg.head_dim);
         let mut l = Loader::new(b, art);
-        l.host = vec!["embed/token_embedding".to_string()];
-        let embed = l.matrix("embed/token_embedding")?;
+        let table = format!("{prefix}/token_embedding");
+        l.host = vec![table.clone()];
+        let embed = l.matrix(&table)?;
         if embed.k != h || embed.rows != cfg.vocab {
-            return Err(Error::Config("embed/token_embedding shape does not match the config".into()));
+            return Err(Error::Config(format!("{table} shape does not match the config")));
         }
         let mut tiled = Vec::new();
         let mut layers = Vec::with_capacity(cfg.layers);
         for i in 0..cfg.layers {
-            let p = |s: &str| format!("embed/layers/{i}/{s}");
+            let p = |s: &str| format!("{prefix}/layers/{i}/{s}");
             let rows = |d: &WDesc, want: usize, what: &str| -> Result<()> {
                 if d.rows != want {
                     return Err(Error::Config(format!("{}: {} rows, expected {want}", p(what), d.rows)));
@@ -201,7 +238,7 @@ impl<B: Backend> Qwen3Embed<B> {
                 down,
             });
         }
-        let final_norm = l.param("embed/final_norm", h)?;
+        let final_norm = l.param(&format!("{prefix}/final_norm"), h)?;
         let host_bytes = l.host_bytes;
         let (parents, mut params, bytes) = l.finish();
         // The tiled per-head norms after the loader's parameters.
@@ -214,6 +251,7 @@ impl<B: Backend> Qwen3Embed<B> {
         let norm_bytes = 4 * (cfg.q_dim() + cfg.kv_dim()) * cfg.layers;
         Ok(Qwen3Embed {
             cfg,
+            rows: batch_rows(),
             parents,
             params,
             embed,
@@ -243,7 +281,7 @@ impl<B: Backend> Qwen3Embed<B> {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|w| w.rows))
-            .unwrap_or_else(batch_rows)
+            .unwrap_or(self.rows)
     }
 
     /// Allocates the activation buffers (once), mapped over `shared` (the chat model's workspace
@@ -259,7 +297,7 @@ impl<B: Backend> Qwen3Embed<B> {
         }
         let c = &self.cfg;
         let (h, qd, kvd) = (c.hidden, c.q_dim(), c.kv_dim());
-        let rows = batch_rows();
+        let rows = self.rows;
         let lens = [
             rows * h,
             rows * h,
@@ -419,7 +457,7 @@ impl<B: Backend> Qwen3Embed<B> {
     /// to rows `first ..` of `ws.feats`.
     fn pass(&self, b: &B, ws: &mut EmbedWs<B>, texts: &[&[u32]], first: usize) -> Result<()> {
         let c = &self.cfg;
-        let (h, hd, eps) = (c.hidden, c.head_dim, c.eps);
+        let (h, hd) = (c.hidden, c.head_dim);
         let n: usize = texts.iter().map(|t| t.len()).sum();
         let mut ids = Vec::with_capacity(n);
         let mut positions = Vec::with_capacity(n);
@@ -433,6 +471,29 @@ impl<B: Backend> Qwen3Embed<B> {
         }
         starts.push(n as u32);
         let dst: Vec<u32> = (0..n as u32).collect();
+        self.embed_rows(b, ws, &ids, &dst)?;
+        b.rope_cos_sin(&positions, hd, c.rope_theta, &mut ws.rope)?;
+        self.layers_over(b, ws, n, Attn::Causal(&starts), &[])?;
+        // Each text's last row, normed, into its row of the call's embeddings.
+        self.norm_rows(b, ws, &ends)?;
+        let m = texts.len();
+        let feats = ws.feats.as_mut().expect("allocated by the caller");
+        b.copy(&ws.normed, 0, feats, first * h, m * h)
+    }
+
+    /// The decoder layers over the `n` rows of `ws.x` (embedded) with the rotary table in
+    /// `ws.rope`; afterwards `ws.x` holds the last layer's residual stream (not normed).
+    /// `visual`: rows whose DeepStack features are added after the first layers.
+    fn layers_over(
+        &self,
+        b: &B,
+        ws: &mut EmbedWs<B>,
+        n: usize,
+        attn: Attn<'_>,
+        visual: &[VisualSpan<'_, B>],
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let (h, hd, eps) = (c.hidden, c.head_dim, c.eps);
         let qkv_shape = QkvRopeShape {
             rows: n,
             heads: c.heads,
@@ -448,9 +509,9 @@ impl<B: Backend> Qwen3Embed<B> {
             kv_heads: c.kv_heads,
             head_dim: hd,
         };
+        let dst: Vec<u32> = (0..n as u32).collect();
+        let deep = visual.iter().map(|v| v.deepstack.len()).max().unwrap_or(0);
         let p = &self.params;
-        self.embed_rows(b, ws, &ids, &dst)?;
-        b.rope_cos_sin(&positions, hd, c.rope_theta, &mut ws.rope)?;
         b.rms_norm(&ws.x, &p[self.layers[0].attn_norm], &mut ws.hb, n, h, eps, NormKind::Plain)?;
         for (li, l) in self.layers.iter().enumerate() {
             b.linear(&ws.hb, &self.view(&l.qkv), &mut ws.qkv, n)?;
@@ -465,20 +526,86 @@ impl<B: Backend> Qwen3Embed<B> {
                 &dst,
                 qkv_shape,
             )?;
-            b.attention_causal_seqs(&ws.qn, &ws.k, &ws.v, &mut ws.attn, &starts, seqs)?;
+            match attn {
+                Attn::Causal(starts) => b.attention_causal_seqs(&ws.qn, &ws.k, &ws.v, &mut ws.attn, starts, seqs)?,
+                Attn::Prefix(list) => b.attention_prefix_seqs(&ws.qn, &ws.k, &ws.v, &mut ws.attn, list, seqs)?,
+            }
             b.linear(&ws.attn, &self.view(&l.o), &mut ws.o, n)?;
             b.add_rms_norm(&mut ws.x, &ws.o, &p[l.ffn_norm], &mut ws.hb, n, h, eps, NormKind::Plain)?;
             b.linear_swiglu(&ws.hb, &self.view(&l.gate), &self.view(&l.up), &mut ws.g, n, &mut ws.gu)?;
             b.linear(&ws.g, &self.view(&l.down), &mut ws.o, n)?;
-            match self.layers.get(li + 1) {
+            let next = self.layers.get(li + 1);
+            if li < deep {
+                // DeepStack: the residual stream after this layer plus the layer's visual
+                // features at the visual rows, then the next layer's norm.
+                b.add(&mut ws.x, &ws.o, n * h)?;
+                self.add_deepstack(b, ws, visual, li)?;
+                if let Some(next) = next {
+                    b.rms_norm(&ws.x, &p[next.attn_norm], &mut ws.hb, n, h, eps, NormKind::Plain)?;
+                }
+                continue;
+            }
+            match next {
                 Some(next) => {
                     b.add_rms_norm(&mut ws.x, &ws.o, &p[next.attn_norm], &mut ws.hb, n, h, eps, NormKind::Plain)?
                 }
                 None => b.add(&mut ws.x, &ws.o, n * h)?,
             }
         }
-        // Each text's last row, normed, into its row of the call's embeddings.
-        let ops: Vec<CopySpec<'_, B::Buffer>> = ends
+        Ok(())
+    }
+
+    /// `x[visual rows] += deepstack[layer]` (in place): the rows are gathered, added to and
+    /// scattered back (`ws.gu` and `ws.g` as scratch).
+    fn add_deepstack(&self, b: &B, ws: &mut EmbedWs<B>, visual: &[VisualSpan<'_, B>], layer: usize) -> Result<()> {
+        let h = self.cfg.hidden;
+        let spans: Vec<&VisualSpan<'_, B>> = visual.iter().filter(|v| v.deepstack.len() > layer).collect();
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let mut gather = Vec::with_capacity(spans.len());
+        let mut feats = Vec::with_capacity(spans.len());
+        let mut at = 0;
+        for v in &spans {
+            gather.push(CopySpec {
+                src: &ws.x,
+                src_offset: v.row * h,
+                dst: 0,
+                dst_offset: at,
+                len: v.len * h,
+            });
+            feats.push(CopySpec {
+                src: &v.deepstack[layer],
+                src_offset: v.src * h,
+                dst: 0,
+                dst_offset: at,
+                len: v.len * h,
+            });
+            at += v.len * h;
+        }
+        b.copy_batch(&mut [&mut ws.gu], &gather)?;
+        b.copy_batch(&mut [&mut ws.g], &feats)?;
+        b.add(&mut ws.gu, &ws.g, at)?;
+        let mut back = Vec::with_capacity(spans.len());
+        let mut at = 0;
+        for v in &spans {
+            back.push(CopySpec {
+                src: &ws.gu,
+                src_offset: at,
+                dst: 0,
+                dst_offset: v.row * h,
+                len: v.len * h,
+            });
+            at += v.len * h;
+        }
+        b.copy_batch(&mut [&mut ws.x], &back)
+    }
+
+    /// Rows `rows` of `ws.x` through the final norm into `ws.normed` (in order).
+    fn norm_rows(&self, b: &B, ws: &mut EmbedWs<B>, rows: &[usize]) -> Result<()> {
+        let c = &self.cfg;
+        let h = c.hidden;
+        let ops: Vec<CopySpec<'_, B::Buffer>> = rows
             .iter()
             .enumerate()
             .map(|(i, &r)| CopySpec {
@@ -490,11 +617,147 @@ impl<B: Backend> Qwen3Embed<B> {
             })
             .collect();
         b.copy_batch(&mut [&mut ws.last], &ops)?;
-        let m = texts.len();
-        b.rms_norm(&ws.last, &p[self.final_norm], &mut ws.normed, m, h, eps, NormKind::Plain)?;
-        let feats = ws.feats.as_mut().expect("allocated by the caller");
-        b.copy(&ws.normed, 0, feats, first * h, m * h)
+        b.rms_norm(
+            &ws.last,
+            &self.params[self.final_norm],
+            &mut ws.normed,
+            rows.len(),
+            h,
+            c.eps,
+            NormKind::Plain,
+        )
     }
+
+    /// A pass of packed sequences that may continue shared prefixes and carry visual rows (see
+    /// [`Forward`]); returns the final-normed hidden states of `f.outputs` (`[outputs, hidden]`,
+    /// host). The pass must fit the workspace (at most [`Self::max_tokens`] rows and
+    /// [`MAX_SEQS`] outputs); call [`Self::reserve`] first (or the buffers get memory of their
+    /// own).
+    pub fn forward(&self, b: &B, f: &Forward<'_, B>) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let (h, hd) = (c.hidden, c.head_dim);
+        let n = f.ids.len();
+        self.reserve(b, &[])?;
+        let mut guard = self
+            .ws
+            .lock()
+            .map_err(|_| Error::Backend("qwen3 decoder workspace poisoned".into()))?;
+        let ws = guard.as_mut().expect("reserved above");
+        if n == 0 || n > ws.rows || f.positions.len() != n || f.outputs.len() > MAX_SEQS {
+            return Err(Error::Shape(format!(
+                "qwen3 decoder pass: {n} rows ({} positions, {} outputs; at most {} rows, {MAX_SEQS} outputs)",
+                f.positions.len(),
+                f.outputs.len(),
+                ws.rows
+            )));
+        }
+        if let Some(&id) = f.ids.iter().find(|&&id| id as usize >= c.vocab) {
+            return Err(Error::Shape(format!("qwen3 decoder: id {id} past the vocabulary")));
+        }
+        let rope_past = f.rope.iter().any(|(r, t)| t.len() % hd != 0 || r + t.len() / hd > n);
+        let visual_past = f.visual.iter().any(|v| v.row + v.len > n);
+        if f.outputs.iter().any(|&r| r as usize >= n) || rope_past || visual_past {
+            return Err(Error::Shape(
+                "qwen3 decoder pass: output, rotary or visual rows past the pass".into(),
+            ));
+        }
+        let dst: Vec<u32> = (0..n as u32).collect();
+        self.embed_rows(b, ws, f.ids, &dst)?;
+        if !f.visual.is_empty() {
+            let ops: Vec<CopySpec<'_, B::Buffer>> = f
+                .visual
+                .iter()
+                .map(|v| CopySpec {
+                    src: v.embeds,
+                    src_offset: v.src * h,
+                    dst: 0,
+                    dst_offset: v.row * h,
+                    len: v.len * h,
+                })
+                .collect();
+            b.copy_batch(&mut [&mut ws.x], &ops)?;
+        }
+        b.rope_cos_sin(f.positions, hd, c.rope_theta, &mut ws.rope)?;
+        for (row, table) in f.rope {
+            b.write_at(&mut ws.rope, row * hd, table)?;
+        }
+        self.layers_over(b, ws, n, Attn::Prefix(f.seqs), f.visual)?;
+        let outs: Vec<usize> = f.outputs.iter().map(|&r| r as usize).collect();
+        let mut host = vec![0f32; outs.len() * h];
+        if !outs.is_empty() {
+            self.norm_rows(b, ws, &outs)?;
+            let mut all = vec![0f32; b.len(&ws.normed)];
+            b.download(&ws.normed, &mut all)?;
+            host.copy_from_slice(&all[..outs.len() * h]);
+        }
+        Ok(host)
+    }
+}
+
+/// How a pass's rows attend.
+#[derive(Clone, Copy)]
+enum Attn<'a> {
+    /// Sequence boundaries ([`Backend::attention_causal_seqs`]).
+    Causal(&'a [u32]),
+    /// Sequences over shared prefixes ([`Backend::attention_prefix_seqs`]).
+    Prefix(&'a [PrefixSeq]),
+}
+
+/// Rows of a [`Qwen3Embed::forward`] pass whose input is a vision encoder's embeddings instead of
+/// their tokens' (Qwen3-VL image tokens).
+pub struct VisualSpan<'a, B: Backend> {
+    /// The pass rows `row .. row + len`.
+    pub row: usize,
+    pub len: usize,
+    /// `[.., hidden]` embeddings; rows `src .. src + len` are this span's.
+    pub embeds: &'a B::Buffer,
+    /// DeepStack: `deepstack[j]` (same layout as `embeds`) is added to the span's rows after
+    /// decoder layer `j`.
+    pub deepstack: &'a [B::Buffer],
+    pub src: usize,
+}
+
+/// One pass of [`Qwen3Embed::forward`].
+pub struct Forward<'a, B: Backend> {
+    /// One token per row (visual rows' ids are placeholders their embeddings replace).
+    pub ids: &'a [u32],
+    /// Each row's rotary position (all axes alike: text).
+    pub positions: &'a [u32],
+    /// The sequences, covering every row in order (see [`PrefixSeq`]).
+    pub seqs: &'a [PrefixSeq],
+    /// Rows whose final-normed hidden state is returned, in order.
+    pub outputs: &'a [u32],
+    /// Rotary table rows the caller computed (MRoPE positions of image rows, see
+    /// [`mrope_cos_sin_host`]): `(first row, [rows * head_dim])`, overriding `positions`.
+    pub rope: &'a [(usize, Vec<f32>)],
+    pub visual: &'a [VisualSpan<'a, B>],
+}
+
+/// The rotary table rows ([`Backend::rope_cos_sin`]'s layout: cos of the `head_dim / 2` pairs,
+/// then sin) of MRoPE positions `(t, h, w)`, interleaved as Qwen3-VL's
+/// `apply_interleaved_mrope`: pair `i` reads axis h when `i % 3 == 1` and `i < 3 * section[1]`,
+/// w when `i % 3 == 2` and `i < 3 * section[2]`, else t; frequency `theta^(-2i / head_dim)`.
+pub fn mrope_cos_sin_host(positions: &[[u32; 3]], head_dim: usize, theta: f32, section: [usize; 3]) -> Vec<f32> {
+    let half = head_dim / 2;
+    let mut out = vec![0f32; positions.len() * head_dim];
+    let axis = |i: usize| {
+        if i % 3 == 1 && i < 3 * section[1] {
+            1
+        } else if i % 3 == 2 && i < 3 * section[2] {
+            2
+        } else {
+            0
+        }
+    };
+    for (r, p) in positions.iter().enumerate() {
+        for i in 0..half {
+            let freq = f64::from(theta).powf(-2.0 * i as f64 / head_dim as f64);
+            let (s, c) = (f64::from(p[axis(i)]) * freq).sin_cos();
+            out[r * head_dim + i] = c as f32;
+            out[r * head_dim + half + i] = s as f32;
+        }
+    }
+    out
 }
 
 /// `v / |v|` (zeros stay zeros).

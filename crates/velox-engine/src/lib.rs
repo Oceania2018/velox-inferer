@@ -37,17 +37,19 @@ use velox_frontend::image::{
 };
 use velox_frontend::clip::{decode_image, ClipTokenizer};
 use velox_frontend::embed::EmbedTokenizer;
+use velox_frontend::rerank::{RerankDoc, RerankTokenizer};
 use velox_frontend::{parse_output, Frontend};
 use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
 use velox_models::qwen3_embed::Qwen3Embed;
+use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
     shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
     EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
     Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, ScoreOutcome,
-    ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
@@ -122,6 +124,11 @@ pub struct EngineConfig {
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
+    /// A lone DFlash lane verifies only the leading drafts whose pick probabilities multiply to at
+    /// least this (see `DFlashDrafter::confident`); 0 verifies every draft. Qwen4-35B-A3B CUA
+    /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
+    /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    pub draft_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -177,6 +184,16 @@ fn score_ride() -> bool {
 /// Fewest decoder layers a System One request may ask for (`layers`): on Qwen3.8-27B 48 layers
 /// already turns answers around (2026-11-30 sweep), 52 stays close to all 64.
 const MIN_SYSTEMONE_LAYERS: usize = 52;
+
+/// Fewest decoder layers System One may score after on a model of `full` layers. Qwen4's forward
+/// has no early exit (and `VELOX_SYSTEMONE_LAYERS`' prod value is Qwen3.8-27B's), so every layer.
+fn min_systemone_layers(full: usize, qwen4: bool) -> usize {
+    if qwen4 {
+        full
+    } else {
+        MIN_SYSTEMONE_LAYERS
+    }
+}
 
 fn systemone_layers() -> Option<usize> {
     std::env::var("VELOX_SYSTEMONE_LAYERS")
@@ -372,11 +389,38 @@ pub struct Embedder<B: Backend> {
     pub id: String,
 }
 
+/// A reranker served next to the chat model (System One rank and each_image noul judging):
+/// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Embedder`], it runs on the engine worker
+/// between forward calls, in the chat model's workspace memory.
+pub struct Reranker<B: Backend> {
+    pub model: Qwen3VlRerank<B>,
+    pub tokenizer: RerankTokenizer,
+    pub id: String,
+}
+
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
 pub struct SideModels<B: Backend> {
     pub clip: Option<Clip<B>>,
     pub embed: Option<Embedder<B>>,
+    pub rerank: Option<Reranker<B>>,
+    /// The text-only reranker (Qwen3-Reranker, `--text-rerank-artifact`): System One's text
+    /// route for rank questions (see `velox_serve::pipeline`).
+    pub text_rerank: Option<Reranker<B>>,
 }
+
+/// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
+/// into `images`, each distinct image once, so the model encodes it once).
+struct RerankCall {
+    /// The text reranker's pairs (else the VL reranker's).
+    text: bool,
+    pairs: Vec<(Vec<u32>, Vec<usize>)>,
+    images: Arc<Vec<ImagePatches>>,
+    reply: mpsc::Sender<Result<Vec<f32>, CoreError>>,
+}
+
+/// Tokens the HTTP side hands the worker per [`RerankCall`] at most (whole groups; a group
+/// larger than this goes alone): chat requests keep running between calls.
+const RERANK_CALL_TOKENS: usize = 32768;
 
 /// Token ids for the worker to embed with [`Embedder`]; the answer is their unit embeddings.
 struct EmbedCall {
@@ -407,6 +451,8 @@ struct Core<B: Backend> {
     dflash: Option<DFlashModel<B>>,
     clip: Option<Clip<B>>,
     embed: Option<Embedder<B>>,
+    rerank: Option<Reranker<B>>,
+    text_rerank: Option<Reranker<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -704,6 +750,7 @@ enum Msg {
     Slot(SlotCall),
     Clip(ClipCall),
     Embed(EmbedCall),
+    Rerank(RerankCall),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -846,6 +893,17 @@ fn thinking_budget(req: &Value) -> Option<usize> {
 }
 
 /// The request's `tool_preamble` (see [`Preamble`]): `Some(max)` for a number or `true`.
+/// Whether the request's OpenAI `tool_choice` demands a call: `"required"`, or an object naming a
+/// function. Either forces the opening tag like `--force-tool-call` (a thinking request still
+/// thinks first, and `tool_preamble` still overrides it).
+fn tool_choice_forces(req: &Value) -> bool {
+    match req.get("tool_choice") {
+        Some(Value::String(s)) => s == "required",
+        Some(Value::Object(o)) => o.get("type").and_then(Value::as_str) == Some("function"),
+        _ => false,
+    }
+}
+
 fn preamble_tokens(req: &Value) -> Option<usize> {
     match req.get("tool_preamble")? {
         Value::Bool(true) => Some(DEFAULT_PREAMBLE_TOKENS),
@@ -986,6 +1044,9 @@ struct Active<B: Backend> {
     pre: Option<Prefill<B>>,
     /// A scoring request's result (see `Done::scores`).
     scores: Vec<f32>,
+    /// Windows of a scoring job that rode the prompt's last chunk when not all of them fit
+    /// (`scores` holds theirs, in this order); the others are scored after the prompt.
+    rode: Option<Vec<usize>>,
     /// A [`Preamble`] request has committed its `<tool_call>`.
     opened: bool,
     /// A thinking [`Preamble`] request has committed its `</think>`: the output tokens up to
@@ -1113,7 +1174,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let side = SideModels { clip, embed: None };
+        let side = SideModels { clip, embed: None, rerank: None, text_rerank: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
@@ -1129,7 +1190,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, embed } = side;
+        let SideModels { clip, embed, rerank, text_rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
         let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
@@ -1207,7 +1268,8 @@ where
         // What `Qwen35Text::score_windows` takes per pass, so per window.
         let score_cap = (sw.max_seqs() * SCORE_WINDOW).min(ws.max_tokens());
         let model_layers = model.cfg.layers.len();
-        let score_layers = systemone_layers().filter(|&n| n < model_layers);
+        // Qwen4 has no early exit (the prod default is Qwen3.8-27B's): every layer.
+        let score_layers = systemone_layers().filter(|&n| n < model_layers && model.cfg.qwen4.is_none());
         if let Some(n) = score_layers {
             eprintln!("System One scores after {n} of {model_layers} decoder layers (VELOX_SYSTEMONE_LAYERS)");
         }
@@ -1309,6 +1371,8 @@ where
             dflash,
             clip,
             embed,
+            rerank,
+            text_rerank,
             fe,
             cfg,
             special,
@@ -1702,6 +1766,33 @@ impl<B: Backend> Core<B> {
         let _ = c.reply.send(r);
     }
 
+    /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
+    /// reranker's vision activations map over.
+    fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
+        let model = if c.text { &self.text_rerank } else { &self.rerank };
+        let r = match model {
+            None => Err(CoreError::Unsupported("no reranker loaded".into())),
+            Some(rr) => {
+                let pairs: Vec<RerankPair<'_>> = c
+                    .pairs
+                    .iter()
+                    .map(|(ids, images)| RerankPair {
+                        ids: ids.clone(),
+                        images: images
+                            .iter()
+                            .map(|&i| {
+                                let p = &c.images[i];
+                                RerankImage { data: &p.data, gh: p.grid_h, gw: p.grid_w }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                rr.model.score(&self.b, &pairs, shared)
+            }
+        };
+        let _ = c.reply.send(r);
+    }
+
     fn warm_up(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
@@ -1888,6 +1979,48 @@ impl<B: Backend> Core<B> {
                 "warm-up: {} ({:.0} MB of weights, {rows} rows per pass) in {:.1} ms",
                 e.id,
                 e.model.bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+            let t = Instant::now();
+            b.synchronize()?;
+            let before = b.device_in_use();
+            r.model.reserve(b, ws.scratch_chunks())?;
+            // A full pass of text, and the largest image the pixel budget allows (the vision
+            // buffers every later batch reuses, mapped over the workspace).
+            let rows = r.model.max_tokens();
+            let (one, _) = r
+                .tokenizer
+                .encode(&[("warm-up", "warm-up", RerankDoc::Text("warm-up"))], rows)?
+                .remove(0);
+            let long: Vec<u32> = std::iter::repeat_n(one[0], rows - one.len()).chain(one.iter().copied()).collect();
+            r.model.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
+            if r.model.vision.is_some() {
+                let side = (r.model.cfg.max_pixels as f64).sqrt() as usize;
+                let (rh, rw) = smart_resize(side, side, r.model.cfg.min_pixels, r.model.cfg.max_pixels)
+                    .map_err(|e| CoreError::Config(e.to_string()))?;
+                let (gh, gw) = (rh / PATCH, rw / PATCH);
+                let data = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
+                let (mut ids, _) = r
+                    .tokenizer
+                    .encode(&[("warm-up", "warm-up", RerankDoc::Image(gh * gw / 4))], rows)?
+                    .remove(0);
+                ids.truncate(rows);
+                let pair = RerankPair { ids, images: vec![RerankImage { data: &data, gh, gw }] };
+                r.model.score(b, &[pair], ws.scratch_chunks())?;
+            }
+            b.synchronize()?;
+            // Device memory its activations took beyond the chat workspace they map over.
+            let grew = match (before, b.device_in_use()) {
+                (Some(x), Some(y)) => format!(", {:.0} MB more in use after it", (y as f64 - x as f64) / 1e6),
+                _ => String::new(),
+            };
+            eprintln!(
+                "warm-up: {} ({:.0} MB of weights on the device, {:.0} MB in system RAM, {rows} rows per pass{grew}) in {:.1} ms",
+                r.id,
+                r.model.bytes as f64 / 1e6,
+                r.model.host_bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -2141,6 +2274,7 @@ impl<B: Backend> Core<B> {
         let mut active: Vec<Active<B>> = Vec::new();
         let mut clip_calls: Vec<ClipCall> = Vec::new();
         let mut embed_calls: Vec<EmbedCall> = Vec::new();
+        let mut rerank_calls: Vec<RerankCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -2184,6 +2318,7 @@ impl<B: Backend> Core<B> {
                             Msg::Slot(c) => calls.push(c),
                             Msg::Clip(c) => clip_calls.push(c),
                             Msg::Embed(c) => embed_calls.push(c),
+                            Msg::Rerank(c) => rerank_calls.push(c),
                         }
                     }
                     drop(q);
@@ -2194,6 +2329,9 @@ impl<B: Backend> Core<B> {
                     }
                     for c in embed_calls.drain(..) {
                         self.run_embed(c);
+                    }
+                    for c in rerank_calls.drain(..) {
+                        self.run_rerank(c, st.ws.scratch_chunks());
                     }
                     break;
                 }
@@ -2711,6 +2849,7 @@ impl<B: Backend> Core<B> {
                 cands: Vec::new(),
                 pre: Some(pre),
                 scores: Vec::new(),
+                rode: None,
                 opened: false,
                 thought: None,
                 held: false,
@@ -2782,7 +2921,42 @@ impl<B: Backend> Core<B> {
             // (`prefill_rest`, `batch_round`); otherwise every window is scored from the prompt's
             // state, which the lane keeps for the next request. Windows that rode the prompt's
             // last chunk (`prefill_rest`) are scored already.
-            if !s.windows.is_empty() && a.scores.is_empty() {
+            if let Some(rode) = a.rode.take() {
+                // Some windows rode the prompt's last chunk: the others now, then every window's
+                // scores in window order.
+                let t0 = Instant::now();
+                let c = s.candidates.len();
+                let rest: Vec<usize> = (0..s.windows.len()).filter(|i| !rode.contains(i)).collect();
+                let refs: Vec<&[u32]> = rest.iter().map(|&i| &s.windows[i][..]).collect();
+                let more = self.model.score_windows(
+                    &self.b,
+                    &mut lane.session,
+                    ws,
+                    sw,
+                    &refs,
+                    &[],
+                    &s.candidates,
+                    self.fe.public_vocab,
+                )?;
+                let mut all = vec![0f32; s.windows.len() * c];
+                for (j, &i) in rode.iter().enumerate() {
+                    all[i * c..(i + 1) * c].copy_from_slice(&a.scores[j * c..(j + 1) * c]);
+                }
+                for (j, &i) in rest.iter().enumerate() {
+                    all[i * c..(i + 1) * c].copy_from_slice(&more[j * c..(j + 1) * c]);
+                }
+                a.scores = all;
+                if debug {
+                    eprintln!(
+                        "[score] lane {} {} windows rode the prompt, {} more (up to {} tokens) in {:.1} ms",
+                        a.lane,
+                        rode.len(),
+                        refs.len(),
+                        refs.iter().map(|w| w.len()).max().unwrap_or(0),
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            } else if !s.windows.is_empty() && a.scores.is_empty() {
                 let t0 = Instant::now();
                 let refs: Vec<&[u32]> = s.windows.iter().map(|w| &w[..]).collect();
                 // Windows that carry an image (System One `each_image`): their vision embeddings,
@@ -2877,13 +3051,39 @@ impl<B: Backend> Core<B> {
                 None => {
                     // A scoring prompt's last chunk takes its windows along when they fit the
                     // pass (`Qwen35Text::advance_score`): no pass of their own afterwards.
-                    let windows: Vec<&[u32]> = a
+                    let mut windows: Vec<&[u32]> = a
                         .job
                         .score
                         .as_ref()
                         .filter(|_| from + n == p.ids.len() && score_ride())
                         .map(|s| s.windows.iter().map(|w| &w[..]).collect())
                         .unwrap_or_default();
+                    // Text windows that do not all fit: the longest that do ride along, the rest
+                    // get one pass after the prompt (a pass fewer than the prompt's chunk alone,
+                    // then every window; the scores are the same).
+                    let text_windows = a.job.score.as_ref().is_some_and(|s| s.media.iter().all(Option::is_none));
+                    if text_windows
+                        && windows.len() > 1
+                        && !self.model.rides_score(&self.b, session, ws, sw, n, &windows)
+                    {
+                        let mut order: Vec<usize> = (0..windows.len()).collect();
+                        order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
+                        let fits = |k: usize| {
+                            let sub: Vec<&[u32]> = order[..k].iter().map(|&i| windows[i]).collect();
+                            self.model.rides_score(&self.b, session, ws, sw, n, &sub)
+                        };
+                        let mut k = 0;
+                        while k < order.len() - 1 && fits(k + 1) {
+                            k += 1;
+                        }
+                        if k > 0 {
+                            order.truncate(k);
+                            windows = order.iter().map(|&i| windows[i]).collect();
+                            a.rode = Some(order);
+                        } else {
+                            windows.clear();
+                        }
+                    }
                     match a.job.score.as_ref().filter(|_| {
                         self.model
                             .rides_score(&self.b, session, ws, sw, n, &windows)
@@ -3182,7 +3382,12 @@ impl<B: Backend> Core<B> {
         let budget = if whole {
             drafts.len()
         } else {
-            a.job.max_tokens - a.out.len()
+            let tau = self.cfg.draft_tau;
+            (a.job.max_tokens - a.out.len()).min(if tau > 0.0 {
+                d.confident(tau)
+            } else {
+                drafts.len()
+            })
         };
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(budget));
@@ -4124,7 +4329,7 @@ impl<B: Backend> Core<B> {
             ToolRequest {
                 offers_tools,
                 thinking,
-                force: self.cfg.force_tool_call,
+                force: self.cfg.force_tool_call || tool_choice_forces(req),
                 preamble: preamble_tokens(req),
                 budget: thinking_budget(req),
             },
@@ -4598,6 +4803,140 @@ fn score_job(
     }
 }
 
+impl<B> QwenEngine<B>
+where
+    B: Backend + Send + Sync,
+    B::Buffer: Send + Sync,
+    B::Chunk: Send + Sync,
+{
+    /// [`ChatEngine::rerank`] on the VL reranker, or (`text`) on the text reranker.
+    fn rerank_on(&self, text: bool, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        let r = if text { self.core.text_rerank.as_ref() } else { self.core.rerank.as_ref() }
+            .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
+
+        let t0 = Instant::now();
+        let cfg = &r.model.cfg;
+        // Each distinct image (several questions may score the same one) decoded and
+        // preprocessed once, on several threads (a 256x256 JPEG is ~1 ms).
+        let mut images: Vec<&[u8]> = Vec::new();
+        let mut index: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+        let doc_image: Vec<Option<usize>> = groups
+            .iter()
+            .flat_map(|g| g.docs.iter())
+            .map(|d| match d {
+                RerankInput::Image(b) => Some(*index.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
+                    images.push(b);
+                    images.len() - 1
+                })),
+                RerankInput::Text(_) => None,
+            })
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16)
+            .min(images.len().max(1));
+        let per = images.len().div_ceil(threads).max(1);
+        let patches: Vec<ImagePatches> = std::thread::scope(|sc| {
+            let handles: Vec<_> = images
+                .chunks(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    sc.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, bytes)| {
+                                let i = c * per + j;
+                                let (rgb, w, h) =
+                                    decode_image(bytes).map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
+                                preprocess(&rgb, w, h, cfg.min_pixels, cfg.max_pixels)
+                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
+                            })
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("image decoding panicked"))))
+                .collect::<Result<Vec<Vec<_>>, _>>()
+                .map(|v| v.into_iter().flatten().collect())
+        })?;
+        // Prompts, tokenized together.
+        let pairs: Vec<(&str, &str, RerankDoc<'_>)> = groups
+            .iter()
+            .flat_map(|g| g.docs.iter().map(move |d| (g.instruction, g.query, d)))
+            .zip(&doc_image)
+            .map(|((i, q, d), img)| {
+                let doc = match (d, img) {
+                    (RerankInput::Image(_), Some(k)) => RerankDoc::Image(patches[*k].merged_tokens()),
+                    (RerankInput::Text(t), _) => RerankDoc::Text(t),
+                    (RerankInput::Image(_), None) => unreachable!("every image document has an image"),
+                };
+                (i, q, doc)
+            })
+            .collect();
+        let patches = Arc::new(patches);
+        let max = r.model.max_tokens();
+        let encoded = r.tokenizer.encode(&pairs, max).map_err(core)?;
+        let tokens: u64 = encoded.iter().map(|(ids, _)| ids.len() as u64).sum();
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        // Calls of whole groups up to RERANK_CALL_TOKENS tokens; the worker runs chat steps
+        // between them.
+        let mut scores: Vec<f32> = Vec::with_capacity(encoded.len());
+        let mut encoded = encoded.into_iter();
+        let mut call: Vec<(Vec<u32>, Vec<usize>)> = Vec::new();
+        let mut call_tokens = 0usize;
+        let send = |call: Vec<(Vec<u32>, Vec<usize>)>, scores: &mut Vec<f32>| -> Result<(), ApiError> {
+            if call.is_empty() {
+                return Ok(());
+            }
+            let (tx, rx) = mpsc::channel();
+            self.queue
+                .jobs
+                .lock()
+                .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+                .push_back(Msg::Rerank(RerankCall { text, pairs: call, images: patches.clone(), reply: tx }));
+            self.queue.cv.notify_one();
+            scores.extend(
+                rx.recv()
+                    .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+                    .map_err(core)?,
+            );
+            Ok(())
+        };
+        let mut doc_image = doc_image.into_iter();
+        for g in groups {
+            let mut group = Vec::with_capacity(g.docs.len());
+            let mut n = 0;
+            for _ in &g.docs {
+                let (ids, _) = encoded.next().expect("one encoding per document");
+                n += ids.len();
+                group.push((ids, doc_image.next().flatten().into_iter().collect()));
+            }
+            if !call.is_empty() && call_tokens + n > RERANK_CALL_TOKENS {
+                send(std::mem::take(&mut call), &mut scores)?;
+                call_tokens = 0;
+            }
+            call.extend(group);
+            call_tokens += n;
+        }
+        send(call, &mut scores)?;
+        let mut out = Vec::with_capacity(groups.len());
+        let mut it = scores.into_iter();
+        for g in groups {
+            out.push(it.by_ref().take(g.docs.len()).collect());
+        }
+        Ok(RerankOutcome {
+            scores: out,
+            tokens,
+            prepare_ms,
+            model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+}
+
 impl<B> ChatEngine for QwenEngine<B>
 where
     B: Backend + Send + Sync,
@@ -4964,6 +5303,22 @@ where
         })
     }
 
+    fn reranker(&self) -> Option<&str> {
+        self.core.rerank.as_ref().map(|r| r.id.as_str())
+    }
+
+    fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        self.rerank_on(false, groups)
+    }
+
+    fn text_reranker(&self) -> Option<&str> {
+        self.core.text_rerank.as_ref().map(|r| r.id.as_str())
+    }
+
+    fn text_rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        self.rerank_on(true, groups)
+    }
+
     fn load(&self) -> Option<EngineLoad> {
         let g = &self.core.slots;
         Some(EngineLoad {
@@ -5076,10 +5431,11 @@ where
         let t0 = Instant::now();
         // Early exit: the request's `layers`, else the server default, else every layer.
         let full = self.core.model.cfg.layers.len();
+        let min = min_systemone_layers(full, self.core.model.cfg.qwen4.is_some());
         let layers = match queries.first().and_then(|q| q.layers) {
-            Some(n) if !(MIN_SYSTEMONE_LAYERS..=full).contains(&n) => {
+            Some(n) if !(min..=full).contains(&n) => {
                 return Err(ApiError::invalid(format!(
-                    "layers must be between {MIN_SYSTEMONE_LAYERS} and {full}"
+                    "layers must be between {min} and {full}"
                 )))
             }
             Some(n) => n,
@@ -5267,6 +5623,14 @@ mod tests {
     fn prefix_length() {
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4, 5]), 2);
         assert_eq!(common_prefix(&[], &[1]), 0);
+    }
+
+    #[test]
+    fn systemone_early_exit_bounds_per_model() {
+        // Qwen3.8-27B (64 layers, Qwen3.5 stack): 52..=64, as before.
+        assert_eq!(min_systemone_layers(64, false), MIN_SYSTEMONE_LAYERS);
+        // Qwen4-35B-A3B (40 layers): no early exit, only its full depth.
+        assert_eq!(min_systemone_layers(40, true), 40);
     }
 
     #[test]
@@ -5487,6 +5851,17 @@ Click it.",
             ..tool_request(true, true, Some(64))
         };
         assert_eq!(tool_steering(&s, no_tools), (None, false));
+    }
+
+    #[test]
+    fn tool_choice_required_or_named_forces_a_call() {
+        assert!(!tool_choice_forces(&json!({})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "auto"})));
+        assert!(!tool_choice_forces(&json!({"tool_choice": "none"})));
+        assert!(tool_choice_forces(&json!({"tool_choice": "required"})));
+        assert!(tool_choice_forces(&json!({
+            "tool_choice": {"type": "function", "function": {"name": "click"}}
+        })));
     }
 
     #[test]
