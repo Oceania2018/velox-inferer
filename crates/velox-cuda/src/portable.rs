@@ -1,15 +1,17 @@
 //! Safe wrappers over the portable kernels. Variants call these as the fallback for shapes their
 //! tuned kernels do not cover. Each wrapper re-validates, so it is safe to call directly.
 
+use std::ffi::c_void;
 use velox_core::backend::PoolShape;
 use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
-use velox_core::backend::SeqsAttnShape;
+use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, Im2colShape,
-    KvStoreShape, MoeRouteShape, NormKind, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopeLayout, RopePosShape, RopeShape, RowGateShape, WeightView,
+    ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
+    Im2colShape, KvStoreShape, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape,
+    RopeShape, RowGateShape, StoreRowsShape, WeightView,
 };
 use velox_core::check::{self, to_i32};
 use velox_core::kv::{hadamard_norm, KvFormat};
@@ -2270,19 +2272,59 @@ extern "C" {
     ) -> i32;
 }
 
-/// `(first row, end row, sequence start)` of every query tile of `rows` rows: tiles cover each
-/// sequence's rows and never cross a sequence.
-pub fn seqs_tiles(starts: &[u32], rows: u32) -> Vec<u32> {
+/// The kernel's query tiles of `rows` rows over `seqs`: `(first row, end row, sequence start,
+/// prefix start, prefix end)` each, never crossing a sequence.
+pub fn seqs_tiles(seqs: &[PrefixSeq], rows: u32) -> Vec<u32> {
     let mut t = Vec::new();
-    for w in starts.windows(2) {
-        let mut a = w[0];
-        while a < w[1] {
-            let e = (a + rows).min(w[1]);
-            t.extend([a, e, w[0]]);
+    for sq in seqs {
+        let mut a = sq.start;
+        while a < sq.end {
+            let e = (a + rows).min(sq.end);
+            t.extend([a, e, sq.start, sq.prefix_start, sq.prefix_start + sq.prefix_len]);
             a = e;
         }
     }
     t
+}
+
+/// `starts` (sequence boundaries) as sequences without a prefix.
+fn plain_seqs(starts: &[u32]) -> Vec<PrefixSeq> {
+    starts
+        .windows(2)
+        .map(|w| PrefixSeq { start: w[0], end: w[1], prefix_start: 0, prefix_len: 0 })
+        .collect()
+}
+
+/// Runs the tiled kernel over `seqs`; `Ok(false)` when it has no kernel for the head size.
+fn seqs_kernel(q: &CudaBuffer, k: &CudaBuffer, v: &CudaBuffer, out: &mut CudaBuffer, seqs: &[PrefixSeq], s: SeqsAttnShape) -> Result<bool> {
+    // SAFETY: a constant.
+    let rows = unsafe { velox_portable_attention_seqs_tile_rows() } as u32;
+    let tiles = seqs_tiles(seqs, rows);
+    let bytes: Vec<u8> = tiles.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let t = stage(&bytes)?;
+    if graph_mode() == GraphMode::Replay {
+        return Ok(true);
+    }
+    // SAFETY: extents and sequences validated by the caller; t holds the tiles, each inside one
+    // sequence, prefixes inside the call's rows.
+    let r = unsafe {
+        velox_portable_attention_seqs(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_mut_ptr(),
+            t.cast(),
+            to_i32("tiles", tiles.len() / 5)?,
+            to_i32("heads", s.heads)?,
+            to_i32("kv_heads", s.kv_heads)?,
+            to_i32("head_dim", s.head_dim)?,
+        )
+    };
+    if r != -1 {
+        status(r, "portable attention_seqs")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Causal attention of sequences packed back to back (see
@@ -2297,30 +2339,8 @@ pub fn attention_causal_seqs(
     s: SeqsAttnShape,
 ) -> Result<()> {
     check::attention_causal_seqs(q.len(), k.len(), v.len(), out.len(), starts, &s)?;
-    // SAFETY: a constant.
-    let rows = unsafe { velox_portable_attention_seqs_tile_rows() } as u32;
-    let tiles = seqs_tiles(starts, rows);
-    let bytes: Vec<u8> = tiles.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let t = stage(&bytes)?;
-    if graph_mode() == GraphMode::Replay {
+    if seqs_kernel(q, k, v, out, &plain_seqs(starts), s)? {
         return Ok(());
-    }
-    // SAFETY: extents and starts validated above; t holds the tiles, each inside one sequence.
-    let r = unsafe {
-        velox_portable_attention_seqs(
-            q.as_ptr(),
-            k.as_ptr(),
-            v.as_ptr(),
-            out.as_mut_ptr(),
-            t.cast(),
-            to_i32("tiles", tiles.len() / 3)?,
-            to_i32("heads", s.heads)?,
-            to_i32("kv_heads", s.kv_heads)?,
-            to_i32("head_dim", s.head_dim)?,
-        )
-    };
-    if r != -1 {
-        return status(r, "portable attention_causal_seqs");
     }
     let pool = PoolShape {
         rows: s.tokens,
@@ -2331,6 +2351,21 @@ pub fn attention_causal_seqs(
         kv: KvFormat::F32,
     };
     attention_ranges(q, k, v, out, &velox_core::backend::causal_seqs_ranges(starts), pool)
+}
+
+/// Packed sequences continuing shared prefixes (see
+/// [`velox_core::Backend::attention_prefix_seqs`]): the same tiled FP32 kernel, which first runs
+/// a tile's prefix keys; head sizes without it take the host default.
+pub fn attention_prefix_seqs(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    seqs: &[PrefixSeq],
+    s: SeqsAttnShape,
+) -> Result<bool> {
+    check::attention_prefix_seqs(q.len(), k.len(), v.len(), out.len(), seqs, &s)?;
+    seqs_kernel(q, k, v, out, seqs, s)
 }
 
 pub fn im2col_3x3s2(x: &CudaBuffer, y: &mut CudaBuffer, s: Im2colShape) -> Result<()> {
@@ -2432,7 +2467,7 @@ pub fn graph_params(values: &[i64]) -> Result<Option<*const i64>> {
     }
 }
 
-/// Context length a graph step sizes attention grids for: one bucket of 1024 keys, so steps
+/// Context length a graph step sizes attention grids for: its power-of-two bucket, so steps
 /// within a bucket share a recording (the model's graph keys carry the same bucket).
 pub fn kv_bucket(kv_len: usize) -> usize {
     velox_core::graph_kv_keys(kv_len)
@@ -2546,6 +2581,42 @@ extern "C" {
         dim: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn velox_portable_hc_lo(
+        r: *const f32,
+        norm: *const f32,
+        down: *const u8,
+        dfmt: i32,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        ifmt: i32,
+        in_: i64,
+        irow0: i64,
+        irows: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_hc_mix_up(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        fmt: i32,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn velox_portable_hc_combine(
         res: *mut f32,
         y: *const f32,
@@ -2623,9 +2694,10 @@ extern "C" {
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_pool(
-        raw: *const f32,
+        raw: *const c_void,
         w: *const f32,
-        pooled: *mut f32,
+        positions: *const f32,
+        pooled: *mut c_void,
         block0: i32,
         blocks: i32,
         ratio: i32,
@@ -2633,12 +2705,51 @@ extern "C" {
         rotary: i32,
         theta: f32,
         eps: f32,
+        raw_off: i64,
+        raw_stride: i64,
+        pooled_off: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        pos_delta: i64,
+        axes: i32,
+        params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_store_rows_bf16(
+        src: *const f32,
+        dst: *mut c_void,
+        rows: i32,
+        dim: i32,
+        row0: i64,
+        stride: i64,
+        offset: i64,
+        params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_ple_embed(
+        table: *const c_void,
+        lut: *const f32,
+        ctl: *const f32,
+        ids: *const f32,
+        ids_offset: i64,
+        hist_in: *const f32,
+        hist_out: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        hpn: i32,
+        row_dim: i32,
+        eos: u32,
+        rows: i64,
+        shard_rows: i64,
+        shard_stride: i64,
+        rows_per_page: i32,
+        row_bytes: i32,
         params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_select(
         q: *const f32,
-        pooled: *const f32,
+        pooled: *const c_void,
         sel: *mut f32,
         scratch: *mut f32,
         tokens: i32,
@@ -2647,6 +2758,11 @@ extern "C" {
         pos0: i32,
         ratio: i32,
         budget: i32,
+        poff: i64,
+        pstride: i64,
+        bf16: i32,
+        grid_blocks: i32,
+        params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_attention_sparse(
@@ -2663,17 +2779,8 @@ extern "C" {
         scale: f32,
         format: i32,
         norm: f32,
+        params: *const i64,
     ) -> i32;
-}
-
-/// Ops whose per-call host values (positions, block ranges) are not staged for graph replay.
-fn outside_graphs(what: &str) -> Result<()> {
-    if graph_mode() != GraphMode::None {
-        return Err(Error::Unsupported(format!(
-            "{what} inside a recorded graph step"
-        )));
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2737,6 +2844,125 @@ pub fn hc_mix(
         },
         "portable hc_mix",
     )
+}
+
+/// Formats the fused hyper-connection kernels read: bf16 and FP8-row.
+fn hc_format(f: WeightFormat) -> Option<i32> {
+    matches!(f, WeightFormat::Bf16 | WeightFormat::Fp8RowBf16).then(|| format_code(f))
+}
+
+/// The fused [`velox_core::Backend::hc_lo`] kernel (rows <= 16, bf16 / FP8-row weights,
+/// `dim % 16 == 0`, at most 8 streams). `Ok(false)`: the shape is outside the kernel, nothing ran.
+pub fn hc_lo(
+    r: &CudaBuffer,
+    norm: &CudaBuffer,
+    down: &WeightView<'_, CudaBuffer>,
+    inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+    xn: &mut CudaBuffer,
+    lo: &mut CudaBuffer,
+    shape: HcPreShape,
+) -> Result<bool> {
+    check::hc_lo(
+        r.len(),
+        norm.len(),
+        down,
+        down.buf.len(),
+        inject.as_ref().map(|(w, inj)| (*w, w.buf.len(), inj.len())),
+        None,
+        xn.len(),
+        lo.len(),
+        &shape,
+    )?;
+    let Some(dfmt) = hc_format(down.format) else {
+        return Ok(false);
+    };
+    let (injw, ifmt, in_, irow0, irows, inj) = match inject {
+        Some((w, inj)) => match hc_format(w.format) {
+            Some(f) => (
+                w.buf.as_ptr().cast::<u8>(),
+                f,
+                w.parent_rows as i64,
+                w.row_begin as i64,
+                to_i32("inject rows", w.rows)?,
+                inj.as_mut_ptr(),
+            ),
+            None => return Ok(false),
+        },
+        None => (std::ptr::null(), 0, 0, 0, 0, std::ptr::null_mut()),
+    };
+    // SAFETY: buffer and weight extents validated above; the kernel reads rows < 16 of each.
+    let code = unsafe {
+        velox_portable_hc_lo(
+            r.as_ptr(),
+            norm.as_ptr(),
+            down.buf.as_ptr().cast(),
+            dfmt,
+            down.parent_rows as i64,
+            down.row_begin as i64,
+            to_i32("down rows", down.rows)?,
+            injw,
+            ifmt,
+            in_,
+            irow0,
+            irows,
+            xn.as_mut_ptr(),
+            lo.as_mut_ptr(),
+            inj,
+            to_i32("rows", shape.rows)?,
+            to_i32("streams", shape.streams)?,
+            to_i32("dim", shape.dim)?,
+            shape.eps,
+        )
+    };
+    if code == crate::VELOX_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    status(code, "portable hc_lo").map(|()| true)
+}
+
+/// The fused [`velox_core::Backend::hc_mix_up`] kernel (rows <= 16, bf16 / FP8-row `up` with
+/// `k % 8 == 0` and `k <= 512`, `dim % 16 == 0`); it leaves `gate` untouched. `Ok(false)`: the
+/// shape is outside the kernel, nothing ran.
+pub fn hc_mix_up(
+    xn: &CudaBuffer,
+    lo: &CudaBuffer,
+    up: &WeightView<'_, CudaBuffer>,
+    gate: &CudaBuffer,
+    h: &mut CudaBuffer,
+    shape: HcPreShape,
+) -> Result<bool> {
+    check::hc_mix_up(
+        xn.len(),
+        lo.len(),
+        up,
+        up.buf.len(),
+        gate.len(),
+        h.len(),
+        &shape,
+    )?;
+    let Some(fmt) = hc_format(up.format) else {
+        return Ok(false);
+    };
+    // SAFETY: buffer and weight extents validated above.
+    let code = unsafe {
+        velox_portable_hc_mix_up(
+            xn.as_ptr(),
+            lo.as_ptr(),
+            up.buf.as_ptr().cast(),
+            fmt,
+            up.parent_rows as i64,
+            up.row_begin as i64,
+            to_i32("rank", up.k)?,
+            h.as_mut_ptr(),
+            to_i32("rows", shape.rows)?,
+            to_i32("streams", shape.streams)?,
+            to_i32("dim", shape.dim)?,
+        )
+    };
+    if code == crate::VELOX_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    status(code, "portable hc_mix_up").map(|()| true)
 }
 
 pub fn hc_combine(
@@ -2962,24 +3188,40 @@ pub fn moe_experts(
 pub fn qsa_pool(
     raw: &CudaBuffer,
     weight: &CudaBuffer,
+    positions: Option<&CudaBuffer>,
     pooled: &mut CudaBuffer,
     s: QsaPoolShape,
 ) -> Result<()> {
-    check::qsa_pool(raw.len(), weight.len(), pooled.len(), &s)?;
+    check::qsa_pool(
+        raw.len(),
+        weight.len(),
+        positions.map(CudaBuffer::len),
+        pooled.len(),
+        &s,
+    )?;
     to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
-    // Graph steps stage the first block and the caches (the block count is the step's shape).
-    let Some(params) =
-        graph_params(&[s.block0 as i64, raw.as_ptr() as i64, pooled.as_ptr() as i64])?
+    let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
+    // Graph steps stage the first block, the block count (0 included: one recording serves steps
+    // that complete a block and steps that do not), the caches and the positions.
+    let Some(params) = graph_params(&[
+        s.block0 as i64,
+        raw.as_ptr() as i64,
+        pooled.as_ptr() as i64,
+        s.pos_delta,
+        pos as i64,
+        s.blocks as i64,
+    ])?
     else {
         return Ok(());
     };
-    // SAFETY: buffer extents validated above.
+    // SAFETY: buffer extents (strided, in the cache's element type) validated above.
     status(
         unsafe {
             velox_portable_qsa_pool(
-                raw.as_ptr(),
+                raw.as_ptr().cast(),
                 weight.as_ptr(),
-                pooled.as_mut_ptr(),
+                pos,
+                pooled.as_mut_ptr().cast(),
                 s.block0 as i32,
                 to_i32("blocks", s.blocks)?,
                 to_i32("ratio", s.ratio)?,
@@ -2987,10 +3229,103 @@ pub fn qsa_pool(
                 to_i32("rotary_dim", s.rotary_dim)?,
                 s.theta,
                 s.eps,
+                s.raw_offset as i64,
+                s.raw_stride as i64,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                s.pos_delta,
+                to_i32("axes", s.axes.max(1))?,
                 params,
             )
         },
         "portable qsa_pool",
+    )
+}
+
+pub fn store_rows_bf16(src: &CudaBuffer, dst: &mut CudaBuffer, s: StoreRowsShape) -> Result<()> {
+    check::store_rows_bf16(src.len(), dst.len(), &s)?;
+    to_i32("rows * dim", s.rows * s.dim)?;
+    // Graph steps stage the first row and the cache: a recording serves any position and session.
+    let Some(params) = graph_params(&[s.row0 as i64, dst.as_ptr() as i64])? else {
+        return Ok(());
+    };
+    // SAFETY: both extents validated above.
+    status(
+        unsafe {
+            velox_portable_store_rows_bf16(
+                src.as_ptr(),
+                dst.as_mut_ptr().cast(),
+                s.rows as i32,
+                s.dim as i32,
+                s.row0 as i64,
+                s.stride as i64,
+                s.offset as i64,
+                params,
+            )
+        },
+        "portable store_rows_bf16",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed(
+    table: &CudaBuffer,
+    lut: &CudaBuffer,
+    ctl: &CudaBuffer,
+    ids: &CudaBuffer,
+    ids_offset: usize,
+    hist_in: &CudaBuffer,
+    hist_out: &mut CudaBuffer,
+    out: &mut CudaBuffer,
+    s: PleEmbedShape,
+) -> Result<()> {
+    check::ple_embed(
+        table.len(),
+        lut.len(),
+        ctl.len(),
+        ids.len(),
+        ids_offset,
+        hist_in.len(),
+        hist_out.len(),
+        out.len(),
+        &s,
+    )?;
+    to_i32("tokens * heads", s.tokens * s.heads())?;
+    // Graph steps stage the id offset and the session's history.
+    let Some(params) = graph_params(&[
+        ids_offset as i64,
+        hist_in.as_ptr() as i64,
+        hist_out.as_ptr() as i64,
+    ])?
+    else {
+        return Ok(());
+    };
+    // SAFETY: extents validated above; hashed rows past the shards are never read.
+    status(
+        unsafe {
+            velox_portable_ple_embed(
+                table.as_ptr().cast(),
+                lut.as_ptr(),
+                ctl.as_ptr(),
+                ids.as_ptr(),
+                ids_offset as i64,
+                hist_in.as_ptr(),
+                hist_out.as_mut_ptr(),
+                out.as_mut_ptr(),
+                s.tokens as i32,
+                to_i32("heads_per_ngram", s.heads_per_ngram)?,
+                to_i32("row_dim", s.row_dim)?,
+                s.eos,
+                (s.shards * s.shard_rows) as i64,
+                s.shard_rows as i64,
+                s.shard_stride as i64,
+                to_i32("rows_per_page", s.rows_per_page)?,
+                to_i32("row_bytes", s.row_bytes)?,
+                params,
+            )
+        },
+        "portable ple_embed",
     )
 }
 
@@ -3002,14 +3337,22 @@ pub fn qsa_select(
     s: QsaSelectShape,
 ) -> Result<()> {
     check::qsa_select(q.len(), pooled.len(), sel.len(), scratch.len(), &s)?;
-    outside_graphs("qsa_select")?;
     to_i32("positions", s.pos0 + s.tokens)?;
+    // Graph steps stage the position and the pooled cache; the score grid then covers the
+    // step's KV bucket and the kernels take the block count from the staged position.
+    let grid_blocks = match graph_mode() {
+        GraphMode::None => s.complete_blocks(s.tokens - 1),
+        _ => kv_grid(s.pos0 + s.tokens) / s.ratio,
+    };
+    let Some(params) = graph_params(&[s.pos0 as i64, pooled.as_ptr() as i64])? else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above.
     status(
         unsafe {
             velox_portable_qsa_select(
                 q.as_ptr(),
-                pooled.as_ptr(),
+                pooled.as_ptr().cast(),
                 sel.as_mut_ptr(),
                 scratch.as_mut_ptr(),
                 to_i32("tokens", s.tokens)?,
@@ -3018,6 +3361,11 @@ pub fn qsa_select(
                 s.pos0 as i32,
                 to_i32("ratio", s.ratio)?,
                 to_i32("budget", s.budget)?,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                to_i32("grid blocks", grid_blocks)?,
+                params,
             )
         },
         "portable qsa_select",
@@ -3035,8 +3383,12 @@ pub fn attention_sparse(
     s: AttnShape,
 ) -> Result<()> {
     check::attention_sparse(q.len(), k.len(), v.len(), sel.len(), sel_len, out.len(), &s)?;
-    outside_graphs("attention_sparse")?;
     to_i32("kv_len", s.kv_len())?;
+    // Graph steps stage the caches: the selection carries every position, so a recording serves
+    // any position and session.
+    let Some(params) = graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])? else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above; selected positions index rows below kv_len.
     status(
         unsafe {
@@ -3054,8 +3406,184 @@ pub fn attention_sparse(
                 s.scale(),
                 kv_format_code(s.kv),
                 hadamard_norm(s.head_dim),
+                params,
             )
         },
         "portable attention_sparse",
     )
+}
+
+extern "C" {
+    fn velox_portable_rms_norm_sigmoid_gated(
+        x: *const f32,
+        weight: *const f32,
+        gate: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+        offset: i32,
+    ) -> i32;
+    fn velox_portable_sigmoid_scale_rows_add(
+        x: *mut f32,
+        gate: *const f32,
+        add: *const f32,
+        rows: i64,
+        dim: i32,
+        goff: i64,
+        gstride: i64,
+    ) -> i32;
+    fn velox_portable_norm_rope(
+        n: i32,
+        x: *const *const f32,
+        x_ld: *const i64,
+        x_col: *const i64,
+        w: *const *const f32,
+        offset: *const i32,
+        y: *const *mut f32,
+        y_off: *const i64,
+        heads: *const i32,
+        head_dim: *const i32,
+        rope: *const i32,
+        tokens: i32,
+        rotary_dim: i32,
+        pos0: i32,
+        theta: f32,
+        eps: f32,
+        params: *const i64,
+    ) -> i32;
+}
+
+/// `gate = rms_norm(x) * sigmoid(gate)` (see `Backend::rms_norm_sigmoid_gated`): bit-identical to
+/// [`rms_norm`] then [`sigmoid_mul`].
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_sigmoid_gated(
+    x: &CudaBuffer,
+    weight: &CudaBuffer,
+    gate: &mut CudaBuffer,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+    kind: NormKind,
+) -> Result<()> {
+    check::rms_norm(x.len(), weight.len(), gate.len(), rows, dim)?;
+    let (rows, dim) = (to_i32("rows", rows)?, to_i32("dim", dim)?);
+    let offset = i32::from(kind == NormKind::Offset);
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_rms_norm_sigmoid_gated(
+                x.as_ptr(),
+                weight.as_ptr(),
+                gate.as_mut_ptr(),
+                rows,
+                dim,
+                eps,
+                offset,
+            )
+        },
+        "portable rms_norm_sigmoid_gated",
+    )
+}
+
+/// `x = add + x * sigmoid(gate row)` (see `Backend::sigmoid_scale_rows_add`): bit-identical to
+/// [`sigmoid_scale_rows`] then [`add`].
+pub fn sigmoid_scale_rows_add(
+    x: &mut CudaBuffer,
+    gate: &CudaBuffer,
+    add: &CudaBuffer,
+    s: RowGateShape,
+) -> Result<()> {
+    check::row_gate(x.len(), gate.len(), &s)?;
+    check::elementwise("sigmoid_scale_rows_add", &[add.len()], s.rows * s.dim)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_sigmoid_scale_rows_add(
+                x.as_mut_ptr(),
+                gate.as_ptr(),
+                add.as_ptr(),
+                s.rows as i64,
+                to_i32("dim", s.dim)?,
+                s.gate_offset as i64,
+                s.gate_stride as i64,
+            )
+        },
+        "portable sigmoid_scale_rows_add",
+    )
+}
+
+/// Widest normed head [`norm_rope`] fuses: `rms_norm` takes wider rows with another sum order.
+const NORM_ROPE_MAX_DIM: usize = 1024;
+
+/// See `Backend::norm_rope`: up to four parts per launch, bit-identical to `split_cols` /
+/// [`rms_norm`] / [`rope`] / [`copy`]. `Error::Unsupported` (nothing launched) for a normed head
+/// wider than [`NORM_ROPE_MAX_DIM`].
+pub fn norm_rope(parts: &mut [NormRopePart<'_, '_, CudaBuffer>], s: NormRopeShape) -> Result<()> {
+    for p in parts.iter() {
+        check::norm_rope_part(p.x.len(), p.norm.map(|(w, _)| w.len()), p.y.len(), p, &s)?;
+        if p.norm.is_some() && p.head_dim > NORM_ROPE_MAX_DIM {
+            return Err(Error::Unsupported(format!(
+                "norm_rope: {}-wide norm",
+                p.head_dim
+            )));
+        }
+    }
+    let tokens = to_i32("tokens", s.tokens)?;
+    // The kernel forms positions as pos0 + t in i32.
+    to_i32("pos0 + tokens", s.pos0 + s.tokens)?;
+    for chunk in parts.chunks_mut(4) {
+        let n = chunk.len();
+        let mut x = [std::ptr::null::<f32>(); 4];
+        let mut w = [std::ptr::null::<f32>(); 4];
+        let mut y = [std::ptr::null_mut::<f32>(); 4];
+        let (mut x_ld, mut x_col, mut y_off) = ([0i64; 4], [0i64; 4], [0i64; 4]);
+        let (mut offset, mut heads, mut head_dim, mut rope) =
+            ([0i32; 4], [0i32; 4], [0i32; 4], [0i32; 4]);
+        for (i, p) in chunk.iter_mut().enumerate() {
+            x[i] = p.x.as_ptr();
+            x_ld[i] = p.x_ld as i64;
+            x_col[i] = p.x_col as i64;
+            if let Some((wt, kind)) = p.norm {
+                w[i] = wt.as_ptr();
+                offset[i] = i32::from(kind == NormKind::Offset);
+            }
+            y[i] = p.y.as_mut_ptr();
+            y_off[i] = p.y_offset as i64;
+            heads[i] = to_i32("heads", p.heads)?;
+            head_dim[i] = to_i32("head_dim", p.head_dim)?;
+            rope[i] = i32::from(p.rope);
+        }
+        let staged: Vec<i64> = std::iter::once(s.pos0 as i64)
+            .chain(y_off[..n].iter().copied())
+            .collect();
+        let Some(params) = graph_params(&staged)? else {
+            continue;
+        };
+        // SAFETY: every part's ranges were validated above; the kernel adds the (staged) offsets.
+        status(
+            unsafe {
+                velox_portable_norm_rope(
+                    n as i32,
+                    x.as_ptr(),
+                    x_ld.as_ptr(),
+                    x_col.as_ptr(),
+                    w.as_ptr(),
+                    offset.as_ptr(),
+                    y.as_ptr(),
+                    y_off.as_ptr(),
+                    heads.as_ptr(),
+                    head_dim.as_ptr(),
+                    rope.as_ptr(),
+                    tokens,
+                    to_i32("rotary_dim", s.rotary_dim)?,
+                    s.pos0 as i32,
+                    s.theta,
+                    s.eps,
+                    params,
+                )
+            },
+            "portable norm_rope",
+        )?;
+    }
+    Ok(())
 }
