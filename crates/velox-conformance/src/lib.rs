@@ -9,8 +9,9 @@ use velox_core::backend::{
     ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
-    MoeRouteShape, NormKind, PrevGateShape, ProbePoolShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopeLayout, RopePosShape, RopeShape, RowGateShape, VitLayer, VitShape, WeightView,
+    MoeRouteShape, MoeSharedDown, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
+    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
+    RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
@@ -24,6 +25,7 @@ use velox_core::{ModelSpec, Op, Result, StateFormat};
 use velox_cpu::CpuBackend;
 
 mod qwen4;
+mod qwen4_ops;
 
 #[derive(Clone, Debug)]
 pub struct CaseResult {
@@ -841,6 +843,263 @@ impl<B: Backend> Suite<'_, B> {
         let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let name = format!(
             "linears whole {} {rows:?} k={k} m={m} (bit mismatches {mismatches})",
+            fmt.name()
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `linear_swiglu` of a gate | up pair of one parent against `linear_swiglu_composed` (one
+    /// linear over both halves, then swiglu) on the same backend, bit for bit: a backend may fuse
+    /// the pair only where it sums every dot product as that linear does.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_swiglu_fused_bits(
+        &mut self,
+        fmt: WeightFormat,
+        k: usize,
+        width: usize,
+        begin: usize,
+        m: usize,
+        swap: bool,
+    ) -> Result<()> {
+        let n = (begin + 2 * width).div_ceil(128) * 128;
+        let wd = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
+        let x = self.rng.vec(m * k, 1.0);
+        let (gb, ub) = if swap { (begin + width, begin) } else { (begin, begin + width) };
+        let gate = WeightView::full(&wd, fmt, n, k).rows(gb, width);
+        let up = WeightView::full(&wd, fmt, n, k).rows(ub, width);
+        let xd = self.b.upload(&x)?;
+        let (mut want, mut got) = (self.b.alloc(m * width)?, self.b.alloc(m * width)?);
+        let mut scratch = self.b.alloc(2 * m * width)?;
+        velox_core::backend::linear_swiglu_composed(self.b, &xd, &gate, &up, &mut want, m, &mut scratch)?;
+        self.b.linear_swiglu(&xd, &gate, &up, &mut got, m, &mut scratch)?;
+        let (want, got) = (fetch(self.b, &want, m * width)?, fetch(self.b, &got, m * width)?);
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linear_swiglu fused == composed {} [{width}x2,{k}] from {begin}{} m={m} (bit mismatches {mismatches})",
+            fmt.name(),
+            if swap { " up|gate" } else { "" }
+        );
+        self.record(name, None, &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `moe_experts_shared` against the composed ops on the same backend (`moe_experts`, `linear`
+    /// of the shared product by an FP8 down projection `[hidden, shared_width]`, then
+    /// `sigmoid_scale_rows_add` with the gate in the router's extra column): Qwen4's NVFP4 experts
+    /// under AllowA4 in device records, some through slots. Backends that do not fuse these
+    /// operands compose the op; the case then only checks that they say so.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &mut self,
+        experts: usize,
+        width: usize,
+        hidden: usize,
+        shared_width: usize,
+        rows: usize,
+        k: usize,
+        policy: ActPolicy,
+        down_policy: ActPolicy,
+    ) -> Result<()> {
+        let fmt = WeightFormat::Nvfp4;
+        let gb = fmt.payload_bytes(width, hidden);
+        let db = fmt.payload_bytes(hidden, width);
+        let al = |x: usize| x.div_ceil(256) * 256;
+        let offs = [0, al(gb), 2 * al(gb)];
+        let record_bytes = (offs[2] + db).div_ceil(16) * 16;
+        let mut records = vec![0u8; experts * record_bytes];
+        for rec in records.chunks_exact_mut(record_bytes) {
+            rec[..gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
+            rec[offs[1]..offs[1] + gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
+            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(&mut self.rng, fmt, hidden, width));
+        }
+        let resident: Vec<usize> = (0..experts).filter(|e| e % 3 == 1).rev().collect();
+        let slot_bytes = record_bytes + 48;
+        let mut slots = vec![0u8; resident.len().max(1) * slot_bytes];
+        let mut map = vec![f32::from_bits(-1i32 as u32); experts];
+        for (i, &e) in resident.iter().enumerate() {
+            slots[i * slot_bytes..i * slot_bytes + record_bytes]
+                .copy_from_slice(&records[e * record_bytes..(e + 1) * record_bytes]);
+            map[e] = f32::from_bits(i as u32);
+        }
+        let mut ids = Vec::with_capacity(rows * k);
+        let mut weights = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            let start = (r * 7 + (self.rng.next_u64() % experts as u64) as usize) % experts;
+            let w: Vec<f32> = (0..k).map(|_| self.rng.uniform().abs() + 0.1).collect();
+            let sum: f32 = w.iter().sum();
+            for (j, wj) in w.into_iter().enumerate() {
+                ids.push(f32::from_bits(((start + 5 * j) % experts) as u32));
+                weights.push(wj / sum);
+            }
+        }
+        let x = self.rng.vec(rows * hidden, 0.1);
+        let mid = self.rng.vec(rows * shared_width, 0.1);
+        // Router logits with the shared gate as one more column (gate offset experts, stride
+        // experts + 1), as Qwen4's fused router writes them.
+        let logits = self.rng.vec(rows * (experts + 1), 2.0);
+        let down_w = random_weight(&mut self.rng, WeightFormat::Fp8RowBf16, hidden, shared_width);
+        let mat = |format, offset, rows, k| ExpertMatrix {
+            format,
+            offset,
+            rows,
+            k,
+        };
+        let (rd, sd, md) = (
+            self.b.upload_bytes(&records)?,
+            self.b.upload_bytes(&slots)?,
+            self.b.upload(&map)?,
+        );
+        let bank = ExpertBank {
+            records: &rd,
+            slots: &sd,
+            map: &md,
+            experts,
+            slot_count: resident.len(),
+            slot_bytes,
+            record_bytes,
+            gate: mat(fmt, offs[0], width, hidden),
+            up: mat(fmt, offs[1], width, hidden),
+            down: mat(fmt, offs[2], hidden, width),
+            act: policy,
+            down_act: down_policy,
+        };
+        let (xd, idd, wd) = (self.b.upload(&x)?, self.b.upload(&ids)?, self.b.upload(&weights)?);
+        let (mid_d, gate_d, down_d) = (
+            self.b.upload(&mid)?,
+            self.b.upload(&logits)?,
+            self.b.upload_bytes(&down_w)?,
+        );
+        let down = WeightView::full(&down_d, WeightFormat::Fp8RowBf16, hidden, shared_width)
+            .with_act(ActPolicy::AllowA8);
+        let shape = RowGateShape {
+            rows,
+            dim: hidden,
+            gate_offset: experts,
+            gate_stride: experts + 1,
+        };
+        let sd_op = MoeSharedDown {
+            mid: &mid_d,
+            down,
+            gate: &gate_d,
+            shape,
+        };
+        let mut scratch = self.b.alloc(self.b.moe_scratch_len(&bank, rows, k))?;
+        let (mut routed, mut want_d) = (self.b.alloc(rows * hidden)?, self.b.alloc(rows * hidden)?);
+        self.b
+            .moe_experts(&xd, &idd, &wd, &bank, &mut routed, &mut scratch, rows, k)?;
+        self.b.linear(&mid_d, &down, &mut want_d, rows)?;
+        self.b
+            .sigmoid_scale_rows_add(&mut want_d, &gate_d, &routed, shape)?;
+        let want = fetch(self.b, &want_d, rows * hidden)?;
+        let fused = self.b.serves_moe_experts_shared(&bank, &sd_op, rows, k);
+        let got = if fused {
+            let mut got_d = self.b.alloc(rows * hidden)?;
+            self.b.moe_experts_shared(
+                &xd,
+                &idd,
+                &wd,
+                &bank,
+                &sd_op,
+                &mut got_d,
+                &mut scratch,
+                rows,
+                k,
+            )?;
+            fetch(self.b, &got_d, rows * hidden)?
+        } else {
+            want.clone()
+        };
+        let name = format!(
+            "moe_experts_shared {} == composed experts={experts} [{width},{hidden}] shared [{hidden},{shared_width}] rows={rows} k={k}",
+            if fused { "fused" } else { "(composed on this backend)" }
+        );
+        self.record(name, Some(Op::MoeExperts), &got, &want, 2e-4);
+
+        // moe_route_experts_shared (only for operands moe_experts_shared serves): the routes from
+        // the same logits must match moe_route's bit for bit, and y the composed ops on them.
+        if !fused {
+            return Ok(());
+        }
+        let route = MoeRouteShape {
+            rows,
+            row_len: experts + 1,
+            experts,
+            k,
+        };
+        let (mut rid, mut rwt) = (self.b.alloc(rows * k)?, self.b.alloc(rows * k)?);
+        self.b.moe_route(&gate_d, &mut rid, &mut rwt, None, route)?;
+        let (want_ids, want_wts) = (fetch(self.b, &rid, rows * k)?, fetch(self.b, &rwt, rows * k)?);
+        self.b
+            .moe_experts(&xd, &rid, &rwt, &bank, &mut routed, &mut scratch, rows, k)?;
+        self.b.linear(&mid_d, &down, &mut want_d, rows)?;
+        self.b
+            .sigmoid_scale_rows_add(&mut want_d, &gate_d, &routed, shape)?;
+        let want = fetch(self.b, &want_d, rows * hidden)?;
+        let fused = self.b.serves_moe_route_experts_shared(&bank, &sd_op, route);
+        let (mut gid, mut gwt, mut got_d) = (
+            self.b.alloc(rows * k)?,
+            self.b.alloc(rows * k)?,
+            self.b.alloc(rows * hidden)?,
+        );
+        self.b.moe_route_experts_shared(
+            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route,
+        )?;
+        let got = fetch(self.b, &got_d, rows * hidden)?;
+        let (got_ids, got_wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);
+        // Ids are u32 bits in f32 slots: compare them as numbers.
+        let bits = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as f32).collect() };
+        let tag = if fused { "fused" } else { "(composed on this backend)" };
+        let dims = format!("experts={experts} [{width},{hidden}] rows={rows} k={k}");
+        self.record(
+            format!("moe_route_experts_shared {tag} ids == moe_route {dims}"),
+            Some(Op::MoeRoute),
+            &bits(&got_ids),
+            &bits(&want_ids),
+            0.0,
+        );
+        self.record(
+            format!("moe_route_experts_shared {tag} weights == moe_route {dims}"),
+            Some(Op::MoeRoute),
+            &got_wts,
+            &want_wts,
+            0.0,
+        );
+        self.record(
+            format!("moe_route_experts_shared {tag} y == composed {dims}"),
+            Some(Op::MoeExperts),
+            &got,
+            &want,
+            2e-4,
+        );
+        Ok(())
+    }
+
+    /// `linear` of the first `m` rows of an input against the first `m` rows of `linear` of `m2`
+    /// rows on the same backend, bit for bit (each output row depends on its input row only; a
+    /// backend whose kernels at the two widths sum alike must agree exactly).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_rows_bits(
+        &mut self,
+        fmt: WeightFormat,
+        n: usize,
+        k: usize,
+        rows: usize,
+        m: usize,
+        m2: usize,
+    ) -> Result<()> {
+        let wd = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
+        let x = self.rng.vec(m2 * k, 1.0);
+        let w = WeightView::full(&wd, fmt, n, k).rows(0, rows);
+        let (xs, xl) = (self.b.upload(&x[..m * k])?, self.b.upload(&x)?);
+        let (mut ys, mut yl) = (self.b.alloc(m * rows)?, self.b.alloc(m2 * rows)?);
+        self.b.linear(&xs, &w, &mut ys, m)?;
+        self.b.linear(&xl, &w, &mut yl, m2)?;
+        let got = fetch(self.b, &ys, m * rows)?;
+        let want = fetch(self.b, &yl, m * rows)?;
+        let mismatches = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let name = format!(
+            "linear {} [{rows},{k}] m={m} == rows of m={m2} (bit mismatches {mismatches})",
             fmt.name()
         );
         self.record(name, None, &got, &want, 0.0);
@@ -1943,6 +2202,37 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_prefix_seqs` (packed sequences, some continuing a prefix packed earlier in the
+    /// call) against the CPU oracle. `spec`: per sequence its length and the index of the
+    /// sequence it continues (`None`: no prefix).
+    fn prefix_seqs(&mut self, spec: &[(u32, Option<usize>)], heads: usize, kv_heads: usize, d: usize) -> Result<()> {
+        let mut seqs: Vec<velox_core::backend::PrefixSeq> = Vec::new();
+        let mut at = 0u32;
+        for &(len, prefix) in spec {
+            let (prefix_start, prefix_len) = prefix.map_or((0, 0), |p| (seqs[p].start, seqs[p].end - seqs[p].start));
+            seqs.push(velox_core::backend::PrefixSeq { start: at, end: at + len, prefix_start, prefix_len });
+            at += len;
+        }
+        let tokens = at as usize;
+        let shape = velox_core::backend::SeqsAttnShape { tokens, heads, kv_heads, head_dim: d };
+        let q = self.rng.vec(tokens * heads * d, 1.0);
+        let (k, v) = (self.rng.vec(tokens * kv_heads * d, 1.0), self.rng.vec(tokens * kv_heads * d, 1.0));
+        let mut want = vec![0.0; tokens * heads * d];
+        CpuBackend.attention_prefix_seqs(&q, &k, &v, &mut want, &seqs, shape)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(tokens * heads * d)?;
+        self.b.attention_prefix_seqs(&qd, &kd, &vd, &mut od, &seqs, shape)?;
+        let got = fetch(self.b, &od, tokens * heads * d)?;
+        self.record(
+            format!("attention_prefix_seqs {spec:?} heads {heads}/{kv_heads} x {d}"),
+            None,
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
     /// `rope_cos_sin` then `qk_norm_rope_kv` (fused q | k | v rows into scattered pool rows) against
     /// the CPU oracle; untouched pool rows must stay as they were.
     fn qkv_rope_pool(
@@ -2845,15 +3135,50 @@ impl<B: Backend> Suite<'_, B> {
         rows: usize,
         k: usize,
         policy: ActPolicy,
+        down_policy: ActPolicy,
+    ) -> Result<()> {
+        self.moe_experts_in(
+            gate_fmt,
+            down_fmt,
+            experts,
+            width,
+            hidden,
+            rows,
+            k,
+            policy,
+            down_policy,
+            false,
+        )
+    }
+
+    /// [`Self::moe_experts`] with the records in system RAM (packed matrices), or with
+    /// `device_records` in device memory with each matrix 256-aligned in its record (the Qwen4
+    /// loader's layout).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_in(
+        &mut self,
+        gate_fmt: WeightFormat,
+        down_fmt: WeightFormat,
+        experts: usize,
+        width: usize,
+        hidden: usize,
+        rows: usize,
+        k: usize,
+        policy: ActPolicy,
+        down_policy: ActPolicy,
+        device_records: bool,
     ) -> Result<()> {
         let gb = gate_fmt.payload_bytes(width, hidden);
         let db = down_fmt.payload_bytes(hidden, width);
-        let record_bytes = (2 * gb + db).div_ceil(16) * 16;
+        let al = |x: usize| if device_records { x.div_ceil(256) * 256 } else { x };
+        let offs = [0, al(gb), 2 * al(gb)];
+        let record_bytes = (offs[2] + db).div_ceil(16) * 16;
         let mut records = vec![0u8; experts * record_bytes];
         for rec in records.chunks_exact_mut(record_bytes) {
             rec[..gb].copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
-            rec[gb..2 * gb].copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
-            rec[2 * gb..2 * gb + db].copy_from_slice(&random_weight(
+            rec[offs[1]..offs[1] + gb]
+                .copy_from_slice(&random_weight(&mut self.rng, gate_fmt, width, hidden));
+            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(
                 &mut self.rng,
                 down_fmt,
                 hidden,
@@ -2892,12 +3217,16 @@ impl<B: Backend> Suite<'_, B> {
             k,
         };
         let (gate, up, down) = (
-            mat(gate_fmt, 0, width, hidden),
-            mat(gate_fmt, gb, width, hidden),
-            mat(down_fmt, 2 * gb, hidden, width),
+            mat(gate_fmt, offs[0], width, hidden),
+            mat(gate_fmt, offs[1], width, hidden),
+            mat(down_fmt, offs[2], hidden, width),
         );
         let (rd, sd, md) = (
-            self.b.upload_bytes_host(&records)?,
+            if device_records {
+                self.b.upload_bytes(&records)?
+            } else {
+                self.b.upload_bytes_host(&records)?
+            },
             self.b.upload_bytes(&slots)?,
             self.b.upload(&map)?,
         );
@@ -2913,8 +3242,10 @@ impl<B: Backend> Suite<'_, B> {
             up,
             down,
             act: policy,
+            down_act: down_policy,
         };
         let act = self.b.moe_experts_act(&bank, rows);
+        let down_act = bank.down_quant(act);
         let want = moe_reference(
             &records,
             record_bytes,
@@ -2923,7 +3254,7 @@ impl<B: Backend> Suite<'_, B> {
             &weights,
             &x,
             k,
-            act,
+            (act, down_act),
         )?;
         let (xd, idd, wd) = (
             self.b.upload(&x)?,
@@ -2936,9 +3267,10 @@ impl<B: Backend> Suite<'_, B> {
             .moe_experts(&xd, &idd, &wd, &bank, &mut yd, &mut scratch, rows, k)?;
         let got = fetch(self.b, &yd, rows * hidden)?;
         let name = format!(
-            "moe_experts {}/{} experts={experts} [{width},{hidden}] rows={rows} k={k}{}",
+            "moe_experts {}/{} experts={experts} [{width},{hidden}] rows={rows} k={k}{}{}",
             gate_fmt.name(),
             down_fmt.name(),
+            if device_records { " device records" } else { "" },
             if act == ActQuant::Exact {
                 ""
             } else {
@@ -2986,28 +3318,20 @@ impl<B: Backend> Suite<'_, B> {
         dim: usize,
         rotary_dim: usize,
     ) -> Result<()> {
-        let s = QsaPoolShape {
-            block0,
-            blocks,
-            ratio,
-            dim,
-            rotary_dim,
-            theta: 1e7,
-            eps: 1e-6,
-        };
+        let s = QsaPoolShape::dense(block0, blocks, ratio, dim, rotary_dim, 1e7, 1e-6);
         let end = block0 + blocks;
         let raw = self.rng.vec(end * ratio * dim, 2.0);
         let w = self.rng.vec(dim, 1.5);
         let pooled0 = self.rng.vec(end * dim, 1.0);
         let mut want = pooled0.clone();
-        CpuBackend.qsa_pool(&raw, &w, &mut want, s)?;
+        CpuBackend.qsa_pool(&raw, &w, None, &mut want, s)?;
         let (rd, wd) = (self.b.upload(&raw)?, self.b.upload(&w)?);
         let mut pd = self.b.upload(&pooled0)?;
-        self.b.qsa_pool(&rd, &wd, &mut pd, s)?;
+        self.b.qsa_pool(&rd, &wd, None, &mut pd, s)?;
         let got = fetch(self.b, &pd, end * dim)?;
         let name =
             format!("qsa_pool blocks {block0}+{blocks} ratio={ratio} dim={dim} rot={rotary_dim}");
-        // Normalised values of a few units rotated by f32 angles of up to ~300 rad.
+        // Normalised values of a few units; the rotation uses the f64-reduced phase.
         self.record(name, Some(Op::QsaPool), &got, &want, 5e-5);
         Ok(())
     }
@@ -3065,7 +3389,7 @@ impl<B: Backend> Suite<'_, B> {
             kv: KvFormat::F32,
             ..s
         };
-        let precision = self.b.attention_precision(s);
+        let precision = self.b.attention_sparse_precision(&s);
         let mut qr = q.clone();
         round_attention_inputs(&mut qr, &mut kr, &mut vr, f32_shape, precision);
         let mut want = vec![0.0; q_len];
@@ -3597,6 +3921,179 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `sigmoid_scale_rows_add` against the CPU reference and, exactly, against the backend's own
+    /// `sigmoid_scale_rows` then `add`.
+    fn sigmoid_scale_rows_add(&mut self, s: RowGateShape) -> Result<()> {
+        let n = s.rows * s.dim;
+        let glen = (s.rows - 1) * s.gate_stride + s.gate_offset + 1;
+        let (x, g, a) = (
+            self.rng.vec(n, 2.0),
+            self.rng.vec(glen, 4.0),
+            self.rng.vec(n, 3.0),
+        );
+        let mut want = x.clone();
+        CpuBackend.sigmoid_scale_rows_add(&mut want, &g, &a, s)?;
+        let (gd, ad) = (self.b.upload(&g)?, self.b.upload(&a)?);
+        let mut xd = self.b.upload(&x)?;
+        self.b.sigmoid_scale_rows_add(&mut xd, &gd, &ad, s)?;
+        let got = fetch(self.b, &xd, n)?;
+        let name = format!("sigmoid_scale_rows_add {}x{}", s.rows, s.dim);
+        self.record(
+            name.clone(),
+            Some(Op::SigmoidScaleRowsAdd),
+            &got,
+            &want,
+            1e-6,
+        );
+        let mut ud = self.b.upload(&x)?;
+        self.b.sigmoid_scale_rows(&mut ud, &gd, s)?;
+        self.b.add(&mut ud, &ad, n)?;
+        let unfused = fetch(self.b, &ud, n)?;
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::SigmoidScaleRowsAdd),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `rms_norm_sigmoid_gated` against the CPU reference and, exactly, against the backend's own
+    /// `rms_norm` then `sigmoid_mul`.
+    fn rms_norm_sigmoid_gated(&mut self, rows: usize, dim: usize, kind: NormKind) -> Result<()> {
+        let n = rows * dim;
+        let (x, w, g0) = (
+            self.rng.vec(n, 2.0),
+            self.rng.vec(dim, 0.5),
+            self.rng.vec(n, 4.0),
+        );
+        let mut want = g0.clone();
+        CpuBackend.rms_norm_sigmoid_gated(&x, &w, &mut want, rows, dim, 1e-6, kind)?;
+        let (xd, wd) = (self.b.upload(&x)?, self.b.upload(&w)?);
+        let mut gd = self.b.upload(&g0)?;
+        self.b
+            .rms_norm_sigmoid_gated(&xd, &wd, &mut gd, rows, dim, 1e-6, kind)?;
+        let got = fetch(self.b, &gd, n)?;
+        let name = format!("rms_norm_sigmoid_gated {rows}x{dim} {kind:?}");
+        self.record(
+            name.clone(),
+            Some(Op::RmsNormSigmoidGated),
+            &got,
+            &want,
+            1e-5,
+        );
+        let g0d = self.b.upload(&g0)?;
+        let mut yd = self.b.alloc(n)?;
+        self.b.rms_norm(&xd, &wd, &mut yd, rows, dim, 1e-6, kind)?;
+        self.b.sigmoid_mul(&mut yd, &g0d, n)?;
+        let unfused = fetch(self.b, &yd, n)?;
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::RmsNormSigmoidGated),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `norm_rope` over `parts` column blocks `(x_ld, x_col, heads, head_dim, norm, rope)` of
+    /// per-part inputs (an extra `pad` slots before each output), against the CPU reference and,
+    /// exactly, against the backend's own split / norm / rope / copy.
+    #[allow(clippy::type_complexity)]
+    fn norm_rope(
+        &mut self,
+        parts: &[(usize, usize, usize, usize, Option<NormKind>, bool)],
+        shape: NormRopeShape,
+        pad: usize,
+    ) -> Result<()> {
+        let t = shape.tokens;
+        let mut host = Vec::new();
+        for &(ld, _, _, head_dim, _, _) in parts {
+            host.push((self.rng.vec(t * ld, 2.0), self.rng.vec(head_dim, 0.5)));
+        }
+        let outs: Vec<usize> = parts.iter().map(|p| pad + t * p.2 * p.3).collect();
+        let fill = self.rng.vec(outs.iter().copied().max().unwrap_or(1), 1.0);
+        let mut want: Vec<Vec<f32>> = outs.iter().map(|&n| fill[..n].to_vec()).collect();
+        {
+            let mut cpu: Vec<NormRopePart<'_, '_, Vec<f32>>> = Vec::new();
+            for ((&(ld, col, heads, head_dim, norm, rope), (x, w)), y) in
+                parts.iter().zip(&host).zip(want.iter_mut())
+            {
+                cpu.push(NormRopePart {
+                    x,
+                    x_ld: ld,
+                    x_col: col,
+                    norm: norm.map(|k| (w, k)),
+                    y,
+                    y_offset: pad,
+                    heads,
+                    head_dim,
+                    rope,
+                });
+            }
+            CpuBackend.norm_rope(&mut cpu, shape)?;
+        }
+        let dev: Vec<(B::Buffer, B::Buffer)> = host
+            .iter()
+            .map(|(x, w)| Ok((self.b.upload(x)?, self.b.upload(w)?)))
+            .collect::<Result<_>>()?;
+        let run = |composed: bool| -> Result<Vec<f32>> {
+            let mut ys: Vec<B::Buffer> = outs
+                .iter()
+                .map(|&n| self.b.upload(&fill[..n]))
+                .collect::<Result<_>>()?;
+            {
+                let mut ps: Vec<NormRopePart<'_, '_, B::Buffer>> = Vec::new();
+                for ((&(ld, col, heads, head_dim, norm, rope), (x, w)), y) in
+                    parts.iter().zip(&dev).zip(ys.iter_mut())
+                {
+                    ps.push(NormRopePart {
+                        x,
+                        x_ld: ld,
+                        x_col: col,
+                        norm: norm.map(|k| (w, k)),
+                        y,
+                        y_offset: pad,
+                        heads,
+                        head_dim,
+                        rope,
+                    });
+                }
+                if composed {
+                    velox_core::backend::norm_rope_composed(self.b, &mut ps, shape)?;
+                } else {
+                    self.b.norm_rope(&mut ps, shape)?;
+                }
+            }
+            let mut all = Vec::new();
+            for (y, &n) in ys.iter().zip(&outs) {
+                all.extend(fetch(self.b, y, n)?);
+            }
+            Ok(all)
+        };
+        let got = run(false)?;
+        let unfused = run(true)?;
+        let want: Vec<f32> = want.into_iter().flatten().collect();
+        let name = format!(
+            "norm_rope {} parts t={} r={} pos0={} pad={pad}",
+            parts.len(),
+            t,
+            shape.rotary_dim,
+            shape.pos0
+        );
+        self.record(name.clone(), Some(Op::NormRope), &got, &want, 1e-5);
+        self.record(
+            format!("{name} = unfused"),
+            Some(Op::NormRope),
+            &got,
+            &unfused,
+            0.0,
+        );
+        Ok(())
+    }
+
     /// Prefill then two decode steps through a two-layer stack, compared step by step.
     fn stack(&mut self, spec: &ModelSpec) -> Result<()> {
         let layers: Vec<HostLayer> = (0..spec.layers)
@@ -3637,7 +4134,7 @@ fn moe_reference(
     weights: &[f32],
     x: &[f32],
     k: usize,
-    act: ActQuant,
+    (act, down_act): (ActQuant, ActQuant),
 ) -> Result<Vec<f32>> {
     let (hidden, width) = (gate.k, gate.rows);
     let rows = x.len() / hidden;
@@ -3648,23 +4145,30 @@ fn moe_reference(
             .sum()
     };
     let mut y = vec![0.0f32; rows * hidden];
+    // Each expert decoded once (prefill cases route thousands of pairs).
+    let experts = records.len() / record_bytes;
+    let mut decoded: Vec<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> = vec![None; experts];
     for r in 0..rows {
         let mut xq = x[r * hidden..(r + 1) * hidden].to_vec();
         quantize_activations(&mut xq, hidden, act);
         let mut acc = vec![0f64; hidden];
         for j in 0..k {
             let e = ids[r * k + j].to_bits() as usize;
-            let rec = &records[e * record_bytes..(e + 1) * record_bytes];
-            let dec =
-                |m: &ExpertMatrix| decode_rows(m.format, &rec[m.offset..], m.rows, m.k, 0, m.rows);
-            let (g, u, dn) = (dec(&gate)?, dec(&up)?, dec(&down)?);
+            if decoded[e].is_none() {
+                let rec = &records[e * record_bytes..(e + 1) * record_bytes];
+                let dec = |m: &ExpertMatrix| {
+                    decode_rows(m.format, &rec[m.offset..], m.rows, m.k, 0, m.rows)
+                };
+                decoded[e] = Some((dec(&gate)?, dec(&up)?, dec(&down)?));
+            }
+            let (g, u, dn) = decoded[e].as_ref().unwrap();
             let mut h: Vec<f32> = (0..width)
                 .map(|i| {
                     let a = dot(&xq, &g[i * hidden..(i + 1) * hidden]);
                     (a / (1.0 + (-a).exp()) * dot(&xq, &u[i * hidden..(i + 1) * hidden])) as f32
                 })
                 .collect();
-            quantize_activations(&mut h, width, act);
+            quantize_activations(&mut h, width, down_act);
             let w = f64::from(weights[r * k + j]);
             for (c, a) in acc.iter_mut().enumerate() {
                 *a += w * dot(&h, &dn[c * width..(c + 1) * width]);
@@ -3675,6 +4179,18 @@ fn moe_reference(
         }
     }
     Ok(y)
+}
+
+/// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
+/// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
+pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    let mut s = Suite {
+        b,
+        rng: Rng::new(7),
+        results: Vec::new(),
+    };
+    qwen4_ops::cases(&mut s)?;
+    Ok(s.results)
 }
 
 pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
@@ -4613,35 +5129,54 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     {
         use velox_core::ggml::GgmlType::{Iq2S, Iq2Xxs, Q4K};
         use WeightFormat::{Bf16, Ggml, Nvfp4};
-        let a8 = ActPolicy::AllowA8;
+        let (a8, a16) = (ActPolicy::AllowA8, ActPolicy::A16Only);
         // Decode, a verify window and a prefill chunk where experts take several 64-row tiles.
-        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 24, 512, 256, 1, 10, a8)?;
-        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q4K), 24, 512, 256, 8, 6, a8)?;
-        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 12, 256, 512, 130, 4, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 24, 512, 256, 1, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q4K), 24, 512, 256, 8, 6, a8, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q4K), 12, 256, 512, 130, 4, a8, a8)?;
         // Odd widths (partial tiles everywhere) and bf16 records.
-        s.moe_experts(Bf16, Bf16, 7, 40, 70, 5, 3, ActPolicy::A16Only)?;
+        s.moe_experts(Bf16, Bf16, 7, 40, 70, 5, 3, a16, a16)?;
         // Qwen3.8-Flash-Next IQ2_XS geometry: IQ2_S / IQ2_XXS / IQ1_M gate and up, Q2_0 down,
         // at decode, verify and prefill widths.
         use velox_core::ggml::GgmlType::{Iq1M, Q2_0};
-        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 1, 10, a8)?;
-        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q2_0), 24, 640, 2560, 8, 10, a8)?;
-        s.moe_experts(Ggml(Iq1M), Ggml(Q2_0), 24, 640, 2560, 3, 10, a8)?;
-        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 40, 10, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 1, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2Xxs), Ggml(Q2_0), 24, 640, 2560, 8, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq1M), Ggml(Q2_0), 24, 640, 2560, 3, 10, a8, a8)?;
+        s.moe_experts(Ggml(Iq2S), Ggml(Q2_0), 24, 640, 2560, 40, 10, a8, a8)?;
         // Qwen3.6-35B-A3B: NVFP4 experts (width 512, hidden 2048, top-8) and its MTP head's
         // bf16 experts, at decode, verify and prefill widths.
         for rows in [1, 3, 40] {
-            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, ActPolicy::A16Only)?;
+            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a16, a16)?;
         }
-        s.moe_experts(Bf16, Bf16, 16, 512, 2048, 2, 8, ActPolicy::A16Only)?;
-        // TEMP (local only): NVFP4 experts under AllowA8, as ExpertCache::bank hands them.
+        s.moe_experts(Bf16, Bf16, 16, 512, 2048, 2, 8, a16, a16)?;
+        // NVFP4 experts under AllowA8 (the default ExpertCache::bank policy).
         for rows in [1, 2, 3, 4, 16, 17, 40, 130] {
-            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a8)?;
+            s.moe_experts(Nvfp4, Nvfp4, 16, 512, 2048, rows, 8, a8, a8)?;
         }
-        s.moe_experts(Nvfp4, Nvfp4, 300, 256, 512, 70, 10, a8)?;
+        s.moe_experts(Nvfp4, Nvfp4, 300, 256, 512, 70, 10, a8, a8)?;
+        // Qwen4-35B-A3B: NVFP4 experts under AllowA4 with the artifact's two calibrated divisors
+        // (x for gate and up, the SwiGLU product for down), at verify widths and around them.
+        let (a4x, a4h) = (
+            ActPolicy::AllowA4 { divisor: 3.25 },
+            ActPolicy::AllowA4 { divisor: 0.75 },
+        );
+        for rows in [1, 2, 5, 8, 16, 17, 40] {
+            s.moe_experts(Nvfp4, Nvfp4, 41, 512, 2048, rows, 8, a4x, a4h)?;
+        }
+        s.moe_experts(Nvfp4, Nvfp4, 41, 1024, 1024, 7, 10, a4x, a4h)?;
+        // The same in device records (every expert device-resident, some through slots): prefill
+        // widths take the native FP4 x FP4 grouped GEMMs (32-, 64- and 128-pair jobs), up to a
+        // whole 2048-token chunk over all 256 experts.
+        for rows in [16, 17, 40, 300] {
+            s.moe_experts_in(Nvfp4, Nvfp4, 41, 512, 2048, rows, 8, a4x, a4h, true)?;
+        }
+        for rows in [520, 2048] {
+            s.moe_experts_in(Nvfp4, Nvfp4, 256, 512, 2048, rows, 8, a4x, a4h, true)?;
+        }
         // The MTP head's IQ4_NL experts at decode, verify and prefill widths.
         use velox_core::ggml::GgmlType::Iq4Nl;
         for rows in [1, 2, 4, 16, 40] {
-            s.moe_experts(Ggml(Iq4Nl), Ggml(Iq4Nl), 24, 640, 2560, rows, 10, a8)?;
+            s.moe_experts(Ggml(Iq4Nl), Ggml(Iq4Nl), 24, 640, 2560, rows, 10, a8, a8)?;
         }
     }
     for (block0, blocks, ratio, dim, rot) in
@@ -4656,24 +5191,11 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         (40, 230, 128),
         (3, 2100, 2048),
     ] {
-        let sh = QsaSelectShape {
-            tokens,
-            heads: 4,
-            dim: 128,
-            pos0,
-            ratio: 4,
-            budget,
-        };
+        let sh = QsaSelectShape::dense_cache(tokens, 4, 128, pos0, 4, budget);
         s.qsa_select(sh)?;
     }
-    s.qsa_select(QsaSelectShape {
-        tokens: 7,
-        heads: 3,
-        dim: 40,
-        pos0: 61,
-        ratio: 3,
-        budget: 30,
-    })?;
+    s.qsa_select(QsaSelectShape::dense_cache(7, 3, 40, 61, 3, 30))?;
+    qwen4_ops::cases(&mut s)?;
     for kv in [
         KvFormat::F32,
         KvFormat::Bf16,
@@ -4808,6 +5330,14 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.qkv_rope_pool(&[0], 16, 8, 128)?;
     s.qkv_rope_pool(&[5, 130, 999, 4095, 17], 16, 8, 128)?;
     s.qkv_rope_pool(&[3, 1], 4, 1, 64)?;
+    // Packed sequences over shared prefixes (a reranker's pairs): a prefix across key-tile edges
+    // with suffixes of one row, a tile and more, a plain sequence between them, GQA 16 / 8 x 128;
+    // a narrow case and a head_dim without a tiled kernel (the host fallback). Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x9e5e));
+    s.prefix_seqs(&[(70, None), (1, Some(0)), (64, Some(0)), (130, Some(0)), (9, None), (33, Some(4))], 16, 8, 128)?;
+    s.prefix_seqs(&[(5, None), (3, Some(0)), (40, None), (2, Some(2))], 4, 1, 64)?;
+    s.prefix_seqs(&[(12, None), (7, Some(0))], 6, 2, 96)?;
+    s.rng = rng;
     for fmt in [KvFormat::Bf16, KvFormat::Fp8, KvFormat::Nvfp4] {
         s.pool_attention_q(fmt, &[1, 4, 129, 300], 16, 8, 128)?;
         s.pool_attention_q(fmt, &[2, 7], 4, 1, 64)?;
@@ -4825,6 +5355,176 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         pos0: 9_000,
         kv: KvFormat::F32,
     })?;
+    // k = 256 (Qwen4's HC up) past 64 rows: the tail blocks (6, 16 rows) take the narrow tiles,
+    // which need a K that k = 256 is not a multiple of. Was a 500 on a CUA prefill chunk. After
+    // the cases above so they keep their random inputs.
+    s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 70)?;
+    s.linear(WeightFormat::Fp8RowBf16, 64, 256, 0, 64, 80)?;
+    // Fused element-wise ops of the Qwen4 decode round (after the cases above so they keep their
+    // random inputs): the MoE shared gate + routed sum (router-fused gate column, a lone gate),
+    // the GDN sigmoid-gated norm (warp and block widths), and per-head norm + rotation of q, k
+    // and the QSA index q at 8 verify rows, the drafter's qkv split, its ring writes, and more
+    // parts than one launch takes.
+    s.sigmoid_scale_rows_add(RowGateShape {
+        rows: 8,
+        dim: 2048,
+        gate_offset: 256,
+        gate_stride: 257,
+    })?;
+    s.sigmoid_scale_rows_add(RowGateShape {
+        rows: 3,
+        dim: 100,
+        gate_offset: 0,
+        gate_stride: 1,
+    })?;
+    s.rms_norm_sigmoid_gated(8 * 32, 128, NormKind::Plain)?;
+    s.rms_norm_sigmoid_gated(3, 2000, NormKind::Offset)?;
+    let (off, plain) = (Some(NormKind::Offset), Some(NormKind::Plain));
+    let nr = |tokens, rotary_dim, pos0, theta| NormRopeShape {
+        tokens,
+        rotary_dim,
+        pos0,
+        theta,
+        eps: 1e-6,
+    };
+    s.norm_rope(
+        &[
+            (16 * 256, 0, 16, 256, off, true),
+            (2 * 256, 0, 2, 256, off, true),
+            (4 * 128, 0, 4, 128, plain, true),
+        ],
+        nr(8, 64, 18_000, 10_000_000.0),
+        0,
+    )?;
+    let qkv = 32 * 128 + 2 * 8 * 128;
+    s.norm_rope(
+        &[
+            (qkv, 0, 32, 128, plain, true),
+            (qkv, 32 * 128, 8, 128, plain, true),
+            (qkv, 32 * 128 + 8 * 128, 8, 128, None, false),
+        ],
+        nr(8, 128, 70_000, 10_000_000.0),
+        0,
+    )?;
+    s.norm_rope(
+        &[
+            (1024, 0, 8, 128, plain, true),
+            (1024, 0, 8, 128, None, false),
+        ],
+        nr(5, 128, 300, 1_000_000.0),
+        3 * 1024,
+    )?;
+    s.norm_rope(
+        &[
+            (40, 0, 2, 20, off, true),
+            (40, 0, 1, 40, plain, false),
+            (40, 4, 3, 12, None, true),
+            (40, 0, 5, 8, plain, true),
+            (40, 2, 1, 36, off, true),
+        ],
+        nr(3, 6, 7, 10_000.0),
+        5,
+    )?;
+    // Launch-count fusions of the Qwen4 verify round (after the cases above so they keep their
+    // random inputs): the shared expert's gate | up SwiGLU fused into one FP8 stream launch (8 and
+    // 16-token tiles, either half order, K split inside the CTA and over a cluster), bit for bit
+    // against the composed linear + swiglu; and the FP8 A16 GEMM at <= 8 tokens (activations
+    // rounded as each fragment loads) against the bf16 pre-pass width (9 tokens: same split).
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 2048, 512, 0, 13, false)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 1024, 96, 32, 5, true)?;
+    s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 256, 16, 0, 2, false)?;
+    s.linear_swiglu(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false, false)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 8192, 2048, 8192, 8, 9)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 6656, 1024, 6600, 3, 9)?;
+    // Grouped FP8 projections of one input at verify widths (one stream launch for a linears
+    // call; after the cases above so they keep their random inputs): Qwen4's attention q / gate /
+    // k / v / index key / index query and its GDN qkv / z with the bf16 a|b beside them, a K 4096
+    // pair, column ranges of one parent with ragged row counts, and more parts than one launch
+    // takes.
+    {
+        use WeightFormat::{Bf16, Fp8RowBf16 as F8};
+        let attn: &[&[(WeightFormat, usize, usize, usize)]] = &[
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 128, 0, 128)],
+            &[(F8, 512, 0, 512)],
+        ];
+        for m in [4, 8] {
+            s.linears(attn, 2048, m, ActPolicy::AllowA8, false)?;
+        }
+        let gdn: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 8192, 0, 8192)], &[(F8, 4096, 0, 4096)], &[(Bf16, 64, 0, 64)]];
+        for m in [2, 16] {
+            s.linears(gdn, 2048, m, ActPolicy::A16Only, false)?;
+        }
+        let out: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 2048, 0, 2048)], &[(F8, 256, 0, 256)]];
+        for m in [7, 16] {
+            s.linears(out, 4096, m, ActPolicy::AllowA8, false)?;
+        }
+        let ranges: &[&[(WeightFormat, usize, usize, usize)]] = &[
+            &[(F8, 300, 0, 40), (F8, 300, 40, 130), (F8, 300, 170, 130)],
+            &[(F8, 96, 0, 96)],
+        ];
+        s.linears(ranges, 1024, 5, ActPolicy::AllowA8, true)?;
+        let one: &[(WeightFormat, usize, usize, usize)] = &[(F8, 48, 0, 48)];
+        s.linears(&[one; 9], 512, 3, ActPolicy::AllowA8, false)?;
+    }
+    // The MoE shared expert's down projection fused into the routed experts' op (Qwen4: 256
+    // experts in the model, 41 here; shared width 512), at decode and verify widths, against the
+    // composed ops on the same backend.
+    {
+        let (a4x, a4h) = (
+            ActPolicy::AllowA4 { divisor: 3.25 },
+            ActPolicy::AllowA4 { divisor: 0.75 },
+        );
+        for rows in [1, 2, 4, 5, 8, 16] {
+            s.moe_experts_shared(41, 512, 2048, 512, rows, 8, a4x, a4h)?;
+        }
+    }
+    // attention_sparse over the NVFP4 cache at Qwen4-35B-A3B's shapes (16 / 2 x 256; after the
+    // cases above so they keep their random inputs): verify widths over long contexts with a
+    // selection of the full budget plus a tail, prefill chunks at and past the tensor-core width
+    // (selections at the budget and short ones with -1 entries), and one KV head.
+    for (tokens, pos0, sel_len) in [
+        (8, 20000, 2051),
+        (16, 12000, 2051),
+        (5, 30000, 2051),
+        (31, 3000, 2051),
+        (32, 5000, 2051),
+        (64, 3000, 2051),
+        (100, 2500, 700),
+    ] {
+        let sh = AttnShape {
+            tokens,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            pos0,
+            kv: KvFormat::Nvfp4,
+        };
+        s.attention_sparse(sh, sel_len)?;
+    }
+    for tokens in [3, 40] {
+        let sh = AttnShape {
+            tokens,
+            heads: 8,
+            kv_heads: 1,
+            head_dim: 256,
+            pos0: 600,
+            kv: KvFormat::Nvfp4,
+        };
+        s.attention_sparse(sh, 150)?;
+    }
+    // kv_store into NVFP4 caches at Qwen4-35B-A3B's shape (2 KV heads of 256), bit-exact: a
+    // decode row, a verify window and a prefill chunk (after the cases above so they keep their
+    // random inputs).
+    for (pos0, tokens) in [(4000, 1), (300, 8), (70, 300)] {
+        s.kv_store(KvFormat::Nvfp4, 2, 256, pos0, tokens)?;
+    }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);

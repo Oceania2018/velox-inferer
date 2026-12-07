@@ -722,6 +722,7 @@ VELOX_API int velox_portable_kv_load(const unsigned char* k_cache, const unsigne
 }
 
 // ---- attention_sparse ----
+// params: null, or device [k, v] staged by a graph step (the selection carries the positions).
 
 namespace {
 // One warp per (token, head) over the cache positions its selection lists (negative entries skipped).
@@ -729,7 +730,11 @@ template <int FMT, int PER>
 __global__ void kvq_sparse_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
                                   const unsigned char* __restrict__ v, const float* __restrict__ sel, int sel_len,
                                   float* __restrict__ out, int heads, int kv_heads, int head_dim, float scale,
-                                  float norm) {
+                                  float norm, const long long* __restrict__ pp) {
+    if (pp != nullptr) {
+        k = reinterpret_cast<const unsigned char*>(pp[0]);
+        v = reinterpret_cast<const unsigned char*>(pp[1]);
+    }
     const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
     const int kvh = h / (heads / kv_heads);
     const size_t q_off = (static_cast<size_t>(t) * heads + h) * head_dim;
@@ -768,35 +773,446 @@ __global__ void kvq_sparse_kernel(const float* __restrict__ q, const unsigned ch
     }
 }
 
+// The faster path, FlashAttention-style in SIMT: one CTA per (kv head, token, split) with one warp
+// per query head of the group. Tiles of 16 selected keys are decoded once per CTA into shared
+// memory; lane (key, half) forms half of one score, so the softmax reduces once per tile instead of
+// once per key; lanes then own output dims lane + 32p. Long selections are split across CTAs
+// (flash-decoding) and merged by kvq_sparse_merge_kernel. A partial is [m, l, acc[head_dim]] (acc not
+// yet divided by l).
+constexpr int kSparseTile = 16;
+
+template <int FMT, int PER>
+__global__ void kvq_sparse_split_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
+                                        const unsigned char* __restrict__ v, const float* __restrict__ sel,
+                                        int sel_len, float* __restrict__ out, float* __restrict__ part, int heads,
+                                        int kv_heads, int head_dim, float scale, float norm, int splits,
+                                        const long long* __restrict__ pp) {
+    constexpr int D = PER * VELOX_WARP;  // padded head dim
+    extern __shared__ float sm[];
+    float* ks = sm;                              // [tile][D + 1]
+    float* vs = ks + kSparseTile * (D + 1);      // [tile][D]
+    float* qs = vs + kSparseTile * D;            // [group][D]
+    __shared__ int js[kSparseTile];
+    if (pp != nullptr) {
+        k = reinterpret_cast<const unsigned char*>(pp[0]);
+        v = reinterpret_cast<const unsigned char*>(pp[1]);
+    }
+    const int group = heads / kv_heads, warps = group;
+    const int kvh = blockIdx.x, t = blockIdx.y, split = blockIdx.z;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP, h = kvh * group + warp;
+    const size_t q_off = (static_cast<size_t>(t) * heads + h) * head_dim;
+    const size_t rb = static_cast<size_t>(kv_row_bytes(FMT, head_dim));
+    {
+        float qr[PER];
+        kvq_load_query<FMT, PER>(q + q_off, true, head_dim, lane, scale, norm, qr);
+#pragma unroll
+        for (int p = 0; p < PER; ++p) qs[warp * D + lane + p * VELOX_WARP] = qr[p];
+    }
+    float acc[PER];
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const float* list = sel + static_cast<size_t>(t) * sel_len;
+    const int per = (sel_len + splits - 1) / splits;
+    const int i0 = split * per, i1 = min(sel_len, i0 + per);
+    const int key = lane % kSparseTile, half = lane / kSparseTile;
+    const float* qh = qs + warp * D;
+    for (int i = i0; i < i1; i += kSparseTile) {
+        __syncthreads();  // the previous tile is consumed (and qs written, on the first)
+        if (threadIdx.x < kSparseTile) {
+            const int at = i + threadIdx.x;
+            js[threadIdx.x] = at < i1 ? static_cast<int>(__float_as_uint(list[at])) : -1;
+        }
+        __syncthreads();
+        for (int r = warp; r < kSparseTile; r += warps) {
+            const int j = js[r];
+            float kx[PER], vx[PER];
+            if (j >= 0) {
+                const size_t row = (static_cast<size_t>(j) * kv_heads + kvh) * rb;
+                kv_load_lane<FMT, PER>(k + row, head_dim, lane, kx);
+                kv_load_lane<FMT, PER>(v + row, head_dim, lane, vx);
+            } else {
+#pragma unroll
+                for (int p = 0; p < PER; ++p) kx[p] = vx[p] = 0.0f;
+            }
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                ks[r * (D + 1) + lane + p * VELOX_WARP] = kx[p];
+                vs[r * D + lane + p * VELOX_WARP] = vx[p];
+            }
+        }
+        __syncthreads();
+        // Score of key `key`: this lane sums dims [half * D/2, (half + 1) * D/2).
+        float sc = 0.0f;
+        const float* kr = ks + key * (D + 1) + half * (D / 2);
+        const float* qp = qh + half * (D / 2);
+#pragma unroll 16
+        for (int c = 0; c < D / 2; ++c) sc = fmaf(qp[c], kr[c], sc);
+        sc += __shfl_xor_sync(0xffffffffu, sc, kSparseTile);
+        const bool valid = js[key] >= 0;
+        float tmax = valid ? sc : -INFINITY;
+        for (int o = kSparseTile / 2; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, o));
+        if (tmax == -INFINITY) continue;  // no key in this tile (block-uniform: js is shared)
+        const float m_new = fmaxf(m, tmax);
+        const float corr = expf(m - m_new);
+        const float pk = valid ? expf(sc - m_new) : 0.0f;
+        float psum = pk;
+        for (int o = kSparseTile / 2; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
+        l = l * corr + psum;
+#pragma unroll
+        for (int p = 0; p < PER; ++p) acc[p] *= corr;
+#pragma unroll 4
+        for (int r = 0; r < kSparseTile; ++r) {
+            const float pr = __shfl_sync(0xffffffffu, pk, r);
+#pragma unroll
+            for (int p = 0; p < PER; ++p) acc[p] = fmaf(pr, vs[r * D + lane + p * VELOX_WARP], acc[p]);
+        }
+        m = m_new;
+    }
+    if (splits > 1) {
+        float* dst = part + ((static_cast<size_t>(t) * heads + h) * splits + split) * (2 + head_dim);
+        if (lane == 0) {
+            dst[0] = m;
+            dst[1] = l;
+        }
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            const int d = lane + p * VELOX_WARP;
+            if (d < head_dim) dst[2 + d] = acc[p];
+        }
+        return;
+    }
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = l > 0.0f ? acc[p] / l : 0.0f;
+    if (KvRot<FMT>::v) kv_hadamard<PER>(acc, lane, norm);
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int d = lane + p * VELOX_WARP;
+        if (d < head_dim) out[q_off + d] = acc[p];
+    }
+}
+
+// Grouped prefill/decode path for head_dim D in {32, 64, 128, 256} and G = heads / kv_heads in {1, 2, 4,
+// 8}: 256 threads per (kv head, token, split). Tiles of 32 selected keys are decoded once into shared
+// memory; warp w scores keys 4w..4w+3 for all G heads (lane = key x eighth of the dims, float4 reads,
+// so each K value serves G heads; lane e reads float4 columns e, e + 8, ...); warp h < G runs the online softmax of head h over the tile; thread
+// d then accumulates output dim d of all G heads (each V value serves G heads). Partials as above.
+constexpr int kV2Keys = 32, kV2Threads = 256;
+
+template <int FMT, int PER, int G>
+__global__ void __launch_bounds__(kV2Threads)
+kvq_sparse_v2_kernel(const float* __restrict__ q, const unsigned char* __restrict__ k,
+                     const unsigned char* __restrict__ v, const float* __restrict__ sel, int sel_len,
+                     float* __restrict__ out, float* __restrict__ part, int heads, int kv_heads, float scale,
+                     float norm, int splits, const long long* __restrict__ pp) {
+    constexpr int D = PER * VELOX_WARP, KP = D + 4, E = D / 8;
+    extern __shared__ float4 sm4[];
+    float* ks = reinterpret_cast<float*>(sm4);  // [32][KP]
+    float* vs = ks + kV2Keys * KP;              // [32][D]
+    float* qs = vs + kV2Keys * D;               // [G][D]
+    float* ss = qs + G * D;                     // [G][32]: scores, then probabilities
+    __shared__ float s_m[G], s_l[G], s_corr[G];
+    __shared__ int js[kV2Keys];
+    if (pp != nullptr) {
+        k = reinterpret_cast<const unsigned char*>(pp[0]);
+        v = reinterpret_cast<const unsigned char*>(pp[1]);
+    }
+    const int kvh = blockIdx.x, t = blockIdx.y, split = blockIdx.z;
+    const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP;
+    const size_t rb = static_cast<size_t>(kv_row_bytes(FMT, D));
+    const size_t head0 = static_cast<size_t>(t) * heads + static_cast<size_t>(kvh) * G;
+    if (warp < G) {
+        float qr[PER];
+        kvq_load_query<FMT, PER>(q + (head0 + warp) * D, true, D, lane, scale, norm, qr);
+#pragma unroll
+        for (int p = 0; p < PER; ++p) qs[warp * D + lane + p * VELOX_WARP] = qr[p];
+    }
+    if (tid < G) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const float* list = sel + static_cast<size_t>(t) * sel_len;
+    const int per = (sel_len + splits - 1) / splits;
+    const int i0 = split * per, i1 = min(sel_len, i0 + per);
+    const int qkey = warp * 4 + lane / 8, eighth = lane % 8;
+    for (int i = i0; i < i1; i += kV2Keys) {
+        __syncthreads();
+        if (tid < kV2Keys) js[tid] = i + tid < i1 ? static_cast<int>(__float_as_uint(list[i + tid])) : -1;
+        __syncthreads();
+        for (int r = warp; r < kV2Keys; r += kV2Threads / VELOX_WARP) {
+            const int j = js[r];
+            float kx[PER], vx[PER];
+            if (j >= 0) {
+                const size_t row = (static_cast<size_t>(j) * kv_heads + kvh) * rb;
+                kv_load_lane<FMT, PER>(k + row, D, lane, kx);
+                kv_load_lane<FMT, PER>(v + row, D, lane, vx);
+            } else {
+#pragma unroll
+                for (int p = 0; p < PER; ++p) kx[p] = vx[p] = 0.0f;
+            }
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                ks[r * KP + lane + p * VELOX_WARP] = kx[p];
+                vs[r * D + lane + p * VELOX_WARP] = vx[p];
+            }
+        }
+        __syncthreads();
+        {
+            float sc[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h] = 0.0f;
+            // Lane `eighth` takes float4 columns eighth, eighth + 8, ...: the 8 lanes of a key read 128
+            // contiguous bytes, so neither K nor Q reads conflict.
+            const float4* kr = reinterpret_cast<const float4*>(ks + qkey * KP) + eighth;
+#pragma unroll
+            for (int c = 0; c < E / 4; ++c) {
+                const float4 kk = kr[c * 8];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qq = reinterpret_cast<const float4*>(qs + h * D)[c * 8 + eighth];
+                    sc[h] = fmaf(qq.x, kk.x, sc[h]);
+                    sc[h] = fmaf(qq.y, kk.y, sc[h]);
+                    sc[h] = fmaf(qq.z, kk.z, sc[h]);
+                    sc[h] = fmaf(qq.w, kk.w, sc[h]);
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+                for (int o = 1; o < 8; o <<= 1) sc[h] += __shfl_xor_sync(0xffffffffu, sc[h], o);
+            if (eighth == 0) {
+                const bool valid = js[qkey] >= 0;
+#pragma unroll
+                for (int h = 0; h < G; ++h) ss[h * kV2Keys + qkey] = valid ? sc[h] : -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (warp < G) {
+            const float x = ss[warp * kV2Keys + lane];
+            const float tmax = velox_warp_max(x);
+            const float m_old = s_m[warp];
+            float corr = 1.0f, p = 0.0f, m_new = m_old;
+            if (tmax != -INFINITY) {
+                m_new = fmaxf(m_old, tmax);
+                corr = expf(m_old - m_new);
+                p = x == -INFINITY ? 0.0f : expf(x - m_new);
+            }
+            const float psum = velox_warp_sum(p);
+            ss[warp * kV2Keys + lane] = p;
+            if (lane == 0) {
+                s_l[warp] = s_l[warp] * corr + psum;
+                s_m[warp] = m_new;
+                s_corr[warp] = corr;
+            }
+        }
+        __syncthreads();
+        if (tid < D) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] *= s_corr[h];
+#pragma unroll 2
+            for (int r = 0; r < kV2Keys; r += 4) {
+                const float v0 = vs[r * D + tid], v1 = vs[(r + 1) * D + tid];
+                const float v2 = vs[(r + 2) * D + tid], v3 = vs[(r + 3) * D + tid];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 p4 = reinterpret_cast<const float4*>(ss + h * kV2Keys)[r / 4];
+                    acc[h] = fmaf(p4.x, v0, acc[h]);
+                    acc[h] = fmaf(p4.y, v1, acc[h]);
+                    acc[h] = fmaf(p4.z, v2, acc[h]);
+                    acc[h] = fmaf(p4.w, v3, acc[h]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (splits > 1) {
+        if (tid < D) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                float* dst = part + ((head0 + h) * splits + split) * (2 + D);
+                dst[2 + tid] = acc[h];
+            }
+        }
+        if (tid < G) {
+            float* dst = part + ((head0 + tid) * splits + split) * (2 + D);
+            dst[0] = s_m[tid];
+            dst[1] = s_l[tid];
+        }
+        return;
+    }
+    if (!KvRot<FMT>::v) {
+        if (tid < D) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float l = s_l[h];
+                out[(head0 + h) * D + tid] = l > 0.0f ? acc[h] / l : 0.0f;
+            }
+        }
+        return;
+    }
+    // Rotated values: back through the Hadamard transform, one warp per head.
+    if (tid < D) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float l = s_l[h];
+            qs[h * D + tid] = l > 0.0f ? acc[h] / l : 0.0f;
+        }
+    }
+    __syncthreads();
+    if (warp < G) {
+        float x[PER];
+#pragma unroll
+        for (int p = 0; p < PER; ++p) x[p] = qs[warp * D + lane + p * VELOX_WARP];
+        kv_hadamard<PER>(x, lane, norm);
+#pragma unroll
+        for (int p = 0; p < PER; ++p) out[(head0 + warp) * D + lane + p * VELOX_WARP] = x[p];
+    }
+}
+
+// One once_flag per instantiation: the shared-memory opt-in is per kernel.
+template <int FMT, int PER, int G>
+void kvq_sparse_v2_launch(dim3 grid, size_t smem, const float* q, const unsigned char* k, const unsigned char* v,
+                          const float* sel, int sel_len, float* out, float* part, int heads, int kv_heads,
+                          float scale, float norm, int splits, const long long* pp) {
+    static std::once_flag once;
+    std::call_once(once, [smem] {
+        if (smem > 48 * 1024)
+            cudaFuncSetAttribute(kvq_sparse_v2_kernel<FMT, PER, G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem));
+    });
+    kvq_sparse_v2_kernel<FMT, PER, G><<<grid, kV2Threads, smem>>>(q, k, v, sel, sel_len, out, part, heads, kv_heads,
+                                                                   scale, norm, splits, pp);
+}
+
+// One warp per (token, head): combines the splits' partials.
+template <int FMT, int PER>
+__global__ void kvq_sparse_merge_kernel(const float* __restrict__ part, float* __restrict__ out, int rows,
+                                        int head_dim, int splits, float norm) {
+    const int r = blockIdx.x * (blockDim.x / VELOX_WARP) + threadIdx.x / VELOX_WARP;
+    const int lane = threadIdx.x % VELOX_WARP;
+    if (r >= rows) return;
+    const float* src = part + static_cast<size_t>(r) * splits * (2 + head_dim);
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, src[s * (2 + head_dim)]);
+    float acc[PER], l = 0.0f;
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = 0.0f;
+    if (mx != -INFINITY) {
+        for (int s = 0; s < splits; ++s) {
+            const float* ps = src + s * (2 + head_dim);
+            if (ps[0] == -INFINITY) continue;
+            const float w = expf(ps[0] - mx);
+            l += w * ps[1];
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                const int d = lane + p * VELOX_WARP;
+                if (d < head_dim) acc[p] += w * ps[2 + d];
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = l > 0.0f ? acc[p] / l : 0.0f;
+    if (KvRot<FMT>::v) kv_hadamard<PER>(acc, lane, norm);
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int d = lane + p * VELOX_WARP;
+        if (d < head_dim) out[static_cast<size_t>(r) * head_dim + d] = acc[p];
+    }
+}
+
+template <int FMT, int PER>
+int kvq_sparse_split(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
+                     float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm,
+                     const long long* pp) {
+    // Enough CTAs to fill the device, each with at least 64 selected keys.
+    const int ctas = tokens * kv_heads;
+    int splits = (512 + ctas - 1) / ctas;
+    splits = max(1, min(splits, sel_len / 64));
+    float* part = nullptr;
+    if (splits > 1) {
+        static VeloxScratch scratch;
+        const size_t bytes = static_cast<size_t>(tokens) * heads * splits * (2 + head_dim) * sizeof(float);
+        part = static_cast<float*>(scratch.get(bytes));
+        if (part == nullptr) return VELOX_ERR_UNSUPPORTED;
+    }
+    const int group = heads / kv_heads;
+    const int D = PER * VELOX_WARP;
+    if (head_dim == D && (group == 1 || group == 2 || group == 4 || group == 8)) {
+        const size_t smem2 =
+            (static_cast<size_t>(kV2Keys) * (2 * D + 4) + static_cast<size_t>(group) * (D + kV2Keys)) * sizeof(float);
+        const dim3 grid(kv_heads, tokens, splits);
+        switch (group) {
+            case 1: kvq_sparse_v2_launch<FMT, PER, 1>(grid, smem2, q, k, v, sel, sel_len, out, part, heads, kv_heads, scale, norm, splits, pp); break;
+            case 2: kvq_sparse_v2_launch<FMT, PER, 2>(grid, smem2, q, k, v, sel, sel_len, out, part, heads, kv_heads, scale, norm, splits, pp); break;
+            case 4: kvq_sparse_v2_launch<FMT, PER, 4>(grid, smem2, q, k, v, sel, sel_len, out, part, heads, kv_heads, scale, norm, splits, pp); break;
+            default: kvq_sparse_v2_launch<FMT, PER, 8>(grid, smem2, q, k, v, sel, sel_len, out, part, heads, kv_heads, scale, norm, splits, pp); break;
+        }
+        if (splits == 1) return velox_launch_status();
+        if (const int e = velox_launch_status()) return e;
+        const int rows = tokens * heads;
+        kvq_sparse_merge_kernel<FMT, PER><<<(rows + 3) / 4, 4 * VELOX_WARP>>>(part, out, rows, head_dim, splits, norm);
+        return velox_launch_status();
+    }
+    const size_t smem = (static_cast<size_t>(kSparseTile) * (2 * D + 1) + static_cast<size_t>(group) * D) * sizeof(float);
+    if (smem > 48 * 1024) {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            cudaFuncSetAttribute(kvq_sparse_split_kernel<FMT, PER>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 99 * 1024);
+        });
+    }
+    const dim3 grid(kv_heads, tokens, splits);
+    kvq_sparse_split_kernel<FMT, PER><<<grid, group * VELOX_WARP, smem>>>(
+        q, k, v, sel, sel_len, out, part, heads, kv_heads, head_dim, scale, norm, splits, pp);
+    if (splits == 1) return velox_launch_status();
+    if (const int e = velox_launch_status()) return e;
+    const int rows = tokens * heads;
+    kvq_sparse_merge_kernel<FMT, PER><<<(rows + 3) / 4, 4 * VELOX_WARP>>>(part, out, rows, head_dim, splits, norm);
+    return velox_launch_status();
+}
+
 template <int FMT>
 int kvq_sparse(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
-               float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm) {
+               float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm,
+               const long long* pp) {
+    if (heads / kv_heads <= 32 && tokens <= 65535) {
+        if (head_dim <= 32)
+            return kvq_sparse_split<FMT, 1>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+        if (head_dim <= 64)
+            return kvq_sparse_split<FMT, 2>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+        if (head_dim <= 128)
+            return kvq_sparse_split<FMT, 4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+        return kvq_sparse_split<FMT, 8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+    }
     const dim3 grid(heads, tokens);
     if (head_dim <= 32)
-        kvq_sparse_kernel<FMT, 1><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 1><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else if (head_dim <= 64)
-        kvq_sparse_kernel<FMT, 2><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 2><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else if (head_dim <= 128)
-        kvq_sparse_kernel<FMT, 4><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 4><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     else
-        kvq_sparse_kernel<FMT, 8><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm);
+        kvq_sparse_kernel<FMT, 8><<<grid, VELOX_WARP>>>(q, k, v, sel, sel_len, out, heads, kv_heads, head_dim, scale, norm, pp);
     return velox_launch_status();
 }
 }  // namespace
 
 VELOX_API int velox_portable_attention_sparse(const float* q, const unsigned char* k, const unsigned char* v,
                                               const float* sel, int sel_len, float* out, int tokens, int heads,
-                                              int kv_heads, int head_dim, float scale, int format, float norm) {
+                                              int kv_heads, int head_dim, float scale, int format, float norm,
+                                              const long long* params) {
     if (tokens > 65535 || head_dim > 256) return VELOX_ERR_UNSUPPORTED;
     switch (format) {
         case VELOX_KV_F32:
-            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_BF16:
-            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_FP8:
-            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         case VELOX_KV_NVFP4:
-            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm);
+            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
         default: return VELOX_ERR_UNSUPPORTED;
     }
 }

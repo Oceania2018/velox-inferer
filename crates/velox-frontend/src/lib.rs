@@ -5,6 +5,7 @@ pub mod clip;
 pub mod embed;
 pub mod image;
 pub mod plain;
+pub mod rerank;
 pub mod template;
 pub mod tool_calls;
 

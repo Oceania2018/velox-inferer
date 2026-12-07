@@ -489,8 +489,228 @@ pub fn decode_rows(
     Ok(out)
 }
 
+/// NF4 codebook (`nf4_g16_e4m3fn`) as f32 words, code 0 to 15.
+pub const NF4_CODEBOOK_WORDS: [u32; 16] = [
+    0xbf800000, 0xbf3239b1, 0xbf066b30, 0xbeca32a0, 0xbe91a24d, 0xbe3d353f, 0xbdba7871, 0x00000000,
+    0x3da2faff, 0x3e24cae3, 0x3e7c04dd, 0x3ead033a, 0x3ee1a4b8, 0x3f1007ab, 0x3f3913b3, 0x3f800000,
+];
+
+/// Valid E4M3FN scale bytes of an NF4 group (0..=126; 127 would be NaN).
+pub const NF4_SCALES: usize = 127;
+
+/// (integer significand, exponent) of a non-negative finite binary32 magnitude: value =
+/// significand · 2^exponent.
+fn binary32(magnitude: u32) -> (u64, i32) {
+    let e = magnitude >> 23;
+    if e == 0 {
+        (u64::from(magnitude), -149)
+    } else {
+        (u64::from(magnitude & 0x7f_ffff | 0x80_0000), e as i32 - 150)
+    }
+}
+
+fn bit_width(x: u64) -> i32 {
+    64 - x.leading_zeros() as i32
+}
+
+/// The BF16 magnitude word nearest (ties to even) to `numerator / denominator · 2^exponent`;
+/// NInfer's `rounded_ratio`. `None` when it overflows BF16.
+fn rounded_ratio(mut numerator: u64, mut denominator: u64, exponent: i32) -> Option<u16> {
+    let mut ratio_exponent = bit_width(numerator) - bit_width(denominator);
+    let below = if ratio_exponent >= 0 {
+        numerator < denominator << ratio_exponent
+    } else {
+        numerator << -ratio_exponent < denominator
+    };
+    if below {
+        ratio_exponent -= 1;
+    }
+    let power = ratio_exponent + exponent;
+    if power < -134 {
+        return Some(0);
+    }
+    if power > 127 {
+        return None;
+    }
+    let quantum = (power - 7).max(-133);
+    let shift = exponent - quantum;
+    if shift >= 0 {
+        numerator <<= shift;
+    } else {
+        denominator <<= -shift;
+    }
+    let mut value = numerator / denominator;
+    let remainder = numerator % denominator;
+    if 2 * remainder > denominator || (2 * remainder == denominator && value & 1 != 0) {
+        value += 1;
+    }
+    let word = if power < -126 {
+        value
+    } else {
+        (((power + 127) as u64) << 7) + value - 128
+    };
+    (word < 0x7f80).then_some(word as u16)
+}
+
+/// The NF4 decode table of one shard with f32 `divisor`: entry `s·16 + c` (scale byte `s <
+/// 127`, code `c`) is the BF16 round-to-nearest-even of the exact `codebook[c] · e4m3fn(s) /
+/// divisor` (signed zero kept), as an f32 holding that BF16 value. Bit-exact with NInfer's
+/// `make_nf4_bf16_lut`.
+pub fn nf4_lut(divisor: f32) -> Result<Vec<f32>> {
+    let bits = divisor.to_bits();
+    if bits == 0 || bits >= 0x7f80_0000 {
+        return Err(Error::Shape(format!(
+            "NF4 needs a positive finite divisor, got {divisor}"
+        )));
+    }
+    let (d_sig, d_exp) = binary32(bits);
+    let mut out = Vec::with_capacity(NF4_SCALES * 16);
+    for s in 0..NF4_SCALES as u32 {
+        let e = s >> 3;
+        let (s_sig, s_exp) = if e != 0 {
+            (u64::from(8 + (s & 7)), e as i32 - 10)
+        } else {
+            (u64::from(s & 7), -9)
+        };
+        for &word in &NF4_CODEBOOK_WORDS {
+            let (c_sig, c_exp) = binary32(word & 0x7fff_ffff);
+            let sign = ((word >> 16) & 0x8000) as u16;
+            let mag = if c_sig != 0 && s_sig != 0 {
+                rounded_ratio(c_sig * s_sig, d_sig, c_exp + s_exp - d_exp).ok_or_else(|| {
+                    Error::Shape(format!("NF4 LUT overflows BF16 (divisor {divisor})"))
+                })?
+            } else {
+                0
+            };
+            out.push(bf16_to_f32(sign | mag));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// Independent check of one LUT entry against the exact rational value `n / d · 2^e`: the
+    /// word must be its nearest BF16 (ties to even), including the halved spacing just below a
+    /// power of two.
+    fn assert_nearest_bf16(word: u16, n: u64, d: u64, e: i32) {
+        let field = i32::from(word >> 7);
+        let (m, q) = if field == 0 {
+            (i128::from(word & 0x7f), -133)
+        } else {
+            (i128::from(word & 0x7f | 0x80), field - 134)
+        };
+        // Units of a quarter of the word's spacing: w = 4m, value = vn / vd.
+        let sh = e - q + 2;
+        assert!(sh.abs() < 100, "shift {sh}");
+        let (vn, vd) = if sh >= 0 {
+            (i128::from(n) << sh, i128::from(d))
+        } else {
+            (i128::from(n), i128::from(d) << -sh)
+        };
+        let diff = vn - 4 * m * vd;
+        assert!(
+            diff.abs() <= 2 * vd,
+            "{word:#06x} is not nearest to {n}/{d}·2^{e}"
+        );
+        if diff.abs() == 2 * vd {
+            assert!(m % 2 == 0, "{word:#06x}: tie must go to even");
+        }
+        if diff < 0 && m == 128 && field > 1 {
+            // The predecessor is half a spacing away: within a quarter, or a tie to w (even).
+            assert!(-diff <= vd, "{word:#06x}: the predecessor is nearer");
+        }
+    }
+
+    fn scale_parts(s: u32) -> (u64, i32) {
+        let e = s >> 3;
+        if e != 0 {
+            (u64::from(8 + (s & 7)), e as i32 - 10)
+        } else {
+            (u64::from(s & 7), -9)
+        }
+    }
+
+    #[test]
+    fn nf4_lut_matches_exact_rationals() {
+        for divisor in [1.0f32, 0.37, 3.0e-3, 17.25, 1.0e-30, 6.0e3, 0.123_456_7] {
+            let lut = nf4_lut(divisor).unwrap();
+            assert_eq!(lut.len(), NF4_SCALES * 16);
+            let (d_sig, d_exp) = binary32(divisor.to_bits());
+            for s in 0..NF4_SCALES as u32 {
+                let (s_sig, s_exp) = scale_parts(s);
+                for (c, &cw) in NF4_CODEBOOK_WORDS.iter().enumerate() {
+                    let got = lut[s as usize * 16 + c].to_bits();
+                    assert_eq!(got & 0xffff, 0, "not a bf16 value");
+                    let word = (got >> 16) as u16;
+                    assert_eq!(word & 0x8000, ((cw >> 16) & 0x8000) as u16, "sign");
+                    let (c_sig, c_exp) = binary32(cw & 0x7fff_ffff);
+                    if c_sig == 0 || s_sig == 0 {
+                        assert_eq!(word & 0x7fff, 0);
+                    } else {
+                        assert_nearest_bf16(
+                            word & 0x7fff,
+                            c_sig * s_sig,
+                            d_sig,
+                            c_exp + s_exp - d_exp,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nf4_lut_keeps_signed_zero() {
+        let lut = nf4_lut(0.5).unwrap();
+        // Scale byte 0 is +0: negative codes give -0, positive codes +0.
+        assert_eq!(lut[0].to_bits(), 0x8000_0000);
+        assert_eq!(lut[6].to_bits(), 0x8000_0000);
+        assert_eq!(lut[15].to_bits(), 0);
+        // Code 7 is +0 at every scale.
+        assert!((0..NF4_SCALES).all(|s| lut[s * 16 + 7].to_bits() == 0));
+        // An underflowing product keeps its sign.
+        let tiny = nf4_lut(f32::MAX).unwrap();
+        assert_eq!(tiny[16 + 1].to_bits(), 0x8000_0000);
+        assert!(nf4_lut(0.0).is_err() && nf4_lut(-1.0).is_err() && nf4_lut(f32::NAN).is_err());
+    }
+
+    #[test]
+    fn nf4_lut_rounds_a_tie_to_even() {
+        // Pick a code, scale and divisor whose exact quotient has 9 significant bits ending in
+        // 1: exactly halfway between two BF16 values.
+        let mut checked = 0;
+        for (c, &cw) in NF4_CODEBOOK_WORDS.iter().enumerate() {
+            let (c_sig, _) = binary32(cw & 0x7fff_ffff);
+            if c_sig == 0 {
+                continue;
+            }
+            for s_sig in 9u64..16 {
+                for q in (257u64..512).step_by(2) {
+                    let prod = c_sig * s_sig;
+                    if prod % q != 0 || prod / q >= 1 << 24 {
+                        continue;
+                    }
+                    let divisor = (prod / q) as f32 * 2f32.powi(-20);
+                    let s = (8 << 3) | (s_sig - 8) as u32;
+                    let lut = nf4_lut(divisor).unwrap();
+                    let got = f64::from(lut[s as usize * 16 + c]);
+                    let exact = f64::from(f32::from_bits(cw)) * f64::from(e4m3fn_to_f32(s as u8))
+                        / f64::from(divisor);
+                    let ulp = 2f64.powi(exact.abs().log2().floor() as i32 - 7);
+                    let units = exact / ulp;
+                    assert_eq!(units.fract().abs(), 0.5, "not a tie");
+                    let lo = units.abs().floor();
+                    let even = if lo % 2.0 == 0.0 { lo } else { lo + 1.0 };
+                    assert_eq!(got, even.copysign(exact) * ulp, "code {c} q {q}");
+                    assert_ne!(got, exact);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "no tie found");
+    }
     #[test]
     fn nvfp4_encoding_round_trips_its_grid() {
         // Values on a block's representable grid decode back exactly; others within half a step.
