@@ -183,6 +183,16 @@ fn score_ride() -> bool {
 /// already turns answers around (2026-11-30 sweep), 52 stays close to all 64.
 const MIN_SYSTEMONE_LAYERS: usize = 52;
 
+/// Fewest decoder layers System One may score after on a model of `full` layers. Qwen4's forward
+/// has no early exit (and `VELOX_SYSTEMONE_LAYERS`' prod value is Qwen3.8-27B's), so every layer.
+fn min_systemone_layers(full: usize, qwen4: bool) -> usize {
+    if qwen4 {
+        full
+    } else {
+        MIN_SYSTEMONE_LAYERS
+    }
+}
+
 fn systemone_layers() -> Option<usize> {
     std::env::var("VELOX_SYSTEMONE_LAYERS")
         .ok()
@@ -1223,7 +1233,8 @@ where
         // What `Qwen35Text::score_windows` takes per pass, so per window.
         let score_cap = (sw.max_seqs() * SCORE_WINDOW).min(ws.max_tokens());
         let model_layers = model.cfg.layers.len();
-        let score_layers = systemone_layers().filter(|&n| n < model_layers);
+        // Qwen4 has no early exit (the prod default is Qwen3.8-27B's): every layer.
+        let score_layers = systemone_layers().filter(|&n| n < model_layers && model.cfg.qwen4.is_none());
         if let Some(n) = score_layers {
             eprintln!("System One scores after {n} of {model_layers} decoder layers (VELOX_SYSTEMONE_LAYERS)");
         }
@@ -5097,10 +5108,11 @@ where
         let t0 = Instant::now();
         // Early exit: the request's `layers`, else the server default, else every layer.
         let full = self.core.model.cfg.layers.len();
+        let min = min_systemone_layers(full, self.core.model.cfg.qwen4.is_some());
         let layers = match queries.first().and_then(|q| q.layers) {
-            Some(n) if !(MIN_SYSTEMONE_LAYERS..=full).contains(&n) => {
+            Some(n) if !(min..=full).contains(&n) => {
                 return Err(ApiError::invalid(format!(
-                    "layers must be between {MIN_SYSTEMONE_LAYERS} and {full}"
+                    "layers must be between {min} and {full}"
                 )))
             }
             Some(n) => n,
@@ -5288,6 +5300,14 @@ mod tests {
     fn prefix_length() {
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4, 5]), 2);
         assert_eq!(common_prefix(&[], &[1]), 0);
+    }
+
+    #[test]
+    fn systemone_early_exit_bounds_per_model() {
+        // Qwen3.8-27B (64 layers, Qwen3.5 stack): 52..=64, as before.
+        assert_eq!(min_systemone_layers(64, false), MIN_SYSTEMONE_LAYERS);
+        // Qwen4-35B-A3B (40 layers): no early exit, only its full depth.
+        assert_eq!(min_systemone_layers(40, true), 40);
     }
 
     #[test]
