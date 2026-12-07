@@ -12,6 +12,7 @@ mod generate;
 mod profile;
 mod prompt_debug;
 mod qwen4;
+mod rerank;
 mod replay;
 mod select;
 mod serve;
@@ -110,6 +111,19 @@ COMMANDS:
   embed-check             Qwen3-Embedding against a PyTorch reference, retrieval on pools, timings
       --artifact <.vi> [--ref <ref.json>] [--min-cos 0.99] [--pools <pools.json> --instruction <task>
       --min-recall32 <x>] [--bench N --bench-pools <pools.json> --bench-tokens 300] [--max-tokens 512]
+  import-qwen3-vl-reranker  Qwen3-VL-Reranker checkpoint (HF, BF16 safetensors) -> a standalone .vi with
+                          the qwen3_vl_rerank and vision components (serve --rerank-artifact)
+      --dir <dir> --output <.vi> [--fp8 none|text|all] (FP8-row matrices: none, the text decoder,
+      or decoder and vision tower; default all; the decoder's MLP down projections stay BF16
+      unless --fp8-down) [--name <id>]
+  import-qwen3-reranker   Qwen3-Reranker checkpoint (HF Qwen3ForCausalLM, BF16) -> a standalone .vi with the
+                          qwen3_vl_rerank component, text only (serve --text-rerank-artifact)
+      --dir <dir> --output <.vi> [--fp8 all|none] (FP8-row decoder matrices; default all; the MLP
+      down projections stay BF16 unless --fp8-down) [--name <id>]
+  rerank-check            Qwen3-VL-Reranker (or a text Qwen3-Reranker artifact) against a PyTorch reference (scores and token ids), timings
+      --artifact <.vi> [--ref <dir with ref.json and img/> --ref-json ref_fp32.json] [--max-delta 0.01] [--bench-pairs <ref dir>
+      --reps 10] [--eval-images <rr_ref_images.jsonl> --images-dir <dir> --instruction <text>]
+      [--eval-text <rr_ref_text.json>] [--out <scores.json>]
       --input <path> --output <path> [--to vi|ninfer] [--part-limit <bytes>]
   asr                     Qwen3-ASR on golden clips: stage timings and reference checks
       --gguf <Qwen3-ASR text .gguf> --mmproj <its mmproj .gguf> --golden <dir>
@@ -159,6 +173,13 @@ COMMANDS:
       --embed-artifact <.vi>    Qwen3-Embedding (import-qwen3-embedding): POST /v1/embeddings and System
                                 One rank prefilter (embedding top-k before the chat model grades)
       --embed-model-id <id>     /v1/embeddings model name (default: the embedding artifact's name)
+      --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
+                                questions and each_image noul questions with it (\"judge\": \"chat\" |
+                                \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:
+                                rerank); runs on the engine worker (docs/systemone.md)
+      --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): System One's text route
+                                for rank questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
+                                also those without \"judge\"); see docs/systemone.md
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -248,6 +269,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("vision-check") => vision_check::run(a),
         Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
         Some("embed-check") => embed::run(a),
+        Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),
+        Some("import-qwen3-reranker") => weights::import_qwen3_reranker(a),
+        Some("rerank-check") => rerank::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
         Some("serve-asr") => serve_asr::run(a),

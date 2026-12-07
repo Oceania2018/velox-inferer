@@ -1226,7 +1226,7 @@ pub fn import_with(
     // The vision tower (`model.visual.*`) when the checkpoint has one.
     let vision = match hf_cfg.get("vision_config") {
         Some(vc) if b.has("model.visual.patch_embed.proj.weight") => {
-            Some(vision_tower(&mut b, dir, vc)?)
+            Some(vision_tower(&mut b, dir, vc, false)?)
         }
         _ => None,
     };
@@ -1477,6 +1477,7 @@ fn read_piece(
 mod dspine;
 mod fgclip2;
 mod qwen3_embed;
+mod qwen3_vl_rerank;
 pub(crate) use fgclip2::encode_fp8_rows;
 #[cfg(test)]
 mod tests;
@@ -1484,6 +1485,7 @@ mod tests;
 pub use dspine::{import_dspine, DSpineQuant};
 pub use fgclip2::{import_fgclip2, ClipQuant};
 pub use qwen3_embed::import_qwen3_embedding;
+pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections
@@ -1622,10 +1624,11 @@ fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Resul
     Ok(())
 }
 
-/// The vision tower `model.visual.*` (Qwen3-VL ViT and merger) as velox's `vision/` bindings, all
-/// BF16 as stored, and the `vision` component (its config, the text component it feeds and the
-/// preprocessor resources). Returns the component.
-fn vision_tower(b: &mut Builder<'_>, dir: &Path, vc: &Value) -> Result<Value> {
+/// The vision tower `model.visual.*` (Qwen3-VL ViT, merger and DeepStack mergers) as velox's
+/// `vision/` bindings, and the `vision` component (its config, the text component it feeds and the
+/// preprocessor resources). Returns the component. Matrices are BF16 as stored, or with `fp8` the
+/// blocks' and mergers' matrices as FP8 rows (the patch embedding stays BF16).
+fn vision_tower(b: &mut Builder<'_>, dir: &Path, vc: &Value, fp8: bool) -> Result<Value> {
     let u = |k: &str| -> Result<u64> {
         vc.get(k)
             .and_then(Value::as_u64)
@@ -1692,6 +1695,9 @@ fn vision_tower(b: &mut Builder<'_>, dir: &Path, vc: &Value) -> Result<Value> {
         Ok(())
     };
     let one = |b: &mut Builder<'_>, name: &str, binding: &str, rows: u64| {
+        if fp8 {
+            return qwen3_embed::fp8_matrix(b, name, &[(binding, 0, rows)]);
+        }
         b.stacked(
             name,
             &[RowSrc::all(name.to_string())],
@@ -1718,15 +1724,17 @@ fn vision_tower(b: &mut Builder<'_>, dir: &Path, vc: &Value) -> Result<Value> {
     for i in 0..depth {
         let l = |s: &str| v(&format!("blocks.{i}.{s}"));
         let q = |s: &str| format!("vision/layers/{i}/{s}");
-        b.stacked(
-            &l("attn.qkv.weight"),
-            &[RowSrc::all(l("attn.qkv.weight"))],
-            &[
-                (&q("attention/query"), 0, h),
-                (&q("attention/key"), h, h),
-                (&q("attention/value"), 2 * h, h),
-            ],
-        )?;
+        let qkv = [
+            (q("attention/query"), 0, h),
+            (q("attention/key"), h, h),
+            (q("attention/value"), 2 * h, h),
+        ];
+        let qkv: Vec<(&str, u64, u64)> = qkv.iter().map(|(n, r, c)| (n.as_str(), *r, *c)).collect();
+        if fp8 {
+            qwen3_embed::fp8_matrix(b, &l("attn.qkv.weight"), &qkv)?;
+        } else {
+            b.stacked(&l("attn.qkv.weight"), &[RowSrc::all(l("attn.qkv.weight"))], &qkv)?;
+        }
         split(
             b,
             &l("attn.qkv.bias"),
@@ -1790,6 +1798,18 @@ fn vision_tower(b: &mut Builder<'_>, dir: &Path, vc: &Value) -> Result<Value> {
         &v("merger.linear_fc2.bias"),
         out as usize,
     )?;
+    // DeepStack mergers (Qwen3-VL): their norm runs over the merged token.
+    let deep = vc["deepstack_visual_indexes"].as_array().map_or(0, Vec::len);
+    for j in 0..deep {
+        let src = |s: &str| v(&format!("deepstack_merger_list.{j}.{s}"));
+        let dst = |s: &str| format!("vision/deepstack/{j}/{s}");
+        b.vector(&dst("norm_weight"), &src("norm.weight"), merged as usize)?;
+        b.vector(&dst("norm_bias"), &src("norm.bias"), merged as usize)?;
+        one(b, &src("linear_fc1.weight"), &dst("fc1"), merged)?;
+        b.vector(&dst("fc1_bias"), &src("linear_fc1.bias"), merged as usize)?;
+        one(b, &src("linear_fc2.weight"), &dst("fc2"), out)?;
+        b.vector(&dst("fc2_bias"), &src("linear_fc2.bias"), out as usize)?;
+    }
 
     let mut resources = Map::new();
     for name in ["preprocessor_config.json", "video_preprocessor_config.json"] {

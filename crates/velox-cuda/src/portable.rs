@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use velox_core::backend::PoolShape;
 use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
-use velox_core::backend::SeqsAttnShape;
+use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
@@ -2272,19 +2272,59 @@ extern "C" {
     ) -> i32;
 }
 
-/// `(first row, end row, sequence start)` of every query tile of `rows` rows: tiles cover each
-/// sequence's rows and never cross a sequence.
-pub fn seqs_tiles(starts: &[u32], rows: u32) -> Vec<u32> {
+/// The kernel's query tiles of `rows` rows over `seqs`: `(first row, end row, sequence start,
+/// prefix start, prefix end)` each, never crossing a sequence.
+pub fn seqs_tiles(seqs: &[PrefixSeq], rows: u32) -> Vec<u32> {
     let mut t = Vec::new();
-    for w in starts.windows(2) {
-        let mut a = w[0];
-        while a < w[1] {
-            let e = (a + rows).min(w[1]);
-            t.extend([a, e, w[0]]);
+    for sq in seqs {
+        let mut a = sq.start;
+        while a < sq.end {
+            let e = (a + rows).min(sq.end);
+            t.extend([a, e, sq.start, sq.prefix_start, sq.prefix_start + sq.prefix_len]);
             a = e;
         }
     }
     t
+}
+
+/// `starts` (sequence boundaries) as sequences without a prefix.
+fn plain_seqs(starts: &[u32]) -> Vec<PrefixSeq> {
+    starts
+        .windows(2)
+        .map(|w| PrefixSeq { start: w[0], end: w[1], prefix_start: 0, prefix_len: 0 })
+        .collect()
+}
+
+/// Runs the tiled kernel over `seqs`; `Ok(false)` when it has no kernel for the head size.
+fn seqs_kernel(q: &CudaBuffer, k: &CudaBuffer, v: &CudaBuffer, out: &mut CudaBuffer, seqs: &[PrefixSeq], s: SeqsAttnShape) -> Result<bool> {
+    // SAFETY: a constant.
+    let rows = unsafe { velox_portable_attention_seqs_tile_rows() } as u32;
+    let tiles = seqs_tiles(seqs, rows);
+    let bytes: Vec<u8> = tiles.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let t = stage(&bytes)?;
+    if graph_mode() == GraphMode::Replay {
+        return Ok(true);
+    }
+    // SAFETY: extents and sequences validated by the caller; t holds the tiles, each inside one
+    // sequence, prefixes inside the call's rows.
+    let r = unsafe {
+        velox_portable_attention_seqs(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            out.as_mut_ptr(),
+            t.cast(),
+            to_i32("tiles", tiles.len() / 5)?,
+            to_i32("heads", s.heads)?,
+            to_i32("kv_heads", s.kv_heads)?,
+            to_i32("head_dim", s.head_dim)?,
+        )
+    };
+    if r != -1 {
+        status(r, "portable attention_seqs")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Causal attention of sequences packed back to back (see
@@ -2299,30 +2339,8 @@ pub fn attention_causal_seqs(
     s: SeqsAttnShape,
 ) -> Result<()> {
     check::attention_causal_seqs(q.len(), k.len(), v.len(), out.len(), starts, &s)?;
-    // SAFETY: a constant.
-    let rows = unsafe { velox_portable_attention_seqs_tile_rows() } as u32;
-    let tiles = seqs_tiles(starts, rows);
-    let bytes: Vec<u8> = tiles.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let t = stage(&bytes)?;
-    if graph_mode() == GraphMode::Replay {
+    if seqs_kernel(q, k, v, out, &plain_seqs(starts), s)? {
         return Ok(());
-    }
-    // SAFETY: extents and starts validated above; t holds the tiles, each inside one sequence.
-    let r = unsafe {
-        velox_portable_attention_seqs(
-            q.as_ptr(),
-            k.as_ptr(),
-            v.as_ptr(),
-            out.as_mut_ptr(),
-            t.cast(),
-            to_i32("tiles", tiles.len() / 3)?,
-            to_i32("heads", s.heads)?,
-            to_i32("kv_heads", s.kv_heads)?,
-            to_i32("head_dim", s.head_dim)?,
-        )
-    };
-    if r != -1 {
-        return status(r, "portable attention_causal_seqs");
     }
     let pool = PoolShape {
         rows: s.tokens,
@@ -2333,6 +2351,21 @@ pub fn attention_causal_seqs(
         kv: KvFormat::F32,
     };
     attention_ranges(q, k, v, out, &velox_core::backend::causal_seqs_ranges(starts), pool)
+}
+
+/// Packed sequences continuing shared prefixes (see
+/// [`velox_core::Backend::attention_prefix_seqs`]): the same tiled FP32 kernel, which first runs
+/// a tile's prefix keys; head sizes without it take the host default.
+pub fn attention_prefix_seqs(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    out: &mut CudaBuffer,
+    seqs: &[PrefixSeq],
+    s: SeqsAttnShape,
+) -> Result<bool> {
+    check::attention_prefix_seqs(q.len(), k.len(), v.len(), out.len(), seqs, &s)?;
+    seqs_kernel(q, k, v, out, seqs, s)
 }
 
 pub fn im2col_3x3s2(x: &CudaBuffer, y: &mut CudaBuffer, s: Im2colShape) -> Result<()> {

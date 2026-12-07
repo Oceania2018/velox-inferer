@@ -2202,6 +2202,37 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `attention_prefix_seqs` (packed sequences, some continuing a prefix packed earlier in the
+    /// call) against the CPU oracle. `spec`: per sequence its length and the index of the
+    /// sequence it continues (`None`: no prefix).
+    fn prefix_seqs(&mut self, spec: &[(u32, Option<usize>)], heads: usize, kv_heads: usize, d: usize) -> Result<()> {
+        let mut seqs: Vec<velox_core::backend::PrefixSeq> = Vec::new();
+        let mut at = 0u32;
+        for &(len, prefix) in spec {
+            let (prefix_start, prefix_len) = prefix.map_or((0, 0), |p| (seqs[p].start, seqs[p].end - seqs[p].start));
+            seqs.push(velox_core::backend::PrefixSeq { start: at, end: at + len, prefix_start, prefix_len });
+            at += len;
+        }
+        let tokens = at as usize;
+        let shape = velox_core::backend::SeqsAttnShape { tokens, heads, kv_heads, head_dim: d };
+        let q = self.rng.vec(tokens * heads * d, 1.0);
+        let (k, v) = (self.rng.vec(tokens * kv_heads * d, 1.0), self.rng.vec(tokens * kv_heads * d, 1.0));
+        let mut want = vec![0.0; tokens * heads * d];
+        CpuBackend.attention_prefix_seqs(&q, &k, &v, &mut want, &seqs, shape)?;
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&k)?, self.b.upload(&v)?);
+        let mut od = self.b.alloc(tokens * heads * d)?;
+        self.b.attention_prefix_seqs(&qd, &kd, &vd, &mut od, &seqs, shape)?;
+        let got = fetch(self.b, &od, tokens * heads * d)?;
+        self.record(
+            format!("attention_prefix_seqs {spec:?} heads {heads}/{kv_heads} x {d}"),
+            None,
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
     /// `rope_cos_sin` then `qk_norm_rope_kv` (fused q | k | v rows into scattered pool rows) against
     /// the CPU oracle; untouched pool rows must stay as they were.
     fn qkv_rope_pool(
@@ -5299,6 +5330,14 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.qkv_rope_pool(&[0], 16, 8, 128)?;
     s.qkv_rope_pool(&[5, 130, 999, 4095, 17], 16, 8, 128)?;
     s.qkv_rope_pool(&[3, 1], 4, 1, 64)?;
+    // Packed sequences over shared prefixes (a reranker's pairs): a prefix across key-tile edges
+    // with suffixes of one row, a tile and more, a plain sequence between them, GQA 16 / 8 x 128;
+    // a narrow case and a head_dim without a tiled kernel (the host fallback). Own seed.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x9e5e));
+    s.prefix_seqs(&[(70, None), (1, Some(0)), (64, Some(0)), (130, Some(0)), (9, None), (33, Some(4))], 16, 8, 128)?;
+    s.prefix_seqs(&[(5, None), (3, Some(0)), (40, None), (2, Some(2))], 4, 1, 64)?;
+    s.prefix_seqs(&[(12, None), (7, Some(0))], 6, 2, 96)?;
+    s.rng = rng;
     for fmt in [KvFormat::Bf16, KvFormat::Fp8, KvFormat::Nvfp4] {
         s.pool_attention_q(fmt, &[1, 4, 129, 300], 16, 8, 128)?;
         s.pool_attention_q(fmt, &[2, 7], 4, 1, 64)?;
