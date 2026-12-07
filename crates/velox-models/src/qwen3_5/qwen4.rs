@@ -1321,7 +1321,13 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(out)
     }
 
-    /// [`Self::mixed_step`] of a Qwen4 model: the prefill chunk, then each window's verify.
+    /// [`Self::mixed_step`] of a Qwen4 model: each window's verify, then the prefill chunk.
+    ///
+    /// The prefill runs last so that, as after the fused Qwen3.5 step, the workspace ends holding
+    /// the prompt's rows: a System One prompt without windows is answered off its last row after
+    /// this returns (`last_logprobs` reruns the head on `ws.last_row`). With the verify last, that
+    /// head read the other lane's verify state and the answers were noise. The chunk's DFlash
+    /// features go to rows `0..tp`, which `verify_batch_qwen4` leaves for it (`feat0 = tp`).
     #[allow(clippy::type_complexity)]
     pub(super) fn mixed_step_qwen4(
         &self,
@@ -1341,6 +1347,11 @@ impl<B: Backend> Qwen35Text<B> {
                 ps.pos, ps.capacity, ws.max_tokens
             )));
         }
+        let rows = if windows.is_empty() {
+            Vec::new()
+        } else {
+            self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, tp)?
+        };
         ps.prepare_kv(b, ps.pos, ps.pos + tp)?;
         for cp in prefill.snaps.iter_mut().filter(|cp| cp.pos == ps.pos) {
             ps.snapshot_into(b, cp)?;
@@ -1360,11 +1371,6 @@ impl<B: Backend> Qwen35Text<B> {
             Some(self.candidates(b, ws, k, limit)?)
         } else {
             None
-        };
-        let rows = if windows.is_empty() {
-            Vec::new()
-        } else {
-            self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, tp)?
         };
         Ok((cands, rows))
     }
