@@ -121,9 +121,9 @@ pub struct FileEntry {
 pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine"];
 
 /// Components served next to a chat model from an artifact of their own (`velox import-dspine`,
-/// `velox import-fgclip2`, `velox import-qwen3-embedding`): an artifact holding only these needs
-/// no `text` component.
-pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "fgclip2", "qwen3_embed"];
+/// `velox import-fgclip2`, `velox import-qwen3-embedding`, `velox import-qwen3-vl-reranker`): an
+/// artifact holding only these needs no `text` component.
+pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "fgclip2", "qwen3_embed", "qwen3_vl_rerank"];
 
 pub struct Artifact {
     pub path: PathBuf,
@@ -490,10 +490,12 @@ impl Artifact {
         // A drafter-only artifact (e.g. `velox import-dspine`) is served next to its target's,
         // as is an FG-CLIP 2 one (`velox import-fgclip2`) or a Qwen3-Embedding one
         // (`velox import-qwen3-embedding`).
+        // A reranker's artifact carries its own vision tower (targeting the reranker).
         let drafter_only = !comps.is_empty()
-            && comps
-                .keys()
-                .all(|k| SIDECAR_COMPONENTS.contains(&k.as_str()));
+            && comps.keys().all(|k| {
+                SIDECAR_COMPONENTS.contains(&k.as_str())
+                    || (k == "vision" && comps.contains_key("qwen3_vl_rerank"))
+            });
         if !comps.contains_key("text") && !drafter_only {
             return bad("components must include 'text'");
         }

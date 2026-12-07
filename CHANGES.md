@@ -54,6 +54,92 @@ Also new:
 Qwen3.8-27B: same accuracy and speed on a replay A/B against the rtx-5090-32g tip. Outputs differ
 only at rounding level, because the graph KV buckets now round up to a power of two.
 
+## 2026-12-06 · #96 · feat: text route for rank questions (Qwen3-Reranker + the chat model)
+`--text-rerank-artifact` (Qwen3-Reranker-0.6B, `velox import-qwen3-reranker`, FP8 with BF16 down
+projections: 0.53 GB on the device, 0.31 GB system RAM) gives rank questions asking for `"judge":
+"rerank"` a routed path without the embedding model: the text reranker scores every candidate (at
+most `VELOX_TEXT_MAX_CANDIDATES`, 1024; a request's prefilter is ignored and reported) while stage 0
+classifies the state beside it (one scoring pass, ~38 ms on production). `retrieve` -> the reranker
+alone (its probability, unverified); `exclude` / `reason` -> the chat model grades the reranker's top
+32 (`VELOX_TEXT_REASON_TOP`) and every other candidate scores `sigmoid(0.40 z + b)`, `b` fitted per
+request on those 32 (`VELOX_TEXT_ANCHOR_SLOPE`). Rank questions without `"judge"` (and `"chat"` ones)
+are unchanged unless `VELOX_TEXT_JUDGE=rerank`. On this route a question without its own `threshold`
+lists scores >= `VELOX_TEXT_THRESHOLD` (0.3; the chat path keeps 0.5). Stage 0 uses class definitions
+only and answers `retrieve` only at P >= 0.8 (`VELOX_TEXT_STAGE0_RETRIEVE_MIN`): on 50 labelled
+descriptions reasoning requests sent to the reranker alone 10/14 -> 0/14, real requests sent to the
+27B 0/61 -> 1/61. The 27B grades the 32 with one yes / no question each (`VELOX_TEXT_JUDGE_FORM=each`;
+`rank` keeps the rank question): agreement with luna on the top 32 0.69 -> 0.86, 94 -> 190 ms;
+slope 0.45 for this form. `retrieve` questions are graded too: the 27B judges the reranker's top
+24 (`VELOX_TEXT_RETRIEVE_TOP`; blind labels 0.867 -> 0.896 for retrieve, ~+120 ms); exclusions keep
+32 (`VELOX_TEXT_EXCLUDE_TOP`). Scoring windows that do not all fit a pass ride the prompt's last chunk
+in part (one pass fewer for the 32-candidate grading). The per-candidate questions get generic matching rules in
+their shared prefix (`VELOX_TEXT_JUDGE_WORDING=f`, the default; `a` restores the plain question): on a fresh
+description set never used for tuning, blind-label accuracy 0.815 -> 0.846 (retrieve 0.816 -> 0.825, exclude
+0.831 -> 0.870, reason 0.797 -> 0.851), equal to luna overall, no latency cost. The text reranker reads the short generic task as its Instruct
+instead of the question's long instructions (`VELOX_TEXT_RERANK_INSTRUCTION=question` restores them): its
+scores now match the official PyTorch Qwen3-Reranker within FP8 noise (they differed by mean 0.18-0.24),
+reranker-alone accuracy on the fresh label set 0.610 -> 0.772, and the reranker pass is shorter. Under the
+new scores `retrieve` questions grade the reranker's top 48 (`VELOX_TEXT_RETRIEVE_TOP`, was 24): live, 5
+paired tags, fresh overall 0.827 -> 0.839 (retrieve 0.845 -> 0.874), ~+120 ms; since rerank19 the default is 32
+(fresh 0.831, ~80 ms less than 48) and a question may set its own with `"pipeline": {"retrieve_top": N}` (0..64,
+0 = the reranker alone; applies when stage 0 says retrieve; echoed in `pipeline.retrieve_top`). each_image noul
+questions on the FG-CLIP route take `"pipeline": {"retrieve_top": 0..16, "reason_top": 0..64}` too (FG-CLIP's top
+images the 27B anchors on for retrieve, default 2; judges for exclude / reason, default 16; 0 = FG-CLIP alone),
+echoed in the answer; absent fields keep the defaults and the 256-prompt cap still applies. Offline vs the chat model over every candidate,
+P@8 / R@8: exclusions 0.42 / 0.42 (reranker alone) -> 1.00 / 0.92; synthetic work orders 0.64 / 0.56
+-> 0.95 / 0.82.
+
+## 2026-12-06 · #96 · fix: each_image choice puts the image first
+An each_image choice prompt was state, question and the whole option list, then the image, then the
+answer format, and its answers leaned on the option order (a polar bear read as "dog", the first
+option). Choice now uses the plain single-image prompt (image, then the text); score keeps its
+layout. Production, 30 COCO images each vs the plain single-image question at 512 px: choice 23 ->
+29/30 (question_first 27); score legacy 27/30 (mean abs(d score) 0.21) stays ahead of question_first
+25 (0.28) and image_first 25 (0.32). `"each_image_layout": "image_first" | "legacy" |
+"question_first"` overrides per question; noul is unchanged.
+
+## 2026-12-06 · #96 · feat: FG-CLIP route retrieve: the chat model anchors a calibrated score
+On the FG-CLIP + chat model route a `retrieve` description is no longer FG-CLIP's bare order: the chat
+model judges FG-CLIP's top 2 (`VELOX_PIPELINE_ANCHOR_TOP`), the higher P is the anchor, and every other
+image scores `sigmoid(logit(P_a) + 1.2 * (z - z_a))` from its raw FG-CLIP logit
+(`VELOX_PIPELINE_ANCHOR_SLOPE`); the top lists scores >= 0.5 (empty when nothing matches). Offline on
+40 COCO descriptions vs the chat model on all 256 images: precision@8 0.91 / recall@8 0.88 against
+0.88 / 0.68 for FG-CLIP's top 8. Operators only; the limit counts 2 prompts per retrieve question.
+
+## 2026-12-06 · #96 · feat: each_image without a reranker: FG-CLIP order, the chat model for exclusions and reasoning
+On a server without a reranker (or `VELOX_PIPELINE_IMAGES=clip27`), each_image noul questions asking
+for the reranker are understood by the chat model (stage 0) and ordered by FG-CLIP: `retrieve` answers
+FG-CLIP's top K unverified (no chat model), `exclude` / `reason` have the chat model judge the
+original description on FG-CLIP's top `VELOX_PIPELINE_REASON_TOP` (16; operators only, no request
+field changes it). Rank questions asking for the reranker go to the chat model; `"judge": "rerank"`
+without a reranker is no longer a 400.
+
+## 2026-12-06 · #96 · feat: System One routes reranker-judged questions by what the description asks
+An each_image question the reranker judges is first understood by the chat model (one scoring pass,
+36-96 ms; for an exclusion a 24-token split into what to show and what to exclude, ~120 ms; cached by
+text across requests, bounded by `VELOX_PIPELINE_UNDERSTAND_MS`). `retrieve`: the reranker alone, its
+top K unverified (production Flickr: gold top-1 0.887 vs 0.767 with the chat model verifying).
+`exclude` / `reason`: retrieval by the base (or the images least like what is excluded), and the chat
+model verifies the original description on exactly the reranker's top K (no backfill); only
+verified relevant items reach the top K (weak set precision@8 0.95 vs 0.56 reranker alone). Rank questions: the
+reranker alone unless `reasoning_top_k` > 0. `"pipeline": {"reasoning_top_k", "verify",
+"understand"}`; `VELOX_PIPELINE_K` (8), `_VERIFY` (1), `_UNDERSTAND`, `_UNDERSTAND_MS` (800). Above
+32 images the automatic image prefilter is a sampled cutoff: FG-CLIP's ranking in 10 segments, the
+reranker scores each head, segments kept until two consecutive heads score below 0.3 (at most 64
+images; `VELOX_RERANK_PROBE_SEGMENTS` / `_MIN` / `_MAX_KEEP`, request `prefilter.probe`).
+
+## 2026-12-06 · #96 · feat: Qwen3-VL-Reranker judges System One rank and each_image noul (`--rerank-artifact`)
+`velox import-qwen3-vl-reranker` makes a standalone .vi of Qwen3-VL-Reranker-2B (FP8 rows, MLP down
+projections BF16: 2.81 GB; 2.47 GB on the device, 0.62 GB in system RAM). With
+`--rerank-artifact` System One scores rank candidates and each_image noul images with it (pairs
+packed with shared prompt prefixes, images encoded once per request); answers keep their format.
+`"judge": "chat" | "rerank"` per question, default `VELOX_SYSTEMONE_JUDGE` (unset: rerank when
+loaded). Without an explicit prefilter, more than 64 rank candidates / 32 images get the embedding /
+FG-CLIP prefilter automatically (`VELOX_RERANK_AUTO_TEXT` / `_IMAGES`). Matches the official script
+(BF16 max |d score| 0.008 vs float32); on 150 Flickr queries gold top-1 0.900 vs the 27B's 0.813.
+New op `attention_prefix_seqs` (portable kernel shared with `attention_causal_seqs`). See
+docs/systemone.md.
+
 ## 2026-11-30 · #82 · feat: the System One log line shows the depth
 `[systemone] answered in X ms` (printed with `VELOX_DEBUG_PREFIX`) now ends with the decoder layers
 the answers were read after, e.g. `(56/64 layers)`. The prefix is unchanged.

@@ -887,6 +887,19 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.attention_causal_seqs(q, k, v, out, starts, s)
         })
     }
+    fn attention_prefix_seqs(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        out: &mut B::Buffer,
+        seqs: &[velox_core::backend::PrefixSeq],
+        s: velox_core::backend::SeqsAttnShape,
+    ) -> Result<()> {
+        self.time("attention_prefix_seqs", || {
+            self.inner.attention_prefix_seqs(q, k, v, out, seqs, s)
+        })
+    }
     fn im2col_3x3s2(
         &self,
         x: &B::Buffer,
