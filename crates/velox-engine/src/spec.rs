@@ -403,10 +403,11 @@ impl<B: Backend> DFlashDrafter<B> {
         row0: usize,
         t: usize,
     ) -> Result<()> {
-        if t > dm.cfg.window {
-            return Err(velox_core::Error::Shape(format!(
-                "prefill chunk of {t} rows exceeds the DFlash window"
-            )));
+        // Only the chunk's last `window` rows stay in the drafter's sliding window: earlier ones
+        // would be overwritten by them at once, so a longer chunk skips materializing them.
+        let w = dm.cfg.window;
+        if t > w {
+            return dm.materialize(b, &mut self.state, dw, ws, t - w, row0 + t - w, w);
         }
         dm.materialize(b, &mut self.state, dw, ws, 0, row0, t)
     }

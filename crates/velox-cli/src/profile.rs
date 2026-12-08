@@ -1028,6 +1028,26 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut B::Buffer,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, s)
+        })
+    }
     fn hc_combine(
         &self,
         res: &mut B::Buffer,
@@ -1122,6 +1142,26 @@ impl<B: Backend> Backend for Profiled<B> {
         self.time("rms_norm_sigmoid_gated", || {
             self.inner
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear", || {
+            self.inner.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
         })
     }
     fn norm_rope(

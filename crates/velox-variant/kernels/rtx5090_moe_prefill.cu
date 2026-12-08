@@ -19,9 +19,10 @@
 //     NVFP4 quantization (down's own divisor) are fused in the epilogue.
 //  3. pf_kernel<down>: tasks (job, 128 output rows) over the packed products. Each pair's
 //     contribution (times its routing weight) goes to its own row of a [pairs, hidden] buffer.
-//  4. pf_sum: y[t] = the token's contributions summed in route order. NInfer adds contributions
-//     into y with float atomics; here every sum has a fixed order, so results are deterministic
-//     (a pair's dot products never depend on which other pairs share its tiles).
+//  4. By default the down epilogue adds each contribution into y with float atomics (as NInfer),
+//     y zeroed first; the sum order, so the last bits, vary by run. VELOX_MOE_ATOMIC=0 instead
+//     writes each pair's row and pf_sum adds a token's contributions in route order
+//     (deterministic: a pair's dot products never depend on which other pairs share its tiles).
 //
 // Precision (ActQuant::Nvfp4): x (gate/up's divisor) and the SwiGLU product (down's divisor) are
 // quantized per 16 values exactly as velox_core::quant::quantize_activations, in the same f32
@@ -31,6 +32,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <mutex>
@@ -330,7 +332,8 @@ struct PfArgs {
     float in_div, prod_div;  // the input's divisor; gate: the product's
     uint8_t* product;        // gate: codes [packed, W / 2]
     uint8_t* product_scales; // gate: scales [packed, W / 16]
-    float* out;              // down: contributions [pairs, H]
+    float* out;              // down: contributions [pairs, H]; with atomic_k, y [rows, H]
+    int atomic_k;            // down, > 0: add each contribution into y[pair / atomic_k] (float atomics)
 };
 
 template <class S>
@@ -549,9 +552,15 @@ __device__ __forceinline__ void pf_emit_down(const PfArgs& a, const PfJob& job, 
             for (int n = 0; n < S::mmas_rows; ++n) {
                 const float x = sc(acc[m][0][n][2 * p]), y = sc(acc[m][0][n][2 * p + 1]);
                 const float z = __shfl_xor_sync(0xffffffffu, x, 1), w = __shfl_xor_sync(0xffffffffu, y, 1);
-                if (live && !(lane & 1))
-                    *reinterpret_cast<float4*>(a.out + dst * S::hidden + warp_row + n * 8 + (lane & 3) * 2) =
-                        make_float4(x, y, z, w);
+                if (live && !(lane & 1)) {
+                    if (a.atomic_k > 0)
+                        atomicAdd(reinterpret_cast<float4*>(a.out + dst / a.atomic_k * S::hidden + warp_row + n * 8 +
+                                                            (lane & 3) * 2),
+                                  make_float4(x, y, z, w));
+                    else
+                        *reinterpret_cast<float4*>(a.out + dst * S::hidden + warp_row + n * 8 + (lane & 3) * 2) =
+                            make_float4(x, y, z, w);
+                }
             }
         }
     }
@@ -586,9 +595,16 @@ __device__ __forceinline__ void pf_emit_coalesced(const PfArgs& a, const PfJob& 
 #pragma unroll
         for (int idx = lane; idx < 16 * (rows / 4); idx += 32) {
             const int lc = idx / (rows / 4), row = (idx % (rows / 4)) * 4, col = base + lc;
-            if (col < job.columns)
-                *reinterpret_cast<float4*>(a.out + static_cast<long long>(rows_of[col]) * S::hidden + first_row + row) =
-                    *reinterpret_cast<const float4*>(t + lc * stride + row);
+            if (col < job.columns) {
+                const float4 v = *reinterpret_cast<const float4*>(t + lc * stride + row);
+                if (a.atomic_k > 0)
+                    atomicAdd(reinterpret_cast<float4*>(a.out + static_cast<long long>(rows_of[col] / a.atomic_k) *
+                                                                    S::hidden + first_row + row),
+                              v);
+                else
+                    *reinterpret_cast<float4*>(a.out + static_cast<long long>(rows_of[col]) * S::hidden + first_row +
+                                               row) = v;
+            }
         }
         __syncwarp();
     }
@@ -989,7 +1005,17 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     a.coefs = wts;
     a.product = p + s.prod_codes;
     a.product_scales = p + s.prod_scales;
-    a.out = out;
+    // Contributions go straight into y with float atomics, as NInfer adds them: no [pairs, H] round
+    // trip and no pf_sum (cold 32K Qwen4 prefill 1,221 -> 1,149 ms; 12-session CUA replay 1022 / 915
+    // / 407 valid / same tool / clicks vs 1024 / 907 / 402). The summation order, so the last bits,
+    // vary by run. VELOX_MOE_ATOMIC=0: the deterministic per-pair rows and pf_sum.
+    static const bool atomic = [] {
+        const char* e = getenv("VELOX_MOE_ATOMIC");
+        return e == nullptr || e[0] != '0';
+    }();
+    a.out = atomic ? y : out;
+    a.atomic_k = atomic ? k : 0;
+    if (atomic) cudaMemsetAsync(y, 0, static_cast<size_t>(rows) * kPfHidden * sizeof(float));
     const long long off[3] = {gate_off, up_off, down_off};
     int e;
     switch (columns) {
@@ -998,6 +1024,7 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
         default: e = pf_run<128>(a, bank, off, s, p, gate_up_divisor, down_divisor); break;
     }
     if (e) return e;
+    if (atomic) return velox_launch_status();
     pf_sum<<<velox_grid_1d(static_cast<long long>(rows) * (kPfHidden / 4), 256), 256>>>(out, ids, rows, k, experts, y);
     return velox_launch_status();
 }

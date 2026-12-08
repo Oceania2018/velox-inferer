@@ -1533,6 +1533,27 @@ pub trait CudaKernels: Send + Sync {
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
+    /// [`Backend::hc_premix`]: [`Self::hc_lo`] then [`Self::hc_mix_up`]; variants fuse them at
+    /// prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -1599,6 +1620,25 @@ pub trait CudaKernels: Send + Sync {
         kind: NormKind,
     ) -> Result<()> {
         portable::rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+    }
+
+    /// [`Backend::rms_norm_sigmoid_gated_linear`]: the two ops; variants fuse them at prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
     }
 
     /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
@@ -2999,6 +3039,39 @@ impl Backend for CudaBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        self.timed("hc_premix", || {
+            self.kernels
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, shape)
+        })
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -3087,6 +3160,29 @@ impl Backend for CudaBackend {
         self.timed("rms_norm_sigmoid_gated", || {
             self.kernels
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
+        check::linear(gate.len, w, w.buf.len, y.len, tokens)?;
+        self.timed("rms_norm_sigmoid_gated_linear", || {
+            self.kernels.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
         })
     }
 
