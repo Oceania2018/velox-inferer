@@ -35,6 +35,16 @@ extern "C" {
         heads: i32,
         head_dim: i32,
     ) -> i32;
+    fn velox_4090_attention_full_seqs(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        seqs: i32,
+    ) -> i32;
     fn velox_4090_attention_prefill(
         q: *const f32,
         k: *const f32,
@@ -515,7 +525,27 @@ fn a16_fp8(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_A16FP8").is_none())
         && w.format == WeightFormat::Fp8RowBf16
         && (2..=A16_FP8_MAX_M).contains(&m)
-        && w.k % 256 == 0
+        && a16_fp8_blocks(m).all(|mb| w.k % a16_fp8_bk(mb) == 0)
+}
+
+/// Row counts of the launches `m` rows split into (blocks of A16_FP8_BLOCK_M, then the rest).
+/// Each block picks its own tile, so the K check must hold for every one of them (from
+/// rtx-5090-32g: at m = 70 the 6-row tail takes the m <= 16 tile, which refuses k = 256).
+fn a16_fp8_blocks(m: usize) -> impl Iterator<Item = usize> {
+    (0..m)
+        .step_by(A16_FP8_BLOCK_M)
+        .map(move |r0| (m - r0).min(A16_FP8_BLOCK_M))
+}
+
+/// K per stage of the tile rtx4090_a16_fp8.cu launches for `m` rows (KS x kWarpK = 64): 8 warps
+/// along K up to 16 rows (512), 4 up to 32 (256), 2 above (128). The kernel refuses any k that is
+/// not a multiple of it, and its entry guard wants k % 256.
+fn a16_fp8_bk(m: usize) -> usize {
+    if m <= 16 {
+        512
+    } else {
+        256
+    }
 }
 
 /// Batched speculative verify (up to 6 sequences x 16 rows) keeps the bf16-activation path: one
@@ -590,6 +620,27 @@ fn bf16_mma(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
 }
 
 const BF16_MMA_MIN_M: usize = 64;
+
+/// FP8 row-scaled weights past `a16_fp8`'s widths (the side models' prefill: the text reranker's
+/// 4096-row passes, FG-CLIP 2): bf16 tensor cores with the weight decoded exactly to bf16 as it is
+/// staged (rtx4090_bf16.cu, `velox_4090_linear_fp8_mma`). Ada's E4M3 MMA truncates, so no FP8
+/// activations; before this these shapes took the exact portable path. GPU time (ncu, unlocked
+/// clocks) at m = 4096: [3072, 1024] 1270 -> 278 us, [1024, 3072] 1380 -> 305, [2048, 1024] 844 ->
+/// 203, [1024, 2048] 878 -> 214. Below `FP8_MMA_MIN_TILES` 128 x 128 output tiles the grid does
+/// not fill the card and the portable split-K kernel wins ([1024, 3072] m = 128: 107 vs 64 us).
+/// `VELOX_NO_FP8_MMA=1` keeps every shape on the portable path (A/B).
+fn fp8_mma(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_FP8_MMA").is_none())
+        && w.format == WeightFormat::Fp8RowBf16
+        && m > A16_FP8_MAX_M
+        && w.k % 16 == 0
+        && m.div_ceil(128) * w.rows.div_ceil(128) >= FP8_MMA_MIN_TILES
+}
+
+/// Output tiles from which `fp8_mma` beats the portable path (measured: 16 tiles lose at K >= 2048,
+/// 24 win at [3072, 1024] m = 128, 42 vs 60 us).
+const FP8_MMA_MIN_TILES: usize = 24;
 
 /// IQ3_XXS at any token count: the weight-streaming bf16 kernels (prefill in 64-token tiles).
 fn skinny_iq3(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
@@ -915,6 +966,17 @@ extern "C" {
         x: *const f32,
         m: i32,
         w: *const u16,
+        k: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+        ldy: i64,
+    ) -> i32;
+    fn velox_4090_linear_fp8_mma(
+        x: *const f32,
+        m: i32,
+        w: *const u8,
+        parent_rows: i64,
         k: i64,
         row_begin: i64,
         rows: i32,
@@ -1440,6 +1502,44 @@ impl CudaKernels for Rtx4090Kernels {
         )
     }
 
+    /// Several sequences (images through FG-CLIP 2's tower, a System One window's images through
+    /// the chat model's) in one launch of the flash kernel, as on rtx-5090-32g; the default ran the
+    /// portable kernel, 80% of FG-CLIP 2's image encoding on this card.
+    fn attention_full_seqs(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: FullAttnShape,
+        seqs: usize,
+    ) -> Result<()> {
+        // A sequence's precision decides the path, as for one image on its own.
+        let one = FullAttnShape {
+            tokens: s.tokens / seqs.max(1),
+            ..s
+        };
+        if seqs == 0 || self.attention_full_precision(one) == AttnPrecision::Exact {
+            return portable::attention_full_seqs(q, k, v, out, s, seqs);
+        }
+        // SAFETY: extents validated by CudaBackend (check::attention_full_seqs).
+        status(
+            unsafe {
+                velox_4090_attention_full_seqs(
+                    q.as_ptr(),
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    out.as_mut_ptr(),
+                    to_i32("tokens", one.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    to_i32("seqs", seqs)?,
+                )
+            },
+            "rtx4090 attention_full_seqs",
+        )
+    }
+
     fn linear_act(&self, w: &WeightView<'_, CudaBuffer>, m: usize) -> ActQuant {
         if ggml_mmvq(w, m).is_some() {
             return ActQuant::Int8G32;
@@ -1471,9 +1571,12 @@ impl CudaKernels for Rtx4090Kernels {
         if skinny16_format(w, m).is_some() {
             return ActQuant::Bf16;
         }
+        if fp8_mma(w, m) {
+            return ActQuant::Bf16;
+        }
         // No E4M3 activations: Ada's E4M3 MMA truncates inside each k32 step (measured 6e-5
         // relative on one step, 2e-3 to 7e-2 over model K), past what ActQuant::Fp8Row promises.
-        // FP8 weights outside a16_fp8's widths take the exact portable path.
+        // FP8 weights outside a16_fp8 and fp8_mma (K not a multiple of 16) take the exact portable path.
         ActQuant::Exact
     }
 
@@ -2288,6 +2391,24 @@ impl CudaKernels for Rtx4090Kernels {
                         )?;
                     }
                     return Ok(());
+                }
+                if fp8_mma(w, m) {
+                    return status(
+                        unsafe {
+                            velox_4090_linear_fp8_mma(
+                                x.as_ptr(),
+                                mi,
+                                wp,
+                                pr,
+                                k,
+                                rb,
+                                rows,
+                                y.as_mut_ptr(),
+                                w.rows as i64,
+                            )
+                        },
+                        "rtx4090 linear fp8 mma",
+                    );
                 }
                 if a16_fp8(w, m) {
                     // The kernel takes up to 64 rows; larger m runs in blocks (activations [m, k],
