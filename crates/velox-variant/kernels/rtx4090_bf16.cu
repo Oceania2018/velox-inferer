@@ -154,3 +154,172 @@ VELOX_API int velox_4090_linear_bf16_mma(const float* x, int m, const uint16_t* 
                                          static_cast<int>(k), rows, y, ldy);
     return velox_launch_status();
 }
+
+// ---------------------------------------------------------------------------------------------
+// FP8 row-scaled weights (Fp8RowBf16) at prefill widths: y[m, rows] = bf16(x) . W^T x row scale.
+//
+// Ada's E4M3 MMA truncates inside each k32 step, so the activations stay bf16 (ActQuant::Bf16) and
+// the weight is decoded exactly to bf16 as it is staged: E4M3 has 3 mantissa bits, bf16 7. The row
+// scale multiplies in the epilogue. Before this kernel these shapes took the exact portable path
+// (the text reranker's 4096-row passes, FG-CLIP 2).
+//
+// Activations are rounded to bf16 once into grow-only scratch [m_pad, kp] (zero padded), so the
+// tile loads them with cp.async and every column block re-reads half the bytes (L2-resident at the
+// reranker's widths). Block: 128 tokens x 128 weight rows, 8 warps (2 along tokens x 4 along rows,
+// 64 x 32 each), K in steps of 32 double-buffered; weights through registers (16 bytes per thread).
+namespace {
+
+constexpr int kF8BM = 128, kF8BN = 128, kF8BK = 32, kF8Pad = 8, kF8Threads = 256;
+
+struct F8Smem {
+    __nv_bfloat16 a[2][kF8BM][kF8BK + kF8Pad];
+    __nv_bfloat16 b[2][kF8BN][kF8BK + kF8Pad];
+};
+
+// E4M3FN byte -> bf16 bits, exact: sign, exponent and mantissa moved into an f32's fields and
+// rebiased by 2^120 (an exponent field of 0, a subnormal E4M3, lands on an f32 subnormal of the
+// same scale), then truncated to bf16, which drops only zero bits. Weights carry no NaN.
+__device__ __forceinline__ uint32_t e4m3_to_bf16_bits(uint32_t b) {
+    const float f = __uint_as_float(((b & 0x80u) << 24) | ((b & 0x7fu) << 20)) * 0x1p120f;
+    return __float_as_uint(f) >> 16;
+}
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t word, int sh) {
+    return e4m3_to_bf16_bits((word >> sh) & 0xffu) | (e4m3_to_bf16_bits((word >> (sh + 8)) & 0xffu) << 16);
+}
+
+// x [m, k] f32 -> [m_pad, kp] bf16 (RNE), zero padded in both dimensions; four values per thread
+// (k % 16 == 0 and kp % 32 == 0, so a group of four is all inside k or all padding).
+__global__ void f8_act_bf16(const float4* __restrict__ x, int m, int k4, int m_pad, int kp4, uint2* __restrict__ y) {
+    const long long n = static_cast<long long>(m_pad) * kp4;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int r = static_cast<int>(i / kp4), c = static_cast<int>(i - static_cast<long long>(r) * kp4);
+        const float4 v = r < m && c < k4 ? x[static_cast<long long>(r) * k4 + c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+        y[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    }
+}
+
+__global__ void __launch_bounds__(kF8Threads)
+    fp8_gemm_kernel(const __nv_bfloat16* __restrict__ xb, int m, int kp, const uint8_t* __restrict__ w, int k,
+                    int rows, const uint16_t* __restrict__ scale, float* __restrict__ y, long long ldy) {
+    __shared__ __align__(16) F8Smem s;
+    const int m0 = blockIdx.x * kF8BM, n0 = blockIdx.y * kF8BN;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int wm = (warp % 2) * 64, wn = (warp / 2) * 32;
+    // Weights: 128 rows x 32 bytes, 16 bytes (16 values) per thread.
+    const int br = threadIdx.x / 2, bc = (threadIdx.x % 2) * 16;
+    const uint8_t* wsrc = w + static_cast<long long>(min(n0 + br, rows - 1)) * k + bc;
+    uint4 rb;
+    auto load_b = [&](int k0) {
+        rb = k0 + bc < k ? *reinterpret_cast<const uint4*>(wsrc + k0) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto store_b = [&](int buf) {
+        const uint32_t v[4] = {rb.x, rb.y, rb.z, rb.w};
+        uint32_t o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = e4m3x2_to_bf16x2(v[i / 2], (i % 2) * 16);
+        uint4* d = reinterpret_cast<uint4*>(&s.b[buf][br][bc]);
+        d[0] = make_uint4(o[0], o[1], o[2], o[3]);
+        d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+    };
+    // Activations: 128 rows x 32 bf16 = 512 chunks of 16 bytes, two per thread (rows m0.. exist in
+    // the padded scratch).
+    auto load_a = [&](int buf, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = threadIdx.x + i * kF8Threads, r = idx / 4, c = (idx % 4) * 8;
+            cp16(&s.a[buf][r][c], xb + static_cast<long long>(m0 + r) * kp + k0 + c);
+        }
+    };
+    // The mma accumulators restart every 1024 values and fold into `tot` with ordinary f32 adds.
+    float acc[4][4][4] = {}, tot[4][4][4] = {};
+    const int steps = kp / kF8BK;
+    load_a(0, 0);
+    cp_commit();
+    load_b(0);
+    store_b(0);
+    for (int st = 0; st < steps; ++st) {
+        const int cur = st & 1;
+        cp_wait0();
+        __syncthreads();
+        if (st + 1 < steps) {
+            load_a(cur ^ 1, (st + 1) * kF8BK);
+            cp_commit();
+            load_b((st + 1) * kF8BK);
+        }
+#pragma unroll
+        for (int kk = 0; kk < kF8BK; kk += 16) {
+            uint32_t af[4][4], bfr[2][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldsm_x4(af[i], &s.a[cur][wm + i * 16 + (lane % 16)][kk + (lane / 16) * 8]);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                ldsm_x4(bfr[j], &s.b[cur][wn + j * 16 + (lane % 8) + (lane / 16) * 8][kk + ((lane / 8) % 2) * 8]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    mma_bf16(acc[i][j], af[i], bfr[j / 2][(j % 2) * 2], bfr[j / 2][(j % 2) * 2 + 1]);
+        }
+        if (st + 1 < steps) store_b(cur ^ 1);
+        if ((st + 1) % (1024 / kF8BK) == 0 || st + 1 == steps) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        tot[i][j][q] += acc[i][j][q];
+                        acc[i][j][q] = 0.0f;
+                    }
+        }
+    }
+    const int g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = n0 + wn + j * 8 + 2 * t;
+        const float s0 = c < rows ? __uint_as_float(static_cast<uint32_t>(scale[c]) << 16) : 0.0f;
+        const float s1 = c + 1 < rows ? __uint_as_float(static_cast<uint32_t>(scale[c + 1]) << 16) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = m0 + wm + i * 16 + g + h * 8;
+                if (r >= m) continue;
+                if (c < rows) y[static_cast<long long>(r) * ldy + c] = tot[i][j][2 * h] * s0;
+                if (c + 1 < rows) y[static_cast<long long>(r) * ldy + c + 1] = tot[i][j][2 * h + 1] * s1;
+            }
+    }
+}
+
+// Grow-only and never freed (VeloxScratch): recorded CUDA graphs may still reference old buffers.
+VeloxScratch g_f8_act;
+
+}  // namespace
+
+// y[t * ldy + r] = bf16(x[t]) . W[row_begin + r] * scale[row_begin + r] for an Fp8RowBf16 weight
+// (E4M3FN payload [parent_rows, k], then at align256(parent_rows * k) one bf16 scale per row).
+// k % 16 == 0, 16-byte aligned x and weight rows (k % 16 and a 256-aligned payload give the latter);
+// VELOX_ERR_UNSUPPORTED otherwise.
+VELOX_API int velox_4090_linear_fp8_mma(const float* x, int m, const uint8_t* w, long long parent_rows, long long k,
+                                        long long row_begin, int rows, float* y, long long ldy) {
+    if (m < 1 || rows < 1 || k % 16 != 0 || k > (1 << 30) || row_begin + rows > parent_rows ||
+        reinterpret_cast<uintptr_t>(w) % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const dim3 grid((m + kF8BM - 1) / kF8BM, (rows + kF8BN - 1) / kF8BN);
+    if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
+    const long long kp = (k + kF8BK - 1) / kF8BK * kF8BK;
+    const long long m_pad = static_cast<long long>(grid.x) * kF8BM;
+    auto* xb = static_cast<__nv_bfloat16*>(g_f8_act.get(static_cast<size_t>(m_pad * kp * 2)));
+    if (xb == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
+    f8_act_bf16<<<velox_grid_1d(m_pad * kp / 4, 256), 256>>>(reinterpret_cast<const float4*>(x), m,
+                                                             static_cast<int>(k / 4), static_cast<int>(m_pad),
+                                                             static_cast<int>(kp / 4), reinterpret_cast<uint2*>(xb));
+    const long long scale_off = (parent_rows * k + 255) / 256 * 256;
+    const uint16_t* scale = reinterpret_cast<const uint16_t*>(w + scale_off) + row_begin;
+    fp8_gemm_kernel<<<grid, kF8Threads>>>(xb, m, static_cast<int>(kp), w + row_begin * k, static_cast<int>(k), rows,
+                                          scale, y, ldy);
+    return velox_launch_status();
+}
