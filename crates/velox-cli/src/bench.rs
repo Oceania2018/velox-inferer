@@ -934,6 +934,42 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
             b.hc_mix(&xa, &ga, &mut ha, t, st, d)?;
             b.hc_mix_up(&xa, &la, &up8, &mut ga, &mut hb, shape)?;
             cmp("h", get(&ha, t * d)?, get(&hb, t * d)?);
+            // The whole pre-mix in one call (xn, lo and gate scratch).
+            let mut rc = b.upload(&r0)?;
+            let (mut xc, mut lc, mut gc) = (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+            let (mut ic, mut hc) = (b.alloc(t * st)?, b.alloc(t * d)?);
+            b.hc_premix(
+                &mut rc,
+                &norm,
+                &down8,
+                &up8,
+                Some((&inj16, &mut ic)),
+                comb,
+                &mut xc,
+                &mut lc,
+                &mut gc,
+                &mut hc,
+                shape,
+            )?;
+            cmp("pr", get(&ra, t * wide)?, get(&rc, t * wide)?);
+            cmp("pi", get(&ia, t * st)?, get(&ic, t * st)?);
+            cmp("ph", get(&ha, t * d)?, get(&hc, t * d)?);
+            let premix = time(&mut || {
+                b.hc_premix(
+                    &mut rc,
+                    &norm,
+                    &down8,
+                    &up8,
+                    Some((&inj16, &mut ic)),
+                    comb,
+                    &mut xc,
+                    &mut lc,
+                    &mut gc,
+                    &mut hc,
+                    shape,
+                )
+            })?;
+            println!("  t={t:>4} a8: hc_premix {premix:.1} us");
             let mut lo_a8 = |r: &mut B::Buffer| {
                 b.hc_lo(r, &norm, &down8, Some((&inj16, &mut ib)), comb, &mut xb, &mut lb, shape)
             };
