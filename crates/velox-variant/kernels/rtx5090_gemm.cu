@@ -124,6 +124,43 @@ __global__ void quant_fp8_kernel(const float* __restrict__ x, int m, int k, uint
     if (threadIdx.x == 0) row_scale[row] = scale;
 }
 
+// quant_fp8_kernel of silu(x) (x * sigmoid(x), the values the portable silu_kernel stores), rows < m
+// only; x is left as it was.
+__device__ __forceinline__ float q8_silu(float v) { return v * (1.0f / (1.0f + expf(-v))); }
+
+__global__ void quant_fp8_silu_kernel(const float* __restrict__ x, int k, uint8_t* __restrict__ codes,
+                                      float* __restrict__ row_scale) {
+    __shared__ float scratch[VELOX_WARP];
+    const int row = blockIdx.x;
+    uint8_t* out = codes + static_cast<long long>(row) * k;
+    const float* xr = x + static_cast<long long>(row) * k;
+    float amax = 0.0f;
+    for (int c = threadIdx.x * 4; c < k; c += blockDim.x * 4) {
+        const float4 t = *reinterpret_cast<const float4*>(xr + c);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(q8_silu(t.x)), fabsf(q8_silu(t.y))),
+                                 fmaxf(fabsf(q8_silu(t.z)), fabsf(q8_silu(t.w)))));
+    }
+    amax = velox_warp_max(amax);
+    if (threadIdx.x % VELOX_WARP == 0) scratch[threadIdx.x / VELOX_WARP] = amax;
+    __syncthreads();
+    if (threadIdx.x < VELOX_WARP) {
+        float v = threadIdx.x < blockDim.x / VELOX_WARP ? scratch[threadIdx.x] : 0.0f;
+        v = velox_warp_max(v);
+        if (threadIdx.x == 0) scratch[0] = v;
+    }
+    __syncthreads();
+    const float scale = __fdiv_rn(scratch[0], 448.0f);
+    const float inv = scale > 0.0f ? __fdiv_rn(1.0f, scale) : 0.0f;
+    for (int c = threadIdx.x * 4; c < k; c += blockDim.x * 4) {
+        const float4 t = *reinterpret_cast<const float4*>(xr + c);
+        const uint32_t w = to_e4m3(__fmul_rn(q8_silu(t.x), inv)) | (to_e4m3(__fmul_rn(q8_silu(t.y), inv)) << 8) |
+                           (to_e4m3(__fmul_rn(q8_silu(t.z), inv)) << 16) |
+                           (static_cast<uint32_t>(to_e4m3(__fmul_rn(q8_silu(t.w), inv))) << 24);
+        *reinterpret_cast<uint32_t*>(out + c) = w;
+    }
+    if (threadIdx.x == 0) row_scale[row] = scale;
+}
+
 // ---------------------------------------------------------------------------------------------
 // GEMM. Tile configurations: Cfg<WM, WN, MT, .., NT> has WM x WN warps, each covering MT x 16
 // tokens and NT x 8 weight rows, so a block is BM = WM * MT * 16 tokens by BN = WN * NT * 8 rows.
@@ -1291,7 +1328,8 @@ namespace {
 constexpr int kHpThreads = 256;
 constexpr int kHpRows = 4;  // rows per CTA: the inject weights stay in registers across them
 
-template <int S, int NPS, int IR>
+// XN false: xn receives the per-stream inverse norms [m, S] instead (hc_mix_up_a8 recomputes xn).
+template <int S, int NPS, int IR, bool XN>
 __global__ void __launch_bounds__(kHpThreads)
 hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const float* __restrict__ y,
                  const float* __restrict__ injp, int ld, int col, const __nv_bfloat16* __restrict__ injw,
@@ -1352,6 +1390,7 @@ hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const fl
         for (int s = 0; s < S; ++s) {
             const float v = velox_warp_sum(lane < WARPS ? red[s][lane] : 0.0f);
             inv[s] = rsqrtf(v / static_cast<float>(DIM) + eps);
+            if (!XN && tid == s) xn[static_cast<long long>(row) * S + s] = inv[s];
         }
         __syncthreads();
         float amax = 0.0f, p[IR > 0 ? IR : 1];
@@ -1365,7 +1404,7 @@ hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const fl
                 const int c = s * DIM + tid + kHpThreads * i;
                 const float v = x[s][i] * inv[s] * __ldg(gain + c);
                 x[s][i] = v;
-                xr[c] = v;
+                if (XN) xr[c] = v;
                 amax = fmaxf(amax, fabsf(v));
                 if constexpr (IR > 0) {
                     const float vb = __bfloat162float(__float2bfloat16_rn(v));
@@ -1405,12 +1444,13 @@ hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const fl
 
 // The hyper-connection pre-mix's first half at prefill widths (m > 64): hc_pre_a8_kernel, then
 // lo = down . xn from its codes as velox_5090_linear_a8 runs it (lo before SiLU; the caller applies
-// it). y null: no write-back. Qwen4's shape only (4 streams of 2048, inject rows 0 or 4, bf16);
+// it). y null: no write-back. write_xn 0: xn receives the inverse norms [m, streams] in place of the
+// normalised rows (for velox_5090_hc_mix_up_a8 with r). Qwen4's shape only (4 streams of 2048, inject rows 0 or 4, bf16);
 // VELOX_ERR_UNSUPPORTED otherwise, nothing written.
 VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, const float* injp, int ld, int col,
                                   const uint8_t* down, long long parent_rows, long long row_begin, int drows,
                                   const uint8_t* injw, long long irow0, int irows, float* xn, float* lo, float* inj,
-                                  int m, int streams, int dim, float eps) {
+                                  int m, int streams, int dim, float eps, int write_xn) {
     if (streams != 4 || dim != 2048 || m <= kSmallMaxM || (irows != 0 && irows != 4) ||
         (irows > 0 && (injw == nullptr || inj == nullptr)) || (y != nullptr && injp == nullptr) ||
         reinterpret_cast<uintptr_t>(r) % 16 != 0)
@@ -1424,12 +1464,15 @@ VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, c
     float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
     const auto* iw = reinterpret_cast<const __nv_bfloat16*>(injw) + (irows > 0 ? irow0 * k : 0);
     const unsigned grid = static_cast<unsigned>((m_pad + kHpRows - 1) / kHpRows);
-    if (irows == 4)
-        hc_pre_a8_kernel<4, 8, 4><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,
-                                                         m_pad, eps);
-    else
-        hc_pre_a8_kernel<4, 8, 0><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,
-                                                         m_pad, eps);
+#define VELOX_HP(IR, XN)                                                                                          hc_pre_a8_kernel<4, 8, IR, XN><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,                                                           m_pad, eps)
+    if (irows == 4) {
+        if (write_xn) VELOX_HP(4, true);
+        else VELOX_HP(4, false);
+    } else {
+        if (write_xn) VELOX_HP(0, true);
+        else VELOX_HP(0, false);
+    }
+#undef VELOX_HP
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
     p.m_pad = m_pad;
@@ -1455,10 +1498,12 @@ constexpr int kMxBM = 64, kMxCols = 32, kMxRank = 256, kMxStreams = 4, kMxThread
 constexpr int kMxXs = kMxStreams * kMxCols + 8;  // floats per token row of the xn tile (padded: banks)
 constexpr int kMxSmem = (kMxBM + kMxStreams * kMxCols) * kMxRank + kMxBM * kMxXs * 4;
 
+// FROM_R: xn is the residual r and xn = (r * inv) * gain is formed here, as hc_pre_a8_kernel forms it.
+template <bool FROM_R>
 __global__ void __launch_bounds__(kMxThreads, 2)
 hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_scale, const uint8_t* __restrict__ up,
-                    long long parent_rows, long long urow0, const float* __restrict__ xn, float* __restrict__ h, int m,
-                    int dim) {
+                    long long parent_rows, long long urow0, const float* __restrict__ xn, const float* __restrict__ inv,
+                    const float* __restrict__ gain, float* __restrict__ h, int m, int dim) {
     extern __shared__ __align__(128) uint8_t mx_smem[];
     uint8_t* sa = mx_smem;                                             // [kMxBM][kMxRank]
     uint8_t* sb = sa + kMxBM * kMxRank;                                // [wn][s / 2][s % 2][8 cols][kMxRank]
@@ -1518,12 +1563,16 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
     const int g = lane >> 2, q = lane & 3;
     const int dc = wn * 8 + 2 * q;  // this thread's column pair in the block
     const uint16_t* wscale = reinterpret_cast<const uint16_t*>(up + (parent_rows * kMxRank + 255) / 256 * 256);
-    float f[NT][2];
+    float f[NT][2], gn[NT][2];
 #pragma unroll
     for (int s = 0; s < NT; ++s) {
         const long long row = urow0 + static_cast<long long>(s) * dim + d0 + dc;
         f[s][0] = __uint_as_float(static_cast<uint32_t>(wscale[row]) << 16);
         f[s][1] = __uint_as_float(static_cast<uint32_t>(wscale[row + 1]) << 16);
+        if (FROM_R) {
+            gn[s][0] = __ldg(gain + s * dim + d0 + dc);
+            gn[s][1] = __ldg(gain + s * dim + d0 + dc + 1);
+        }
     }
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -1535,7 +1584,12 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
             float o[2] = {0.0f, 0.0f};
 #pragma unroll
             for (int s = 0; s < kMxStreams; ++s) {
-                const float2 x2 = *reinterpret_cast<const float2*>(sx + tl * kMxXs + s * kMxCols + dc);
+                float2 x2 = *reinterpret_cast<const float2*>(sx + tl * kMxXs + s * kMxCols + dc);
+                if (FROM_R) {
+                    const float iv = __ldg(inv + static_cast<long long>(t) * kMxStreams + s);
+                    x2.x = x2.x * iv * gn[s][0];
+                    x2.y = x2.y * iv * gn[s][1];
+                }
                 const float g0 = acc[mt][s][2 * hh] * f[s][0] * xs;
                 const float g1 = acc[mt][s][2 * hh + 1] * f[s][1] * xs;
                 o[0] += x2.x * (1.0f / (1.0f + expf(-g0)));
@@ -1551,8 +1605,12 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
 // hc_mix_up at prefill widths (m > 64): h[m, dim] = mean_s xn[:, s, :] * sigmoid(e4m3(lo) . U_s^T)
 // for an FP8 row-scaled up of rows urow0 + s * dim + d, K = rank. 4 streams, rank 256, dim % 32 == 0;
 // VELOX_ERR_UNSUPPORTED otherwise, nothing written.
+// inv non-null: xn is the residual r, inv the inverse norms velox_5090_hc_lo_a8 left (write_xn 0)
+// and gain the norm weights; the normalised rows are formed as that kernel forms them. silu_lo:
+// lo is before SiLU (as velox_5090_hc_lo_a8 leaves it), applied here as silu_kernel would.
 VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const uint8_t* up, long long parent_rows,
-                                      long long urow0, int rank, float* h, int m, int streams, int dim) {
+                                      long long urow0, int rank, float* h, int m, int streams, int dim,
+                                      const float* inv, const float* gain, int silu_lo) {
     if (streams != kMxStreams || rank != kMxRank || dim % kMxCols != 0 || m <= kSmallMaxM ||
         reinterpret_cast<uintptr_t>(lo) % 16 != 0 || reinterpret_cast<uintptr_t>(xn) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(h) % 8 != 0)
@@ -1561,14 +1619,21 @@ VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const ui
     uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m) * 4);
     if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
     float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
-    quant_fp8_kernel<<<m, 256>>>(lo, m, rank, buf, row_scale);
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(hc_mix_up_a8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
-        configured = true;
-    }
+    if (inv != nullptr && gain == nullptr) return VELOX_ERR_UNSUPPORTED;
+    if (silu_lo) quant_fp8_silu_kernel<<<m, 256>>>(lo, rank, buf, row_scale);
+    else quant_fp8_kernel<<<m, 256>>>(lo, m, rank, buf, row_scale);
+    static std::once_flag configured;
+    std::call_once(configured, [] {
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+    });
     const dim3 grid(dim / kMxCols, (m + kMxBM - 1) / kMxBM);
-    hc_mix_up_a8_kernel<<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, h, m, dim);
+    if (inv != nullptr)
+        hc_mix_up_a8_kernel<true><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv, gain,
+                                                                 h, m, dim);
+    else
+        hc_mix_up_a8_kernel<false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, nullptr,
+                                                                  nullptr, h, m, dim);
     return velox_launch_status();
 }
 
