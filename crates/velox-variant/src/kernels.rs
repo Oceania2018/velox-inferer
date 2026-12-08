@@ -709,6 +709,46 @@ extern "C" {
         rows: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_hc_lo_a8(
+        r: *mut f32,
+        gain: *const f32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        down: *const u8,
+        parent_rows: i64,
+        row_begin: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        m: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_5090_hc_mix_up_a8(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        parent_rows: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        m: i32,
+        streams: i32,
+        dim: i32,
+    ) -> i32;
+}
+
+/// `VELOX_NO_HC_PREFILL`: the four-kernel hyper-connection pre-mix at prefill widths (A/B).
+fn hc_prefill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
 }
 
 /// Above this many rows the tiled SGEMM beats re-streaming weights per 8-row tile.
@@ -2469,6 +2509,70 @@ impl CudaKernels for Rtx5090Kernels {
                 other => return other,
             }
         }
+        // Prefill widths: one pass for the write-back, norm, FP8 codes and inject logits
+        // (velox_5090_hc_lo_a8), with the rounding the four-kernel path below has: down under
+        // FP8 row activations, the bf16 inject rows under bf16 ones.
+        let t = shape.rows;
+        let inject_bf16 = inject.as_ref().is_none_or(|(w, _)| {
+            w.format == WeightFormat::Bf16
+                && bf16_skinny(w, t)
+                && matches!(self.linear_act(w, t), ActQuant::Bf16)
+        });
+        if hc_prefill_on()
+            && down.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(down, t), ActQuant::Fp8Row)
+            && inject_bf16
+        {
+            let (injw, irow0, irows, inj) = match inject.as_mut() {
+                Some((w, inj)) => (
+                    w.buf.as_ptr().cast::<u8>(),
+                    w.row_begin as i64,
+                    to_i32("inject rows", w.rows)?,
+                    inj.as_mut_ptr(),
+                ),
+                None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            };
+            let (y, injp, ld, col) = match &combine {
+                Some(c) => (
+                    c.y.as_ptr(),
+                    c.inject.as_ptr(),
+                    to_i32("inject_ld", c.inject_ld)?,
+                    to_i32("inject_col", c.inject_col)?,
+                ),
+                None => (std::ptr::null(), std::ptr::null(), 0, 0),
+            };
+            // SAFETY: extents validated by CudaBackend (check::hc_lo); VELOX_ERR_UNSUPPORTED
+            // returns before anything is written.
+            let code = unsafe {
+                velox_5090_hc_lo_a8(
+                    r.as_mut_ptr(),
+                    norm.as_ptr(),
+                    y,
+                    injp,
+                    ld,
+                    col,
+                    down.buf.as_ptr().cast(),
+                    down.parent_rows as i64,
+                    down.row_begin as i64,
+                    to_i32("down rows", down.rows)?,
+                    injw,
+                    irow0,
+                    irows,
+                    xn.as_mut_ptr(),
+                    lo.as_mut_ptr(),
+                    inj,
+                    to_i32("rows", t)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    shape.eps,
+                )
+            };
+            match status(code, "rtx5090 hc_lo a8") {
+                Err(Error::Unsupported(_)) => {}
+                Ok(()) => return portable::silu(lo, t * down.rows),
+                Err(e) => return Err(e),
+            }
+        }
         if let Some(c) = combine {
             portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
         }
@@ -2476,7 +2580,6 @@ impl CudaKernels for Rtx5090Kernels {
         if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
             return Ok(());
         }
-        let t = shape.rows;
         portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
         // Prefill widths: this branch's GEMMs under the weight's activation policy (the portable
         // tiled kernel took 35% of a 2048-token Qwen4 chunk).
@@ -2516,6 +2619,32 @@ impl CudaKernels for Rtx5090Kernels {
                 )
             };
             match status(code, "rtx5090 hc_mix_up") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        // Prefill widths: the up projection and the mix in one kernel, gate kept in registers
+        // (velox_5090_hc_mix_up_a8; the rounding of linear under FP8 row activations + hc_mix).
+        if hc_prefill_on()
+            && up.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(up, shape.rows), ActQuant::Fp8Row)
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    xn.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                )
+            };
+            match status(code, "rtx5090 hc_mix_up a8") {
                 Err(Error::Unsupported(_)) => {}
                 other => return other,
             }

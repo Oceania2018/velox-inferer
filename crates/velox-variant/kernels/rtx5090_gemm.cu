@@ -10,6 +10,7 @@
 // host-side reference rounding is velox_core::quant; the quantizers below perform the same
 // single-precision operations in the same order.
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -1273,6 +1274,302 @@ VELOX_API int velox_5090_linear_a8(const float* x, int m, const uint8_t* w, long
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     return launch_gemm<kFp8>(p);
+}
+
+namespace {
+
+// Qwen4's hyper-connection pre-mix at prefill widths, one pass over the residual instead of four
+// (hc_combine, rms_norm_groups, quant_fp8, the bf16 inject linear): per row, the previous block's
+// write-back r += y * 2 sigmoid(inject_prev) (y optional), per-stream inv = rsqrt(mean r^2 + eps),
+// xn = (r * inv) * gain (written: hc_mix reads it), xn's E4M3 codes and row scale as
+// quant_fp8_kernel writes them, and the inject logits bf16(xn) . W_inj (IR bf16 rows).
+//
+// Thread t holds columns t + 256 i of every stream, the order rms_norm_groups_kernel sums them in,
+// and the stream sums go through velox_block_sum's two warp stages: r, inv, xn and the codes are
+// bit-identical to the four-kernel path. The inject dot products are the same bf16 products summed
+// in another order (f32, as the bf16 tensor-core kernel accumulates them).
+constexpr int kHpThreads = 256;
+constexpr int kHpRows = 4;  // rows per CTA: the inject weights stay in registers across them
+
+template <int S, int NPS, int IR>
+__global__ void __launch_bounds__(kHpThreads)
+hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const float* __restrict__ y,
+                 const float* __restrict__ injp, int ld, int col, const __nv_bfloat16* __restrict__ injw,
+                 float* __restrict__ xn, uint8_t* __restrict__ codes, float* __restrict__ row_scale,
+                 float* __restrict__ inj, int m, int m_pad, float eps) {
+    constexpr int DIM = NPS * kHpThreads, K = S * DIM, WARPS = kHpThreads / VELOX_WARP;
+    constexpr int NRED = S + 1 + IR;
+    __shared__ float red[NRED][WARPS];
+    const int tid = threadIdx.x, lane = tid % VELOX_WARP, warp = tid / VELOX_WARP;
+    __nv_bfloat16 w[IR > 0 ? IR : 1][S * NPS];
+#pragma unroll
+    for (int j = 0; j < IR; ++j)
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int i = 0; i < NPS; ++i) w[j][s * NPS + i] = injw[static_cast<long long>(j) * K + s * DIM + tid + kHpThreads * i];
+    const int row_end = min(m_pad, (blockIdx.x + 1) * kHpRows);
+    for (int row = blockIdx.x * kHpRows; row < row_end; ++row) {
+        uint8_t* out = codes + static_cast<long long>(row) * K;
+        if (row >= m) {  // quant_fp8_kernel's padding rows
+#pragma unroll
+            for (int s = 0; s < S; ++s)
+#pragma unroll
+                for (int i = 0; i < NPS; ++i) out[s * DIM + tid + kHpThreads * i] = 0;
+            if (tid == 0) row_scale[row] = 0.0f;
+            continue;
+        }
+        float* rr = r + static_cast<long long>(row) * K;
+        float x[S][NPS];
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int i = 0; i < NPS; ++i) x[s][i] = rr[s * DIM + tid + kHpThreads * i];
+        if (y != nullptr) {
+            const float* yr = y + static_cast<long long>(row) * DIM;
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const float g = 2.0f * (1.0f / (1.0f + expf(-injp[static_cast<long long>(row) * ld + col + s])));
+#pragma unroll
+                for (int i = 0; i < NPS; ++i) {
+                    x[s][i] += yr[tid + kHpThreads * i] * g;
+                    rr[s * DIM + tid + kHpThreads * i] = x[s][i];
+                }
+            }
+        }
+        // Per-stream sums of squares, as velox_block_sum forms them.
+        float inv[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NPS; ++i) ss += x[s][i] * x[s][i];
+            ss = velox_warp_sum(ss);
+            if (lane == 0) red[s][warp] = ss;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const float v = velox_warp_sum(lane < WARPS ? red[s][lane] : 0.0f);
+            inv[s] = rsqrtf(v / static_cast<float>(DIM) + eps);
+        }
+        __syncthreads();
+        float amax = 0.0f, p[IR > 0 ? IR : 1];
+#pragma unroll
+        for (int j = 0; j < IR; ++j) p[j] = 0.0f;
+        float* xr = xn + static_cast<long long>(row) * K;
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int i = 0; i < NPS; ++i) {
+                const int c = s * DIM + tid + kHpThreads * i;
+                const float v = x[s][i] * inv[s] * __ldg(gain + c);
+                x[s][i] = v;
+                xr[c] = v;
+                amax = fmaxf(amax, fabsf(v));
+                if constexpr (IR > 0) {
+                    const float vb = __bfloat162float(__float2bfloat16_rn(v));
+#pragma unroll
+                    for (int j = 0; j < IR; ++j) p[j] = fmaf(vb, __bfloat162float(w[j][s * NPS + i]), p[j]);
+                }
+            }
+        amax = velox_warp_max(amax);
+        if (lane == 0) red[S][warp] = amax;
+#pragma unroll
+        for (int j = 0; j < IR; ++j) {
+            const float v = velox_warp_sum(p[j]);
+            if (lane == 0) red[S + 1 + j][warp] = v;
+        }
+        __syncthreads();
+        amax = velox_warp_max(lane < WARPS ? red[S][lane] : 0.0f);
+        if (warp == 0 && IR > 0) {
+#pragma unroll
+            for (int j = 0; j < IR; ++j) {
+                float v = lane < WARPS ? red[S + 1 + j][lane] : 0.0f;
+                v = velox_warp_sum(v);
+                if (lane == 0) inj[static_cast<long long>(row) * IR + j] = v;
+            }
+        }
+        const float scale = __fdiv_rn(amax, 448.0f);
+        const float qi = scale > 0.0f ? __fdiv_rn(1.0f, scale) : 0.0f;
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int i = 0; i < NPS; ++i) out[s * DIM + tid + kHpThreads * i] = to_e4m3(__fmul_rn(x[s][i], qi));
+        if (tid == 0) row_scale[row] = scale;
+        __syncthreads();
+    }
+}
+
+}  // namespace
+
+// The hyper-connection pre-mix's first half at prefill widths (m > 64): hc_pre_a8_kernel, then
+// lo = down . xn from its codes as velox_5090_linear_a8 runs it (lo before SiLU; the caller applies
+// it). y null: no write-back. Qwen4's shape only (4 streams of 2048, inject rows 0 or 4, bf16);
+// VELOX_ERR_UNSUPPORTED otherwise, nothing written.
+VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, const float* injp, int ld, int col,
+                                  const uint8_t* down, long long parent_rows, long long row_begin, int drows,
+                                  const uint8_t* injw, long long irow0, int irows, float* xn, float* lo, float* inj,
+                                  int m, int streams, int dim, float eps) {
+    if (streams != 4 || dim != 2048 || m <= kSmallMaxM || (irows != 0 && irows != 4) ||
+        (irows > 0 && (injw == nullptr || inj == nullptr)) || (y != nullptr && injp == nullptr) ||
+        reinterpret_cast<uintptr_t>(r) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const int k = streams * dim;
+    const int mt = m_tile(m, drows);
+    const int m_pad = (m + mt - 1) / mt * mt;
+    const size_t code_bytes = static_cast<size_t>(m_pad) * k;
+    uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m_pad) * 4);
+    if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
+    float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
+    const auto* iw = reinterpret_cast<const __nv_bfloat16*>(injw) + (irows > 0 ? irow0 * k : 0);
+    const unsigned grid = static_cast<unsigned>((m_pad + kHpRows - 1) / kHpRows);
+    if (irows == 4)
+        hc_pre_a8_kernel<4, 8, 4><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,
+                                                         m_pad, eps);
+    else
+        hc_pre_a8_kernel<4, 8, 0><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,
+                                                         m_pad, eps);
+    if (const int e = velox_launch_status()) return e;
+    GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
+    p.m_pad = m_pad;
+    if (tma_enabled()) {
+        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        if (e != VELOX_ERR_UNSUPPORTED) return e;
+    }
+    // The residual is already written back: a refusal here must not send the caller to its fallback.
+    const int e = launch_gemm<kFp8>(p);
+    return e == VELOX_ERR_UNSUPPORTED ? static_cast<int>(cudaErrorNotSupported) : e;
+}
+
+namespace {
+
+// hc_mix_up at prefill widths: gate = e4m3(lo) . U^T (FP8 row-scaled up, K = rank = 256) and
+// h = mean_s xn_s * sigmoid(gate_s), with gate never leaving registers. A block covers 64 tokens
+// and 32 columns of every stream (U rows s * dim + d0 .. + 32): the whole K and the block's xn
+// values are staged at once (cp.async), so the xn reads overlap the MMA and the other block on
+// the SM. Each warp's fragments, MMA (k-steps in order) and the scaling acc * row scale * token
+// scale are those of gemm_tma_kernel + store_tile, and the mix is hc_mix_kernel's: bit-identical
+// to linear_a8 + hc_mix.
+constexpr int kMxBM = 64, kMxCols = 32, kMxRank = 256, kMxStreams = 4, kMxThreads = 256;
+constexpr int kMxXs = kMxStreams * kMxCols + 8;  // floats per token row of the xn tile (padded: banks)
+constexpr int kMxSmem = (kMxBM + kMxStreams * kMxCols) * kMxRank + kMxBM * kMxXs * 4;
+
+__global__ void __launch_bounds__(kMxThreads, 2)
+hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_scale, const uint8_t* __restrict__ up,
+                    long long parent_rows, long long urow0, const float* __restrict__ xn, float* __restrict__ h, int m,
+                    int dim) {
+    extern __shared__ __align__(128) uint8_t mx_smem[];
+    uint8_t* sa = mx_smem;                                             // [kMxBM][kMxRank]
+    uint8_t* sb = sa + kMxBM * kMxRank;                                // [wn][s / 2][s % 2][8 cols][kMxRank]
+    float* sx = reinterpret_cast<float*>(sb + kMxStreams * kMxCols * kMxRank);  // [kMxBM][s][kMxCols] (+pad)
+    const int d0 = blockIdx.x * kMxCols, m0 = blockIdx.y * kMxBM;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int CH = kMxRank / 16;  // 16-byte chunks per code row
+    for (int i = tid; i < kMxBM * CH; i += kMxThreads) {
+        const int r = i / CH, c = i % CH;
+        const bool ok = m0 + r < m;
+        cp_async16(sa + swz<kMxRank>(r, c * 16), a + static_cast<long long>(ok ? m0 + r : 0) * kMxRank + c * 16, ok);
+    }
+    for (int i = tid; i < kMxStreams * kMxCols * CH; i += kMxThreads) {
+        const int r = i / CH, c = i % CH;
+        const int s = 2 * ((r >> 4) & 1) + ((r >> 3) & 1), col = (r >> 5) * 8 + (r & 7);
+        const long long row = urow0 + static_cast<long long>(s) * dim + d0 + col;
+        cp_async16(sb + swz<kMxRank>(r, c * 16), up + row * kMxRank + c * 16, true);
+    }
+    constexpr int XC = kMxCols / 4;  // 16-byte chunks per (token, stream)
+    for (int i = tid; i < kMxBM * kMxStreams * XC; i += kMxThreads) {
+        const int t = i / (kMxStreams * XC), s = (i / XC) % kMxStreams, c = i % XC;
+        const bool ok = m0 + t < m;
+        cp_async16(sx + t * kMxXs + s * kMxCols + c * 4,
+                   xn + (static_cast<long long>(ok ? m0 + t : 0) * kMxStreams + s) * dim + d0 + c * 4, ok);
+    }
+    cp_commit();
+    // 2 x 4 warps: 32 tokens (2 m16 tiles) by 8 columns of each stream (n8 tile s).
+    const int wm = warp >> 2, wn = warp & 3;
+    constexpr int MT = 2, NT = kMxStreams;
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) acc[i][j][v] = 0.0f;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3), a_byte = (lane >> 4) << 4;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_byte = ((lane >> 3) & 1) << 4;
+    cp_wait<0>();
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kMxRank / 32; ++ks) {
+        uint32_t af[MT][4], bf[NT][2];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) ldmatrix_x4(af[mt], sa + swz<kMxRank>(wm * 32 + mt * 16 + a_row, ks * 32 + a_byte));
+#pragma unroll
+        for (int nt = 0; nt < NT; nt += 2) {
+            uint32_t t4[4];
+            ldmatrix_x4(t4, sb + swz<kMxRank>(wn * 32 + (nt / 2) * 16 + b_row, ks * 32 + b_byte));
+            bf[nt][0] = t4[0], bf[nt][1] = t4[1], bf[nt + 1][0] = t4[2], bf[nt + 1][1] = t4[3];
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) mma_fp8(acc[mt][nt], af[mt], bf[nt][0], bf[nt][1]);
+    }
+    const int g = lane >> 2, q = lane & 3;
+    const int dc = wn * 8 + 2 * q;  // this thread's column pair in the block
+    const uint16_t* wscale = reinterpret_cast<const uint16_t*>(up + (parent_rows * kMxRank + 255) / 256 * 256);
+    float f[NT][2];
+#pragma unroll
+    for (int s = 0; s < NT; ++s) {
+        const long long row = urow0 + static_cast<long long>(s) * dim + d0 + dc;
+        f[s][0] = __uint_as_float(static_cast<uint32_t>(wscale[row]) << 16);
+        f[s][1] = __uint_as_float(static_cast<uint32_t>(wscale[row + 1]) << 16);
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int tl = wm * 32 + mt * 16 + g + hh * 8, t = m0 + tl;
+            if (t >= m) continue;
+            const float xs = a_scale[t];
+            float o[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int s = 0; s < kMxStreams; ++s) {
+                const float2 x2 = *reinterpret_cast<const float2*>(sx + tl * kMxXs + s * kMxCols + dc);
+                const float g0 = acc[mt][s][2 * hh] * f[s][0] * xs;
+                const float g1 = acc[mt][s][2 * hh + 1] * f[s][1] * xs;
+                o[0] += x2.x * (1.0f / (1.0f + expf(-g0)));
+                o[1] += x2.y * (1.0f / (1.0f + expf(-g1)));
+            }
+            *reinterpret_cast<float2*>(h + static_cast<long long>(t) * dim + d0 + dc) =
+                make_float2(o[0] / static_cast<float>(kMxStreams), o[1] / static_cast<float>(kMxStreams));
+        }
+}
+
+}  // namespace
+
+// hc_mix_up at prefill widths (m > 64): h[m, dim] = mean_s xn[:, s, :] * sigmoid(e4m3(lo) . U_s^T)
+// for an FP8 row-scaled up of rows urow0 + s * dim + d, K = rank. 4 streams, rank 256, dim % 32 == 0;
+// VELOX_ERR_UNSUPPORTED otherwise, nothing written.
+VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const uint8_t* up, long long parent_rows,
+                                      long long urow0, int rank, float* h, int m, int streams, int dim) {
+    if (streams != kMxStreams || rank != kMxRank || dim % kMxCols != 0 || m <= kSmallMaxM ||
+        reinterpret_cast<uintptr_t>(lo) % 16 != 0 || reinterpret_cast<uintptr_t>(xn) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(h) % 8 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const size_t code_bytes = static_cast<size_t>(m) * rank;
+    uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m) * 4);
+    if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
+    float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
+    quant_fp8_kernel<<<m, 256>>>(lo, m, rank, buf, row_scale);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+        configured = true;
+    }
+    const dim3 grid(dim / kMxCols, (m + kMxBM - 1) / kMxBM);
+    hc_mix_up_a8_kernel<<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, h, m, dim);
+    return velox_launch_status();
 }
 
 // y[m, rows] = silu(e4m3(x) . G^T) * (e4m3(x) . U^T) for FP8 row-scaled gate / up views of `rows`
