@@ -1533,6 +1533,27 @@ pub trait CudaKernels: Send + Sync {
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
+    /// [`Backend::hc_premix`]: [`Self::hc_lo`] then [`Self::hc_mix_up`]; variants fuse them at
+    /// prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -2996,6 +3017,39 @@ impl Backend for CudaBackend {
         check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
         self.timed("hc_mix_up", || {
             self.kernels.hc_mix_up(xn, lo, up, gate, h, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        self.timed("hc_premix", || {
+            self.kernels
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, shape)
         })
     }
 
