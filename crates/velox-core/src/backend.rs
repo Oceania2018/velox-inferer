@@ -3014,6 +3014,27 @@ pub trait Backend {
         self.sigmoid_mul(&mut y, gate, n)?;
         self.copy(&y, 0, gate, 0, n)
     }
+    /// [`Self::rms_norm_sigmoid_gated`] over `rows * dim` (`tokens` rows of `rows / tokens * dim`
+    /// gated values each), then `y = linear(gate, w, tokens)`. `gate` is scratch after it: a fused
+    /// implementation may feed the projection without storing the gated rows. The default runs the
+    /// two.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
+    }
     /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
     /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
     /// `split_cols` / `rms_norm` / `rope` / `copy` per part; fused kernels round as they do.

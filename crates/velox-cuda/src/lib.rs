@@ -1622,6 +1622,25 @@ pub trait CudaKernels: Send + Sync {
         portable::rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
     }
 
+    /// [`Backend::rms_norm_sigmoid_gated_linear`]: the two ops; variants fuse them at prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
+    }
+
     /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
     fn norm_rope(
         &self,
@@ -3141,6 +3160,29 @@ impl Backend for CudaBackend {
         self.timed("rms_norm_sigmoid_gated", || {
             self.kernels
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
+        check::linear(gate.len, w, w.buf.len, y.len, tokens)?;
+        self.timed("rms_norm_sigmoid_gated_linear", || {
+            self.kernels.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
         })
     }
 

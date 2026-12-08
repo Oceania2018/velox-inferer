@@ -433,8 +433,8 @@ impl<B: Backend> Qwen35Text<B> {
                     let rows = t * c.gdn_v_heads;
                     let o = if tiled { &ws.conv_out } else { &ws.o };
                     if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)), the gated rows written over z.
-                        b.rms_norm_sigmoid_gated(
+                        // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
+                        b.rms_norm_sigmoid_gated_linear(
                             o,
                             w.param(*norm),
                             &mut ws.z,
@@ -442,6 +442,9 @@ impl<B: Backend> Qwen35Text<B> {
                             c.gdn_v_dim,
                             c.eps,
                             NormKind::Plain,
+                            &w.view(out),
+                            &mut ws.y,
+                            t,
                         )?;
                     } else {
                         b.rms_norm_gated(
@@ -453,8 +456,8 @@ impl<B: Backend> Qwen35Text<B> {
                             c.eps,
                             NormKind::Plain,
                         )?;
+                        b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     }
-                    b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     gi += 1;
                 }
                 Mixer::Attention { .. } => {

@@ -1144,6 +1144,26 @@ impl<B: Backend> Backend for Profiled<B> {
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear", || {
+            self.inner.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
+    }
     fn norm_rope(
         &self,
         parts: &mut [NormRopePart<'_, '_, B::Buffer>],
