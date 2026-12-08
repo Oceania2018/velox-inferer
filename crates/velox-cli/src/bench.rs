@@ -886,6 +886,101 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
             b.hc_mix(&xn, &gate, &mut h, t, st, d)?;
             b.linear(&xn, &inject, &mut inj, t)
         };
+        if t > 64 {
+            // Prefill widths: the fused hc_lo against the op sequence it replaces, on one input
+            // with an order-1 write-back (FP8-row activations allowed, as the artifact's HC down).
+            let a8 = velox_core::ActPolicy::AllowA8;
+            let (down8, inj16) = (down.with_act(a8), inject.with_act(a8));
+            let y1 = b.upload(&rng.vec(t * d, 1.0))?;
+            let r0 = rng.vec(t * wide, 1.0);
+            let (mut ra, mut rb) = (b.upload(&r0)?, b.upload(&r0)?);
+            let (mut xa, mut xb) = (b.alloc(t * wide)?, b.alloc(t * wide)?);
+            let (mut la, mut lb) = (b.alloc(t * rank)?, b.alloc(t * rank)?);
+            let (mut ia, mut ib) = (b.alloc(t * st)?, b.alloc(t * st)?);
+            b.hc_combine(&mut ra, &y1, &inj_prev, cs)?;
+            b.rms_norm_groups(&ra, &norm, &mut xa, t, st, d, 1e-6)?;
+            b.linear(&xa, &down8, &mut la, t)?;
+            b.silu(&mut la, t * rank)?;
+            b.linear(&xa, &inj16, &mut ia, t)?;
+            let comb = Some(velox_core::HcCombineIn {
+                y: &y1,
+                inject: &inj_prev,
+                inject_ld: st,
+                inject_col: 0,
+            });
+            b.hc_lo(&mut rb, &norm, &down8, Some((&inj16, &mut ib)), comb, &mut xb, &mut lb, shape)?;
+            let get = |x: &B::Buffer, n: usize| -> Result<Vec<f32>> {
+                let mut v = vec![0.0; n];
+                b.download(x, &mut v)?;
+                Ok(v)
+            };
+            let cmp = |name: &str, a: Vec<f32>, c: Vec<f32>| {
+                let same = a.iter().zip(&c).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+                let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+                let err = a.iter().zip(&c).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                println!(
+                    "  t={t:>4} check {name:>3}: {same}/{} bit-identical, max |diff| {:.3e} of max {scale:.3e}",
+                    a.len(),
+                    err
+                );
+            };
+            cmp("r", get(&ra, t * wide)?, get(&rb, t * wide)?);
+            cmp("xn", get(&xa, t * wide)?, get(&xb, t * wide)?);
+            cmp("lo", get(&la, t * rank)?, get(&lb, t * rank)?);
+            cmp("inj", get(&ia, t * st)?, get(&ib, t * st)?);
+            let up8 = up.with_act(a8);
+            let (mut ga, mut ha, mut hb) = (b.alloc(t * wide)?, b.alloc(t * d)?, b.alloc(t * d)?);
+            b.linear(&la, &up8, &mut ga, t)?;
+            b.hc_mix(&xa, &ga, &mut ha, t, st, d)?;
+            b.hc_mix_up(&xa, &la, &up8, &mut ga, &mut hb, shape)?;
+            cmp("h", get(&ha, t * d)?, get(&hb, t * d)?);
+            // The whole pre-mix in one call (xn, lo and gate scratch).
+            let mut rc = b.upload(&r0)?;
+            let (mut xc, mut lc, mut gc) = (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+            let (mut ic, mut hc) = (b.alloc(t * st)?, b.alloc(t * d)?);
+            b.hc_premix(
+                &mut rc,
+                &norm,
+                &down8,
+                &up8,
+                Some((&inj16, &mut ic)),
+                comb,
+                &mut xc,
+                &mut lc,
+                &mut gc,
+                &mut hc,
+                shape,
+            )?;
+            cmp("pr", get(&ra, t * wide)?, get(&rc, t * wide)?);
+            cmp("pi", get(&ia, t * st)?, get(&ic, t * st)?);
+            cmp("ph", get(&ha, t * d)?, get(&hc, t * d)?);
+            let premix = time(&mut || {
+                b.hc_premix(
+                    &mut rc,
+                    &norm,
+                    &down8,
+                    &up8,
+                    Some((&inj16, &mut ic)),
+                    comb,
+                    &mut xc,
+                    &mut lc,
+                    &mut gc,
+                    &mut hc,
+                    shape,
+                )
+            })?;
+            println!("  t={t:>4} a8: hc_premix {premix:.1} us");
+            let mut lo_a8 = |r: &mut B::Buffer| {
+                b.hc_lo(r, &norm, &down8, Some((&inj16, &mut ib)), comb, &mut xb, &mut lb, shape)
+            };
+            let us = time(&mut || lo_a8(&mut rb))?;
+            let mix = time(&mut || b.hc_mix_up(&xa, &la, &up8, &mut ga, &mut hb, shape))?;
+            let old_mix = time(&mut || {
+                b.linear(&la, &up8, &mut ga, t)?;
+                b.hc_mix(&xa, &ga, &mut ha, t, st, d)
+            })?;
+            println!("  t={t:>4} a8: hc_lo {us:.1} us, hc_mix_up {mix:.1} us (linear + hc_mix {old_mix:.1} us)");
+        }
         let unfused = time(&mut || unfused_seq(&mut r))?;
         // The same sequences recorded as one graph of `reps` copies: GPU time per sequence
         // (what a recorded decode step pays), without per-launch host overhead.

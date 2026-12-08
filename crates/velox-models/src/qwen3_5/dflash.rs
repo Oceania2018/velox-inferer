@@ -531,6 +531,9 @@ impl<B: Backend> DFlashModel<B> {
     ) -> Result<DFlashWorkspace<B>> {
         let c = &self.cfg;
         let stage = block;
+        // A chunk longer than the window materializes only its last `window` rows (the earlier
+        // ones would fall out of the ring at once), so no buffer needs more than a window.
+        let ctx_rows = ctx_rows.min(c.window);
         let (h, r, w) = (self.hidden, ctx_rows, block.max(batch_rows));
         let dspine = self.bridge.is_some();
         if dspine {
@@ -542,7 +545,7 @@ impl<B: Backend> DFlashModel<B> {
             ctx_rows,
             block: w,
             ctx_raw: b.alloc(r * h)?,
-            feat: b.alloc(super::VERIFY_MAX * self.feature_projection.k)?,
+            feat: b.alloc(r.max(super::VERIFY_MAX) * self.feature_projection.k)?,
             ctx: b.alloc(r * h)?,
             kr: b.alloc(r * c.kv_dim())?,
             kn: b.alloc(r * c.kv_dim())?,
@@ -788,7 +791,7 @@ impl<B: Backend> DFlashModel<B> {
         // Rows past the first stage through `feat` (the projection reads from row 0).
         let cols = self.feature_projection.k;
         if feat_row > 0 {
-            if n > super::VERIFY_MAX {
+            if n > dw.ctx_rows.max(super::VERIFY_MAX) {
                 return Err(Error::Shape(format!("dflash2 context: {n} offset rows")));
             }
             b.copy(features, feat_row * cols, &mut dw.feat, 0, n * cols)?;

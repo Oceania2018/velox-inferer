@@ -182,8 +182,8 @@ impl<B: Backend> Qwen35Text<B> {
 
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
     /// `xn`, down + SiLU into `lo`, the inject gates into `inj` (when the mixer has them), up into
-    /// `gate` (scratch), mix. Two fused ops (`hc_lo`, `hc_mix_up`); backends without them run the
-    /// six-op sequence.
+    /// `gate` (scratch), mix: `hc_premix` (`hc_lo` + `hc_mix_up`; `xn`, `lo` and `gate` are scratch
+    /// after it); backends without the fused ops run the six-op sequence.
     #[allow(clippy::too_many_arguments)]
     fn hc_premix(
         &self,
@@ -210,8 +210,19 @@ impl<B: Backend> Qwen35Text<B> {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
-        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, combine, xn, lo, shape)?;
-        b.hc_mix_up(xn, lo, &w.view(&hc.up), gate, out, shape)
+        b.hc_premix(
+            r,
+            w.param(hc.norm),
+            &w.view(&hc.down),
+            &w.view(&hc.up),
+            inject,
+            combine,
+            xn,
+            lo,
+            gate,
+            out,
+            shape,
+        )
     }
 
     /// The FFN block's write-back `R += y · 2 sigmoid(inj_ffn)` per stream on its own, for a
@@ -422,8 +433,8 @@ impl<B: Backend> Qwen35Text<B> {
                     let rows = t * c.gdn_v_heads;
                     let o = if tiled { &ws.conv_out } else { &ws.o };
                     if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)), the gated rows written over z.
-                        b.rms_norm_sigmoid_gated(
+                        // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
+                        b.rms_norm_sigmoid_gated_linear(
                             o,
                             w.param(*norm),
                             &mut ws.z,
@@ -431,6 +442,9 @@ impl<B: Backend> Qwen35Text<B> {
                             c.gdn_v_dim,
                             c.eps,
                             NormKind::Plain,
+                            &w.view(out),
+                            &mut ws.y,
+                            t,
                         )?;
                     } else {
                         b.rms_norm_gated(
@@ -442,8 +456,8 @@ impl<B: Backend> Qwen35Text<B> {
                             c.eps,
                             NormKind::Plain,
                         )?;
+                        b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     }
-                    b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     gi += 1;
                 }
                 Mixer::Attention { .. } => {

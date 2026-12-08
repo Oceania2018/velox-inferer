@@ -2926,6 +2926,28 @@ pub trait Backend {
         self.linear(lo, up, gate, shape.rows)?;
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
+    /// One whole hyper-connection pre-mix: [`Self::hc_lo`] then [`Self::hc_mix_up`] (`r` and, with
+    /// `inject`, `inj` as hc_lo leaves them; `h` as hc_mix_up writes it). `xn`, `lo` and `gate` are
+    /// scratch here: a fused implementation may leave them holding anything (prefill kernels skip
+    /// the `[rows, wide]` normalised copy and recompute it from `r`). The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut Self::Buffer,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.
@@ -2991,6 +3013,27 @@ pub trait Backend {
         self.rms_norm(x, weight, &mut y, rows, dim, eps, kind)?;
         self.sigmoid_mul(&mut y, gate, n)?;
         self.copy(&y, 0, gate, 0, n)
+    }
+    /// [`Self::rms_norm_sigmoid_gated`] over `rows * dim` (`tokens` rows of `rows / tokens * dim`
+    /// gated values each), then `y = linear(gate, w, tokens)`. `gate` is scratch after it: a fused
+    /// implementation may feed the projection without storing the gated rows. The default runs the
+    /// two.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
     }
     /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
     /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
