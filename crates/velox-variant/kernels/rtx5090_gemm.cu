@@ -1496,7 +1496,7 @@ namespace {
 // to linear_a8 + hc_mix.
 constexpr int kMxBM = 64, kMxCols = 32, kMxRank = 256, kMxStreams = 4, kMxThreads = 256;
 constexpr int kMxXs = kMxStreams * kMxCols + 8;  // floats per token row of the xn tile (padded: banks)
-constexpr int kMxSmem = (kMxBM + kMxStreams * kMxCols) * kMxRank + kMxBM * kMxXs * 4;
+constexpr int kMxSmem = (kMxBM + kMxStreams * kMxCols) * kMxRank + kMxBM * kMxXs * 4 + kMxBM * kMxStreams * 4;
 
 // FROM_R: xn is the residual r and xn = (r * inv) * gain is formed here, as hc_pre_a8_kernel forms it.
 template <bool FROM_R>
@@ -1508,6 +1508,7 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
     uint8_t* sa = mx_smem;                                             // [kMxBM][kMxRank]
     uint8_t* sb = sa + kMxBM * kMxRank;                                // [wn][s / 2][s % 2][8 cols][kMxRank]
     float* sx = reinterpret_cast<float*>(sb + kMxStreams * kMxCols * kMxRank);  // [kMxBM][s][kMxCols] (+pad)
+    float* si = sx + kMxBM * kMxXs;                                     // FROM_R: inv [kMxBM][s]
     const int d0 = blockIdx.x * kMxCols, m0 = blockIdx.y * kMxBM;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     constexpr int CH = kMxRank / 16;  // 16-byte chunks per code row
@@ -1529,6 +1530,11 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
         cp_async16(sx + t * kMxXs + s * kMxCols + c * 4,
                    xn + (static_cast<long long>(ok ? m0 + t : 0) * kMxStreams + s) * dim + d0 + c * 4, ok);
     }
+    if (FROM_R)
+        for (int i = tid; i < kMxBM; i += kMxThreads) {
+            const bool ok = m0 + i < m;
+            cp_async16(si + i * kMxStreams, inv + static_cast<long long>(ok ? m0 + i : 0) * kMxStreams, ok);
+        }
     cp_commit();
     // 2 x 4 warps: 32 tokens (2 m16 tiles) by 8 columns of each stream (n8 tile s).
     const int wm = warp >> 2, wn = warp & 3;
@@ -1586,7 +1592,7 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
             for (int s = 0; s < kMxStreams; ++s) {
                 float2 x2 = *reinterpret_cast<const float2*>(sx + tl * kMxXs + s * kMxCols + dc);
                 if (FROM_R) {
-                    const float iv = __ldg(inv + static_cast<long long>(t) * kMxStreams + s);
+                    const float iv = si[tl * kMxStreams + s];
                     x2.x = x2.x * iv * gn[s][0];
                     x2.y = x2.y * iv * gn[s][1];
                 }
