@@ -1,4 +1,4 @@
-// RTX 5060 Ti (from rtx-5090-32g) non-causal attention for the vision tower (attention_full), FlashAttention-2 schedule
+// RTX 5060 Ti (from rtx-5090-32g) non-causal attention for the vision tower (attention_full, attention_full_seqs), FlashAttention-2 schedule
 // on f16 tensor cores (AttnPrecision::F16): Q, K, V are converted to f16 with head_dim padded to
 // DP (64, 80 or 128; Qwen3.5 ViT uses 72 -> 80), scores and the value product use
 // mma.m16n8k16 f16 with FP32 accumulation, softmax runs in FP32.
@@ -72,8 +72,8 @@ struct VitArgs {
     const __half* q;  // [tokens, heads, DP]
     const __half* k;
     const __half* v;
-    float* out;       // [tokens, heads, d]
-    int tokens, heads, d;
+    float* out;       // [seqs * tokens, heads, d]
+    int tokens, heads, d;  // tokens of one sequence; blockIdx.z picks the sequence
     float scale_log2;  // softmax scale * log2(e)
 };
 
@@ -84,7 +84,8 @@ __device__ __forceinline__ void vit_load(VitSmem<DP>& s, const VitArgs& p, int s
         const int row = idx / CH, c = idx % CH;
         const int key = kt * kBN + row;
         const bool ok = key < p.tokens;
-        const long long g = (static_cast<long long>(ok ? key : 0) * p.heads + h) * DP + c * 8;
+        const long long g =
+            ((static_cast<long long>(blockIdx.z) * p.tokens + (ok ? key : 0)) * p.heads + h) * DP + c * 8;
         cp_async16(s.k[stage] + row * SD + c * 8, p.k + g, ok);
         cp_async16(s.v[stage] + row * SD + c * 8, p.v + g, ok);
     }
@@ -96,14 +97,16 @@ __global__ void __launch_bounds__(kThreads) vit_flash_kernel(VitArgs p) {
     extern __shared__ __align__(128) uint8_t smem_raw[];
     VitSmem<DP>& s = *reinterpret_cast<VitSmem<DP>*>(smem_raw);
     const int h = blockIdx.y, t0 = blockIdx.x * kBM;
+    // Sequence blockIdx.z: its rows start here, and it attends only to them.
+    const long long seq_row = static_cast<long long>(blockIdx.z) * p.tokens;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, q4 = lane & 3;
     const int r0 = t0 + warp * 16 + g, r1 = r0 + 8;
 
     uint32_t qf[KS][4];
     {
-        const __half* q0 = p.q + (static_cast<long long>(r0 < p.tokens ? r0 : 0) * p.heads + h) * DP;
-        const __half* q1 = p.q + (static_cast<long long>(r1 < p.tokens ? r1 : 0) * p.heads + h) * DP;
+        const __half* q0 = p.q + ((seq_row + (r0 < p.tokens ? r0 : 0)) * p.heads + h) * DP;
+        const __half* q1 = p.q + ((seq_row + (r1 < p.tokens ? r1 : 0)) * p.heads + h) * DP;
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
             const int c = ks * 16 + 2 * q4;
@@ -214,8 +217,8 @@ __global__ void __launch_bounds__(kThreads) vit_flash_kernel(VitArgs p) {
         for (int e = 0; e < 2; ++e) {
             const int c = nt * 8 + 2 * q4 + e;
             if (c >= p.d) continue;
-            if (r0 < p.tokens) p.out[(static_cast<long long>(r0) * p.heads + h) * p.d + c] = o[nt][e] * inv0;
-            if (r1 < p.tokens) p.out[(static_cast<long long>(r1) * p.heads + h) * p.d + c] = o[nt][2 + e] * inv1;
+            if (r0 < p.tokens) p.out[((seq_row + r0) * p.heads + h) * p.d + c] = o[nt][e] * inv0;
+            if (r1 < p.tokens) p.out[((seq_row + r1) * p.heads + h) * p.d + c] = o[nt][2 + e] * inv1;
         }
     }
 }
@@ -228,8 +231,9 @@ struct Scratch {
 Scratch g_vit;
 
 template <int DP>
-int launch_vit(const float* q, const float* k, const float* v, float* out, int tokens, int heads, int d) {
-    const long long rows = static_cast<long long>(tokens) * heads;
+int launch_vit(const float* q, const float* k, const float* v, float* out, int tokens, int heads, int d,
+               int seqs) {
+    const long long rows = static_cast<long long>(tokens) * seqs * heads;
     const size_t each = static_cast<size_t>(rows) * DP;
     uint8_t* base = g_vit.get(3 * each * sizeof(__half));
     if (!base) return static_cast<int>(cudaErrorMemoryAllocation);
@@ -246,18 +250,26 @@ int launch_vit(const float* q, const float* k, const float* v, float* out, int t
         configured = true;
     }
     const VitArgs a{qh, kh, vh, out, tokens, heads, d, 1.4426950408889634f / sqrtf(static_cast<float>(d))};
-    vit_flash_kernel<DP><<<dim3((tokens + kBM - 1) / kBM, heads), kThreads, sizeof(VitSmem<DP>)>>>(a);
+    vit_flash_kernel<DP><<<dim3((tokens + kBM - 1) / kBM, heads, seqs), kThreads, sizeof(VitSmem<DP>)>>>(a);
     return velox_launch_status();
 }
 
 }  // namespace
 
+// Non-causal attention over `seqs` sequences of `tokens` rows each, back to back, each attending
+// only to its own rows (Backend::attention_full_seqs; several images through the vision tower in
+// one launch), for head_dim <= 128.
+VELOX_API int velox_4090_attention_full_seqs(const float* q, const float* k, const float* v, float* out,
+                                             int tokens, int heads, int head_dim, int seqs) {
+    if (tokens <= 0 || heads <= 0 || heads > 65535 || seqs <= 0 || seqs > 65535) return VELOX_ERR_UNSUPPORTED;
+    if (head_dim <= 64) return launch_vit<64>(q, k, v, out, tokens, heads, head_dim, seqs);
+    if (head_dim <= 80) return launch_vit<80>(q, k, v, out, tokens, heads, head_dim, seqs);
+    if (head_dim <= 128) return launch_vit<128>(q, k, v, out, tokens, heads, head_dim, seqs);
+    return VELOX_ERR_UNSUPPORTED;
+}
+
 // Non-causal attention (see velox_core::backend::FullAttnShape) for head_dim <= 128.
 VELOX_API int velox_4090_attention_full(const float* q, const float* k, const float* v, float* out, int tokens,
                                         int heads, int head_dim) {
-    if (tokens <= 0 || heads <= 0 || heads > 65535) return VELOX_ERR_UNSUPPORTED;
-    if (head_dim <= 64) return launch_vit<64>(q, k, v, out, tokens, heads, head_dim);
-    if (head_dim <= 80) return launch_vit<80>(q, k, v, out, tokens, heads, head_dim);
-    if (head_dim <= 128) return launch_vit<128>(q, k, v, out, tokens, heads, head_dim);
-    return VELOX_ERR_UNSUPPORTED;
+    return velox_4090_attention_full_seqs(q, k, v, out, tokens, heads, head_dim, 1);
 }
