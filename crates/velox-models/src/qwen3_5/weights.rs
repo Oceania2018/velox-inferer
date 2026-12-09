@@ -267,8 +267,22 @@ impl<B: Backend> TextWeights<B> {
         mut progress: impl FnMut(&str),
     ) -> Result<Self> {
         if cfg.qwen4.is_some() {
-            // Every routed expert fits on a 32 GB card next to the rest (~17 GB NVFP4).
-            return qwen4_load::load(b, art, cfg, mtp, host, true, progress);
+            // Every routed expert (~17 GB NVFP4) fits on a 32 GB card next to the rest. Smaller
+            // cards keep them in system RAM, with the most selected ones copied into device slots
+            // (the expert cache, docs/qwen4_exp.md#expert-offload). VELOX_QWEN4_EXPERTS=device
+            // or host overrides the choice.
+            let on_device = match std::env::var("VELOX_QWEN4_EXPERTS").as_deref() {
+                Ok("device") => true,
+                Ok("host") => false,
+                _ => b
+                    .mem_info()
+                    .map_or(true, |(_, total)| total >= 28usize << 30),
+            };
+            eprintln!(
+                "qwen4: routed experts in {} memory",
+                if on_device { "device" } else { "system" }
+            );
+            return qwen4_load::load(b, art, cfg, mtp, host, on_device, progress);
         }
         let mut l = Loader::new(b, art);
         l.host = host.to_vec();
