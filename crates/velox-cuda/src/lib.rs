@@ -1037,6 +1037,26 @@ pub trait CudaKernels: Send + Sync {
         portable::gated_delta_net(qkv, ab, a_log, dt_bias, state_in, state, out, s)
     }
 
+    /// [`Backend::conv1d_silu_gated_delta_net`]: the two ops; variants fuse them at prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        conv_out: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.conv1d_silu(x, conv_weight, None, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, None, state, out, gdn)
+    }
+
     /// [`Backend::gated_delta_net_out`]: outputs from `state_in`, no state written.
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_net_out(
@@ -1533,6 +1553,75 @@ pub trait CudaKernels: Send + Sync {
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
+    /// [`Backend::hc_premix`]: [`Self::hc_lo`] then [`Self::hc_mix_up`]; variants fuse them at
+    /// prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
+    /// [`Backend::serves_hc_bf16r`]: none here; variants fuse the bf16 residual at prefill
+    /// widths.
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+
+    /// [`Backend::f32_to_bf16`].
+    fn f32_to_bf16(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        portable::f32_to_bf16(src, dst, n)
+    }
+
+    /// [`Backend::bf16_to_f32`].
+    fn bf16_to_f32(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        portable::bf16_to_f32(src, dst, n)
+    }
+
+    /// [`Backend::hc_premix_bf16r`]: conversions around [`Self::hc_combine`] and
+    /// [`Self::hc_premix`].
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -1599,6 +1688,25 @@ pub trait CudaKernels: Send + Sync {
         kind: NormKind,
     ) -> Result<()> {
         portable::rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+    }
+
+    /// [`Backend::rms_norm_sigmoid_gated_linear`]: the two ops; variants fuse them at prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
     }
 
     /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
@@ -2999,6 +3107,96 @@ impl Backend for CudaBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        self.timed("hc_premix", || {
+            self.kernels
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, shape)
+        })
+    }
+
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        self.kernels.serves_hc_bf16r(shape)
+    }
+
+    fn f32_to_bf16(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        check::bf16_packed("f32_to_bf16", src.len, dst.len, n)?;
+        self.timed("f32_to_bf16", || self.kernels.f32_to_bf16(src, dst, n))
+    }
+
+    fn bf16_to_f32(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        check::bf16_packed("bf16_to_f32", dst.len, src.len, n)?;
+        self.timed("bf16_to_f32", || self.kernels.bf16_to_f32(src, dst, n))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        let n = shape.rows * shape.streams * shape.dim;
+        check::bf16_packed("hc_premix_bf16r rb", r.len, rb.len, n)?;
+        self.timed("hc_premix", || {
+            self.kernels.hc_premix_bf16r(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, shape,
+            )
+        })
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -3087,6 +3285,29 @@ impl Backend for CudaBackend {
         self.timed("rms_norm_sigmoid_gated", || {
             self.kernels
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
+        check::linear(gate.len, w, w.buf.len, y.len, tokens)?;
+        self.timed("rms_norm_sigmoid_gated_linear", || {
+            self.kernels.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
         })
     }
 
@@ -3986,6 +4207,48 @@ impl Backend for CudaBackend {
         self.staged(op, || {
             self.kernels
                 .gated_delta_net(qkv, ab, a_log, dt_bias, None, state, out, s)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        conv_out: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        check::conv1d(x.len, conv_weight.len, conv_state.len, conv_out.len, &conv)?;
+        check::gdn(
+            conv_out.len,
+            ab.len,
+            a_log.len,
+            dt_bias.len,
+            state.len,
+            out.len,
+            &gdn,
+        )?;
+        self.staged("conv1d_silu + gated_delta_net", || {
+            self.kernels.conv1d_silu_gated_delta_net(
+                x,
+                conv_weight,
+                conv_state,
+                conv_out,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out,
+                conv,
+                gdn,
+            )
         })
     }
 

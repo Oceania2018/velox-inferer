@@ -1,6 +1,7 @@
 // Portable kernels for Qwen4-Exp (docs/qwen4_exp.md): hyper-connection streams, PLE gating and its
 // dilated convolution, MoE routing, the QSA indexer's pooling and selection. Simple and correct on
 // every supported architecture; hardware branches replace them with tuned kernels.
+#include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -1173,6 +1174,36 @@ VELOX_API int velox_portable_silu(float* x, long long len) {
 VELOX_API int velox_portable_hc_mix(const float* xn, const float* gate, float* out, long long rows, int streams,
                                     int dim) {
     hc_mix_kernel<<<velox_grid_1d(rows * dim, 256), 256>>>(xn, gate, out, rows, streams, dim);
+    return velox_launch_status();
+}
+
+// dst[i] = bf16(src[i]) (RNE) for i < n, two per 32-bit slot: value 2j low, 2j + 1 high.
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint32_t* __restrict__ dst, long long n) {
+    const long long slots = (n + 1) / 2;
+    for (long long j = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; j < slots;
+         j += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float a = src[2 * j], b = 2 * j + 1 < n ? src[2 * j + 1] : 0.0f;
+        const uint32_t lo = __bfloat16_as_ushort(__float2bfloat16_rn(a));
+        const uint32_t hi = __bfloat16_as_ushort(__float2bfloat16_rn(b));
+        dst[j] = lo | (hi << 16);
+    }
+}
+
+__global__ void bf16_to_f32_kernel(const uint32_t* __restrict__ src, float* __restrict__ dst, long long n) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const uint32_t v = src[i / 2];
+        dst[i] = __uint_as_float(i % 2 == 0 ? v << 16 : v & 0xffff0000u);
+    }
+}
+
+VELOX_API int velox_portable_f32_to_bf16(const float* src, float* dst, long long n) {
+    f32_to_bf16_kernel<<<velox_grid_1d((n + 1) / 2, 256), 256>>>(src, reinterpret_cast<uint32_t*>(dst), n);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_bf16_to_f32(const float* src, float* dst, long long n) {
+    bf16_to_f32_kernel<<<velox_grid_1d(n, 256), 256>>>(reinterpret_cast<const uint32_t*>(src), dst, n);
     return velox_launch_status();
 }
 
