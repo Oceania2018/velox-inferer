@@ -1544,8 +1544,8 @@ impl<B: Backend> Qwen35Text<B> {
         for cp in snaps.iter_mut().filter(|cp| cp.pos == s.pos) {
             s.snapshot_into(b, cp)?;
         }
-        for (i, chunk) in ids.chunks(ws.max_tokens).enumerate() {
-            let base = i * ws.max_tokens;
+        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+            let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
             self.chunk(b, s, ws, Ids::Host(chunk), base, pos, inserts, snaps)?;
             ws.last_row = chunk.len() - 1;
@@ -1742,14 +1742,20 @@ impl<B: Backend> Qwen35Text<B> {
                                 )?;
                             }
                             None => {
-                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
-                                b.gated_delta_net(
-                                    &ws.conv_out,
+                                // One op: backends fuse the q / k convolution into the
+                                // recurrence's prepare pass (bit-identical to the two ops;
+                                // conv_out is left as scratch: nothing reads it after).
+                                b.conv1d_silu_gated_delta_net(
+                                    qkv_buf,
+                                    cw,
+                                    &mut s_conv[gi],
+                                    &mut ws.conv_out,
                                     ab_buf,
                                     al,
                                     dt,
                                     &mut s_ssm[gi],
                                     &mut ws.o,
+                                    cs,
                                     gs,
                                 )?;
                             }
@@ -2351,8 +2357,8 @@ impl<B: Backend> Qwen35Text<B> {
         self.expert_tick(b, ids.len())?;
         ws.keep_rows = true;
         let mut r = Ok(());
-        for (i, chunk) in ids.chunks(ws.max_tokens).enumerate() {
-            let base = i * ws.max_tokens;
+        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+            let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
             r = self
                 .advance_snap(b, s, ws, chunk, pos, &shift_inserts(inserts, base), snaps)
@@ -3951,6 +3957,41 @@ impl<B: Backend> Qwen35Text<B> {
         )?;
         b.linear(&ws.last_n, &w.view(&w.head), &mut ws.logits, 1)
     }
+
+    /// Whether prompts split into equal prefill chunks ([`prefill_chunk_len`]): Qwen4 only. The 27B
+    /// measured slower with them (+4.6% at 4K, +2.7% at 16K) and its outputs moved; Qwen4 gains ~10 ms
+    /// at 4K.
+    pub fn balanced_chunks(&self) -> bool {
+        self.cfg.qwen4.is_some()
+    }
+}
+
+/// Tokens of the next prefill chunk when `remaining` are left and a chunk holds at most `max`. With
+/// `balanced` the rest is split into equal chunks (rounded up to 512 rows: few distinct chunk
+/// shapes), so a prompt just over a multiple of `max` does not end on a tiny chunk (which takes the
+/// small-batch kernels and still reads every expert's weights); otherwise whole chunks are filled.
+/// `VELOX_BALANCED_CHUNKS=0` turns balancing off.
+pub fn prefill_chunk_len(remaining: usize, max: usize, balanced: bool) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = balanced
+        && *ON.get_or_init(|| std::env::var("VELOX_BALANCED_CHUNKS").map_or(true, |v| v != "0"));
+    if !on || remaining <= max || max == 0 {
+        return remaining.min(max);
+    }
+    let chunks = remaining.div_ceil(max);
+    remaining.div_ceil(chunks).next_multiple_of(512).min(max)
+}
+
+/// `(offset, len)` of each prefill chunk of `n` tokens ([`prefill_chunk_len`]).
+fn prefill_chunks(n: usize, max: usize, balanced: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let len = prefill_chunk_len(n - at, max, balanced);
+        out.push((at, len));
+        at += len;
+    }
+    out
 }
 
 /// Index of the largest logit among the first `limit` (the tokenizer's id range).
