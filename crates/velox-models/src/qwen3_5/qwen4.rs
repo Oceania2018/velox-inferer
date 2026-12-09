@@ -177,8 +177,23 @@ impl<B: Backend> Qwen35Text<B> {
         combine: bool,
         t: usize,
     ) -> Result<()> {
-        let Q4Bufs { r, rb, rb_mode, r_live, xn, lo, gate, inj, inj_ffn, .. } = q4;
-        let (out, prev) = if ffn { (inj_ffn, &*inj) } else { (inj, &*inj_ffn) };
+        let Q4Bufs {
+            r,
+            rb,
+            rb_mode,
+            r_live,
+            xn,
+            lo,
+            gate,
+            inj,
+            inj_ffn,
+            ..
+        } = q4;
+        let (out, prev) = if ffn {
+            (inj_ffn, &*inj)
+        } else {
+            (inj, &*inj_ffn)
+        };
         let combine = combine.then(|| HcCombineIn {
             y,
             inject: prev,

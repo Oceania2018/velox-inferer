@@ -1100,7 +1100,8 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
                 b.f32_to_bf16(&r0b, &mut rb0, n)?;
                 let mut rref = b.alloc(n)?;
                 let mut rbr = b.alloc(n.div_ceil(2))?;
-                let (mut x1, mut l1, mut g1) = (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+                let (mut x1, mut l1, mut g1) =
+                    (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
                 let (mut i1, mut h1) = (b.alloc(t * st)?, b.alloc(t * d)?);
                 let (mut i2, mut h2) = (b.alloc(t * st)?, b.alloc(t * d)?);
                 let mut scratch = b.alloc(n)?;
@@ -1182,7 +1183,10 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
                             )
                         })?;
                         let cp = time(&mut || b.copy(&rb0, 0, &mut rbt2, 0, n.div_ceil(2)))?;
-                        println!("  t={t:>4} a8: hc_premix_bf16r {:.1} us (+ copy {cp:.1})", us - cp);
+                        println!(
+                            "  t={t:>4} a8: hc_premix_bf16r {:.1} us (+ copy {cp:.1})",
+                            us - cp
+                        );
                     }
                 }
             }
