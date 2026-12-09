@@ -411,7 +411,78 @@ pub fn run_gdn<B: Backend>(b: &B, c: &GdnConfig) -> Result<()> {
             best * 1e6,
             t * 1e6 / tokens as f64
         );
+        gdn_conv_check(b, c, &mut rng, &a_log, &dt_bias, tokens)?;
     }
+    Ok(())
+}
+
+/// conv1d_silu then gated_delta_net against the one `conv1d_silu_gated_delta_net` call, on rows
+/// 16 .. 16 + tokens of a longer buffer (row0 offsets, conv state from the earlier rows): outputs
+/// and both states compared bit for bit, then both timed.
+fn gdn_conv_check<B: Backend>(
+    b: &B,
+    c: &GdnConfig,
+    rng: &mut Rng,
+    a_log: &B::Buffer,
+    dt_bias: &B::Buffer,
+    tokens: usize,
+) -> Result<()> {
+    const ROW0: usize = 16;
+    let rows = ROW0 + tokens;
+    let gs = velox_core::GdnShape {
+        tokens,
+        k_heads: c.k_heads,
+        v_heads: c.v_heads,
+        k_dim: c.k_dim,
+        v_dim: c.v_dim,
+        row0: ROW0,
+    };
+    let ch = gs.qkv_width();
+    let cs = velox_core::ConvShape {
+        tokens,
+        channels: ch,
+        width: 4,
+        row0: ROW0,
+    };
+    let x = b.upload(&rng.vec(rows * ch, 1.0))?;
+    let ab = b.upload(&rng.vec(rows * 2 * c.v_heads, 2.0))?;
+    let conv_w = b.upload(&rng.vec(ch * 4, 0.5))?;
+    let (cs0, ss0) = (rng.vec(ch * 3, 0.5), rng.vec(c.v_heads * c.v_dim * c.k_dim, 0.1));
+    let out_len = rows * c.v_heads * c.v_dim;
+    let (mut ca, mut cb) = (b.upload(&cs0)?, b.upload(&cs0)?);
+    let (mut sa, mut sb) = (b.upload(&ss0)?, b.upload(&ss0)?);
+    let (mut xa, mut xb) = (b.alloc(rows * ch)?, b.alloc(rows * ch)?);
+    let (mut oa, mut ob) = (b.alloc(out_len)?, b.alloc(out_len)?);
+    b.conv1d_silu(&x, &conv_w, &mut ca, &mut xa, cs)?;
+    b.gated_delta_net(&xa, &ab, a_log, dt_bias, &mut sa, &mut oa, gs)?;
+    b.conv1d_silu_gated_delta_net(&x, &conv_w, &mut cb, &mut xb, &ab, a_log, dt_bias, &mut sb, &mut ob, cs, gs)?;
+    let get = |x: &B::Buffer, n: usize| -> Result<Vec<f32>> {
+        let mut v = vec![0.0; n];
+        b.download(x, &mut v)?;
+        Ok(v)
+    };
+    let same = |a: &[f32], o: &[f32]| a.iter().zip(o).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+    let skip = ROW0 * c.v_heads * c.v_dim;
+    let (o1, o2) = (get(&oa, out_len)?, get(&ob, out_len)?);
+    let (s1, s2) = (get(&sa, ss0.len())?, get(&sb, ss0.len())?);
+    let (c1, c2) = (get(&ca, cs0.len())?, get(&cb, cs0.len())?);
+    println!(
+        "    conv+gdn check: out {}/{} state {}/{} conv state {}/{} bit-identical",
+        same(&o1[skip..], &o2[skip..]),
+        out_len - skip,
+        same(&s1, &s2),
+        s1.len(),
+        same(&c1, &c2),
+        c1.len()
+    );
+    let (two, _) = time_op(b, c.iters, || {
+        b.conv1d_silu(&x, &conv_w, &mut ca, &mut xa, cs)?;
+        b.gated_delta_net(&xa, &ab, a_log, dt_bias, &mut sa, &mut oa, gs)
+    })?;
+    let (one, _) = time_op(b, c.iters, || {
+        b.conv1d_silu_gated_delta_net(&x, &conv_w, &mut cb, &mut xb, &ab, a_log, dt_bias, &mut sb, &mut ob, cs, gs)
+    })?;
+    println!("    conv + gdn {:>9.1} us, fused {:>9.1} us", two * 1e6, one * 1e6);
     Ok(())
 }
 
