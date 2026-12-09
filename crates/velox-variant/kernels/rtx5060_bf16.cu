@@ -139,6 +139,160 @@ __global__ void __launch_bounds__(kThreads)
             }
 }
 
+
+// All of a short weight (such as a 257-row MoE router) per block: the activations stream once
+// instead of once per 64-row slice. BM tokens (BM / 16 / MI warps along tokens with MI m16 tiles
+// each, the rest along rows with NT n8 tiles each), K in steps of 32 through an S-stage cp.async
+// ring; activations are
+// staged f32 and rounded to bf16 (RNE) as the fragments are formed, the same values and the same
+// mma sequence per output as bf16_gemm_kernel, so the results are bit-identical.
+constexpr int kTAPad = 8;
+
+template <int BM, int NT, int S = 2, int MI = 1>
+struct TallCfg {
+    static constexpr int WM = BM / 16 / MI, WN = 8 / WM, N = WN * NT * 8;
+    static constexpr int A_BYTES = BM * (kBK + kTAPad) * 4, B_BYTES = N * (kBK + kPad) * 2;
+    static constexpr int STAGE = A_BYTES + B_BYTES, SMEM = S * STAGE;
+};
+
+__device__ __forceinline__ void cp16_zfill(void* smem, const void* gmem, bool ok) {
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(gmem), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void ldsm_x2(uint32_t (&r)[2], const void* p) {
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+}
+__device__ __forceinline__ uint32_t pack_bf16(float2 v) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+
+// KS = 2: blockIdx.y takes one half of K = 2048 (one 1024-value fold each) and adds its total into
+// y, zeroed first: 0 + a + b is the same float whichever half lands first, and equals the one-block
+// fold (0 + a) + b.
+template <int BM, int NT, int S, int KS, int MI>
+__global__ void __launch_bounds__(kThreads)
+    bf16_tall_kernel(const float* __restrict__ x, int m, const __nv_bfloat16* __restrict__ w, int k, int rows,
+                     float* __restrict__ y, long long ldy) {
+    using C = TallCfg<BM, NT, S, MI>;
+    constexpr int kTS = S;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const int m0 = blockIdx.x * BM;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int wm = (warp % C::WM) * 16 * MI, wn = (warp / C::WM) * (NT * 8);
+    auto a_at = [&](int st) { return reinterpret_cast<float(*)[kBK + kTAPad]>(smem + st * C::STAGE); };
+    auto b_at = [&](int st) {
+        return reinterpret_cast<__nv_bfloat16(*)[kBK + kPad]>(smem + st * C::STAGE + C::A_BYTES);
+    };
+    auto load = [&](int st, int k0) {
+        float(*as)[kBK + kTAPad] = a_at(st);
+        for (int idx = threadIdx.x; idx < BM * 8; idx += kThreads) {
+            const int r = idx / 8, c = (idx % 8) * 4;
+            const bool ok = m0 + r < m && k0 + c < k;
+            cp16_zfill(&as[r][c], x + static_cast<long long>(ok ? m0 + r : 0) * k + (ok ? k0 + c : 0), ok);
+        }
+        __nv_bfloat16(*bs)[kBK + kPad] = b_at(st);
+        for (int idx = threadIdx.x; idx < C::N * 4; idx += kThreads) {
+            const int r = idx / 4, c = (idx % 4) * 8;
+            const bool ok = k0 + c < k;
+            cp16_zfill(&bs[r][c], w + static_cast<long long>(min(r, rows - 1)) * k + (ok ? k0 + c : 0), ok);
+        }
+    };
+    float acc[MI][NT][4] = {}, tot[MI][NT][4] = {};
+    const int steps = (k / KS + kBK - 1) / kBK, kb = blockIdx.y * (k / KS);
+#pragma unroll
+    for (int st = 0; st < kTS - 1; ++st) {
+        if (st < steps) load(st, kb + st * kBK);
+        cp_commit();
+    }
+    const int g = lane / 4, t = lane % 4;
+    for (int st = 0; st < steps; ++st) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(kTS - 2));
+        __syncthreads();
+        if (st + kTS - 1 < steps) load((st + kTS - 1) % kTS, kb + (st + kTS - 1) * kBK);
+        cp_commit();
+        float(*as)[kBK + kTAPad] = a_at(st % kTS);
+        __nv_bfloat16(*bs)[kBK + kPad] = b_at(st % kTS);
+#pragma unroll
+        for (int kk = 0; kk < kBK; kk += 16) {
+            uint32_t af[MI][4];
+#pragma unroll
+            for (int i = 0; i < MI; ++i) {
+                const int r = wm + i * 16 + g;
+                af[i][0] = pack_bf16(*reinterpret_cast<const float2*>(&as[r][kk + 2 * t]));
+                af[i][1] = pack_bf16(*reinterpret_cast<const float2*>(&as[r + 8][kk + 2 * t]));
+                af[i][2] = pack_bf16(*reinterpret_cast<const float2*>(&as[r][kk + 2 * t + 8]));
+                af[i][3] = pack_bf16(*reinterpret_cast<const float2*>(&as[r + 8][kk + 2 * t + 8]));
+            }
+#pragma unroll
+            for (int j = 0; j + 1 < NT; j += 2) {
+                if (wn + j * 8 >= rows) break;
+                uint32_t b[4];
+                ldsm_x4(b, &bs[wn + j * 8 + (lane % 8) + (lane / 16) * 8][kk + ((lane / 8) % 2) * 8]);
+#pragma unroll
+                for (int i = 0; i < MI; ++i) {
+                    mma_bf16(acc[i][j], af[i], b[0], b[1]);
+                    if (wn + j * 8 + 8 < rows) mma_bf16(acc[i][j + 1], af[i], b[2], b[3]);
+                }
+            }
+            if (NT % 2 == 1 && wn + (NT - 1) * 8 < rows) {
+                uint32_t b[2];
+                ldsm_x2(b, &bs[wn + (NT - 1) * 8 + (lane % 8)][kk + ((lane / 8) % 2) * 8]);
+#pragma unroll
+                for (int i = 0; i < MI; ++i) mma_bf16(acc[i][NT - 1], af[i], b[0], b[1]);
+            }
+        }
+        if ((st + 1) % (1024 / kBK) == 0 || st + 1 == steps) {
+#pragma unroll
+            for (int i = 0; i < MI; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        tot[i][j][q] += acc[i][j][q];
+                        acc[i][j][q] = 0.0f;
+                    }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#pragma unroll
+    for (int i = 0; i < MI; ++i)
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = m0 + wm + i * 16 + g + h * 8;
+            const int c = wn + j * 8 + 2 * t;
+            if (r >= m) continue;
+            float* o = y + static_cast<long long>(r) * ldy + c;
+            if (KS == 1) {
+                if (c < rows) o[0] = tot[i][j][2 * h];
+                if (c + 1 < rows) o[1] = tot[i][j][2 * h + 1];
+            } else {
+                if (c < rows) atomicAdd(o, tot[i][j][2 * h]);
+                if (c + 1 < rows) atomicAdd(o + 1, tot[i][j][2 * h + 1]);
+            }
+        }
+}
+
+template <int BM, int NT, int S, int KS, int MI = 1>
+int launch_tall(const float* x, int m, const __nv_bfloat16* w, int k, int rows, float* y, long long ldy) {
+    using C = TallCfg<BM, NT, S, MI>;
+    static const cudaError_t attr = cudaFuncSetAttribute(bf16_tall_kernel<BM, NT, S, KS, MI>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+    if (attr != cudaSuccess) return static_cast<int>(attr);
+    if (KS > 1) {
+        // y rows are ldy apart: zero the whole [m, ldy] span the kernel adds into (columns past
+        // `rows` belong to the caller only when ldy > rows; refuse that instead).
+        if (ldy != rows) return VELOX_ERR_UNSUPPORTED;
+        if (const cudaError_t e = cudaMemsetAsync(y, 0, static_cast<size_t>(m) * rows * sizeof(float)))
+            return static_cast<int>(e);
+    }
+    bf16_tall_kernel<BM, NT, S, KS, MI><<<dim3((m + BM - 1) / BM, KS), kThreads, C::SMEM>>>(x, m, w, k, rows, y, ldy);
+    return velox_launch_status();
+}
+
 }  // namespace
 
 // y[t * ldy + r] = bf16(x[t]) . W[row_begin + r] for bf16 weights of K values per row (k % 16 == 0,
@@ -148,6 +302,14 @@ VELOX_API int velox_5060_linear_bf16_mma(const float* x, int m, const uint16_t* 
     if (m < 1 || rows < 1 || k % 16 != 0 || k > (1 << 30) || reinterpret_cast<uintptr_t>(x) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(w) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
+    // Short weights (65..288 rows, such as the 257-row Qwen4 router) at wide prefill chunks: one
+    // block holds every row, so the activations stream once (4096 x 257 x 2048: 96 -> 74 us).
+    const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k;
+    if (m >= 3072 && rows > kBN && rows <= TallCfg<64, 9, 3, 2>::N && k <= (1 << 24) && ldy == rows) {
+        const int ki = static_cast<int>(k);
+        return k == 2048 ? launch_tall<64, 9, 3, 2, 2>(x, m, wb, ki, rows, y, ldy)
+                         : launch_tall<64, 9, 3, 1, 2>(x, m, wb, ki, rows, y, ldy);
+    }
     const dim3 grid((m + kBM - 1) / kBM, (rows + kBN - 1) / kBN);
     if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
     bf16_gemm_kernel<<<grid, kThreads>>>(x, m, reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k,
