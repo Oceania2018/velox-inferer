@@ -2970,6 +2970,62 @@ pub trait Backend {
         self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
         self.hc_mix_up(xn, lo, up, gate, h, shape)
     }
+    /// Whether [`Self::hc_premix_bf16r`] runs natively for `shape` (its default is the f32 ops
+    /// plus conversions: correct but slower than [`Self::hc_premix`]). Models keep the residual in
+    /// bf16 only where this holds.
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+    /// `dst[i]` = `src[i]` rounded to bf16 (RNE) for `i < n`, packed two per slot: value `2j` in
+    /// the low 16 bits of slot `j`, `2j + 1` in the high bits.
+    fn f32_to_bf16(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("f32_to_bf16".into()))
+    }
+    /// The `n` bf16 values packed in `src` ([`Self::f32_to_bf16`]'s layout) widened into `dst`.
+    fn bf16_to_f32(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("bf16_to_f32".into()))
+    }
+    /// [`Self::hc_premix`] with the residual kept in bf16: `rb` holds `[rows, wide]` bf16 values
+    /// ([`Self::f32_to_bf16`]'s layout). The residual is read from the f32 `r` when `r_live`
+    /// (`combine` must then be None), else from `rb` (`r` is then `[rows, wide]` f32 scratch).
+    /// After the write-back (with `combine`) it is rounded to bf16 and stored to `rb`; the norm,
+    /// projections and mix read those rounded values. `r` holds anything afterwards.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut Self::Buffer,
+        r: &mut Self::Buffer,
+        r_live: bool,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.

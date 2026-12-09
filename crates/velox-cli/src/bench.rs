@@ -1090,6 +1090,106 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
             cmp("pr", get(&ra, t * wide)?, get(&rc, t * wide)?);
             cmp("pi", get(&ia, t * st)?, get(&ic, t * st)?);
             cmp("ph", get(&ha, t * d)?, get(&hc, t * d)?);
+            // The bf16 residual store: hc_premix_bf16r against its definition (write-back in f32,
+            // rounded, then hc_premix on the rounded rows), from rb with a write-back and from a
+            // live f32 r without one.
+            if b.serves_hc_bf16r(&shape) {
+                let n = t * wide;
+                let r0b = b.upload(&r0)?;
+                let mut rb0 = b.alloc(n.div_ceil(2))?;
+                b.f32_to_bf16(&r0b, &mut rb0, n)?;
+                let mut rref = b.alloc(n)?;
+                let mut rbr = b.alloc(n.div_ceil(2))?;
+                let (mut x1, mut l1, mut g1) =
+                    (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+                let (mut i1, mut h1) = (b.alloc(t * st)?, b.alloc(t * d)?);
+                let (mut i2, mut h2) = (b.alloc(t * st)?, b.alloc(t * d)?);
+                let mut scratch = b.alloc(n)?;
+                for live in [false, true] {
+                    // Reference.
+                    if live {
+                        b.copy(&r0b, 0, &mut rref, 0, n)?;
+                    } else {
+                        b.bf16_to_f32(&rb0, &mut rref, n)?;
+                        b.hc_combine(&mut rref, &y1, &inj_prev, cs)?;
+                    }
+                    b.f32_to_bf16(&rref, &mut rbr, n)?;
+                    b.bf16_to_f32(&rbr, &mut rref, n)?;
+                    b.hc_premix(
+                        &mut rref,
+                        &norm,
+                        &down8,
+                        &up8,
+                        Some((&inj16, &mut i1)),
+                        None,
+                        &mut x1,
+                        &mut l1,
+                        &mut g1,
+                        &mut h1,
+                        shape,
+                    )?;
+                    // Under test.
+                    let mut rbt = b.alloc(n.div_ceil(2))?;
+                    if live {
+                        b.copy(&r0b, 0, &mut scratch, 0, n)?;
+                    } else {
+                        b.copy(&rb0, 0, &mut rbt, 0, n.div_ceil(2))?;
+                    }
+                    let comb = (!live).then_some(velox_core::HcCombineIn {
+                        y: &y1,
+                        inject: &inj_prev,
+                        inject_ld: st,
+                        inject_col: 0,
+                    });
+                    b.hc_premix_bf16r(
+                        &mut rbt,
+                        &mut scratch,
+                        live,
+                        &norm,
+                        &down8,
+                        &up8,
+                        Some((&inj16, &mut i2)),
+                        comb,
+                        &mut xc,
+                        &mut lc,
+                        &mut gc,
+                        &mut h2,
+                        shape,
+                    )?;
+                    let mut rw = b.alloc(n)?;
+                    b.bf16_to_f32(&rbt, &mut rw, n)?;
+                    let tag = if live { "L" } else { "B" };
+                    cmp(&format!("{tag}r"), get(&rref, n)?, get(&rw, n)?);
+                    cmp(&format!("{tag}i"), get(&i1, t * st)?, get(&i2, t * st)?);
+                    cmp(&format!("{tag}h"), get(&h1, t * d)?, get(&h2, t * d)?);
+                    if !live {
+                        let mut rbt2 = b.alloc(n.div_ceil(2))?;
+                        let us = time(&mut || {
+                            b.copy(&rb0, 0, &mut rbt2, 0, n.div_ceil(2))?;
+                            b.hc_premix_bf16r(
+                                &mut rbt2,
+                                &mut scratch,
+                                false,
+                                &norm,
+                                &down8,
+                                &up8,
+                                Some((&inj16, &mut i2)),
+                                comb,
+                                &mut xc,
+                                &mut lc,
+                                &mut gc,
+                                &mut h2,
+                                shape,
+                            )
+                        })?;
+                        let cp = time(&mut || b.copy(&rb0, 0, &mut rbt2, 0, n.div_ceil(2)))?;
+                        println!(
+                            "  t={t:>4} a8: hc_premix_bf16r {:.1} us (+ copy {cp:.1})",
+                            us - cp
+                        );
+                    }
+                }
+            }
             let premix = time(&mut || {
                 b.hc_premix(
                     &mut rc,

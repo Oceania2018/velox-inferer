@@ -24,6 +24,12 @@ use super::*;
 pub(super) struct Q4Bufs<B: Backend> {
     /// The residual streams `[t, wide]`.
     r: B::Buffer,
+    /// The residual as bf16 (`[t, wide]`, two per slot) while `rb_mode`: a prefill chunk on a
+    /// backend serving [`Backend::hc_premix_bf16r`] keeps it there across the layers, and `r`
+    /// holds it (widened) only while `r_live`, for the PLE block and the final mixer.
+    rb: B::Buffer,
+    rb_mode: bool,
+    r_live: bool,
     /// Per-stream normalised residual and mixer gates `[t, wide]`.
     xn: B::Buffer,
     gate: B::Buffer,
@@ -85,6 +91,9 @@ impl<B: Backend> Qwen35Text<B> {
         let sel_len = q.qsa.budget + q.qsa.ratio - 1;
         Ok(Some(Q4Bufs {
             r: a(t * wide)?,
+            rb: a((t * wide).div_ceil(2))?,
+            rb_mode: false,
+            r_live: true,
             xn: a(t * wide)?,
             gate: a(t * wide)?,
             lo: a(t * q.hc_rank)?,
@@ -168,8 +177,23 @@ impl<B: Backend> Qwen35Text<B> {
         combine: bool,
         t: usize,
     ) -> Result<()> {
-        let Q4Bufs { r, xn, lo, gate, inj, inj_ffn, .. } = q4;
-        let (out, prev) = if ffn { (inj_ffn, &*inj) } else { (inj, &*inj_ffn) };
+        let Q4Bufs {
+            r,
+            rb,
+            rb_mode,
+            r_live,
+            xn,
+            lo,
+            gate,
+            inj,
+            inj_ffn,
+            ..
+        } = q4;
+        let (out, prev) = if ffn {
+            (inj_ffn, &*inj)
+        } else {
+            (inj, &*inj_ffn)
+        };
         let combine = combine.then(|| HcCombineIn {
             y,
             inject: prev,
@@ -177,7 +201,27 @@ impl<B: Backend> Qwen35Text<B> {
             inject_col: 0,
         });
         let inj = hc.inject.as_ref().map(|_| out);
-        self.hc_premix(b, hc, r, xn, lo, gate, inj, combine, h, t)
+        let bf = rb_mode.then(|| (rb, std::mem::replace(r_live, false)));
+        self.hc_premix(b, hc, r, bf, xn, lo, gate, inj, combine, h, t)
+    }
+
+    /// The HC pre-mix shape of `t` rows.
+    fn hc_shape(&self, t: usize) -> HcPreShape {
+        HcPreShape {
+            rows: t,
+            streams: self.q4().streams,
+            dim: self.cfg.hidden,
+            eps: self.cfg.eps,
+        }
+    }
+
+    /// Makes `r` hold the residual (widening `rb` when it is the live copy).
+    fn q4_r_live(&self, b: &B, q4: &mut Q4Bufs<B>, t: usize) -> Result<()> {
+        if q4.rb_mode && !q4.r_live {
+            b.bf16_to_f32(&q4.rb, &mut q4.r, t * self.cfg.wide())?;
+            q4.r_live = true;
+        }
+        Ok(())
     }
 
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
@@ -190,6 +234,7 @@ impl<B: Backend> Qwen35Text<B> {
         b: &B,
         hc: &HcWeights,
         r: &mut B::Buffer,
+        bf: Option<(&mut B::Buffer, bool)>,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         gate: &mut B::Buffer,
@@ -198,18 +243,30 @@ impl<B: Backend> Qwen35Text<B> {
         out: &mut B::Buffer,
         t: usize,
     ) -> Result<()> {
-        let (c, w) = (&self.cfg, &self.w);
-        let shape = HcPreShape {
-            rows: t,
-            streams: self.q4().streams,
-            dim: c.hidden,
-            eps: c.eps,
-        };
+        let w = &self.w;
+        let shape = self.hc_shape(t);
         let inject_view = hc.inject.as_ref().map(|d| w.view(d));
         let inject = match (&inject_view, inj) {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
+        if let Some((rb, r_live)) = bf {
+            return b.hc_premix_bf16r(
+                rb,
+                r,
+                r_live,
+                w.param(hc.norm),
+                &w.view(&hc.down),
+                &w.view(&hc.up),
+                inject,
+                combine,
+                xn,
+                lo,
+                gate,
+                out,
+                shape,
+            );
+        }
         b.hc_premix(
             r,
             w.param(hc.norm),
@@ -229,6 +286,7 @@ impl<B: Backend> Qwen35Text<B> {
     /// reader of `R` other than the next layer's `hc_lo` (the PLE layer, the final mixer).
     fn hc_post(&self, b: &B, q4: &mut Q4Bufs<B>, y: &B::Buffer, t: usize) -> Result<()> {
         let q = self.q4();
+        self.q4_r_live(b, q4, t)?;
         b.hc_combine(
             &mut q4.r,
             y,
@@ -255,7 +313,7 @@ impl<B: Backend> Qwen35Text<B> {
         b.copy(&q4.r, row * wide, &mut q4.ple_gv, 0, wide)?;
         let _ = (last, q);
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, None, last_n, 1)
+        self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, last_n, 1)
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -325,6 +383,9 @@ impl<B: Backend> Qwen35Text<B> {
                     },
                 )?;
             }
+            // Prefill chunks keep the residual in bf16 between the layers where served.
+            q4.rb_mode = !q4.graph_step && b.serves_hc_bf16r(&self.hc_shape(t));
+            q4.r_live = true;
             // Token ids for the PLE hash: the slot already holds them, host ids are staged.
             if q.ple.is_some() {
                 if let Ids::Host(ids) = ids {
@@ -350,6 +411,7 @@ impl<B: Backend> Qwen35Text<B> {
                     self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
                     pending = false;
                 }
+                self.q4_r_live(b, ws.q4.as_mut().expect("Qwen4 workspace"), t)?;
                 self.ple_block(b, s, ws, pw, pc, ids, pos0, t, &cuts, snaps, n_gdn)?;
             }
             {
@@ -1035,7 +1097,7 @@ impl<B: Backend> Qwen35Text<B> {
         let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
         let _ = (c, q);
         let Q4Bufs { r, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, r, xn, lo, gate, None, None, out, t)
+        self.hc_premix(b, hc, r, None, xn, lo, gate, None, None, out, t)
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
