@@ -450,8 +450,16 @@ pub fn run_gdn<B: Backend>(b: &B, c: &GdnConfig) -> Result<()> {
         }
         let best = samples.iter().copied().fold(f64::INFINITY, f64::min);
         let t = median(samples);
+        // FNV-1a of one call's output from a fixed state: equal across kernel variants = bit-identical.
+        let mut fixed = b.upload(&Rng::new(29).vec(c.v_heads * c.v_dim * c.k_dim, 0.1))?;
+        b.gated_delta_net(&qkv, &ab, &a_log, &dt_bias, &mut fixed, &mut out, s)?;
+        let mut o = vec![0.0f32; tokens * c.v_heads * c.v_dim];
+        b.download(&out, &mut o)?;
+        let hash = o
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
         println!(
-            "  tokens={tokens:<5} {:>9.1} us (min {:>9.1})  {:>8.3} us/token",
+            "  tokens={tokens:<5} {:>9.1} us (min {:>9.1})  {:>8.3} us/token  out {hash:016x}",
             t * 1e6,
             best * 1e6,
             t * 1e6 / tokens as f64
