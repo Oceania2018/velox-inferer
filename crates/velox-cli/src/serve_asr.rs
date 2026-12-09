@@ -45,6 +45,10 @@ struct Job {
     /// last partial of the same speech): verified in the decode steps, never trusted (see
     /// `Qwen3Asr::step_batch_draft`), so they change how fast the output comes, not what it is.
     draft: Vec<u32>,
+    /// From the request's `languages` (when it sends no assistant prefix): the token of each
+    /// allowed language name. The prompt then ends in `language`, and the first output token is
+    /// the allowed name the model scores highest instead of the greedy pick over every language.
+    languages: Vec<u32>,
     received: Instant,
     reply: Sender<std::result::Result<Done, String>>,
 }
@@ -286,6 +290,7 @@ fn engine<B: Backend>(
                 max_new: i + 2,
                 priority: 0,
                 draft: Vec::new(),
+                languages: Vec::new(),
                 received: Instant::now(),
                 reply: warm_tx.clone(),
             });
@@ -548,9 +553,11 @@ fn admit_group<B: Backend>(
             g.1.mel = Vec::new();
         }
         let mut ws = m.decoder_workspace()?;
+        let mut pooled = false;
         let firsts = (|| {
             if let [(seq, job)] = &mut group[..] {
                 if job.prompt.len() > PREFILL_ROWS {
+                    pooled = true;
                     return Ok(vec![m.start_pooled(
                         b,
                         pool,
@@ -573,7 +580,16 @@ fn admit_group<B: Backend>(
         // Both prefills end in a host readback of the first ids, so nothing reads the embeddings
         // any more (and the next encode is queued after them on the same stream anyway).
         m.recycle_audio(audio);
-        firsts
+        let mut firsts = firsts?;
+        // A language allowlist: the first token is the language name, chosen among the allowed
+        // ones. The prompt's KV does not depend on it; the next step embeds the chosen id.
+        for (i, (_, job)) in group.iter().enumerate() {
+            if !job.languages.is_empty() {
+                let logits = m.prefill_logits(b, &ws, bw, pooled, i)?;
+                firsts[i] = best_of(&logits, &job.languages);
+            }
+        }
+        Ok(firsts)
     })();
     let firsts = match r {
         Ok(f) => f,
@@ -609,6 +625,20 @@ fn admit_group<B: Backend>(
         out.push(a);
     }
     Ok(out)
+}
+
+/// The candidate with the highest logit (the first on ties; a NaN logit never wins unless all are).
+fn best_of(logits: &[f32], candidates: &[u32]) -> u32 {
+    let score = |id: u32| logits.get(id as usize).copied().filter(|v| !v.is_nan());
+    candidates
+        .iter()
+        .copied()
+        .fold(None, |best: Option<(u32, f32)>, id| match (best, score(id)) {
+            (Some((_, s)), Some(v)) if v > s => Some((id, v)),
+            (None, Some(v)) => Some((id, v)),
+            (b, _) => b,
+        })
+        .map_or(candidates[0], |(id, _)| id)
 }
 
 fn finish<B: Backend>(pool: &mut KvPool<B>, a: Active, truncated: bool) {
@@ -788,6 +818,27 @@ fn chat(
     if frames == 0 {
         return Err(bad("audio shorter than 10 ms".into()));
     }
+    // A language allowlist (`"languages": ["Chinese", "English", "Spanish"]`, the names the model
+    // writes after `language `) applies when the language is not forced by a prefix: the prompt
+    // gets `language` and the engine picks the first token among the names. Each name must be one
+    // token (with its leading space), as every language Qwen3-ASR names is.
+    let mut languages = Vec::new();
+    if prefix.is_empty() {
+        for name in req["languages"].as_array().into_iter().flatten() {
+            let name = name
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| bad("languages must be an array of language names".into()))?;
+            match tok.encode(&format!(" {name}")).map_err(|e| bad(e.to_string()))?[..] {
+                [id] => languages.push(id),
+                _ => return Err(bad(format!("language {name:?} is not one token"))),
+            }
+        }
+        if !languages.is_empty() {
+            prefix = "language".to_string();
+        }
+    }
     let features = mel.compute(&pcm);
     // The checkpoint's processor template: the system turn is always there, empty included.
     // (llama-server renders the GGUF's template, which drops it when no system message is sent;
@@ -817,6 +868,7 @@ fn chat(
         max_new,
         priority,
         draft,
+        languages,
         received: Instant::now(),
         reply,
     })
@@ -954,6 +1006,18 @@ mod tests {
         // One priority per group.
         assert!(admissible(0, None, Some(0)));
         assert!(!admissible(2, None, Some(0)));
+    }
+
+    #[test]
+    fn language_allowlist_picks_the_best_allowed() {
+        let logits = [0.0, 5.0, 1.0, 3.0, f32::NAN];
+        // The overall best (1) is not allowed: the best allowed wins.
+        assert_eq!(best_of(&logits, &[2, 3]), 3);
+        assert_eq!(best_of(&logits, &[3, 1]), 1);
+        // Ties keep the first; NaN or out-of-vocabulary never wins over a real score.
+        assert_eq!(best_of(&[1.0, 1.0], &[1, 0]), 1);
+        assert_eq!(best_of(&logits, &[4, 9, 2]), 2);
+        assert_eq!(best_of(&logits, &[4]), 4);
     }
 
     #[test]
