@@ -1029,6 +1029,37 @@ impl<B: Backend> Backend for Profiled<B> {
         self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
     }
     #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &B::Buffer,
+        conv_weight: &B::Buffer,
+        conv_state: &mut B::Buffer,
+        conv_out: &mut B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        state: &mut B::Buffer,
+        out: &mut B::Buffer,
+        conv: velox_core::ConvShape,
+        gdn: velox_core::GdnShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_gated_delta_net", || {
+            self.inner.conv1d_silu_gated_delta_net(
+                x,
+                conv_weight,
+                conv_state,
+                conv_out,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out,
+                conv,
+                gdn,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
     fn hc_premix(
         &self,
         r: &mut B::Buffer,

@@ -419,10 +419,19 @@ impl<B: Backend> Qwen35Text<B> {
                                 b.conv1d_silu_from(qkv_buf, cw, &s_conv[gi], sc, so, cs)?;
                                 b.gated_delta_net_out(so, ab_buf, al, dt, &s_ssm[gi], ss, &mut ws.o, gs)?;
                             }
-                            None => {
-                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
-                                b.gated_delta_net(&ws.conv_out, ab_buf, al, dt, &mut s_ssm[gi], &mut ws.o, gs)?;
-                            }
+                            None => b.conv1d_silu_gated_delta_net(
+                                qkv_buf,
+                                cw,
+                                &mut s_conv[gi],
+                                &mut ws.conv_out,
+                                ab_buf,
+                                al,
+                                dt,
+                                &mut s_ssm[gi],
+                                &mut ws.o,
+                                cs,
+                                gs,
+                            )?,
                         }
                         for cp in snaps.iter_mut().filter(|cp| cp.pos == pos0 + end) {
                             cp.put_layer(b, gi, &s_conv[gi], &s_ssm[gi])?;
