@@ -1037,6 +1037,26 @@ pub trait CudaKernels: Send + Sync {
         portable::gated_delta_net(qkv, ab, a_log, dt_bias, state_in, state, out, s)
     }
 
+    /// [`Backend::conv1d_silu_gated_delta_net`]: the two ops; variants fuse them at prefill widths.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        conv_out: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.conv1d_silu(x, conv_weight, None, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, None, state, out, gdn)
+    }
+
     /// [`Backend::gated_delta_net_out`]: outputs from `state_in`, no state written.
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_net_out(
@@ -4082,6 +4102,48 @@ impl Backend for CudaBackend {
         self.staged(op, || {
             self.kernels
                 .gated_delta_net(qkv, ab, a_log, dt_bias, None, state, out, s)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        conv_out: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        check::conv1d(x.len, conv_weight.len, conv_state.len, conv_out.len, &conv)?;
+        check::gdn(
+            conv_out.len,
+            ab.len,
+            a_log.len,
+            dt_bias.len,
+            state.len,
+            out.len,
+            &gdn,
+        )?;
+        self.staged("conv1d_silu + gated_delta_net", || {
+            self.kernels.conv1d_silu_gated_delta_net(
+                x,
+                conv_weight,
+                conv_state,
+                conv_out,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out,
+                conv,
+                gdn,
+            )
         })
     }
 
