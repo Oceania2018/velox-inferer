@@ -18,7 +18,9 @@
 //! - `ssm_a` (`-exp(A_log)`) back to `A_log`; conv weights `[channels][width]` to `[width][channels]`.
 //! - QSA `attn_q` interleaves each head's query and gate rows: split into query rows then gate rows.
 //! - `nextn.eh_proj = [fc_embedding | fc_hidden]` along the input: split into the two.
-//! - Q5_K matrices (no velox kernels) are decoded to bf16.
+//! - Q5_K matrices (no velox kernels) are decoded to bf16, and so are the Q8_0 hyper-connection
+//!   matrices: the fused decode kernels (`hc_lo`, `hc_mix_up`) read bf16 / FP8-row weights only,
+//!   and Q8_0 ran each pre-mix as six kernels (a quarter of decode time).
 //! - The n-gram (PLE) table, BF16 in the GGUF's second file, is encoded as ninfer's
 //!   `nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` shards (one divisor per shard, an E4M3 scale per
 //!   16 values chosen for the least squared error of the decoded values).
@@ -28,14 +30,30 @@
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
-use velox_core::format::{bf16_to_f32, f16_to_f32, nf4_lut, NF4_SCALES};
+use velox_core::format::{bf16_to_f32, f16_to_f32, f32_to_bf16, nf4_lut, NF4_SCALES};
 use velox_core::ggml::GgmlType;
 use velox_core::{Error, Result};
 use velox_weights::gguf::GgufTensor;
 use velox_weights::{Artifact, Container};
 
 use super::config::{LayerKind, TextConfig};
-use crate::ggml_extra::{q5_k_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, Q5_K_BLOCK};
+use crate::ggml_extra::{
+    q5_k_to_bf16, q8_0_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, GGUF_Q8_0, Q5_K_BLOCK,
+};
+
+/// Whether GGUF tensor `name` of type `ty` is stored decoded to bf16 (see the module notes).
+fn as_bf16(name: &str, ty: u32) -> bool {
+    ty == GGUF_Q5_K || (ty == GGUF_Q8_0 && name.contains("hc_"))
+}
+
+/// Blocks of a type [`as_bf16`] accepts, decoded to bf16 words.
+fn to_bf16(ty: u32, blocks: &[u8]) -> Vec<u8> {
+    if ty == GGUF_Q8_0 {
+        q8_0_to_bf16(blocks)
+    } else {
+        q5_k_to_bf16(blocks)
+    }
+}
 use crate::qwen4_exp::Shards;
 
 fn werr(e: velox_weights::Error) -> Error {
@@ -87,11 +105,14 @@ struct Builder<'a> {
     uses: Vec<Value>,
 }
 
-/// (container format, layout) of a GGUF tensor type as stored (Q5_K is stored as bf16).
+/// (container format, layout) of a GGUF tensor type as stored ([`as_bf16`] tensors as bf16).
 fn format_names(name: &str, ty: u32) -> Result<(String, &'static str)> {
+    if as_bf16(name, ty) {
+        return Ok(("bf16".into(), "contiguous_le_v1"));
+    }
     match ty {
         GGUF_F32 => Ok(("fp32".into(), "contiguous_le_v1")),
-        GGUF_BF16 | GGUF_Q5_K => Ok(("bf16".into(), "contiguous_le_v1")),
+        GGUF_BF16 => Ok(("bf16".into(), "contiguous_le_v1")),
         id => GgmlType::from_gguf_id(id)
             .map(|g| (g.name().to_string(), "ggml_block_v1"))
             .ok_or_else(|| Error::Unsupported(format!("{name}: ggml type {id} is not supported"))),
@@ -209,8 +230,8 @@ impl<'a> Builder<'a> {
             }
         }
         let n = rows.as_ref().map_or(n_src, |r| r.len() as u64);
-        let (bytes, src) = if t.ggml_type == GGUF_Q5_K {
-            // Decoded to bf16 here (no Q5_K kernels).
+        let (bytes, src) = if as_bf16(name, t.ggml_type) {
+            // Decoded to bf16 here (see as_bf16).
             let all = self.read(f, t.offset, (n_src * rb) as usize)?;
             let picked: Vec<u8> = match &rows {
                 None => all,
@@ -222,7 +243,7 @@ impl<'a> Builder<'a> {
                     })
                     .collect(),
             };
-            let v = q5_k_to_bf16(&picked);
+            let v = to_bf16(t.ggml_type, &picked);
             (v.len() as u64, Src::Data(v))
         } else {
             let src = match rows {
@@ -256,8 +277,8 @@ impl<'a> Builder<'a> {
         let rb = src_row_bytes(name, t.ggml_type, k)?;
         let mut raw = self.read(f, t.offset, (n * rb) as usize)?;
         let mut ty = t.ggml_type;
-        if ty == GGUF_Q5_K {
-            raw = q5_k_to_bf16(&raw);
+        if as_bf16(name, ty) {
+            raw = to_bf16(ty, &raw);
             ty = GGUF_BF16;
         }
         let rb = raw.len() as u64 / n;
@@ -546,19 +567,26 @@ impl<'a> Builder<'a> {
         let t = |s: &str| format!("blk.{i}.{s}");
         let m = *c.moe().ok_or_else(|| Error::Config("Qwen4 without MoE".into()))?;
         let (e, h) = (m.experts as u64, c.hidden as u64);
-        // Router rows then the shared expert's score row, one fp32 object.
+        // Router rows then the shared expert's score row, one object: bf16 when every value is
+        // a bf16 (the checkpoint's own precision; llama.cpp widens routers to f32), half the
+        // bytes the decode step reads per layer; fp32 otherwise.
         let router = self.values(&t("ffn_gate_inp.weight"))?;
         let shared = self.values(&t("ffn_gate_inp_shexp.weight"))?;
         expect_len(&t("ffn_gate_inp.weight"), router.len(), (e * h) as usize)?;
         expect_len(&t("ffn_gate_inp_shexp.weight"), shared.len(), h as usize)?;
         let mut rs = router;
         rs.extend(shared);
-        let entry = Self::tensor_entry(json!([e + 1, h]), "fp32", "contiguous_le_v1");
-        let bytes: Vec<u8> = rs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let exact = rs.iter().all(|&v| bf16_to_f32(f32_to_bf16(v)).to_bits() == v.to_bits());
+        let (format, bytes): (&str, Vec<u8>) = if exact {
+            ("bf16", rs.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect())
+        } else {
+            ("fp32", rs.iter().flat_map(|v| v.to_le_bytes()).collect())
+        };
+        let entry = Self::tensor_entry(json!([e + 1, h]), format, "contiguous_le_v1");
         let len = bytes.len() as u64;
         let id = self.push(&format!("gguf/{}", t("router")), entry, len, Src::Data(bytes));
-        self.bind(&p("moe/router"), &id, e + 1, h, 0, e, "fp32");
-        self.bind(&p("moe/shared_score"), &id, e + 1, h, e, 1, "fp32");
+        self.bind(&p("moe/router"), &id, e + 1, h, 0, e, format);
+        self.bind(&p("moe/shared_score"), &id, e + 1, h, e, 1, format);
         // Routed experts: one object per role, bound per expert.
         for (role, name, rows, k) in [
             ("gate", "ffn_gate_exps", m.intermediate as u64, h),

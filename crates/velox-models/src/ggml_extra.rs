@@ -17,6 +17,21 @@ pub const GGUF_BF16: u32 = 30;
 
 /// Bytes of one Q5_K super-block (256 values).
 pub const Q5_K_BLOCK: usize = 176;
+/// Bytes of one Q8_0 block (32 values).
+pub const Q8_0_BLOCK: usize = 34;
+
+/// Q8_0 blocks (f16 scale + 32 int8) as bf16 words (little-endian): ggml's
+/// `dequantize_row_q8_0` in f32, each value then rounded to nearest even.
+pub fn q8_0_to_bf16(blocks: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(blocks.len() / Q8_0_BLOCK * 64);
+    for blk in blocks.chunks_exact(Q8_0_BLOCK) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for &q in &blk[2..] {
+            out.extend_from_slice(&f32_to_bf16(d * f32::from(q as i8)).to_le_bytes());
+        }
+    }
+    out
+}
 
 /// Q5_K blocks as bf16 words (little-endian): ggml's `dequantize_row_q5_K` in f32, each value
 /// then rounded to nearest even.
