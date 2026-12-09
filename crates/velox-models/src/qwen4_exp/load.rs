@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use velox_core::format::{bf16_to_f32, f16_to_f32, f32_to_bf16};
+use velox_core::format::{bf16_to_f32, f16_to_f32};
 use velox_core::ggml::GgmlType;
 use velox_core::{ActPolicy, Backend, Error, ExpertMatrix, Result, WeightFormat, WeightView};
 use velox_weights::gguf::{Gguf, GgufTensor};
@@ -183,16 +183,9 @@ impl Shards {
     }
 }
 
-/// GGUF type ids handled outside [`GgmlType`].
-const GGUF_F32: u32 = 0;
-const GGUF_F16: u32 = 1;
-const GGUF_Q8_0: u32 = 8;
-const GGUF_Q4_K: u32 = 12;
-/// Q5_K has no kernels: its matrices are decoded to bf16 at load ([`Raw::decode_q5_k`]).
-const GGUF_Q5_K: u32 = 13;
-const GGUF_Q6_K: u32 = 14;
-const GGUF_BF16: u32 = 30;
-const Q5_K_BLOCK: usize = 176;
+use crate::ggml_extra::{
+    q5_k_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, Q5_K_BLOCK,
+};
 
 /// Bytes of one row of `k` values of GGUF type `ty`.
 fn row_bytes_of(name: &str, ty: u32, k: usize) -> Result<usize> {
@@ -217,23 +210,6 @@ fn block_values_of(ty: u32) -> usize {
         GGUF_Q5_K => 256,
         id => GgmlType::from_gguf_id(id).map_or(1, |g| g.block_values()),
     }
-}
-
-/// `h * 2^-shift` as f16 bits (round to nearest even) and whether that is exact. Normal results
-/// are always exact; only a result in the subnormal range can lose low mantissa bits.
-fn f16_scaled_pow2(h: u16, shift: u16) -> (u16, bool) {
-    let exp = (h >> 10) & 0x1f;
-    if h & 0x7fff == 0 || exp == 0x1f {
-        return (h, true);
-    }
-    if exp > shift {
-        return (h - (shift << 10), true);
-    }
-    // Subnormal result: a multiple of 2^-24. The f32 product is exact.
-    let v = f16_to_f32(h).abs() * (-f32::from(shift)).exp2();
-    let k = (v * 16_777_216.0).round_ties_even();
-    let sign = h & 0x8000;
-    (sign | k as u16, k / 16_777_216.0 == v)
 }
 
 /// A GGUF tensor's rows as stored: `n` rows of `k` values of type `ty`.
@@ -299,41 +275,7 @@ impl Raw {
         if self.ty != GGUF_Q5_K {
             return self;
         }
-        let scale_min = |j: usize, q: &[u8]| -> (u8, u8) {
-            if j < 4 {
-                (q[j] & 63, q[j + 4] & 63)
-            } else {
-                (
-                    (q[j + 4] & 0xf) | ((q[j - 4] >> 6) << 4),
-                    (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
-                )
-            }
-        };
-        let mut out = Vec::with_capacity(self.n * self.k * 2);
-        for blk in self.bytes.chunks_exact(Q5_K_BLOCK) {
-            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-            let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-            let (scales, qh, qs) = (&blk[4..16], &blk[16..48], &blk[48..176]);
-            let (mut u1, mut u2) = (1u8, 2u8);
-            for (j, ql) in qs.chunks_exact(32).enumerate() {
-                let (sc1, m1) = scale_min(2 * j, scales);
-                let (sc2, m2) = scale_min(2 * j + 1, scales);
-                let (d1, m1) = (d * f32::from(sc1), dmin * f32::from(m1));
-                let (d2, m2) = (d * f32::from(sc2), dmin * f32::from(m2));
-                for l in 0..32 {
-                    let hi = if qh[l] & u1 != 0 { 16.0 } else { 0.0 };
-                    let v = d1 * (f32::from(ql[l] & 0xf) + hi) - m1;
-                    out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-                }
-                for l in 0..32 {
-                    let hi = if qh[l] & u2 != 0 { 16.0 } else { 0.0 };
-                    let v = d2 * (f32::from(ql[l] >> 4) + hi) - m2;
-                    out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-                }
-                u1 <<= 2;
-                u2 <<= 2;
-            }
-        }
+        let out = q5_k_to_bf16(&self.bytes);
         Raw {
             ty: GGUF_BF16,
             bytes: out,
@@ -344,48 +286,10 @@ impl Raw {
     /// Every value times `2^-shift`, exactly: bf16 values directly, block types through their
     /// f16 scales (Q8_0's d, Q4_K's d and dmin, Q6_K's d).
     fn scale_pow2(mut self, shift: u16) -> Result<Raw> {
-        let err = |what: &str| {
-            Error::Unsupported(format!(
-                "{}: scaling by 2^-{shift} is not exact ({what})",
-                self.name
-            ))
-        };
-        // (block bytes, offsets of the f16 scales in a block)
-        let (block, at): (usize, &[usize]) = match self.ty {
-            GGUF_BF16 => {
-                for c in self.bytes.chunks_exact_mut(2) {
-                    let v = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                    c.copy_from_slice(&f32_to_bf16(v * (-f32::from(shift)).exp2()).to_le_bytes());
-                }
-                return Ok(self);
-            }
-            GGUF_Q8_0 => (34, &[0]),
-            GGUF_Q4_K => (144, &[0, 2]),
-            GGUF_Q6_K => (210, &[208]),
-            GGUF_Q5_K => return self.decode_q5_k().scale_pow2(shift),
-            other => return Err(err(&format!("ggml type {other}"))),
-        };
-        // Blocks whose scale lands in f16's subnormal range round it; such a block's values are
-        // all below ~6e-5 * 127, so the change is a few 1e-8 at most. Reported, not refused.
-        let mut rounded = 0usize;
-        let mut scaled = self.bytes.clone();
-        for blk in scaled.chunks_exact_mut(block) {
-            for &o in at {
-                let h = u16::from_le_bytes([blk[o], blk[o + 1]]);
-                let (s, exact) = f16_scaled_pow2(h, shift);
-                rounded += usize::from(!exact);
-                blk[o..o + 2].copy_from_slice(&s.to_le_bytes());
-            }
+        if self.ty == GGUF_Q5_K {
+            return self.decode_q5_k().scale_pow2(shift);
         }
-        if rounded > 0 {
-            eprintln!(
-                "{}: 1/{} fold rounded {rounded} of {} block scales (subnormal)",
-                self.name,
-                1u32 << shift,
-                scaled.len() / block * at.len()
-            );
-        }
-        self.bytes = scaled;
+        crate::ggml_extra::scale_pow2_counted(&self.name, self.ty, &mut self.bytes, shift)?;
         Ok(self)
     }
 }
@@ -962,6 +866,13 @@ pub fn load<B: Backend>(
             moe,
             ple,
         });
+    }
+    let (rounded, scales) = crate::ggml_extra::take_rounding();
+    if rounded > 0 {
+        eprintln!(
+            "hyper-connection 1/{} fold: {rounded} of {scales} block scales rounded (subnormal f16)",
+            c.streams
+        );
     }
     let ple_table = match &c.ple {
         Some(p) => Some(PleTable::open(shards, p)?),
