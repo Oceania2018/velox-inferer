@@ -186,6 +186,8 @@ struct Cfg {
 // 114 / 468, Wide 201 / 485; FP8 [16384,5120] Big 247 / 733, Wide 221 / 725.
 using Wide = Cfg<4, 2, 4, 3, 2, 8>;
 using Big = Cfg<2, 4, 4, 3, 2>;
+// Narrow outputs at prefill widths (HC down: 256 rows): 64 x 64 tiles fill the SMs.
+using Mid64 = Cfg<2, 2, 2, 3, 2, 4>;
 // Skinny m (decode, verify, drafts) is weight-streaming: 64 rows per block, 128 contiguous bytes
 // per row per stage and four stages measured best on the RTX 5090 (m = 8: lm_head 1.05 -> 1.53
 // TB/s, MLP gate|up 0.96 -> 1.29 TB/s).
@@ -1543,8 +1545,16 @@ VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, c
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
     p.m_pad = m_pad;
+    // Down has 256 rows: 64 x 64 tiles fill the SMs (m = 4096: 256 blocks; Big's 128 x 128 gave
+    // 64), same accumulation order (bit-identical), 59 -> 48 us. VELOX_HC_DOWN_BIG=1: the old tiles.
+    static const bool big = [] {
+        const char* e = getenv("VELOX_HC_DOWN_BIG");
+        return e != nullptr && e[0] == '1';
+    }();
     if (tma_enabled()) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = !big && drows <= 512 ? launch_tma<Mid64, kFp8, false>(p)
+                      : mt == Wide::BM     ? launch_tma<Wide, kFp8, false>(p)
+                                           : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     // The residual is already written back: a refusal here must not send the caller to its fallback.

@@ -200,6 +200,139 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// gdn_prepare_kernel for the HV value heads of one key head at once: the q / k rows (conv, norm,
+// bf16 copies) and the dot products k_r.k_s, q_r.k_s are formed once and shared, the gates, A, P
+// and T per value head (warp j: head j). Every value is the same expression on the same operands
+// as gdn_prepare_kernel forms it: bit-identical, with the per-key-head work done once.
+template <int DK, bool CONV, int HV>
+__global__ void __launch_bounds__(kThreads)
+    gdn_prepare_kh_kernel(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
+                          const float* __restrict__ dt_bias, float* __restrict__ prep, __nv_bfloat16* __restrict__ qk16,
+                          int tokens, int k_heads, int v_heads, int v_dim, ConvIn cv) {
+    static_assert(HV >= 1 && HV <= kThreads / VELOX_WARP, "a warp per value head");
+    constexpr int KS = DK + 4, AS = C + 4, DS = C + 1;
+    __shared__ __align__(16) float ks[C * KS], qs[C * KS];
+    __shared__ __align__(16) float at[HV][C * AS];
+    __shared__ float kkm[C * DS], qkm[C * DS];
+    __shared__ float gs[HV][C], betas[HV][C];
+    const int kh = blockIdx.x, ci = blockIdx.y, t0 = ci * C, tid = threadIdx.x;
+    const int lane = tid % VELOX_WARP, warp = tid / VELOX_WARP;
+    const int n = tokens - t0 < C ? tokens - t0 : C;
+    const size_t width = static_cast<size_t>(2 * k_heads * DK + v_heads * v_dim);
+    {
+        constexpr int NJ = DK / 32;
+        const int r = tid / 8, dc = tid % 8;
+        float q[NJ][4], k[NJ][4], qq = 0.0f, kk = 0.0f;
+        const float* row = qkv + static_cast<size_t>(t0 + r) * width;
+#pragma unroll
+        for (int j = 0; j < NJ; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int qc = kh * DK + dc * 4 + 32 * j + e, kc = (k_heads + kh) * DK + dc * 4 + 32 * j + e;
+                if (CONV) {
+                    q[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, qc) : 0.0f;
+                    k[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, kc) : 0.0f;
+                } else {
+                    q[j][e] = r < n ? row[qc] : 0.0f;
+                    k[j][e] = r < n ? row[kc] : 0.0f;
+                }
+                qq += q[j][e] * q[j][e];
+                kk += k[j][e] * k[j][e];
+            }
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            qq += __shfl_xor_sync(0xffffffffu, qq, o);
+            kk += __shfl_xor_sync(0xffffffffu, kk, o);
+        }
+        const float qn = rsqrtf(qq + 1e-6f), kn = rsqrtf(kk + 1e-6f);
+        __nv_bfloat16* q16 = qk16 + (static_cast<size_t>(kh) * gridDim.y + ci) * 2 * C * DK;
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            const float4 qv = make_float4(q[j][0] * qn, q[j][1] * qn, q[j][2] * qn, q[j][3] * qn);
+            const float4 kv = make_float4(k[j][0] * kn, k[j][1] * kn, k[j][2] * kn, k[j][3] * kn);
+            *reinterpret_cast<float4*>(&qs[r * KS + dc * 4 + 32 * j]) = qv;
+            *reinterpret_cast<float4*>(&ks[r * KS + dc * 4 + 32 * j]) = kv;
+            *reinterpret_cast<uint2*>(q16 + r * DK + dc * 4 + 32 * j) = make_uint2(bf16x2(qv.x, qv.y), bf16x2(qv.z, qv.w));
+            *reinterpret_cast<uint2*>(q16 + C * DK + r * DK + dc * 4 + 32 * j) =
+                make_uint2(bf16x2(kv.x, kv.y), bf16x2(kv.z, kv.w));
+        }
+    }
+    // Gates of value head kh * HV + warp.
+    if (warp < HV) {
+        const int h = kh * HV + warp;
+        float* out = prep + (static_cast<size_t>(h) * gridDim.y + ci) * kPrep;
+        float g = 0.0f, beta = 0.0f;
+        if (lane < n) {
+            const float* abr = ab + static_cast<size_t>(t0 + lane) * 2 * v_heads;
+            const float a = abr[h] + dt_bias[h];
+            g = -expf(a_log[h]) * (a > 20.0f ? a : log1pf(expf(a)));
+            beta = 1.0f / (1.0f + expf(-abr[v_heads + h]));
+        }
+#pragma unroll
+        for (int o = 1; o < VELOX_WARP; o <<= 1) {
+            const float u = __shfl_up_sync(0xffffffffu, g, o);
+            if (lane >= o) g += u;
+        }
+        const float last = __shfl_sync(0xffffffffu, g, C - 1);
+        if (lane < C) {
+            gs[warp][lane] = g;
+            betas[warp][lane] = beta;
+            out[2 * C * C + lane] = expf(g);
+            out[2 * C * C + C + lane] = expf(last - g);
+            out[2 * C * C + 2 * C + lane] = beta;
+        }
+    }
+    __syncthreads();
+    // The dot products, once per key head.
+    for (int idx = tid; idx < C * C; idx += kThreads) {
+        const int r = idx / C, c = idx % C;
+        float kk = 0.0f, qk = 0.0f;
+        if (c <= r) {
+#pragma unroll 8
+            for (int d = 0; d < DK; d += 4) {
+                const float4 kc = *reinterpret_cast<const float4*>(&ks[c * KS + d]);
+                const float4 kr = *reinterpret_cast<const float4*>(&ks[r * KS + d]);
+                const float4 qr = *reinterpret_cast<const float4*>(&qs[r * KS + d]);
+                kk += kc.x * kr.x + kc.y * kr.y + kc.z * kr.z + kc.w * kr.w;
+                qk += kc.x * qr.x + kc.y * qr.y + kc.z * qr.z + kc.w * qr.w;
+            }
+        }
+        kkm[r * DS + c] = kk;
+        qkm[r * DS + c] = qk;
+    }
+    __syncthreads();
+    // A and P per value head.
+    for (int idx = tid; idx < HV * C * C; idx += kThreads) {
+        const int j = idx / (C * C), r = (idx / C) % C, c = idx % C;
+        const float kk = kkm[r * DS + c], qk = qkm[r * DS + c];
+        const float dec = c <= r ? expf(gs[j][r] - gs[j][c]) : 0.0f;
+        at[j][c * AS + r] = c < r ? betas[j][r] * dec * kk : 0.0f;
+        prep[(static_cast<size_t>(kh * HV + j) * gridDim.y + ci) * kPrep + C * C + r * C + c] = dec * qk;
+    }
+    __syncthreads();
+    // T = (I + A)^-1 per value head; lane i owns column i.
+    if (warp < HV) {
+        float* out = prep + (static_cast<size_t>(kh * HV + warp) * gridDim.y + ci) * kPrep;
+        float tc[C];
+#pragma unroll
+        for (int r = 0; r < C; ++r) tc[r] = r == lane ? 1.0f : 0.0f;
+#pragma unroll
+        for (int c = 0; c < C - 1; ++c) {
+#pragma unroll
+            for (int r = (c + 1) & ~3; r < C; r += 4) {
+                const float4 a4 = *reinterpret_cast<const float4*>(&at[warp][c * AS + r]);
+                tc[r] -= a4.x * tc[c];
+                tc[r + 1] -= a4.y * tc[c];
+                tc[r + 2] -= a4.z * tc[c];
+                tc[r + 3] -= a4.w * tc[c];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < C; ++r)
+            if (lane < C) out[r * C + lane] = tc[r];
+    }
+}
+
 // The recurrence: a block owns 64 state rows of one head, chunks in order. Warp w holds rows
 // 16 w .. 16 w + 15 as DK / 8 accumulator fragments; the chunk's bf16 q/k, f32 values and bf16
 // T/P are staged in registers while the previous chunk computes, then published to shared memory.
@@ -440,8 +573,21 @@ int run(const float* qkv, const float* ab, const float* a_log, const float* dt_b
         const long long n = static_cast<long long>(tokens) * (width - c0);
         conv_values_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(qkv, cv, vout, tokens, width, c0);
     }
-    gdn_prepare_kernel<DK, CONV><<<dim3(v_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16, tokens,
-                                                                      k_heads, v_heads, v_dim, cv);
+    // One block per key head when its value heads fit a warp each (VELOX_GDN_PREP_KH=0: per value head).
+    static const bool prep_kh = [] {
+        const char* e = getenv("VELOX_GDN_PREP_KH");
+        return e == nullptr || e[0] != '0';
+    }();
+    const int hv = v_heads / k_heads;
+    if (prep_kh && hv == 2)
+        gdn_prepare_kh_kernel<DK, CONV, 2><<<dim3(k_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16,
+                                                                               tokens, k_heads, v_heads, v_dim, cv);
+    else if (prep_kh && hv == 3)
+        gdn_prepare_kh_kernel<DK, CONV, 3><<<dim3(k_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16,
+                                                                               tokens, k_heads, v_heads, v_dim, cv);
+    else
+        gdn_prepare_kernel<DK, CONV><<<dim3(v_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16, tokens,
+                                                                          k_heads, v_heads, v_dim, cv);
     // State rows per block: 64, or 32 when 64 leaves SMs without a block (Qwen4, 32 heads x 128
     // rows: 64 blocks for 170 SMs; 4096 tokens 476 -> 467 us; 16 rows lost, 521 us). Qwen3.8's 48
     // heads also gain at 32 (1024 tokens 193 -> 181 us). VELOX_GDN_VT overrides (16, 32, 64).
