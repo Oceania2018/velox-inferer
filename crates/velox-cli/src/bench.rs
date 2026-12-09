@@ -164,6 +164,51 @@ pub fn run_linear<B: Backend>(b: &B, c: &LinearConfig) -> Result<()> {
             2.0 * (m * c.n * c.k) as f64 / t / 1e12,
             b.linear_act(view, m)
         );
+        // The same projection as two whole destinations of one `linears` call (backends share
+        // the activation quantization between them): each output's hash must equal `y`'s.
+        let second = &views[1 % views.len()];
+        let (mut y1, mut y2, mut scratch) = (b.alloc(m * c.n)?, b.alloc(m * c.n)?, b.alloc(1)?);
+        let run = |y1: &mut B::Buffer, y2: &mut B::Buffer, scratch: &mut B::Buffer| -> Result<()> {
+            let (p1, p2) = (
+                [velox_core::LinearPart { w: view.clone(), col: 0 }],
+                [velox_core::LinearPart { w: second.clone(), col: 0 }],
+            );
+            b.linears(
+                &x,
+                None,
+                None,
+                &mut [
+                    velox_core::LinearDst { y: y1, ld: c.n, parts: &p1 },
+                    velox_core::LinearDst { y: y2, ld: c.n, parts: &p2 },
+                ],
+                scratch,
+                m,
+            )
+        };
+        run(&mut y1, &mut y2, &mut scratch)?;
+        b.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            run(&mut y1, &mut y2, &mut scratch)?;
+        }
+        b.synchronize()?;
+        let pair = t0.elapsed().as_secs_f64() / rounds as f64;
+        let hashes = [&y1, &y2]
+            .iter()
+            .map(|y| -> Result<u64> {
+                b.download(y, &mut out)?;
+                Ok(out
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        println!(
+            "           linears x2 {:>9.1} us (2 x linear {:>9.1} us)  y {:016x} {:016x}",
+            pair * 1e6,
+            2.0 * t * 1e6,
+            hashes[0],
+            hashes[1]
+        );
     }
     Ok(())
 }
