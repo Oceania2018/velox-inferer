@@ -10,8 +10,8 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, VitLayer,
-    VitShape, WeightView,
+    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, MoeSharedDown,
+    NormKind, QsaPoolShape, QsaSelectShape, RowGateShape, VitLayer, VitShape, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -725,6 +725,19 @@ extern "C" {
         row_begin: i64,
         rows: i32,
         y: *mut f32,
+    ) -> i32;
+    fn velox_5090_linear_a8_gate(
+        x: *const f32,
+        m: i32,
+        w: *const u8,
+        parent_rows: i64,
+        k: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+        gate: *const f32,
+        goff: i64,
+        gstride: i64,
     ) -> i32;
     fn velox_5090_hc_lo_a8(
         r: *mut f32,
@@ -1906,6 +1919,7 @@ extern "C" {
         down_divisor: f32,
         y: *mut f32,
         scratch: *mut f32,
+        add: i32,
     ) -> i32;
 }
 
@@ -1918,6 +1932,12 @@ const MOE_PREFILL_MAX_K: usize = 64;
 /// records in device memory (the kernels read every expert with TMA, so none may live in system
 /// RAM). The rounding (ActQuant::Nvfp4, each input with its own divisor) depends on the bank
 /// only, never on the placement of experts at run time.
+/// Whether velox_5090_linear_a8_gate serves `w` at `m` rows as `linear` runs it (FP8 row-scaled
+/// weights on the FP8 GEMM's prefill tiles: m above its skinny kernels, kSmallMaxM = 64).
+fn row_gate_a8(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    act == ActQuant::Fp8Row && w.format == WeightFormat::Fp8RowBf16 && m > 64 && w.k % 64 == 0
+}
+
 fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f32)> {
     let (ActPolicy::AllowA4 { divisor }, ActPolicy::AllowA4 { divisor: down }) =
         (bank.act, bank.down_act)
@@ -2282,6 +2302,109 @@ impl CudaKernels for Rtx5090Kernels {
         moe_route_fused(route) && self.serves_moe_experts_shared(bank, shared, route.rows, route.k)
     }
 
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        // The routed experts on the NVFP4 prefill kernel, the shared expert's gate | up on the FP8
+        // SwiGLU GEMM (swiglu_down does not fuse FP8, so the model's composition is what it runs)
+        // and its down on the FP8 GEMM, whose epilogue takes the gate.
+        moe_verify(bank, rows).is_none()
+            && moe_prefill(bank, rows).is_some()
+            && k <= MOE_PREFILL_MAX_K
+            && self.linear_swiglu_act(gate, up, rows) == Some(ActQuant::Fp8Row)
+            && row_gate_a8(self.linear_act(down, rows), down, rows)
+    }
+
+    fn linear_row_gate(
+        &self,
+        x: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+        gate: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        if !row_gate_a8(self.linear_act(w, m), w, m) {
+            return Err(Error::Unsupported("linear_row_gate".into()));
+        }
+        // SAFETY: CudaBackend validated x, w, y (check::linear) and the gate (check::row_gate);
+        // velox_5090_linear_a8_gate refuses (VELOX_ERR_UNSUPPORTED) before writing y.
+        status(
+            unsafe {
+                velox_5090_linear_a8_gate(
+                    x.as_ptr(),
+                    to_i32("m", m)?,
+                    w.buf.as_ptr().cast(),
+                    w.parent_rows as i64,
+                    w.k as i64,
+                    w.row_begin as i64,
+                    to_i32("rows", w.rows)?,
+                    y.as_mut_ptr(),
+                    gate.as_ptr(),
+                    shape.gate_offset as i64,
+                    shape.gate_stride as i64,
+                )
+            },
+            "rtx5090 linear a8 row gate",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let Some((divisor, down_divisor)) = moe_prefill(bank, rows)
+            .filter(|_| moe_verify(bank, rows).is_none() && k <= MOE_PREFILL_MAX_K)
+        else {
+            return Err(Error::Unsupported("moe_experts_add".into()));
+        };
+        // SAFETY: as moe_experts' prefill call. A refusal (VELOX_ERR_UNSUPPORTED) comes before
+        // anything is added into y, so CudaBackend's composition may follow it.
+        status(
+            unsafe {
+                velox_5090_moe_prefill(
+                    x.as_ptr(),
+                    ids.as_ptr(),
+                    weights.as_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    to_i32("slot_count", bank.slot_count)?,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    divisor,
+                    down_divisor,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    1,
+                )
+            },
+            "rtx5090 moe_experts_add (prefill)",
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn moe_route_experts_shared(
         &self,
@@ -2454,6 +2577,7 @@ impl CudaKernels for Rtx5090Kernels {
                         down_divisor,
                         y.as_mut_ptr(),
                         scratch.as_mut_ptr(),
+                        0,
                     )
                 },
                 "rtx5090 moe_experts (prefill)",

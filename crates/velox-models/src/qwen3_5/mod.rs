@@ -2171,6 +2171,66 @@ impl<B: Backend> Qwen35Text<B> {
             };
             b.serves_moe_experts_shared(&cache.bank(l, &self.w.experts[m.experts]), &sd, t, k)
         };
+        if !fuse_shared
+            && self.moe_add_path(
+                b,
+                ws,
+                m,
+                t,
+                k,
+                h_twin,
+                cache.bank(l, &self.w.experts[m.experts]),
+            )
+        {
+            // Prefill on a backend that serves it: the gate logits first, the shared expert's down
+            // projection written already gated into ws.y, then the routed sum added onto it: no
+            // routed buffer pass (the same roundings as the path below, in another order).
+            let mb = ws
+                .moe
+                .as_mut()
+                .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+            match &m.router_score {
+                Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+                None => {
+                    b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
+                    b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+                }
+            }
+            let (gate, up) = (self.w.view(&shared_ffn.gate), self.w.view(&shared_ffn.up));
+            // As swiglu_down composes it when its kernels do not fuse the pair.
+            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.mu)?;
+            let g = if fused { &mb.logits } else { &mb.score };
+            b.linear_row_gate(&ws.mg, &shared_down, &mut ws.y, t, g, gate_shape)?;
+            let route = MoeRouteShape {
+                rows: t,
+                row_len,
+                experts: e,
+                k,
+            };
+            b.moe_route(
+                &mb.logits,
+                &mut mb.ids,
+                &mut mb.wts,
+                if counts {
+                    Some(cache.counts_mut(l))
+                } else {
+                    None
+                },
+                route,
+            )?;
+            let bank = cache.bank(l, &self.w.experts[m.experts]);
+            return b.moe_experts_add(
+                &ws.h,
+                &mb.ids,
+                &mb.wts,
+                &bank,
+                &mut ws.y,
+                &mut mb.routed,
+                &mut mb.scratch,
+                t,
+                k,
+            );
+        }
         // The shared expert first (it uses the dense FFN's scratch and writes ws.y, or only its
         // product ws.mg when fused); the routed experts' sum goes to mb.routed, and one pass forms
         // ws.y = routed + gate * shared.
@@ -2320,6 +2380,36 @@ impl<B: Backend> Qwen35Text<B> {
             _ => false,
         };
         !twin && !q8 && !(t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t))
+    }
+
+    /// Whether [`Self::moe_ffn`] forms its output with `linear_row_gate` and `moe_experts_add`
+    /// ([`Backend::serves_moe_add`]): at prefill widths where [`Self::swiglu_ffn`] would take
+    /// `swiglu_down` (no twins), so the shared expert computes as it does there.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_add_path(
+        &self,
+        b: &B,
+        ws: &Workspace<B>,
+        m: &MoeFfn,
+        t: usize,
+        k: usize,
+        h_twin: HTwin,
+        bank: velox_core::ExpertBank<'_, B::Buffer>,
+    ) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VELOX_MOE_ADD").map_or(true, |v| v != "0")) {
+            return false;
+        }
+        let w = &self.w;
+        let d = ffn_at(&m.shared, t);
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
+        let q8 = h_twin.q8.is_some() && ws.twins.as_ref().is_some_and(|tw| tw.hq.is_some());
+        !twin
+            && !q8
+            && t > FUSE_MAX_TOKENS
+            && b.fuses_swiglu(&gate, &up, t)
+            && b.serves_moe_add(&bank, &gate, &up, &w.view(&d.down), t, k)
     }
 
     /// `ws.mg = silu(gate(ws.h)) * up(ws.h)`: [`Self::swiglu_ffn`]'s plain path before its down

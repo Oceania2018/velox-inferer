@@ -1813,6 +1813,53 @@ pub trait CudaKernels: Send + Sync {
         false
     }
 
+    /// See [`Backend::serves_moe_add`]: true only where this backend's `linear_row_gate` and
+    /// `moe_experts_add` serve the shapes natively.
+    #[allow(clippy::too_many_arguments)]
+    fn serves_moe_add(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _gate: &WeightView<'_, CudaBuffer>,
+        _up: &WeightView<'_, CudaBuffer>,
+        _down: &WeightView<'_, CudaBuffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::linear_row_gate`]. `Unsupported` (nothing written): CudaBackend composes
+    /// `linear` and `sigmoid_scale_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_gate(
+        &self,
+        _x: &CudaBuffer,
+        _w: &WeightView<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _m: usize,
+        _gate: &CudaBuffer,
+        _shape: RowGateShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("linear_row_gate".into()))
+    }
+
+    /// See [`Backend::moe_experts_add`]: `y += moe_experts(x)`. `Unsupported` (y untouched):
+    /// CudaBackend composes `moe_experts` and `add`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        _x: &CudaBuffer,
+        _ids: &CudaBuffer,
+        _weights: &CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_add".into()))
+    }
+
     /// See [`Backend::moe_route_experts_shared`]; called only for operands
     /// `serves_moe_route_experts_shared` accepted (CudaBackend validated the extents).
     #[allow(clippy::too_many_arguments)]
@@ -1867,6 +1914,31 @@ pub trait CudaKernels: Send + Sync {
         portable::ple_embed(
             table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
         )
+    }
+
+    /// See [`Backend::ple_embed_ahead`]: the portable kernel on a side stream (outside graphs;
+    /// CudaBackend checks).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed_ahead(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        portable::ple_embed_ahead(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
+    }
+
+    /// See [`Backend::ple_join`].
+    fn ple_join(&self) -> Result<()> {
+        portable::ple_join()
     }
 
     fn qsa_select(
@@ -3500,6 +3572,72 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.kernels.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+
+    fn linear_row_gate(
+        &self,
+        x: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+        gate: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        check::linear(x.len, w, w.buf.len, y.len, m)?;
+        check::row_gate(y.len, gate.len, &shape)?;
+        if shape.rows != m || shape.dim != w.rows {
+            return Err(Error::Shape(format!(
+                "linear_row_gate: gate shape {shape:?} for [{m}, {}]",
+                w.rows
+            )));
+        }
+        let op = format!("linear_row_gate {} m={m}", w.format.name());
+        match self.timed(&op, || {
+            self.kernels.linear_row_gate(x, w, y, m, gate, shape)
+        }) {
+            Err(Error::Unsupported(_)) => {}
+            r => return r,
+        }
+        self.linear(x, w, y, m)?;
+        self.sigmoid_scale_rows(y, gate, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        routed: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        match self.timed("moe_experts_add", || {
+            self.kernels
+                .moe_experts_add(x, ids, weights, bank, y, scratch, rows, k)
+        }) {
+            Err(Error::Unsupported(_)) => {}
+            r => return r,
+        }
+        self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
+        self.add(y, routed, rows * bank.hidden())
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
@@ -3563,6 +3701,37 @@ impl Backend for CudaBackend {
                 table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
             )
         })
+    }
+
+    fn ple_embed_ahead(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        // VELOX_PLE_AHEAD=0: the lookup in order (A/B). Graph steps stage it in order.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("VELOX_PLE_AHEAD").map_or(true, |v| v != "0"));
+        if !on || graph_mode() != GraphMode::None {
+            return self.ple_embed(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            );
+        }
+        self.timed("ple_embed_ahead", || {
+            self.kernels.ple_embed_ahead(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            )
+        })
+    }
+
+    fn ple_join(&self) -> Result<()> {
+        self.kernels.ple_join()
     }
 
     fn qsa_select(

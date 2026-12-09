@@ -249,6 +249,9 @@ __global__ void __launch_bounds__(kPfHidden / 16)
 }
 
 // y[t] = sum over j in route order of o[t k + j] (rows of pairs whose id is past the bank skipped).
+// ADD: y += the sum (add_kernel's rounding: one __fadd_rn onto y), for velox_5090_moe_prefill's
+// add mode.
+template <bool ADD = false>
 __global__ void pf_sum(const float* __restrict__ o, const float* __restrict__ ids, int rows, int k, int experts,
                        float* __restrict__ y) {
     constexpr int C4 = kPfHidden / 4;
@@ -262,6 +265,10 @@ __global__ void pf_sum(const float* __restrict__ o, const float* __restrict__ id
             if (__float_as_uint(ids[a]) >= static_cast<unsigned>(experts)) continue;
             const float4 v = __ldg(reinterpret_cast<const float4*>(o) + a * C4 + c);
             s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+        }
+        if (ADD) {
+            const float4 b = reinterpret_cast<const float4*>(y)[i];
+            s = make_float4(__fadd_rn(b.x, s.x), __fadd_rn(b.y, s.y), __fadd_rn(b.z, s.z), __fadd_rn(b.w, s.w));
         }
         reinterpret_cast<float4*>(y)[i] = s;
     }
@@ -964,7 +971,7 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
                                      const uint8_t* slots, const float* map, long long record_bytes, long long slot_bytes,
                                      int slot_count, long long gate_off, long long up_off, long long down_off, int width,
                                      int hidden, int rows, int k, int experts, float gate_up_divisor, float down_divisor,
-                                     float* y, void* scratch) {
+                                     float* y, void* scratch, int add) {
     if (!pf_supported(rows, k, width, hidden, experts) || (gate_off | up_off | down_off) % 16 != 0 ||
         (record_bytes | slot_bytes) % 16 != 0 || slot_count < 0 || reinterpret_cast<uintptr_t>(scratch) % 256 != 0 ||
         reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(y) % 16 != 0 ||
@@ -1015,7 +1022,8 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     }();
     a.out = atomic ? y : out;
     a.atomic_k = atomic ? k : 0;
-    if (atomic) cudaMemsetAsync(y, 0, static_cast<size_t>(rows) * kPfHidden * sizeof(float));
+    // add: y already holds what the sum goes onto (the gated shared expert): no clearing pass.
+    if (atomic && !add) cudaMemsetAsync(y, 0, static_cast<size_t>(rows) * kPfHidden * sizeof(float));
     const long long off[3] = {gate_off, up_off, down_off};
     int e;
     switch (columns) {
@@ -1025,6 +1033,10 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     }
     if (e) return e;
     if (atomic) return velox_launch_status();
-    pf_sum<<<velox_grid_1d(static_cast<long long>(rows) * (kPfHidden / 4), 256), 256>>>(out, ids, rows, k, experts, y);
+    const unsigned blocks = velox_grid_1d(static_cast<long long>(rows) * (kPfHidden / 4), 256);
+    if (add)
+        pf_sum<true><<<blocks, 256>>>(out, ids, rows, k, experts, y);
+    else
+        pf_sum<<<blocks, 256>>>(out, ids, rows, k, experts, y);
     return velox_launch_status();
 }
