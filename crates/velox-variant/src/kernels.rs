@@ -748,6 +748,8 @@ extern "C" {
         dim: i32,
         eps: f32,
         write_xn: i32,
+        rb: *mut u16,
+        rmode: i32,
     ) -> i32;
     fn velox_5090_hc_mix_up_a8(
         xn: *const f32,
@@ -763,6 +765,7 @@ extern "C" {
         inv: *const f32,
         gain: *const f32,
         silu_lo: i32,
+        xn_bf16: i32,
     ) -> i32;
     fn velox_5090_gated_linear_a8(
         x: *const f32,
@@ -2005,6 +2008,7 @@ impl Rtx5090Kernels {
         lo: &mut CudaBuffer,
         shape: HcPreShape,
         write_xn: bool,
+        rb: Option<(&mut CudaBuffer, i32)>,
     ) -> Result<bool> {
         let t = shape.rows;
         let inject_bf16 = inject.as_ref().is_none_or(|(w, _)| {
@@ -2037,8 +2041,13 @@ impl Rtx5090Kernels {
             ),
             None => (std::ptr::null(), std::ptr::null(), 0, 0),
         };
+        let (rb_ptr, rmode) = match rb {
+            Some((b, m)) => (b.as_mut_ptr().cast::<u16>(), m),
+            None => (std::ptr::null_mut(), 0),
+        };
         // SAFETY: extents validated by CudaBackend (check::hc_lo; xn holds rows * wide >= rows *
-        // streams); VELOX_ERR_UNSUPPORTED returns before anything is written.
+        // streams; rb rows * wide bf16 when given); VELOX_ERR_UNSUPPORTED returns before anything
+        // is written.
         let code = unsafe {
             velox_5090_hc_lo_a8(
                 r.as_mut_ptr(),
@@ -2062,6 +2071,8 @@ impl Rtx5090Kernels {
                 to_i32("dim", shape.dim)?,
                 shape.eps,
                 i32::from(write_xn),
+                rb_ptr,
+                rmode,
             )
         };
         match status(code, "rtx5090 hc_lo a8") {
@@ -2648,7 +2659,7 @@ impl CudaKernels for Rtx5090Kernels {
         }
         // Prefill widths: one pass for the write-back, norm, FP8 codes and inject logits
         // (velox_5090_hc_lo_a8), with the rounding the four-kernel path below has.
-        if self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, true)? {
+        if self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, true, None)? {
             return portable::silu(lo, shape.rows * down.rows);
         }
         if let Some(c) = combine {
@@ -2742,7 +2753,7 @@ impl CudaKernels for Rtx5090Kernels {
         shape: HcPreShape,
     ) -> Result<()> {
         if self.hc_mix_prefill_ok(up, shape)
-            && self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, false)?
+            && self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, false, None)?
         {
             // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up).
             let code = unsafe {
@@ -2760,6 +2771,7 @@ impl CudaKernels for Rtx5090Kernels {
                     xn.as_ptr(),
                     norm.as_ptr(),
                     1,
+                    0,
                 )
             };
             // A refusal here would leave r written back: an error, not a fallback.
@@ -2770,6 +2782,90 @@ impl CudaKernels for Rtx5090Kernels {
         }
         self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
         self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
+    /// [`velox_core::Backend::serves_hc_bf16r`]: Qwen4's prefill widths (velox_5090_hc_lo_a8 and
+    /// velox_5090_hc_mix_up_a8 on the bf16 store).
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        hc_prefill_on()
+            && shape.rows > 64
+            && shape.streams == 4
+            && shape.dim == 2048
+            && i32::try_from(shape.rows).is_ok()
+    }
+
+    /// [`velox_core::Backend::hc_premix_bf16r`]: [`Self::hc_premix`]'s two kernels reading and
+    /// writing the bf16 store (half the bytes of the f32 residual); otherwise the conversions
+    /// around the f32 ops.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let rmode = if r_live { 2 } else { 1 };
+        if self.serves_hc_bf16r(&shape)
+            && self.hc_mix_prefill_ok(up, shape)
+            && self.hc_lo_prefill(
+                r,
+                norm,
+                down,
+                &mut inject,
+                combine,
+                xn,
+                lo,
+                shape,
+                false,
+                Some((&mut *rb, rmode)),
+            )?
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up, rb's
+            // bf16 extent).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    rb.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    xn.as_ptr(),
+                    norm.as_ptr(),
+                    1,
+                    1,
+                )
+            };
+            // A refusal here would leave rb written: an error, not a fallback.
+            return match status(code, "rtx5090 hc_mix_up a8 (from rb)") {
+                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
+                other => other,
+            };
+        }
+        let n = shape.rows * shape.streams * shape.dim;
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
     }
 
     /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
@@ -2825,6 +2921,7 @@ impl CudaKernels for Rtx5090Kernels {
                     to_i32("dim", shape.dim)?,
                     std::ptr::null(),
                     std::ptr::null(),
+                    0,
                     0,
                 )
             };
