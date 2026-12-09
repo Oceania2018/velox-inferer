@@ -1574,6 +1574,54 @@ pub trait CudaKernels: Send + Sync {
         self.hc_mix_up(xn, lo, up, gate, h, shape)
     }
 
+    /// [`Backend::serves_hc_bf16r`]: none here; variants fuse the bf16 residual at prefill
+    /// widths.
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+
+    /// [`Backend::f32_to_bf16`].
+    fn f32_to_bf16(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        portable::f32_to_bf16(src, dst, n)
+    }
+
+    /// [`Backend::bf16_to_f32`].
+    fn bf16_to_f32(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        portable::bf16_to_f32(src, dst, n)
+    }
+
+    /// [`Backend::hc_premix_bf16r`]: conversions around [`Self::hc_combine`] and
+    /// [`Self::hc_premix`].
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
+
     fn hc_combine(
         &self,
         res: &mut CudaBuffer,
@@ -3089,6 +3137,63 @@ impl Backend for CudaBackend {
         self.timed("hc_premix", || {
             self.kernels
                 .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, shape)
+        })
+    }
+
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        self.kernels.serves_hc_bf16r(shape)
+    }
+
+    fn f32_to_bf16(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        check::bf16_packed("f32_to_bf16", src.len, dst.len, n)?;
+        self.timed("f32_to_bf16", || self.kernels.f32_to_bf16(src, dst, n))
+    }
+
+    fn bf16_to_f32(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+        check::bf16_packed("bf16_to_f32", dst.len, src.len, n)?;
+        self.timed("bf16_to_f32", || self.kernels.bf16_to_f32(src, dst, n))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        let n = shape.rows * shape.streams * shape.dim;
+        check::bf16_packed("hc_premix_bf16r rb", r.len, rb.len, n)?;
+        self.timed("hc_premix", || {
+            self.kernels.hc_premix_bf16r(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, shape,
+            )
         })
     }
 
