@@ -152,6 +152,30 @@ pub fn import_gguf(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn import_qwen4_gguf(a: &Args) -> Result<ExitCode> {
+    let (gguf, hf) = (
+        Path::new(required(a, "gguf")?),
+        Path::new(required(a, "hf-dir")?),
+    );
+    let output = Path::new(required(a, "output")?);
+    let threads: usize = a.parse("threads", 16)?;
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::gguf_qwen4::import(gguf, hf, output, threads, &mut |line| {
+        eprintln!("[import] {line}")
+    })?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    println!(
+        "wrote {} ({:.2} GB, n-gram table as {} NF4 shards) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.ple_shards,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn import_hf(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "hf-dir")?);
     let output = Path::new(required(a, "output")?);

@@ -267,19 +267,22 @@ impl<B: Backend> TextWeights<B> {
         mut progress: impl FnMut(&str),
     ) -> Result<Self> {
         if cfg.qwen4.is_some() {
-            // Every routed expert (~17 GB NVFP4) fits on a 32 GB card next to the rest. Smaller
-            // cards keep them in system RAM, with the most selected ones copied into device slots
-            // (the expert cache, docs/qwen4_exp.md#expert-offload). VELOX_QWEN4_EXPERTS=device
-            // or host overrides the choice.
+            // Routed experts live in device memory when they fit with 8 GiB to spare (the dense
+            // weights, KV pools and workspaces): ninfer's NVFP4 experts (~17 GB) on a 32 GB card, a
+            // 3-bit GGUF import's (~14 GB) on a 24 GB one. Otherwise they stay in system RAM and the
+            // most selected ones are copied into device slots (the expert cache,
+            // docs/qwen4_exp.md#expert-offload). VELOX_QWEN4_EXPERTS=device or host overrides.
+            let experts = expert_bytes(art);
             let on_device = match std::env::var("VELOX_QWEN4_EXPERTS").as_deref() {
                 Ok("device") => true,
                 Ok("host") => false,
                 _ => b
                     .mem_info()
-                    .map_or(true, |(_, total)| total >= 28usize << 30),
+                    .map_or(true, |(_, total)| experts + (8 << 30) <= total as u64),
             };
             eprintln!(
-                "qwen4: routed experts in {} memory",
+                "qwen4: routed experts ({:.2} GB) in {} memory",
+                experts as f64 / 1e9,
                 if on_device { "device" } else { "system" }
             );
             return qwen4_load::load(b, art, cfg, mtp, host, on_device, progress);
@@ -377,6 +380,22 @@ pub(crate) struct Loader<'a, B: Backend> {
 
 fn werr(e: velox_weights::Error) -> Error {
     Error::Config(e.to_string())
+}
+
+/// Bytes of the objects behind the routed-expert bindings (`.../moe/experts/...`),
+/// each object once.
+fn expert_bytes(art: &Artifact) -> u64 {
+    let mut ids = std::collections::BTreeSet::new();
+    for (name, b) in art.directory["bindings"].as_object().into_iter().flatten() {
+        if !name.contains("/moe/experts/") {
+            continue;
+        }
+        ids.extend(b["object"].as_str().map(str::to_string));
+        for p in b["parts"].as_array().into_iter().flatten() {
+            ids.extend(p["object"].as_str().map(str::to_string));
+        }
+    }
+    ids.iter().filter_map(|id| art.object(id)).map(|o| o.bytes).sum()
 }
 
 /// Activation policy per parameter from the artifact's `uses` (`activation_policy` plus the
@@ -493,12 +512,14 @@ impl<'a, B: Backend> Loader<'a, B> {
 
     /// A layer's routed experts (`moe/experts/{e}/{gate,up,down}` under `p`) as `[gate | up |
     /// down]` records in system RAM, read from the artifact straight into place (they are never
-    /// device parents). Returns the records' index in [`TextWeights::experts`].
+    /// device parents), or in device memory when `device` (every expert resident: no cache).
+    /// Returns the records' index in [`TextWeights::experts`].
     pub(crate) fn expert_records(
         &mut self,
         p: &dyn Fn(&str) -> String,
         m: &MoeConfig,
         hidden: usize,
+        device: bool,
     ) -> Result<usize> {
         // (payload offset, bytes) of every expert's matrix, and the role's format.
         let role = |name: &str,
@@ -579,17 +600,25 @@ impl<'a, B: Backend> Loader<'a, B> {
             }
             Ok(())
         };
-        let mut records = self.b.alloc_host((e * record_bytes).div_ceil(4))?;
-        match self.b.host_bytes_mut(&mut records) {
-            Some(bytes) => fill(bytes)?,
-            // A backend without directly readable host memory (the CPU oracle).
-            None => {
-                let mut v = vec![0u8; e * record_bytes];
-                fill(&mut v)?;
-                records = self.b.upload_bytes_host(&v)?;
+        let records = if device {
+            let mut v = vec![0u8; e * record_bytes];
+            fill(&mut v)?;
+            self.bytes += v.len() as u64;
+            self.b.upload_bytes(&v)?
+        } else {
+            let mut records = self.b.alloc_host((e * record_bytes).div_ceil(4))?;
+            match self.b.host_bytes_mut(&mut records) {
+                Some(bytes) => fill(bytes)?,
+                // A backend without directly readable host memory (the CPU oracle).
+                None => {
+                    let mut v = vec![0u8; e * record_bytes];
+                    fill(&mut v)?;
+                    records = self.b.upload_bytes_host(&v)?;
+                }
             }
-        }
-        self.host_bytes += (e * record_bytes) as u64;
+            self.host_bytes += (e * record_bytes) as u64;
+            records
+        };
         let mat = |format, offset, rows, k| ExpertMatrix {
             format,
             offset,
@@ -602,7 +631,7 @@ impl<'a, B: Backend> Loader<'a, B> {
             gate: mat(gate.0, 0, wi, h),
             up: mat(up.0, offsets[1], wi, h),
             down: mat(down.0, offsets[2], h, wi),
-            on_device: false,
+            on_device: device,
             act: ActPolicy::AllowA8,
             down_act: ActPolicy::AllowA8,
         });
@@ -1009,7 +1038,7 @@ fn load_moe<B: Backend>(
     let shared_score = l.matrix(&p("moe/shared_score"))?;
     expect(&p("moe/router"), router.rows, m.experts)?;
     expect(&p("moe/shared_score"), shared_score.rows, 1)?;
-    let experts = l.expert_records(p, m, cfg.hidden)?;
+    let experts = l.expert_records(p, m, cfg.hidden, false)?;
     Ok(MoeFfn {
         router_score: fuse(&[&router, &shared_score]),
         router,

@@ -94,6 +94,10 @@ COMMANDS:
   import-gguf             Qwen3.5/3.8 GGUF text weights + a donor artifact's config, tokenizer,
                           vision tower and DFlash2 drafter -> .vi (GGML blocks kept as stored)
       --gguf <path> --donor <.ninfer|.vi> --output <.vi>
+  import-qwen4-gguf       Qwen4-35B-A3B llama.cpp GGUF (qwen4exp; the n-gram table as its second file)
+                          + the checkpoint's config, tokenizer and chat template -> .vi for serve
+                          (GGML blocks kept, Q5_K as bf16, the BF16 n-gram table as NF4)
+      --gguf <first file> --hf-dir <dir> --output <.vi> [--threads 16]
   import-hf               Qwen3.5/3.6 Hugging Face checkpoint (safetensors; BF16, compressed-tensors
                           FP8 / NVFP4) text stack, MTP head, tokenizer and chat template -> .vi
       --hf-dir <dir> --output <.vi>
@@ -264,6 +268,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("convert") => weights::convert(a),
         Some("compose") => weights::compose(a),
         Some("import-gguf") => weights::import_gguf(a),
+        Some("import-qwen4-gguf") => weights::import_qwen4_gguf(a),
         Some("import-hf") => weights::import_hf(a),
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),

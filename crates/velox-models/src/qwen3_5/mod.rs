@@ -5,6 +5,7 @@
 mod config;
 mod dflash;
 pub mod gguf;
+pub mod gguf_qwen4;
 pub mod hf;
 mod mtp;
 mod paging;

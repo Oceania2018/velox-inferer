@@ -790,8 +790,14 @@ pub(crate) fn enable_experts<B: Backend>(
     b.synchronize()?;
     let free = b.mem_info().map_or(0, |(free, _)| free);
     let margin: usize = a.parse("vram-margin-mib", margin_mib)?;
-    let slots =
-        (free.saturating_sub(margin << 20) / slot).min(a.parse("expert-slots", usize::MAX)?);
+    // More slots than routed experts would only waste memory.
+    let total = match model.cfg.ffn {
+        velox_models::qwen3_5::FfnConfig::Moe(m) => m.experts * model.w.experts.len(),
+        _ => usize::MAX,
+    };
+    let slots = (free.saturating_sub(margin << 20) / slot)
+        .min(a.parse("expert-slots", usize::MAX)?)
+        .min(total);
     let policy = ExpertPolicy {
         interval: a.parse("cache-interval", ExpertPolicy::default().interval)?,
         moves: a.parse("cache-moves", ExpertPolicy::default().moves)?,
