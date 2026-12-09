@@ -2118,6 +2118,28 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: GdnShape,
     ) -> Result<()>;
+    /// [`Self::conv1d_silu`] of `x` into `conv_out`, then [`Self::gated_delta_net`] over it (both
+    /// states advanced as those two leave them; `conv` and `gdn` cover the same rows). `conv_out`
+    /// is scratch here: a fused implementation may convolve the rows as the recurrence reads them
+    /// and leave it holding anything. The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &Self::Buffer,
+        conv_weight: &Self::Buffer,
+        conv_state: &mut Self::Buffer,
+        conv_out: &mut Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        state: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.conv1d_silu(x, conv_weight, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, state, out, gdn)
+    }
 
     /// `y[m, n] = x[m, k] · w[n, k]ᵀ` (weights stored as output rows, like PyTorch Linear).
     fn matmul(
