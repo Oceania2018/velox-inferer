@@ -12,14 +12,14 @@
 // Qwen3.8 (48 heads, 128 x 128), 1024 tokens: 657 us exact f32 -> see kernels.rs.
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
 namespace {
 
 constexpr int C = 16;       // tokens per chunk
-constexpr int VT = 64;      // state rows per block: one 16-row m-tile per warp
-constexpr int kThreads = 128;
+constexpr int kThreads = 128;  // the prepare pass; the recurrence runs VT / 16 warps per block
 constexpr int kPrep = 2 * C * C + 3 * C;  // per (head, chunk): T, P, gamma, decay_last, beta
 
 __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
@@ -53,14 +53,33 @@ __device__ __forceinline__ void frag_a(uint32_t (&a)[4], const float (&c0)[4], c
     a[3] = bf16x2(c1[2], c1[3]);
 }
 
+// The width-4 causal convolution + SiLU of raw qkv row `t`, channel `c`, as conv1d_silu_kernel
+// forms it (main's portable_model.cu: the same products, sum order and SiLU, so the same float):
+// rows before the call's first come from the rolling state [3, width].
+struct ConvIn {
+    const float* w;      // [4, width]
+    const float* state;  // [3, width]
+};
+__device__ __forceinline__ float conv_silu_at(const float* __restrict__ x, ConvIn cv, size_t width, int t, int c) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int s = t - 3 + j;
+        const float in = s >= 0 ? x[static_cast<size_t>(s) * width + c] : cv.state[static_cast<size_t>(t + j) * width + c];
+        acc += cv.w[static_cast<size_t>(j) * width + c] * in;
+    }
+    return acc / (1.0f + expf(-acc));
+}
+
 // One block per (value head, chunk): L2-normalized q/k of the chunk (also stored as bf16 per key
 // head for the recurrence), gates and their scan, A[r][s] = beta_r exp(G_r - G_s) k_r.k_s (s < r),
 // P[r][s] = exp(G_r - G_s) q_r.k_s (s <= r), and T = (I + A)^-1 by forward substitution.
-template <int DK>
+// CONV: qkv holds the raw projections and every q / k value is convolved as it is read.
+template <int DK, bool CONV>
 __global__ void __launch_bounds__(kThreads)
     gdn_prepare_kernel(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
                        const float* __restrict__ dt_bias, float* __restrict__ prep, __nv_bfloat16* __restrict__ qk16,
-                       int tokens, int k_heads, int v_heads, int v_dim) {
+                       int tokens, int k_heads, int v_heads, int v_dim, ConvIn cv) {
     constexpr int KS = DK + 4, AS = C + 4;
     __shared__ __align__(16) float ks[C * KS], qs[C * KS];
     __shared__ __align__(16) float at[C * AS];  // A transposed: at[s][r] = A[r][s]
@@ -82,8 +101,14 @@ __global__ void __launch_bounds__(kThreads)
         for (int j = 0; j < NJ; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                q[j][e] = r < n ? row[kh * DK + dc * 4 + 32 * j + e] : 0.0f;
-                k[j][e] = r < n ? row[(k_heads + kh) * DK + dc * 4 + 32 * j + e] : 0.0f;
+                const int qc = kh * DK + dc * 4 + 32 * j + e, kc = (k_heads + kh) * DK + dc * 4 + 32 * j + e;
+                if (CONV) {
+                    q[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, qc) : 0.0f;
+                    k[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, kc) : 0.0f;
+                } else {
+                    q[j][e] = r < n ? row[qc] : 0.0f;
+                    k[j][e] = r < n ? row[kc] : 0.0f;
+                }
                 qq += q[j][e] * q[j][e];
                 kk += k[j][e] * k[j][e];
             }
@@ -178,19 +203,24 @@ __global__ void __launch_bounds__(kThreads)
 // The recurrence: a block owns 64 state rows of one head, chunks in order. Warp w holds rows
 // 16 w .. 16 w + 15 as DK / 8 accumulator fragments; the chunk's bf16 q/k, f32 values and bf16
 // T/P are staged in registers while the previous chunk computes, then published to shared memory.
-template <int DK>
-__global__ void __launch_bounds__(kThreads, 2)
+// VT state rows per block, one 16-row m-tile per warp. Rows are independent in the recurrence, so
+// VT only sets how many blocks share each chunk's staging: every row's arithmetic is the same.
+template <int DK, int VT>
+__global__ void __launch_bounds__(VT * 2, 128 / VT)
     gdn_chunk_mma_kernel(const float* __restrict__ qkv, const float* __restrict__ prep,
                          const __nv_bfloat16* __restrict__ qk16, float* __restrict__ state, float* __restrict__ out,
                          int tokens, int k_heads, int v_heads, int v_dim) {
     constexpr int KS = DK + 8;  // bf16 row stride of the q/k tiles: ldmatrix rows on distinct banks
+    constexpr int kThreads = VT * 2;
     constexpr int VS = VT + 1;  // f32 row stride of the value tile
     constexpr int TS = C + 8;   // bf16 row stride of T and P
     constexpr int NT = DK / 8;  // n-tiles over the state columns d
     constexpr int KK = DK / 16; // k steps over d
     constexpr int NQ = 2 * C * DK / 8 / kThreads;  // uint4 (8 bf16) of q | k per thread
     constexpr int NVV = C * VT / 4 / kThreads;     // float4 of values per thread
-    static_assert(NQ >= 1 && NVV == 2 && C * C == 2 * kThreads, "staging split");
+    constexpr int NTP = C * C / kThreads;          // T and P values per thread
+    constexpr int NG = (3 * C + kThreads - 1) / kThreads;  // gate values per thread
+    static_assert(NQ >= 1 && NVV == 2 && NTP * kThreads == C * C, "staging split");
     __shared__ __align__(16) __nv_bfloat16 qs[C * KS], ks[C * KS];
     __shared__ __align__(16) __nv_bfloat16 ts[C * TS], ps[C * TS];
     __shared__ float vs[C * VS];
@@ -221,7 +251,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 
     uint4 rqk[NQ];
     float4 rv[NVV];
-    float rt[2], rp[2], rg = 0.0f;
+    float rt[NTP], rp[NTP], rg[NG] = {};
     auto stage = [&](int ci) {
         const int t0 = ci * C, n = tokens - t0 < C ? tokens - t0 : C;
         const uint4* src = reinterpret_cast<const uint4*>(qk16 + (static_cast<size_t>(kh) * chunks + ci) * 2 * C * DK);
@@ -237,11 +267,13 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         const float* pr = prep + (static_cast<size_t>(h) * chunks + ci) * kPrep;
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < NTP; ++m) {
             rt[m] = pr[tid + kThreads * m];
             rp[m] = pr[C * C + tid + kThreads * m];
         }
-        if (tid < 3 * C) rg = pr[2 * C * C + tid];
+#pragma unroll
+        for (int m = 0; m < NG; ++m)
+            if (tid + kThreads * m < 3 * C) rg[m] = pr[2 * C * C + tid + kThreads * m];
     };
     auto publish = [&]() {
 #pragma unroll
@@ -257,14 +289,18 @@ __global__ void __launch_bounds__(kThreads, 2)
             d[0] = rv[m].x, d[1] = rv[m].y, d[2] = rv[m].z, d[3] = rv[m].w;
         }
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < NTP; ++m) {
             const int e = tid + kThreads * m, r = e / C, c = e % C;
             ts[r * TS + c] = __float2bfloat16_rn(rt[m]);
             ps[r * TS + c] = __float2bfloat16_rn(rp[m]);
         }
-        if (tid < C) gam[tid] = rg;
-        else if (tid < 2 * C) dl[tid - C] = rg;
-        else if (tid < 3 * C) bet[tid - 2 * C] = rg;
+#pragma unroll
+        for (int m = 0; m < NG; ++m) {
+            const int e = tid + kThreads * m;
+            if (e < C) gam[e] = rg[m];
+            else if (e < 2 * C) dl[e - C] = rg[m];
+            else if (e < 3 * C) bet[e - 2 * C] = rg[m];
+        }
     };
     stage(0);
 
@@ -367,9 +403,30 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
 }
 
-template <int DK>
+// The value channels' conv + SiLU (channels c0 .. width - 1 of every row), as conv1d_silu_kernel
+// forms them, into vout (same layout as x): the recurrence reads its values from there.
+__global__ void conv_values_kernel(const float* __restrict__ x, ConvIn cv, float* __restrict__ vout, int tokens,
+                                   int width, int c0) {
+    const int nc = width - c0;
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long long>(tokens) * nc) return;
+    const int t = static_cast<int>(i / nc), c = c0 + static_cast<int>(i % nc);
+    vout[static_cast<size_t>(t) * width + c] = conv_silu_at(x, cv, width, t, c);
+}
+
+// The rolling conv state after the call: the last 3 raw rows (tokens >= 16 here).
+__global__ void conv_state_tail_kernel(const float* __restrict__ x, float* __restrict__ state, int tokens, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 3 * width) return;
+    const int j = i / width, c = i % width;
+    state[i] = x[static_cast<size_t>(tokens - 3 + j) * width + c];
+}
+
+// CONV: qkv holds the raw projections; prepare convolves q / k as it reads them, the value channels
+// are convolved into vout first (the recurrence reads them there), and the conv state advances last.
+template <int DK, bool CONV>
 int run(const float* qkv, const float* ab, const float* a_log, const float* dt_bias, float* state, float* out,
-        int tokens, int k_heads, int v_heads, int v_dim) {
+        int tokens, int k_heads, int v_heads, int v_dim, ConvIn cv, float* vout) {
     const int chunks = (tokens + C - 1) / C;
     static VeloxScratch scratch;
     const size_t prep_bytes = (static_cast<size_t>(v_heads) * chunks * kPrep * sizeof(float) + 255) / 256 * 256;
@@ -378,10 +435,39 @@ int run(const float* qkv, const float* ab, const float* a_log, const float* dt_b
     if (base == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     float* prep = reinterpret_cast<float*>(base);
     __nv_bfloat16* qk16 = reinterpret_cast<__nv_bfloat16*>(base + prep_bytes);
-    gdn_prepare_kernel<DK><<<dim3(v_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16, tokens, k_heads,
-                                                                v_heads, v_dim);
-    gdn_chunk_mma_kernel<DK><<<dim3(v_heads, (v_dim + VT - 1) / VT), kThreads>>>(qkv, prep, qk16, state, out, tokens,
-                                                                                 k_heads, v_heads, v_dim);
+    const int width = 2 * k_heads * DK + v_heads * v_dim, c0 = 2 * k_heads * DK;
+    if (CONV) {
+        const long long n = static_cast<long long>(tokens) * (width - c0);
+        conv_values_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(qkv, cv, vout, tokens, width, c0);
+    }
+    gdn_prepare_kernel<DK, CONV><<<dim3(v_heads, chunks), kThreads>>>(qkv, ab, a_log, dt_bias, prep, qk16, tokens,
+                                                                      k_heads, v_heads, v_dim, cv);
+    // State rows per block: 64, or 32 when 64 leaves SMs without a block (Qwen4, 32 heads x 128
+    // rows: 64 blocks for 170 SMs; 4096 tokens 476 -> 467 us; 16 rows lost, 521 us). Qwen3.8's 48
+    // heads also gain at 32 (1024 tokens 193 -> 181 us). VELOX_GDN_VT overrides (16, 32, 64).
+    static const int vt_env = [] {
+        const char* e = getenv("VELOX_GDN_VT");
+        return e == nullptr ? 0 : atoi(e);
+    }();
+    int vt = vt_env;
+    if (vt != 16 && vt != 32 && vt != 64) {
+        int dev = 0, sms = 170;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+            sms = 170;
+        vt = static_cast<long long>(v_heads) * ((v_dim + 63) / 64) >= 2LL * sms ? 64 : 32;
+    }
+    const float* vsrc = CONV ? vout : qkv;
+    if (vt == 64)
+        gdn_chunk_mma_kernel<DK, 64><<<dim3(v_heads, (v_dim + 63) / 64), 128>>>(vsrc, prep, qk16, state, out, tokens,
+                                                                               k_heads, v_heads, v_dim);
+    else if (vt == 32)
+        gdn_chunk_mma_kernel<DK, 32><<<dim3(v_heads, (v_dim + 31) / 32), 64>>>(vsrc, prep, qk16, state, out, tokens,
+                                                                              k_heads, v_heads, v_dim);
+    else
+        gdn_chunk_mma_kernel<DK, 16><<<dim3(v_heads, (v_dim + 15) / 16), 32>>>(vsrc, prep, qk16, state, out, tokens,
+                                                                              k_heads, v_heads, v_dim);
+    if (CONV)
+        conv_state_tail_kernel<<<(3 * width + 255) / 256, 256>>>(qkv, const_cast<float*>(cv.state), tokens, width);
     return velox_launch_status();
 }
 
@@ -401,7 +487,24 @@ VELOX_API int velox_5060_gdn_chunk(const float* qkv, const float* ab, const floa
         if (cudaError_t e = cudaMemcpyAsync(state, state_in, n * sizeof(float), cudaMemcpyDeviceToDevice, 0))
             return static_cast<int>(e);
     }
-    if (k_dim == 32) return run<32>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim);
-    if (k_dim == 64) return run<64>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim);
-    return run<128>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim);
+    const ConvIn none{nullptr, nullptr};
+    if (k_dim == 32)
+        return run<32, false>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim, none, nullptr);
+    if (k_dim == 64)
+        return run<64, false>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim, none, nullptr);
+    return run<128, false>(qkv, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim, none, nullptr);
+}
+
+// velox_5060_gdn_chunk over the raw projections x: the width-4 conv1d + SiLU (weights [4, width],
+// rolling state [3, width], advanced in place to the last 3 rows of x) of q and k is applied as the
+// prepare pass reads them; only the value channels are convolved to memory (into conv_out, x's
+// layout; its q / k columns are left as they were). Bit-identical to velox_portable_conv1d_silu +
+// velox_5060_gdn_chunk. Same limits; k_dim 128 only.
+VELOX_API int velox_5060_gdn_chunk_conv(const float* x, const float* conv_w, float* conv_state, float* conv_out,
+                                        const float* ab, const float* a_log, const float* dt_bias, float* state,
+                                        float* out, int tokens, int k_heads, int v_heads, int k_dim, int v_dim) {
+    if (tokens < C || v_dim % 4 != 0 || v_dim <= 0 || k_heads <= 0 || v_heads % k_heads != 0 || k_dim != 128)
+        return VELOX_ERR_UNSUPPORTED;
+    return run<128, true>(x, ab, a_log, dt_bias, state, out, tokens, k_heads, v_heads, v_dim,
+                          ConvIn{conv_w, conv_state}, conv_out);
 }
