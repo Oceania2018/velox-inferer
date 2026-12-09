@@ -219,13 +219,21 @@ fn block_values_of(ty: u32) -> usize {
     }
 }
 
-/// `h * 2^-shift` as f16 bits when that is exact (a normal result), else `None`.
-fn f16_scaled_pow2(h: u16, shift: u16) -> Option<u16> {
+/// `h * 2^-shift` as f16 bits (round to nearest even) and whether that is exact. Normal results
+/// are always exact; only a result in the subnormal range can lose low mantissa bits.
+fn f16_scaled_pow2(h: u16, shift: u16) -> (u16, bool) {
     let exp = (h >> 10) & 0x1f;
-    if h & 0x7fff == 0 {
-        return Some(h);
+    if h & 0x7fff == 0 || exp == 0x1f {
+        return (h, true);
     }
-    (exp > shift && exp != 0x1f).then(|| h - (shift << 10))
+    if exp > shift {
+        return (h - (shift << 10), true);
+    }
+    // Subnormal result: a multiple of 2^-24. The f32 product is exact.
+    let v = f16_to_f32(h).abs() * (-f32::from(shift)).exp2();
+    let k = (v * 16_777_216.0).round_ties_even();
+    let sign = h & 0x8000;
+    (sign | k as u16, k / 16_777_216.0 == v)
 }
 
 /// A GGUF tensor's rows as stored: `n` rows of `k` values of type `ty`.
@@ -357,13 +365,25 @@ impl Raw {
             GGUF_Q5_K => return self.decode_q5_k().scale_pow2(shift),
             other => return Err(err(&format!("ggml type {other}"))),
         };
+        // Blocks whose scale lands in f16's subnormal range round it; such a block's values are
+        // all below ~6e-5 * 127, so the change is a few 1e-8 at most. Reported, not refused.
+        let mut rounded = 0usize;
         let mut scaled = self.bytes.clone();
         for blk in scaled.chunks_exact_mut(block) {
             for &o in at {
                 let h = u16::from_le_bytes([blk[o], blk[o + 1]]);
-                let s = f16_scaled_pow2(h, shift).ok_or_else(|| err("subnormal f16 scale"))?;
+                let (s, exact) = f16_scaled_pow2(h, shift);
+                rounded += usize::from(!exact);
                 blk[o..o + 2].copy_from_slice(&s.to_le_bytes());
             }
+        }
+        if rounded > 0 {
+            eprintln!(
+                "{}: 1/{} fold rounded {rounded} of {} block scales (subnormal)",
+                self.name,
+                1u32 << shift,
+                scaled.len() / block * at.len()
+            );
         }
         self.bytes = scaled;
         Ok(self)
