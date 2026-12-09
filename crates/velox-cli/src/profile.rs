@@ -1079,6 +1079,38 @@ impl<B: Backend> Backend for Profiled<B> {
                 .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, s)
         })
     }
+    fn serves_hc_bf16r(&self, s: &HcPreShape) -> bool {
+        self.inner.serves_hc_bf16r(s)
+    }
+    fn f32_to_bf16(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("f32_to_bf16", || self.inner.f32_to_bf16(src, dst, n))
+    }
+    fn bf16_to_f32(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("bf16_to_f32", || self.inner.bf16_to_f32(src, dst, n))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut B::Buffer,
+        r: &mut B::Buffer,
+        r_live: bool,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner.hc_premix_bf16r(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, s,
+            )
+        })
+    }
     fn hc_combine(
         &self,
         res: &mut B::Buffer,

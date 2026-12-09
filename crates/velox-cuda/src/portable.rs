@@ -2616,6 +2616,8 @@ extern "C" {
         streams: i32,
         dim: i32,
     ) -> i32;
+    fn velox_portable_f32_to_bf16(src: *const f32, dst: *mut f32, n: i64) -> i32;
+    fn velox_portable_bf16_to_f32(src: *const f32, dst: *mut f32, n: i64) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_hc_combine(
         res: *mut f32,
@@ -2963,6 +2965,32 @@ pub fn hc_mix_up(
         return Ok(false);
     }
     status(code, "portable hc_mix_up").map(|()| true)
+}
+
+/// [`velox_core::Backend::f32_to_bf16`].
+pub fn f32_to_bf16(src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+    check::bf16_packed("f32_to_bf16", src.len(), dst.len(), n)?;
+    if n == 0 {
+        return Ok(());
+    }
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe { velox_portable_f32_to_bf16(src.as_ptr(), dst.as_mut_ptr(), n as i64) },
+        "portable f32_to_bf16",
+    )
+}
+
+/// [`velox_core::Backend::bf16_to_f32`].
+pub fn bf16_to_f32(src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+    check::bf16_packed("bf16_to_f32", dst.len(), src.len(), n)?;
+    if n == 0 {
+        return Ok(());
+    }
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe { velox_portable_bf16_to_f32(src.as_ptr(), dst.as_mut_ptr(), n as i64) },
+        "portable bf16_to_f32",
+    )
 }
 
 pub fn hc_combine(
