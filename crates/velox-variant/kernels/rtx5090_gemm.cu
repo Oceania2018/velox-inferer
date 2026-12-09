@@ -302,7 +302,16 @@ struct GemmArgs {
     float q_div;
     int q_m_pad;
     int q_kmajor;
+    // Plain epilogue (velox_5090_linear_a8_gate): y = v * sigmoid(rgate[rg_off + t * rg_stride]),
+    // the product rounded as velox_portable_sigmoid_scale_rows rounds it after the plain store.
+    // Split-K grids apply it after the partials are summed (sum_splits_gate).
+    const float* rgate;
+    long long rg_off;
+    long long rg_stride;
 };
+
+// sigmoid as portable_qwen4.cu's sigmoidf_ computes it (bit-identical gates).
+__device__ __forceinline__ float rg_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ const uint8_t* fp4_scale_plane(const uint8_t* w, long long parent_rows, int kb) {
     return w + (parent_rows * kb + 255) / 256 * 256;
@@ -522,7 +531,12 @@ __device__ __forceinline__ void store_tile(const float (&acc)[C::MT][C::NT][4], 
                 if (t >= p.m) continue;
                 const float xs = KIND == kFp8 ? p.a_row[t] : 1.0f;
                 float* out = y + static_cast<long long>(t) * p.rows + n;
-                const float v0 = acc[mt][nt][2 * h] * f0 * xs, v1 = acc[mt][nt][2 * h + 1] * f1 * xs;
+                float v0 = acc[mt][nt][2 * h] * f0 * xs, v1 = acc[mt][nt][2 * h + 1] * f1 * xs;
+                if (p.rgate != nullptr && gridDim.z == 1) {
+                    const float sg = rg_sigmoid(p.rgate[p.rg_off + static_cast<long long>(t) * p.rg_stride]);
+                    v0 = __fmul_rn(v0, sg);
+                    v1 = __fmul_rn(v1, sg);
+                }
                 if (n + 1 < p.rows && (p.rows & 1) == 0) {
                     *reinterpret_cast<float2*>(out) = make_float2(v0, v1);
                 } else {
@@ -820,6 +834,17 @@ __global__ void sum_splits(const float* __restrict__ part, int splits, long long
     }
 }
 
+// sum_splits then the row gate of GemmArgs::rgate (rows = output columns per row).
+__global__ void sum_splits_gate(const float* __restrict__ part, int splits, long long n, float* __restrict__ y,
+                                int rows, const float* __restrict__ rgate, long long rg_off, long long rg_stride) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        float s = 0.0f;
+        for (int z = 0; z < splits; ++z) s += part[z * n + i];
+        y[i] = __fmul_rn(s, rg_sigmoid(rgate[rg_off + (i / rows) * rg_stride]));
+    }
+}
+
 // Grow-only and never freed (VeloxScratch): recorded CUDA graphs may still reference old buffers.
 struct Scratch {
     VeloxScratch s;
@@ -885,7 +910,11 @@ int launch_cfg(GemmArgs p) {
     gemm_kernel<C, KIND, SW><<<grid, C::THREADS, sizeof(Smem<C, SW>)>>>(p);
     if (splits > 1) {
         const long long n = static_cast<long long>(p.m) * p.rows;
-        sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
+        if (p.rgate)
+            sum_splits_gate<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y, p.rows, p.rgate, p.rg_off,
+                                                            p.rg_stride);
+        else
+            sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
     }
     return velox_launch_status();
 }
@@ -1039,7 +1068,11 @@ int launch_tma(GemmArgs p) {
     gemm_tma_kernel<C, KIND, SW><<<grid, C::THREADS, smem>>>(ta, tb, tb2, p);
     if (splits > 1) {
         const long long n = static_cast<long long>(p.m) * p.rows;
-        sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
+        if (p.rgate)
+            sum_splits_gate<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y, p.rows, p.rgate, p.rg_off,
+                                                            p.rg_stride);
+        else
+            sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
     }
     return velox_launch_status();
 }
@@ -1309,6 +1342,34 @@ VELOX_API int velox_5090_linear_a8(const float* x, int m, const uint8_t* w, long
                static_cast<int>(k), 1.0f, 0, y};
     p.m_pad = m_pad;
     if (tma_enabled() && m > kSmallMaxM) {
+        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        if (e != VELOX_ERR_UNSUPPORTED) return e;
+    }
+    return launch_gemm<kFp8>(p);
+}
+
+// velox_5090_linear_a8 then velox_portable_sigmoid_scale_rows of y, bit for bit: the gate applied in
+// the GEMM's epilogue (after the split-K sum when it splits), so y is written once.
+VELOX_API int velox_5090_linear_a8_gate(const float* x, int m, const uint8_t* w, long long parent_rows, long long k,
+                                        long long row_begin, int rows, float* y, const float* gate, long long goff,
+                                        long long gstride) {
+    if (k % 64 != 0 || m <= kSmallMaxM || gate == nullptr || reinterpret_cast<uintptr_t>(x) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const int mt = m_tile(m, rows);
+    const int m_pad = (m + mt - 1) / mt * mt;
+    const size_t code_bytes = static_cast<size_t>(m_pad) * k;
+    uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m_pad) * 4);
+    if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
+    float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
+    quant_fp8_kernel<<<m_pad, 256>>>(x, m, static_cast<int>(k), buf, row_scale);
+    if (const int e = velox_launch_status()) return e;
+    GemmArgs p{buf, nullptr, row_scale, w, parent_rows, row_begin, rows, m, static_cast<int>(k),
+               static_cast<int>(k), 1.0f, 0, y};
+    p.m_pad = m_pad;
+    p.rgate = gate;
+    p.rg_off = goff;
+    p.rg_stride = gstride;
+    if (tma_enabled()) {
         const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
