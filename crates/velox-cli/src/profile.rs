@@ -1269,6 +1269,48 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_experts_act(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize) -> ActQuant {
         self.inner.moe_experts_act(bank, rows)
     }
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, B::Buffer>,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.inner.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+    fn linear_row_gate(
+        &self,
+        x: &B::Buffer,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        m: usize,
+        gate: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("linear_row_gate", || {
+            self.inner.linear_row_gate(x, w, y, m, gate, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &B::Buffer,
+        ids: &B::Buffer,
+        weights: &B::Buffer,
+        bank: &ExpertBank<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        routed: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.time("moe_experts_add", || {
+            self.inner
+                .moe_experts_add(x, ids, weights, bank, y, routed, scratch, rows, k)
+        })
+    }
     fn qsa_pool(
         &self,
         raw: &B::Buffer,
@@ -1308,6 +1350,26 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner
                 .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
         })
+    }
+    fn ple_embed_ahead(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed_ahead", || {
+            self.inner
+                .ple_embed_ahead(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
+    }
+    fn ple_join(&self) -> Result<()> {
+        self.inner.ple_join()
     }
     fn qsa_select(
         &self,
