@@ -467,6 +467,12 @@ pub fn elementwise(what: &str, lens: &[usize], len: usize) -> Result<()> {
     Ok(())
 }
 
+/// `f32` holds `n` values, `packed` the same values as bf16, two per slot.
+pub fn bf16_packed(what: &str, f32: usize, packed: usize, n: usize) -> Result<()> {
+    need(what, f32, n)?;
+    need(what, packed, n.div_ceil(2))
+}
+
 pub fn copy(
     src: usize,
     src_offset: usize,

@@ -1362,12 +1362,15 @@ constexpr int kHpThreads = 256;
 constexpr int kHpRows = 4;  // rows per CTA: the inject weights stay in registers across them
 
 // XN false: xn receives the per-stream inverse norms [m, S] instead (hc_mix_up_a8 recomputes xn).
-template <int S, int NPS, int IR, bool XN>
+// RM (the residual's store): 0 f32 r, read and written back; 1 bf16 rb, read, and after the
+// write-back rounded (RNE) and stored; 2 read from f32 r, rounded and stored to rb. With RM > 0 the
+// norm and everything after it read the rounded values.
+template <int S, int NPS, int IR, bool XN, int RM>
 __global__ void __launch_bounds__(kHpThreads)
-hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const float* __restrict__ y,
-                 const float* __restrict__ injp, int ld, int col, const __nv_bfloat16* __restrict__ injw,
-                 float* __restrict__ xn, uint8_t* __restrict__ codes, float* __restrict__ row_scale,
-                 float* __restrict__ inj, int m, int m_pad, float eps) {
+hc_pre_a8_kernel(float* __restrict__ r, __nv_bfloat16* __restrict__ rb, const float* __restrict__ gain,
+                 const float* __restrict__ y, const float* __restrict__ injp, int ld, int col,
+                 const __nv_bfloat16* __restrict__ injw, float* __restrict__ xn, uint8_t* __restrict__ codes,
+                 float* __restrict__ row_scale, float* __restrict__ inj, int m, int m_pad, float eps) {
     constexpr int DIM = NPS * kHpThreads, K = S * DIM, WARPS = kHpThreads / VELOX_WARP;
     constexpr int NRED = S + 1 + IR;
     __shared__ float red[NRED][WARPS];
@@ -1391,12 +1394,31 @@ hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const fl
             continue;
         }
         float* rr = r + static_cast<long long>(row) * K;
+        __nv_bfloat16* rbr = rb + static_cast<long long>(row) * K;
         float x[S][NPS];
 #pragma unroll
         for (int s = 0; s < S; ++s)
 #pragma unroll
-            for (int i = 0; i < NPS; ++i) x[s][i] = rr[s * DIM + tid + kHpThreads * i];
-        if (y != nullptr) {
+            for (int i = 0; i < NPS; ++i)
+                x[s][i] = RM == 1 ? __bfloat162float(rbr[s * DIM + tid + kHpThreads * i])
+                                  : rr[s * DIM + tid + kHpThreads * i];
+        if (RM > 0) {
+            if (y != nullptr || RM == 2) {
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const float g = y != nullptr
+                                        ? 2.0f * (1.0f / (1.0f + expf(-injp[static_cast<long long>(row) * ld + col + s])))
+                                        : 0.0f;
+#pragma unroll
+                    for (int i = 0; i < NPS; ++i) {
+                        if (y != nullptr) x[s][i] += y[static_cast<long long>(row) * DIM + tid + kHpThreads * i] * g;
+                        const __nv_bfloat16 v = __float2bfloat16_rn(x[s][i]);
+                        x[s][i] = __bfloat162float(v);
+                        rbr[s * DIM + tid + kHpThreads * i] = v;
+                    }
+                }
+            }
+        } else if (y != nullptr) {
             const float* yr = y + static_cast<long long>(row) * DIM;
 #pragma unroll
             for (int s = 0; s < S; ++s) {
@@ -1480,13 +1502,17 @@ hc_pre_a8_kernel(float* __restrict__ r, const float* __restrict__ gain, const fl
 // it). y null: no write-back. write_xn 0: xn receives the inverse norms [m, streams] in place of the
 // normalised rows (for velox_5090_hc_mix_up_a8 with r). Qwen4's shape only (4 streams of 2048, inject rows 0 or 4, bf16);
 // VELOX_ERR_UNSUPPORTED otherwise, nothing written.
+//
+// rb non-null: the residual's store is bf16 (hc_pre_a8_kernel's RM): rmode 1 reads it from rb (r
+// unused), 2 from the f32 r (no write-back then); either way rounded and stored to rb.
 VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, const float* injp, int ld, int col,
                                   const uint8_t* down, long long parent_rows, long long row_begin, int drows,
                                   const uint8_t* injw, long long irow0, int irows, float* xn, float* lo, float* inj,
-                                  int m, int streams, int dim, float eps, int write_xn) {
+                                  int m, int streams, int dim, float eps, int write_xn, uint16_t* rb, int rmode) {
     if (streams != 4 || dim != 2048 || m <= kSmallMaxM || (irows != 0 && irows != 4) ||
         (irows > 0 && (injw == nullptr || inj == nullptr)) || (y != nullptr && injp == nullptr) ||
-        reinterpret_cast<uintptr_t>(r) % 16 != 0)
+        (rmode != 1 && reinterpret_cast<uintptr_t>(r) % 16 != 0) || rmode < 0 || rmode > 2 ||
+        (rmode > 0 && rb == nullptr) || (rmode == 2 && y != nullptr))
         return VELOX_ERR_UNSUPPORTED;
     const int k = streams * dim;
     const int mt = m_tile(m, drows);
@@ -1497,14 +1523,22 @@ VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, c
     float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
     const auto* iw = reinterpret_cast<const __nv_bfloat16*>(injw) + (irows > 0 ? irow0 * k : 0);
     const unsigned grid = static_cast<unsigned>((m_pad + kHpRows - 1) / kHpRows);
-#define VELOX_HP(IR, XN)                                                                                          hc_pre_a8_kernel<4, 8, IR, XN><<<grid, kHpThreads>>>(r, gain, y, injp, ld, col, iw, xn, buf, row_scale, inj, m,                                                           m_pad, eps)
+    auto* rbb = reinterpret_cast<__nv_bfloat16*>(rb);
+#define VELOX_HP(IR, XN, RM) \
+    hc_pre_a8_kernel<4, 8, IR, XN, RM><<<grid, kHpThreads>>>(r, rbb, gain, y, injp, ld, col, iw, xn, buf, row_scale, \
+                                                            inj, m, m_pad, eps)
+#define VELOX_HP_RM(IR, XN)          \
+    if (rmode == 1) VELOX_HP(IR, XN, 1); \
+    else if (rmode == 2) VELOX_HP(IR, XN, 2); \
+    else VELOX_HP(IR, XN, 0)
     if (irows == 4) {
-        if (write_xn) VELOX_HP(4, true);
-        else VELOX_HP(4, false);
+        if (write_xn) { VELOX_HP_RM(4, true); }
+        else { VELOX_HP_RM(4, false); }
     } else {
-        if (write_xn) VELOX_HP(0, true);
-        else VELOX_HP(0, false);
+        if (write_xn) { VELOX_HP_RM(0, true); }
+        else { VELOX_HP_RM(0, false); }
     }
+#undef VELOX_HP_RM
 #undef VELOX_HP
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
@@ -1531,7 +1565,8 @@ constexpr int kMxBM = 64, kMxCols = 32, kMxRank = 256, kMxStreams = 4, kMxThread
 constexpr int kMxSmem = (kMxBM + kMxStreams * kMxCols) * kMxRank;
 
 // FROM_R: xn is the residual r and xn = (r * inv) * gain is formed here, as hc_pre_a8_kernel forms it.
-template <bool FROM_R>
+// BF: that residual is stored as bf16 (FROM_R only).
+template <bool FROM_R, bool BF>
 __global__ void __launch_bounds__(kMxThreads, 2)
 hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_scale, const uint8_t* __restrict__ up,
                     long long parent_rows, long long urow0, const float* __restrict__ xn, const float* __restrict__ inv,
@@ -1569,10 +1604,15 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
             const int t = m0 + wm * 32 + mt * 16 + g + hh * 8;
             const bool ok = t < m;
 #pragma unroll
-            for (int s = 0; s < kMxStreams; ++s)
-                xv[mt][hh][s] = ok ? *reinterpret_cast<const float2*>(
-                                         xn + (static_cast<long long>(t) * kMxStreams + s) * dim + d0 + dc)
-                                   : make_float2(0.0f, 0.0f);
+            for (int s = 0; s < kMxStreams; ++s) {
+                const long long at = (static_cast<long long>(t) * kMxStreams + s) * dim + d0 + dc;
+                if (BF)
+                    xv[mt][hh][s] = ok ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
+                                             reinterpret_cast<const __nv_bfloat16*>(xn) + at))
+                                       : make_float2(0.0f, 0.0f);
+                else
+                    xv[mt][hh][s] = ok ? *reinterpret_cast<const float2*>(xn + at) : make_float2(0.0f, 0.0f);
+            }
             if (FROM_R)
                 iv[mt][hh] = ok ? *reinterpret_cast<const float4*>(inv + static_cast<long long>(t) * kMxStreams)
                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1651,9 +1691,10 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
 // inv non-null: xn is the residual r, inv the inverse norms velox_5090_hc_lo_a8 left (write_xn 0)
 // and gain the norm weights; the normalised rows are formed as that kernel forms them. silu_lo:
 // lo is before SiLU (as velox_5090_hc_lo_a8 leaves it), applied here as silu_kernel would.
+// xn_bf16 (with inv): the residual is bf16 (velox_5090_hc_lo_a8's rb).
 VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const uint8_t* up, long long parent_rows,
                                       long long urow0, int rank, float* h, int m, int streams, int dim,
-                                      const float* inv, const float* gain, int silu_lo) {
+                                      const float* inv, const float* gain, int silu_lo, int xn_bf16) {
     if (streams != kMxStreams || rank != kMxRank || dim % kMxCols != 0 || m <= kSmallMaxM ||
         reinterpret_cast<uintptr_t>(lo) % 16 != 0 || reinterpret_cast<uintptr_t>(xn) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(h) % 8 != 0)
@@ -1662,21 +1703,25 @@ VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const ui
     uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m) * 4);
     if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
     float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
-    if (inv != nullptr && gain == nullptr) return VELOX_ERR_UNSUPPORTED;
+    if ((inv != nullptr && gain == nullptr) || (xn_bf16 && inv == nullptr)) return VELOX_ERR_UNSUPPORTED;
     if (silu_lo) quant_fp8_silu_kernel<<<m, 256>>>(lo, rank, buf, row_scale);
     else quant_fp8_kernel<<<m, 256>>>(lo, m, rank, buf, row_scale);
     static std::once_flag configured;
     std::call_once(configured, [] {
-        cudaFuncSetAttribute(hc_mix_up_a8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
-        cudaFuncSetAttribute(hc_mix_up_a8_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
+        cudaFuncSetAttribute(hc_mix_up_a8_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmem);
     });
     const dim3 grid(dim / kMxCols, (m + kMxBM - 1) / kMxBM);
-    if (inv != nullptr)
-        hc_mix_up_a8_kernel<true><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv, gain,
-                                                                 h, m, dim);
+    if (xn_bf16)
+        hc_mix_up_a8_kernel<true, true><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv,
+                                                                       gain, h, m, dim);
+    else if (inv != nullptr)
+        hc_mix_up_a8_kernel<true, false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv,
+                                                                        gain, h, m, dim);
     else
-        hc_mix_up_a8_kernel<false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, nullptr,
-                                                                  nullptr, h, m, dim);
+        hc_mix_up_a8_kernel<false, false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn,
+                                                                         nullptr, nullptr, h, m, dim);
     return velox_launch_status();
 }
 
