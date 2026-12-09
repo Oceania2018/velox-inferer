@@ -1039,3 +1039,67 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
     }
     Ok(())
 }
+
+/// Options of `velox bench-gated`.
+pub struct GatedBenchConfig {
+    pub tokens: Vec<usize>,
+    pub heads: usize,
+    pub out: usize,
+    pub iters: usize,
+}
+
+/// The GDN tail at prefill widths: plain gated RMS norm (128-wide heads, sigmoid gate) then the
+/// FP8-row out projection under FP8-row activations, as two ops against the one
+/// `rms_norm_sigmoid_gated_linear` call: bit-identity of the projection, then time.
+pub fn run_gated<B: Backend>(b: &B, c: &GatedBenchConfig) -> Result<()> {
+    use velox_core::{ActPolicy, NormKind, WeightFormat, WeightView};
+    const DIM: usize = 128;
+    let k = c.heads * DIM;
+    println!("GDN gated norm + out projection {k} -> {}, fp8 row on {}", c.out, b.describe());
+    let mut rng = Rng::new(17);
+    let f8 = WeightFormat::Fp8RowBf16;
+    let w_b = b.upload_bytes(&velox_conformance::random_weight(&mut rng, f8, c.out, k))?;
+    let w = WeightView::full(&w_b, f8, c.out, k).with_act(ActPolicy::AllowA8);
+    let norm = b.upload(&rng.vec(DIM, 0.5))?;
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        for _ in 0..5 {
+            f()?;
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..7 {
+            b.synchronize()?;
+            let t0 = Instant::now();
+            for _ in 0..c.iters {
+                f()?;
+            }
+            b.synchronize()?;
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / c.iters as f64);
+        }
+        Ok(best)
+    };
+    for &t in &c.tokens {
+        let rows = t * c.heads;
+        let x = b.upload(&rng.vec(rows * DIM, 1.0))?;
+        let z0 = rng.vec(rows * DIM, 2.0);
+        let (mut za, mut zb) = (b.upload(&z0)?, b.upload(&z0)?);
+        let (mut ya, mut yb) = (b.alloc(t * c.out)?, b.alloc(t * c.out)?);
+        b.rms_norm_sigmoid_gated(&x, &norm, &mut za, rows, DIM, 1e-6, NormKind::Plain)?;
+        b.linear(&za, &w, &mut ya, t)?;
+        b.rms_norm_sigmoid_gated_linear(&x, &norm, &mut zb, rows, DIM, 1e-6, NormKind::Plain, &w, &mut yb, t)?;
+        let (mut a, mut o) = (vec![0.0f32; t * c.out], vec![0.0f32; t * c.out]);
+        b.download(&ya, &mut a)?;
+        b.download(&yb, &mut o)?;
+        let same = a.iter().zip(&o).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+        let err = a.iter().zip(&o).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        println!("  t={t:>5} check y: {same}/{} bit-identical, max |diff| {err:.3e}", a.len());
+        let two = time(&mut || {
+            b.rms_norm_sigmoid_gated(&x, &norm, &mut za, rows, DIM, 1e-6, NormKind::Plain)?;
+            b.linear(&za, &w, &mut ya, t)
+        })?;
+        let one = time(&mut || {
+            b.rms_norm_sigmoid_gated_linear(&x, &norm, &mut zb, rows, DIM, 1e-6, NormKind::Plain, &w, &mut yb, t)
+        })?;
+        println!("  t={t:>5} two ops {two:.1} us, fused {one:.1} us");
+    }
+    Ok(())
+}

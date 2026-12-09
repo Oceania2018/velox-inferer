@@ -49,6 +49,7 @@ COMMANDS:
   bench-qsa               qsa_select + attention_sparse at prefill/decode widths
       --tokens 1,2048 --pos0 12288 --budget 2048 --kv-format fp8
   bench-hc                hyper-connection pre-mix: unfused ops vs fused hc_lo + hc_mix_up
+  bench-gated             GDN gated norm + out projection: two ops vs the fused call
       --tokens 1,8,16 --streams 4 --dim 2048 --rank 256 --iters 100 (best of 7 rounds)
   bench                   Synthetic decoder-stack benchmark
       --model <name>        shape preset (default llama-3.1-8b)
@@ -256,6 +257,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("bench-attn") => bench_attn(a),
         Some("bench-qsa") => bench_qsa(a),
         Some("bench-hc") => bench_hc(a),
+        Some("bench-gated") => bench_gated(a),
         Some("bench-pool-attn") => bench_pool_attn(a),
         Some("bench-verify") => bench_verify::run(a),
         Some("inspect") => weights::inspect(a),
@@ -667,6 +669,29 @@ fn bench_hc(a: &Args) -> Result<ExitCode> {
         Selected::Cpu(b) => bench::run_hc(b, &cfg)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => bench::run_hc(b, &cfg)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_gated(a: &Args) -> Result<ExitCode> {
+    let tokens = a
+        .get("tokens")
+        .unwrap_or("512,4096")
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| velox_core::Error::Config("--tokens takes comma-separated integers".into()))?;
+    let cfg = bench::GatedBenchConfig {
+        tokens,
+        heads: a.parse("heads", 32)?,
+        out: a.parse("out", 2048)?,
+        iters: a.parse("iters", 50)?,
+    };
+    let sel = select::backend(a)?;
+    match &sel {
+        Selected::Cpu(b) => bench::run_gated(b, &cfg)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) => bench::run_gated(b, &cfg)?,
     }
     Ok(ExitCode::SUCCESS)
 }
