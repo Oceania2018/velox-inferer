@@ -151,8 +151,14 @@ pub fn run_linear<B: Backend>(b: &B, c: &LinearConfig) -> Result<()> {
             samples.push(t0.elapsed().as_secs_f64() / copies as f64);
         }
         let t = median(samples);
+        // FNV-1a of the output bits: equal hashes across builds or kernel switches = bit-identical.
+        let mut out = vec![0.0f32; m * c.n];
+        b.download(&y, &mut out)?;
+        let hash = out
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
         println!(
-            "  m={m:<5} {:>9.1} us  {:>7.0} GB/s weights  {:>7.1} TFLOPS  act {:?}",
+            "  m={m:<5} {:>9.1} us  {:>7.0} GB/s weights  {:>7.1} TFLOPS  act {:?}  y {hash:016x}",
             t * 1e6,
             bytes.len() as f64 / t / 1e9,
             2.0 * (m * c.n * c.k) as f64 / t / 1e12,
