@@ -909,6 +909,10 @@ pub struct Workspace<B: Backend> {
     pub keep_rows: bool,
     pub emb: B::Buffer,
     pub rows_hidden: B::Buffer,
+    /// Qwen4: the residual streams (`[rows, wide]`) after the last layer of the latest verify
+    /// window, or of a chunk while `keep_rows` (and `rows`): what Qwen4's MTP stem reads in place
+    /// of `hidden` / `rows_hidden` (see [`Qwen35Text::mtp_source`]). A placeholder otherwise.
+    resid: B::Buffer,
     /// Row of the last token of the latest `advance`, inside the final chunk.
     last_row: usize,
     /// Target layers whose residual outputs (after the FFN) each chunk copies into `features`
@@ -1348,6 +1352,10 @@ impl<B: Backend> Qwen35Text<B> {
             keep_rows: false,
             emb: b.alloc(tr * c.hidden)?,
             rows_hidden: b.alloc(tr * c.hidden)?,
+            resid: match &c.qwen4 {
+                Some(_) => b.alloc(tr.max(VERIFY_MAX) * c.wide())?,
+                None => b.alloc(1)?,
+            },
             capture: Vec::new(),
             kv_f32: None,
             features: None,

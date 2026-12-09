@@ -556,8 +556,13 @@ impl<B: Backend> Qwen35Text<B> {
         // Qwen4 captures layers whose L + 1 exists, so nothing more to capture here.
         if ws.keep_rows && ws.rows {
             // The rows the head reads: the final mixer's output (no norm after it).
-            let Workspace { q4, rows_hidden, .. } = &mut *ws;
-            self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), rows_hidden, t)?;
+            let Workspace { q4, rows_hidden, resid, .. } = &mut *ws;
+            let q4 = q4.as_mut().expect("Qwen4 workspace");
+            // MTP's stem reads the residual streams themselves.
+            if w.mtp.is_some() {
+                b.copy(&q4.r, 0, resid, 0, t * wide)?;
+            }
+            self.q4_final_rows(b, q4, rows_hidden, t)?;
         }
         // The open block's first rotary position, for pooling it once it completes.
         let end = pos0 + t;
@@ -1278,8 +1283,13 @@ impl<B: Backend> Qwen35Text<B> {
         }
         r?;
         ws.last_row = t - 1;
-        let Workspace { q4, hidden, .. } = &mut *ws;
-        self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), hidden, t)
+        let Workspace { q4, hidden, resid, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        // MTP's stem reads the window's residual streams (see Workspace::resid).
+        if self.w.mtp.is_some() {
+            b.copy(&q4.r, 0, resid, 0, t * self.cfg.wide())?;
+        }
+        self.q4_final_rows(b, q4, hidden, t)
     }
 
     /// [`Self::commit`] of a Qwen4 model: replays the kept prefix's GDN rows and moves the PLE
@@ -1458,5 +1468,150 @@ impl<B: Backend> Qwen35Text<B> {
             None
         };
         Ok((cands, rows))
+    }
+}
+
+/// Qwen4's MTP predictor (`Qwen4MoeMTP`, llama.cpp's qwen4exp `graph_mtp`). MTP row `r` pairs the
+/// target's residual streams at cache row `r` with the token at `r + 1`:
+///
+/// ```text
+/// R_s = fc_hidden(norm_s(H_r,s)) + fc_embedding(norm(embed(x_(r+1))))   for each stream s
+/// R   = QSA layer with its hyper-connections and MoE (private K/V and index caches)
+/// draft logits = head(final_mixer(R))   // R itself feeds the next MTP step
+/// ```
+impl<B: Backend> Qwen35Text<B> {
+    /// The MTP layer's session: one QSA layer's K/V caches (bf16) and its index caches, for
+    /// `capacity` rows (rounded up to whole QSA blocks).
+    pub(super) fn q4_mtp_session(&self, b: &B, capacity: usize) -> Result<Session<B>> {
+        let c = &self.cfg;
+        let ratio = self.q4().qsa.ratio;
+        let capacity = capacity.max(1).div_ceil(ratio) * ratio;
+        let kv_format = KvFormat::Bf16;
+        kv_format.check_head_dim(c.head_dim)?;
+        let kv_len = kv_format
+            .cache_slots(capacity, c.kv_heads, c.head_dim)
+            .ok_or_else(|| Error::Config("MTP KV cache size overflows".into()))?;
+        let kv_row = c.kv_heads * kv_format.row_slots(c.head_dim);
+        self.q4_check_kv_row(kv_row)?;
+        Ok(Session {
+            pos: 0,
+            capacity,
+            rope_delta: 0,
+            kv_format,
+            // The attention layer's K/V, then its (raw, pooled) index caches (`n_attn` = 1).
+            kv: vec![
+                (b.alloc(kv_len)?, b.alloc(kv_len)?),
+                (b.alloc(kv_len)?, b.alloc(kv_len)?),
+            ],
+            kv_row,
+            conv: Vec::new(),
+            ssm: Vec::new(),
+            spec: None,
+            id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            layers: None,
+            q4: Q4Session::default(),
+            q4_spec: None,
+            paging: None,
+        })
+    }
+
+    /// `t` MTP rows at cache rows `pos0 ..`: residual rows `hidden[hidden_row0 ..]` (`[t, wide]`)
+    /// with the embedded next tokens `e` (`[t, hidden]`), through the MTP layer in `s` / `ws` (the
+    /// MTP workspace). The rows' residual streams after the layer land in `out` (`[t, wide]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn q4_mtp_rows(
+        &self,
+        b: &B,
+        m: &super::weights::MtpWeights,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        hidden: &B::Buffer,
+        hidden_row0: usize,
+        e: &B::Buffer,
+        out: &mut B::Buffer,
+        (t, pos0): (usize, usize),
+        rope: Rope<'_>,
+        positions: Option<&[[u32; 3]]>,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let (st, hd, wide) = (q.streams, c.hidden, c.wide());
+        let mq = m
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP weights without fc_embedding".into()))?;
+        let l = &m.layer;
+        let hc = l
+            .hc
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP layer without hyper-connections".into()))?;
+        if pos0 + t > s.capacity {
+            return Err(Error::Shape(format!(
+                "MTP rows {pos0}+{t} past capacity {}",
+                s.capacity
+            )));
+        }
+        {
+            let Workspace { q4, h, y, .. } = &mut *ws;
+            let q4 = q4.as_mut().expect("Qwen4 workspace");
+            q4.rb_mode = false;
+            q4.r_live = true;
+            q4.graph_step = false;
+            // Stem: per-stream norm and fc_hidden over the t * streams rows, then fc_embedding of
+            // the normed embedding added to every stream.
+            b.copy(hidden, hidden_row0 * wide, &mut q4.gate, 0, t * wide)?;
+            b.rms_norm_groups(&q4.gate, w.param(m.hidden_norm), &mut q4.xn, t, st, hd, c.eps)?;
+            b.linear(&q4.xn, &w.view(&m.input_projection), &mut q4.r, t * st)?;
+            b.rms_norm(e, w.param(m.embedding_norm), h, t, hd, c.eps, NormKind::Plain)?;
+            b.linear(h, &w.view(&mq.fc_embedding), y, t)?;
+            for k in 0..st {
+                b.copy2d(
+                    y,
+                    &mut q4.gate,
+                    Copy2dShape {
+                        rows: t,
+                        cols: hd,
+                        src_offset: 0,
+                        src_stride: hd,
+                        dst_offset: k * hd,
+                        dst_stride: wide,
+                    },
+                )?;
+            }
+            b.add(&mut q4.r, &q4.gate, t * wide)?;
+            self.hc_pre(b, &hc.attn, q4, h, y, false, false, t)?;
+        }
+        self.qsa_mixer(b, s, ws, &l.mixer, 0, 1, (t, pos0), rope, positions)?;
+        {
+            let Workspace { q4, h, y, .. } = &mut *ws;
+            self.hc_pre(b, &hc.ffn, q4.as_mut().expect("Qwen4 workspace"), h, y, true, true, t)?;
+        }
+        self.mlp(b, ws, l, t, HTwin::NONE)?;
+        let Workspace { q4, y, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        self.hc_post(b, q4, y, t)?;
+        b.copy(&q4.r, 0, out, 0, t * wide)
+    }
+
+    /// The MTP head's final mixer of residual row `row` of `src` (`[.., wide]`) into `out`
+    /// (`[hidden]`), what the output head reads; `ws` is the MTP workspace.
+    pub(super) fn q4_mtp_head(
+        &self,
+        b: &B,
+        m: &super::weights::MtpWeights,
+        ws: &mut Workspace<B>,
+        src: &B::Buffer,
+        row: usize,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        let wide = self.cfg.wide();
+        let mq = m
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP weights without a final mixer".into()))?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        b.copy(src, row * wide, &mut q4.ple_gv, 0, wide)?;
+        let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
+        self.hc_premix(b, &mq.final_hc, ple_gv, None, xn, lo, gate, None, None, out, 1)
     }
 }
