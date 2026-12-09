@@ -3223,6 +3223,57 @@ pub trait Backend {
         self.moe_route(logits, ids, weights, None, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
     }
+    /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of
+    /// the shared expert's down projection into `y`, then [`Self::moe_experts_add`] onto it, instead
+    /// of `moe_experts` and [`Self::sigmoid_scale_rows_add`]: true only where both are served
+    /// natively (the defaults compose them in more passes). `gate` / `up` / `down` are the shared
+    /// expert's views.
+    #[allow(clippy::too_many_arguments)]
+    fn serves_moe_add(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _gate: &WeightView<'_, Self::Buffer>,
+        _up: &WeightView<'_, Self::Buffer>,
+        _down: &WeightView<'_, Self::Buffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+    /// [`Self::linear`] then [`Self::sigmoid_scale_rows`] of `y`: `y = sigmoid(gate row) · (x ·
+    /// w^T)`, the product rounded once more as the two ops round it.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_gate(
+        &self,
+        x: &Self::Buffer,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        m: usize,
+        gate: &Self::Buffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        self.linear(x, w, y, m)?;
+        self.sigmoid_scale_rows(y, gate, shape)
+    }
+    /// `y += moe_experts(x)` (`[rows, hidden]`): [`Self::moe_experts`] into `routed`, then
+    /// [`Self::add`]. A fused implementation adds the routed sum into `y` directly; with a fixed
+    /// summation order it must equal the default bit for bit (`routed` is then left unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &Self::Buffer,
+        ids: &Self::Buffer,
+        weights: &Self::Buffer,
+        bank: &ExpertBank<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        routed: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
+        self.add(y, routed, rows * bank.hidden())
+    }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(
@@ -3260,6 +3311,31 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: PleEmbedShape,
     ) -> Result<()>;
+    /// [`Self::ple_embed`] that may run concurrently with the work queued after it, until
+    /// [`Self::ple_join`]: until then the caller neither reads `out` / `hist_out` nor changes the
+    /// inputs, and no other op touches them. The default runs it in order.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed_ahead(
+        &self,
+        table: &Self::Buffer,
+        lut: &Self::Buffer,
+        ctl: &Self::Buffer,
+        ids: &Self::Buffer,
+        ids_offset: usize,
+        hist_in: &Self::Buffer,
+        hist_out: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        self.ple_embed(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
+    }
+    /// Orders the work queued after this call after a pending [`Self::ple_embed_ahead`] (nothing
+    /// when none is pending).
+    fn ple_join(&self) -> Result<()> {
+        Ok(())
+    }
     /// QSA selection; see [`QsaSelectShape`]. `q` is `[tokens, heads, dim]`, `pooled` holds at
     /// least the complete blocks of the last query, `sel` is `[tokens, sel_len]` and `scratch`
     /// at least `tokens * complete_blocks(tokens - 1)` slots.

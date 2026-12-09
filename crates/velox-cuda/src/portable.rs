@@ -2749,6 +2749,27 @@ extern "C" {
         params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn velox_portable_ple_embed_ahead(
+        table: *const c_void,
+        lut: *const f32,
+        ctl: *const f32,
+        ids: *const f32,
+        ids_offset: i64,
+        hist_in: *const f32,
+        hist_out: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        hpn: i32,
+        row_dim: i32,
+        eos: u32,
+        rows: i64,
+        shard_rows: i64,
+        shard_stride: i64,
+        rows_per_page: i32,
+        row_bytes: i32,
+    ) -> i32;
+    fn velox_portable_ple_join() -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_select(
         q: *const f32,
         pooled: *const c_void,
@@ -3355,6 +3376,66 @@ pub fn ple_embed(
         },
         "portable ple_embed",
     )
+}
+
+/// [`ple_embed`] on a side stream after the work queued so far: the lookup overlaps the work
+/// queued after it until [`ple_join`]. Not inside graph capture (callers check graph mode).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed_ahead(
+    table: &CudaBuffer,
+    lut: &CudaBuffer,
+    ctl: &CudaBuffer,
+    ids: &CudaBuffer,
+    ids_offset: usize,
+    hist_in: &CudaBuffer,
+    hist_out: &mut CudaBuffer,
+    out: &mut CudaBuffer,
+    s: PleEmbedShape,
+) -> Result<()> {
+    check::ple_embed(
+        table.len(),
+        lut.len(),
+        ctl.len(),
+        ids.len(),
+        ids_offset,
+        hist_in.len(),
+        hist_out.len(),
+        out.len(),
+        &s,
+    )?;
+    to_i32("tokens * heads", s.tokens * s.heads())?;
+    // SAFETY: extents validated above; the buffers outlive the lookup: the model joins it
+    // (ple_join) before the next chunk reuses them.
+    status(
+        unsafe {
+            velox_portable_ple_embed_ahead(
+                table.as_ptr().cast(),
+                lut.as_ptr(),
+                ctl.as_ptr(),
+                ids.as_ptr(),
+                ids_offset as i64,
+                hist_in.as_ptr(),
+                hist_out.as_mut_ptr(),
+                out.as_mut_ptr(),
+                s.tokens as i32,
+                to_i32("heads_per_ngram", s.heads_per_ngram)?,
+                to_i32("row_dim", s.row_dim)?,
+                s.eos,
+                (s.shards * s.shard_rows) as i64,
+                s.shard_rows as i64,
+                s.shard_stride as i64,
+                to_i32("rows_per_page", s.rows_per_page)?,
+                to_i32("row_bytes", s.row_bytes)?,
+            )
+        },
+        "portable ple_embed_ahead",
+    )
+}
+
+/// Makes the default stream wait for a pending [`ple_embed_ahead`] (nothing when none is).
+pub fn ple_join() -> Result<()> {
+    // SAFETY: no arguments; only stream / event state of this library.
+    status(unsafe { velox_portable_ple_join() }, "portable ple_join")
 }
 
 pub fn qsa_select(
