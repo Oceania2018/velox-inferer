@@ -475,14 +475,20 @@ fn gdn_conv_check<B: Backend>(
         same(&c1, &c2),
         c1.len()
     );
-    let (two, _) = time_op(b, c.iters, || {
+    let (two, two_min) = time_op(b, c.iters, || {
         b.conv1d_silu(&x, &conv_w, &mut ca, &mut xa, cs)?;
         b.gated_delta_net(&xa, &ab, a_log, dt_bias, &mut sa, &mut oa, gs)
     })?;
-    let (one, _) = time_op(b, c.iters, || {
+    let (one, one_min) = time_op(b, c.iters, || {
         b.conv1d_silu_gated_delta_net(&x, &conv_w, &mut cb, &mut xb, &ab, a_log, dt_bias, &mut sb, &mut ob, cs, gs)
     })?;
-    println!("    conv + gdn {:>9.1} us, fused {:>9.1} us", two * 1e6, one * 1e6);
+    println!(
+        "    conv + gdn {:>9.1} us (min {:>9.1}), fused {:>9.1} us (min {:>9.1})",
+        two * 1e6,
+        two_min * 1e6,
+        one * 1e6,
+        one_min * 1e6
+    );
     Ok(())
 }
 
