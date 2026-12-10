@@ -767,7 +767,7 @@ pub struct ComposeSpec<'a> {
     /// Components of the base to remove.
     pub drop_components: &'a [&'a str],
     /// Components of the alternate to add (their config copied; bindings under them that `pick`
-    /// and `replace` select are added under their own names). Components with resources are refused.
+    /// and `replace` select are added under their own names), with their resources.
     pub take_components: &'a [&'a str],
     pub suffix: &'a str,
 }
@@ -861,11 +861,17 @@ pub fn compose_alternates(
         let Some(c) = alt.directory["components"].get(*id) else {
             return bad(format!("alternate has no component '{id}'"));
         };
-        if c.get("resources")
-            .and_then(Value::as_object)
-            .is_some_and(|r| !r.is_empty())
-        {
-            return bad(format!("component '{id}' has resources: not taken"));
+        // Its resources (e.g. a vision tower's preprocessor config) come along as copied
+        // objects, under the copies' renamed ids.
+        let mut c = c.clone();
+        if let Some(res) = c.get_mut("resources").and_then(Value::as_object_mut) {
+            for r in res.values_mut() {
+                let Some(obj) = r.as_str().map(str::to_string) else {
+                    return bad(format!("component '{id}' has a non-string resource"));
+                };
+                *r = rename(&obj).into();
+                wanted.push(obj);
+            }
         }
         let comps = dir
             .get_mut("components")
@@ -874,7 +880,7 @@ pub fn compose_alternates(
         if comps.contains_key(*id) {
             return bad(format!("base already has component '{id}'"));
         }
-        comps.insert(id.to_string(), c.clone());
+        comps.insert(id.to_string(), c);
     }
     {
         let bindings = dir
