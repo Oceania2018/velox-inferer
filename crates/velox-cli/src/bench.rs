@@ -151,12 +151,63 @@ pub fn run_linear<B: Backend>(b: &B, c: &LinearConfig) -> Result<()> {
             samples.push(t0.elapsed().as_secs_f64() / copies as f64);
         }
         let t = median(samples);
+        // FNV-1a of the output bits: equal hashes across builds or kernel switches = bit-identical.
+        let mut out = vec![0.0f32; m * c.n];
+        b.download(&y, &mut out)?;
+        let hash = out
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
         println!(
-            "  m={m:<5} {:>9.1} us  {:>7.0} GB/s weights  {:>7.1} TFLOPS  act {:?}",
+            "  m={m:<5} {:>9.1} us  {:>7.0} GB/s weights  {:>7.1} TFLOPS  act {:?}  y {hash:016x}",
             t * 1e6,
             bytes.len() as f64 / t / 1e9,
             2.0 * (m * c.n * c.k) as f64 / t / 1e12,
             b.linear_act(view, m)
+        );
+        // The same projection as two whole destinations of one `linears` call (backends share
+        // the activation quantization between them): each output's hash must equal `y`'s.
+        let second = &views[1 % views.len()];
+        let (mut y1, mut y2, mut scratch) = (b.alloc(m * c.n)?, b.alloc(m * c.n)?, b.alloc(1)?);
+        let run = |y1: &mut B::Buffer, y2: &mut B::Buffer, scratch: &mut B::Buffer| -> Result<()> {
+            let (p1, p2) = (
+                [velox_core::LinearPart { w: view.clone(), col: 0 }],
+                [velox_core::LinearPart { w: second.clone(), col: 0 }],
+            );
+            b.linears(
+                &x,
+                None,
+                None,
+                &mut [
+                    velox_core::LinearDst { y: y1, ld: c.n, parts: &p1 },
+                    velox_core::LinearDst { y: y2, ld: c.n, parts: &p2 },
+                ],
+                scratch,
+                m,
+            )
+        };
+        run(&mut y1, &mut y2, &mut scratch)?;
+        b.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            run(&mut y1, &mut y2, &mut scratch)?;
+        }
+        b.synchronize()?;
+        let pair = t0.elapsed().as_secs_f64() / rounds as f64;
+        let hashes = [&y1, &y2]
+            .iter()
+            .map(|y| -> Result<u64> {
+                b.download(y, &mut out)?;
+                Ok(out
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        println!(
+            "           linears x2 {:>9.1} us (2 x linear {:>9.1} us)  y {:016x} {:016x}",
+            pair * 1e6,
+            2.0 * t * 1e6,
+            hashes[0],
+            hashes[1]
         );
     }
     Ok(())
@@ -399,13 +450,98 @@ pub fn run_gdn<B: Backend>(b: &B, c: &GdnConfig) -> Result<()> {
         }
         let best = samples.iter().copied().fold(f64::INFINITY, f64::min);
         let t = median(samples);
+        // FNV-1a of one call's output from a fixed state: equal across kernel variants = bit-identical.
+        let mut fixed = b.upload(&Rng::new(29).vec(c.v_heads * c.v_dim * c.k_dim, 0.1))?;
+        b.gated_delta_net(&qkv, &ab, &a_log, &dt_bias, &mut fixed, &mut out, s)?;
+        let mut o = vec![0.0f32; tokens * c.v_heads * c.v_dim];
+        b.download(&out, &mut o)?;
+        let hash = o
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
         println!(
-            "  tokens={tokens:<5} {:>9.1} us (min {:>9.1})  {:>8.3} us/token",
+            "  tokens={tokens:<5} {:>9.1} us (min {:>9.1})  {:>8.3} us/token  out {hash:016x}",
             t * 1e6,
             best * 1e6,
             t * 1e6 / tokens as f64
         );
+        gdn_conv_check(b, c, &mut rng, &a_log, &dt_bias, tokens)?;
     }
+    Ok(())
+}
+
+/// conv1d_silu then gated_delta_net against the one `conv1d_silu_gated_delta_net` call, on rows
+/// 16 .. 16 + tokens of a longer buffer (row0 offsets, conv state from the earlier rows): outputs
+/// and both states compared bit for bit, then both timed.
+fn gdn_conv_check<B: Backend>(
+    b: &B,
+    c: &GdnConfig,
+    rng: &mut Rng,
+    a_log: &B::Buffer,
+    dt_bias: &B::Buffer,
+    tokens: usize,
+) -> Result<()> {
+    const ROW0: usize = 16;
+    let rows = ROW0 + tokens;
+    let gs = velox_core::GdnShape {
+        tokens,
+        k_heads: c.k_heads,
+        v_heads: c.v_heads,
+        k_dim: c.k_dim,
+        v_dim: c.v_dim,
+        row0: ROW0,
+    };
+    let ch = gs.qkv_width();
+    let cs = velox_core::ConvShape {
+        tokens,
+        channels: ch,
+        width: 4,
+        row0: ROW0,
+    };
+    let x = b.upload(&rng.vec(rows * ch, 1.0))?;
+    let ab = b.upload(&rng.vec(rows * 2 * c.v_heads, 2.0))?;
+    let conv_w = b.upload(&rng.vec(ch * 4, 0.5))?;
+    let (cs0, ss0) = (rng.vec(ch * 3, 0.5), rng.vec(c.v_heads * c.v_dim * c.k_dim, 0.1));
+    let out_len = rows * c.v_heads * c.v_dim;
+    let (mut ca, mut cb) = (b.upload(&cs0)?, b.upload(&cs0)?);
+    let (mut sa, mut sb) = (b.upload(&ss0)?, b.upload(&ss0)?);
+    let (mut xa, mut xb) = (b.alloc(rows * ch)?, b.alloc(rows * ch)?);
+    let (mut oa, mut ob) = (b.alloc(out_len)?, b.alloc(out_len)?);
+    b.conv1d_silu(&x, &conv_w, &mut ca, &mut xa, cs)?;
+    b.gated_delta_net(&xa, &ab, a_log, dt_bias, &mut sa, &mut oa, gs)?;
+    b.conv1d_silu_gated_delta_net(&x, &conv_w, &mut cb, &mut xb, &ab, a_log, dt_bias, &mut sb, &mut ob, cs, gs)?;
+    let get = |x: &B::Buffer, n: usize| -> Result<Vec<f32>> {
+        let mut v = vec![0.0; n];
+        b.download(x, &mut v)?;
+        Ok(v)
+    };
+    let same = |a: &[f32], o: &[f32]| a.iter().zip(o).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+    let skip = ROW0 * c.v_heads * c.v_dim;
+    let (o1, o2) = (get(&oa, out_len)?, get(&ob, out_len)?);
+    let (s1, s2) = (get(&sa, ss0.len())?, get(&sb, ss0.len())?);
+    let (c1, c2) = (get(&ca, cs0.len())?, get(&cb, cs0.len())?);
+    println!(
+        "    conv+gdn check: out {}/{} state {}/{} conv state {}/{} bit-identical",
+        same(&o1[skip..], &o2[skip..]),
+        out_len - skip,
+        same(&s1, &s2),
+        s1.len(),
+        same(&c1, &c2),
+        c1.len()
+    );
+    let (two, two_min) = time_op(b, c.iters, || {
+        b.conv1d_silu(&x, &conv_w, &mut ca, &mut xa, cs)?;
+        b.gated_delta_net(&xa, &ab, a_log, dt_bias, &mut sa, &mut oa, gs)
+    })?;
+    let (one, one_min) = time_op(b, c.iters, || {
+        b.conv1d_silu_gated_delta_net(&x, &conv_w, &mut cb, &mut xb, &ab, a_log, dt_bias, &mut sb, &mut ob, cs, gs)
+    })?;
+    println!(
+        "    conv + gdn {:>9.1} us (min {:>9.1}), fused {:>9.1} us (min {:>9.1})",
+        two * 1e6,
+        two_min * 1e6,
+        one * 1e6,
+        one_min * 1e6
+    );
     Ok(())
 }
 
@@ -886,6 +1022,201 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
             b.hc_mix(&xn, &gate, &mut h, t, st, d)?;
             b.linear(&xn, &inject, &mut inj, t)
         };
+        if t > 64 {
+            // Prefill widths: the fused hc_lo against the op sequence it replaces, on one input
+            // with an order-1 write-back (FP8-row activations allowed, as the artifact's HC down).
+            let a8 = velox_core::ActPolicy::AllowA8;
+            let (down8, inj16) = (down.with_act(a8), inject.with_act(a8));
+            let y1 = b.upload(&rng.vec(t * d, 1.0))?;
+            let r0 = rng.vec(t * wide, 1.0);
+            let (mut ra, mut rb) = (b.upload(&r0)?, b.upload(&r0)?);
+            let (mut xa, mut xb) = (b.alloc(t * wide)?, b.alloc(t * wide)?);
+            let (mut la, mut lb) = (b.alloc(t * rank)?, b.alloc(t * rank)?);
+            let (mut ia, mut ib) = (b.alloc(t * st)?, b.alloc(t * st)?);
+            b.hc_combine(&mut ra, &y1, &inj_prev, cs)?;
+            b.rms_norm_groups(&ra, &norm, &mut xa, t, st, d, 1e-6)?;
+            b.linear(&xa, &down8, &mut la, t)?;
+            b.silu(&mut la, t * rank)?;
+            b.linear(&xa, &inj16, &mut ia, t)?;
+            let comb = Some(velox_core::HcCombineIn {
+                y: &y1,
+                inject: &inj_prev,
+                inject_ld: st,
+                inject_col: 0,
+            });
+            b.hc_lo(&mut rb, &norm, &down8, Some((&inj16, &mut ib)), comb, &mut xb, &mut lb, shape)?;
+            let get = |x: &B::Buffer, n: usize| -> Result<Vec<f32>> {
+                let mut v = vec![0.0; n];
+                b.download(x, &mut v)?;
+                Ok(v)
+            };
+            let cmp = |name: &str, a: Vec<f32>, c: Vec<f32>| {
+                let same = a.iter().zip(&c).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+                let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+                let err = a.iter().zip(&c).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                println!(
+                    "  t={t:>4} check {name:>3}: {same}/{} bit-identical, max |diff| {:.3e} of max {scale:.3e}",
+                    a.len(),
+                    err
+                );
+            };
+            cmp("r", get(&ra, t * wide)?, get(&rb, t * wide)?);
+            cmp("xn", get(&xa, t * wide)?, get(&xb, t * wide)?);
+            cmp("lo", get(&la, t * rank)?, get(&lb, t * rank)?);
+            cmp("inj", get(&ia, t * st)?, get(&ib, t * st)?);
+            let up8 = up.with_act(a8);
+            let (mut ga, mut ha, mut hb) = (b.alloc(t * wide)?, b.alloc(t * d)?, b.alloc(t * d)?);
+            b.linear(&la, &up8, &mut ga, t)?;
+            b.hc_mix(&xa, &ga, &mut ha, t, st, d)?;
+            b.hc_mix_up(&xa, &la, &up8, &mut ga, &mut hb, shape)?;
+            cmp("h", get(&ha, t * d)?, get(&hb, t * d)?);
+            // The whole pre-mix in one call (xn, lo and gate scratch).
+            let mut rc = b.upload(&r0)?;
+            let (mut xc, mut lc, mut gc) = (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+            let (mut ic, mut hc) = (b.alloc(t * st)?, b.alloc(t * d)?);
+            b.hc_premix(
+                &mut rc,
+                &norm,
+                &down8,
+                &up8,
+                Some((&inj16, &mut ic)),
+                comb,
+                &mut xc,
+                &mut lc,
+                &mut gc,
+                &mut hc,
+                shape,
+            )?;
+            cmp("pr", get(&ra, t * wide)?, get(&rc, t * wide)?);
+            cmp("pi", get(&ia, t * st)?, get(&ic, t * st)?);
+            cmp("ph", get(&ha, t * d)?, get(&hc, t * d)?);
+            // The bf16 residual store: hc_premix_bf16r against its definition (write-back in f32,
+            // rounded, then hc_premix on the rounded rows), from rb with a write-back and from a
+            // live f32 r without one.
+            if b.serves_hc_bf16r(&shape) {
+                let n = t * wide;
+                let r0b = b.upload(&r0)?;
+                let mut rb0 = b.alloc(n.div_ceil(2))?;
+                b.f32_to_bf16(&r0b, &mut rb0, n)?;
+                let mut rref = b.alloc(n)?;
+                let mut rbr = b.alloc(n.div_ceil(2))?;
+                let (mut x1, mut l1, mut g1) =
+                    (b.alloc(t * wide)?, b.alloc(t * rank)?, b.alloc(t * wide)?);
+                let (mut i1, mut h1) = (b.alloc(t * st)?, b.alloc(t * d)?);
+                let (mut i2, mut h2) = (b.alloc(t * st)?, b.alloc(t * d)?);
+                let mut scratch = b.alloc(n)?;
+                for live in [false, true] {
+                    // Reference.
+                    if live {
+                        b.copy(&r0b, 0, &mut rref, 0, n)?;
+                    } else {
+                        b.bf16_to_f32(&rb0, &mut rref, n)?;
+                        b.hc_combine(&mut rref, &y1, &inj_prev, cs)?;
+                    }
+                    b.f32_to_bf16(&rref, &mut rbr, n)?;
+                    b.bf16_to_f32(&rbr, &mut rref, n)?;
+                    b.hc_premix(
+                        &mut rref,
+                        &norm,
+                        &down8,
+                        &up8,
+                        Some((&inj16, &mut i1)),
+                        None,
+                        &mut x1,
+                        &mut l1,
+                        &mut g1,
+                        &mut h1,
+                        shape,
+                    )?;
+                    // Under test.
+                    let mut rbt = b.alloc(n.div_ceil(2))?;
+                    if live {
+                        b.copy(&r0b, 0, &mut scratch, 0, n)?;
+                    } else {
+                        b.copy(&rb0, 0, &mut rbt, 0, n.div_ceil(2))?;
+                    }
+                    let comb = (!live).then_some(velox_core::HcCombineIn {
+                        y: &y1,
+                        inject: &inj_prev,
+                        inject_ld: st,
+                        inject_col: 0,
+                    });
+                    b.hc_premix_bf16r(
+                        &mut rbt,
+                        &mut scratch,
+                        live,
+                        &norm,
+                        &down8,
+                        &up8,
+                        Some((&inj16, &mut i2)),
+                        comb,
+                        &mut xc,
+                        &mut lc,
+                        &mut gc,
+                        &mut h2,
+                        shape,
+                    )?;
+                    let mut rw = b.alloc(n)?;
+                    b.bf16_to_f32(&rbt, &mut rw, n)?;
+                    let tag = if live { "L" } else { "B" };
+                    cmp(&format!("{tag}r"), get(&rref, n)?, get(&rw, n)?);
+                    cmp(&format!("{tag}i"), get(&i1, t * st)?, get(&i2, t * st)?);
+                    cmp(&format!("{tag}h"), get(&h1, t * d)?, get(&h2, t * d)?);
+                    if !live {
+                        let mut rbt2 = b.alloc(n.div_ceil(2))?;
+                        let us = time(&mut || {
+                            b.copy(&rb0, 0, &mut rbt2, 0, n.div_ceil(2))?;
+                            b.hc_premix_bf16r(
+                                &mut rbt2,
+                                &mut scratch,
+                                false,
+                                &norm,
+                                &down8,
+                                &up8,
+                                Some((&inj16, &mut i2)),
+                                comb,
+                                &mut xc,
+                                &mut lc,
+                                &mut gc,
+                                &mut h2,
+                                shape,
+                            )
+                        })?;
+                        let cp = time(&mut || b.copy(&rb0, 0, &mut rbt2, 0, n.div_ceil(2)))?;
+                        println!(
+                            "  t={t:>4} a8: hc_premix_bf16r {:.1} us (+ copy {cp:.1})",
+                            us - cp
+                        );
+                    }
+                }
+            }
+            let premix = time(&mut || {
+                b.hc_premix(
+                    &mut rc,
+                    &norm,
+                    &down8,
+                    &up8,
+                    Some((&inj16, &mut ic)),
+                    comb,
+                    &mut xc,
+                    &mut lc,
+                    &mut gc,
+                    &mut hc,
+                    shape,
+                )
+            })?;
+            println!("  t={t:>4} a8: hc_premix {premix:.1} us");
+            let mut lo_a8 = |r: &mut B::Buffer| {
+                b.hc_lo(r, &norm, &down8, Some((&inj16, &mut ib)), comb, &mut xb, &mut lb, shape)
+            };
+            let us = time(&mut || lo_a8(&mut rb))?;
+            let mix = time(&mut || b.hc_mix_up(&xa, &la, &up8, &mut ga, &mut hb, shape))?;
+            let old_mix = time(&mut || {
+                b.linear(&la, &up8, &mut ga, t)?;
+                b.hc_mix(&xa, &ga, &mut ha, t, st, d)
+            })?;
+            println!("  t={t:>4} a8: hc_lo {us:.1} us, hc_mix_up {mix:.1} us (linear + hc_mix {old_mix:.1} us)");
+        }
         let unfused = time(&mut || unfused_seq(&mut r))?;
         // The same sequences recorded as one graph of `reps` copies: GPU time per sequence
         // (what a recorded decode step pays), without per-launch host overhead.
@@ -941,6 +1272,70 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
         println!(
             "         graph:  unfused {g_unfused:>6.1} us  fused {g_fused:>6.1} us  (hc_lo {g_lo:>5.1}, hc_mix_up {g_mix:>5.1})"
         );
+    }
+    Ok(())
+}
+
+/// Options of `velox bench-gated`.
+pub struct GatedBenchConfig {
+    pub tokens: Vec<usize>,
+    pub heads: usize,
+    pub out: usize,
+    pub iters: usize,
+}
+
+/// The GDN tail at prefill widths: plain gated RMS norm (128-wide heads, sigmoid gate) then the
+/// FP8-row out projection under FP8-row activations, as two ops against the one
+/// `rms_norm_sigmoid_gated_linear` call: bit-identity of the projection, then time.
+pub fn run_gated<B: Backend>(b: &B, c: &GatedBenchConfig) -> Result<()> {
+    use velox_core::{ActPolicy, NormKind, WeightFormat, WeightView};
+    const DIM: usize = 128;
+    let k = c.heads * DIM;
+    println!("GDN gated norm + out projection {k} -> {}, fp8 row on {}", c.out, b.describe());
+    let mut rng = Rng::new(17);
+    let f8 = WeightFormat::Fp8RowBf16;
+    let w_b = b.upload_bytes(&velox_conformance::random_weight(&mut rng, f8, c.out, k))?;
+    let w = WeightView::full(&w_b, f8, c.out, k).with_act(ActPolicy::AllowA8);
+    let norm = b.upload(&rng.vec(DIM, 0.5))?;
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        for _ in 0..5 {
+            f()?;
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..7 {
+            b.synchronize()?;
+            let t0 = Instant::now();
+            for _ in 0..c.iters {
+                f()?;
+            }
+            b.synchronize()?;
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / c.iters as f64);
+        }
+        Ok(best)
+    };
+    for &t in &c.tokens {
+        let rows = t * c.heads;
+        let x = b.upload(&rng.vec(rows * DIM, 1.0))?;
+        let z0 = rng.vec(rows * DIM, 2.0);
+        let (mut za, mut zb) = (b.upload(&z0)?, b.upload(&z0)?);
+        let (mut ya, mut yb) = (b.alloc(t * c.out)?, b.alloc(t * c.out)?);
+        b.rms_norm_sigmoid_gated(&x, &norm, &mut za, rows, DIM, 1e-6, NormKind::Plain)?;
+        b.linear(&za, &w, &mut ya, t)?;
+        b.rms_norm_sigmoid_gated_linear(&x, &norm, &mut zb, rows, DIM, 1e-6, NormKind::Plain, &w, &mut yb, t)?;
+        let (mut a, mut o) = (vec![0.0f32; t * c.out], vec![0.0f32; t * c.out]);
+        b.download(&ya, &mut a)?;
+        b.download(&yb, &mut o)?;
+        let same = a.iter().zip(&o).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+        let err = a.iter().zip(&o).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        println!("  t={t:>5} check y: {same}/{} bit-identical, max |diff| {err:.3e}", a.len());
+        let two = time(&mut || {
+            b.rms_norm_sigmoid_gated(&x, &norm, &mut za, rows, DIM, 1e-6, NormKind::Plain)?;
+            b.linear(&za, &w, &mut ya, t)
+        })?;
+        let one = time(&mut || {
+            b.rms_norm_sigmoid_gated_linear(&x, &norm, &mut zb, rows, DIM, 1e-6, NormKind::Plain, &w, &mut yb, t)
+        })?;
+        println!("  t={t:>5} two ops {two:.1} us, fused {one:.1} us");
     }
     Ok(())
 }

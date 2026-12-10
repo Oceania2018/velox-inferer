@@ -1,8 +1,10 @@
 // Portable kernels for Qwen4-Exp (docs/qwen4_exp.md): hyper-connection streams, PLE gating and its
 // dilated convolution, MoE routing, the QSA indexer's pooling and selection. Simple and correct on
 // every supported architecture; hardware branches replace them with tuned kernels.
+#include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <mutex>
 
@@ -394,16 +396,19 @@ ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restric
     }
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int heads = 2 * hpn;
-    const long long item = static_cast<long long>(blockIdx.x) * kPleWarps + warp;
     // Id k of hist_in ++ ids.
     auto tok = [&](long long k) -> unsigned long long {
         return __float_as_uint(k < 2 ? hist_in[k] : ids[ids_offset + k - 2]);
     };
-    if (item == 0 && lane == 0) {
+    if (blockIdx.x == 0 && warp == 0 && lane == 0) {
         hist_out[0] = __uint_as_float(static_cast<unsigned>(tok(tokens)));
         hist_out[1] = __uint_as_float(static_cast<unsigned>(tok(tokens + 1)));
     }
-    if (item >= static_cast<long long>(tokens) * heads) return;
+    // Grid-stride over (token, head) items: one pass when the grid covers them (the in-order
+    // launch); the side-stream launch caps its grid to leave the SMs to the layers it overlaps.
+    const long long items = static_cast<long long>(tokens) * heads;
+    for (long long item = static_cast<long long>(blockIdx.x) * kPleWarps + warp; item < items;
+         item += static_cast<long long>(gridDim.x) * kPleWarps) {
     const int t = static_cast<int>(item / heads), h = static_cast<int>(item % heads);
     const unsigned long long x = tok(t + 2), p = tok(t + 1), o = p == eos ? eos : tok(t);
     unsigned long long u = x * ple_ctl(ctl, 0) ^ p * ple_ctl(ctl, 1);
@@ -412,7 +417,7 @@ ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restric
     float* dst = out + static_cast<long long>(t) * heads * row_dim + static_cast<long long>(h) * row_dim;
     if (r >= static_cast<unsigned long long>(rows)) {
         for (int i = lane; i < row_dim; i += VELOX_WARP) dst[i] = 0.0f;
-        return;
+        continue;
     }
     const long long shard = static_cast<long long>(r / shard_rows), l = static_cast<long long>(r % shard_rows);
     const unsigned char* src = table + shard * shard_stride + (l / rows_per_page) * 4096 + (l % rows_per_page) * row_bytes;
@@ -433,6 +438,9 @@ ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restric
         const unsigned code = (rb[i / 2] >> (4 * (i & 1))) & 15u;
         const unsigned scale = min(static_cast<unsigned>(rb[row_dim / 2 + i / 16]), 126u);
         dst[i] = lt[scale * 16 + code];
+    }
+    // rowbuf[warp] is rewritten by the next item.
+    __syncwarp();
     }
 }
 
@@ -1176,6 +1184,36 @@ VELOX_API int velox_portable_hc_mix(const float* xn, const float* gate, float* o
     return velox_launch_status();
 }
 
+// dst[i] = bf16(src[i]) (RNE) for i < n, two per 32-bit slot: value 2j low, 2j + 1 high.
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint32_t* __restrict__ dst, long long n) {
+    const long long slots = (n + 1) / 2;
+    for (long long j = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; j < slots;
+         j += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float a = src[2 * j], b = 2 * j + 1 < n ? src[2 * j + 1] : 0.0f;
+        const uint32_t lo = __bfloat16_as_ushort(__float2bfloat16_rn(a));
+        const uint32_t hi = __bfloat16_as_ushort(__float2bfloat16_rn(b));
+        dst[j] = lo | (hi << 16);
+    }
+}
+
+__global__ void bf16_to_f32_kernel(const uint32_t* __restrict__ src, float* __restrict__ dst, long long n) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const uint32_t v = src[i / 2];
+        dst[i] = __uint_as_float(i % 2 == 0 ? v << 16 : v & 0xffff0000u);
+    }
+}
+
+VELOX_API int velox_portable_f32_to_bf16(const float* src, float* dst, long long n) {
+    f32_to_bf16_kernel<<<velox_grid_1d((n + 1) / 2, 256), 256>>>(src, reinterpret_cast<uint32_t*>(dst), n);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_bf16_to_f32(const float* src, float* dst, long long n) {
+    bf16_to_f32_kernel<<<velox_grid_1d(n, 256), 256>>>(reinterpret_cast<const uint32_t*>(src), dst, n);
+    return velox_launch_status();
+}
+
 VELOX_API int velox_portable_hc_combine(float* res, const float* y, const float* inj, long long rows, int streams,
                                         int dim, int ld, int col) {
     hc_combine_kernel<<<velox_grid_1d(rows * streams * dim, 256), 256>>>(res, y, inj, rows, streams, dim, ld, col);
@@ -1271,6 +1309,59 @@ VELOX_API int velox_portable_ple_embed(const void* table, const float* lut, cons
         static_cast<const unsigned char*>(table), lut, ctl, ids, ids_offset, hist_in, hist_out, out, tokens, hpn,
         row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, params);
     return velox_launch_status();
+}
+
+// velox_portable_ple_embed on a side stream, after the work queued so far on this thread's default
+// stream (the ids it reads): the lookup (PCIe-latency-bound reads of the host table) overlaps the
+// layers queued after it. velox_portable_ple_join makes the default stream wait for it; a lookup
+// still pending when another is queued is joined first. No graph capture (params must be null).
+namespace {
+struct PleSide {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t queued = nullptr, done = nullptr;
+    bool pending = false;
+};
+PleSide g_ple_side;
+}  // namespace
+
+VELOX_API int velox_portable_ple_join() {
+    PleSide& s = g_ple_side;
+    if (!s.pending) return 0;
+    s.pending = false;
+    return static_cast<int>(cudaStreamWaitEvent(cudaStreamPerThread, s.done, 0));
+}
+
+VELOX_API int velox_portable_ple_embed_ahead(const void* table, const float* lut, const float* ctl, const float* ids,
+                                             long long ids_offset, const float* hist_in, float* hist_out, float* out,
+                                             int tokens, int hpn, int row_dim, unsigned eos, long long rows,
+                                             long long shard_rows, long long shard_stride, int rows_per_page,
+                                             int row_bytes) {
+    if (row_bytes > 4 * kPleRowWords) return VELOX_ERR_UNSUPPORTED;
+    const long long items = static_cast<long long>(tokens) * 2 * hpn;
+    const long long grid = (items + kPleWarps - 1) / kPleWarps;
+    if (grid > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
+    // VELOX_PLE_BLOCKS: the side launch's grid cap (default 16 blocks of kPleWarps warps: 8 finishes after the layers it overlaps, 32 and more crowd them).
+    static const long long cap = [] {
+        const char* e = getenv("VELOX_PLE_BLOCKS");
+        const long long v = e ? atoll(e) : 0;
+        return v > 0 ? v : 16LL;
+    }();
+    PleSide& s = g_ple_side;
+    if (!s.stream) {
+        if (cudaError_t e = cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking)) return static_cast<int>(e);
+        if (cudaError_t e = cudaEventCreateWithFlags(&s.queued, cudaEventDisableTiming)) return static_cast<int>(e);
+        if (cudaError_t e = cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming)) return static_cast<int>(e);
+    }
+    if (const int e = velox_portable_ple_join()) return e;
+    if (cudaError_t e = cudaEventRecord(s.queued, cudaStreamPerThread)) return static_cast<int>(e);
+    if (cudaError_t e = cudaStreamWaitEvent(s.stream, s.queued, 0)) return static_cast<int>(e);
+    ple_embed_kernel<<<static_cast<unsigned>(grid < cap ? grid : cap), kPleWarps * VELOX_WARP, 0, s.stream>>>(
+        static_cast<const unsigned char*>(table), lut, ctl, ids, ids_offset, hist_in, hist_out, out, tokens, hpn,
+        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, nullptr);
+    if (cudaError_t e = cudaGetLastError()) return static_cast<int>(e);
+    if (cudaError_t e = cudaEventRecord(s.done, s.stream)) return static_cast<int>(e);
+    s.pending = true;
+    return 0;
 }
 
 // params: null, or device [pos0, pooled] staged by a graph step; grid_blocks then sizes the score
