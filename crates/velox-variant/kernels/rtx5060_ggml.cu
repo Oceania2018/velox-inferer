@@ -32,6 +32,7 @@ __host__ __device__ constexpr int block_bytes(int t) {
            : t == kQ2_0   ? 18
            : t == kIq4Nl  ? 18
            : t == kIq1S   ? 50
+           : t == kQ6K    ? 210
                           : 136;
 }
 
@@ -46,7 +47,7 @@ __host__ __device__ constexpr int sub_per_block() {
 // (value = scale * code + offset).
 template <int T>
 struct Traits {
-    static constexpr int G = (T == kQ2K || T == kIq2Xs || T == kIq2S) ? 2 : T == kIq1M ? 4 : 1;
+    static constexpr int G = (T == kQ2K || T == kIq2Xs || T == kIq2S || T == kQ6K) ? 2 : T == kIq1M ? 4 : 1;
     static constexpr bool kOff = T == kQ2K || T == kQ4K || T == kIq1M || T == kQ2_0 || T == kIq1S;
 };
 
@@ -214,6 +215,21 @@ __device__ __forceinline__ Sub<T> decode(const uint8_t* __restrict__ x, int ib) 
                 r.w[2 * i + h] = static_cast<int>((b & 0x03u) | ((b & 0x0cu) << 6) | ((b & 0x30u) << 12) |
                                                   ((b & 0xc0u) << 18));
             }
+        }
+    } else if constexpr (T == kQ6K) {  // ql[128] | qh[64] | scales int8[16] | d; 6-bit q, value d * sc * (q - 32)
+        // Sub-block ib: half n of 128 values, quarter j (ggml's q1..q4); a scale per 16 values.
+        const int n = ib / 4, j = ib % 4;
+        const float d = f16_at(x + 208);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(x + 192 + 8 * n + 2 * j);
+        r.s[0] = d * static_cast<float>(sc[0]);
+        r.s[1] = d * static_cast<float>(sc[1]);
+        const uint8_t* ql = x + 64 * n + 32 * (j & 1);
+        const uint8_t* qh = x + 128 + 32 * n;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t lo = (u32_at2(ql + 4 * i) >> (4 * (j >> 1))) & 0x0f0f0f0fu;
+            const uint32_t hi = ((u32_at2(qh + 4 * i) >> (2 * j)) & 0x03030303u) << 4;
+            r.w[i] = static_cast<int>(__vsub4(lo | hi, 0x20202020u));
         }
     } else if constexpr (T == kIq1S) {  // d | qs[32] | qh u16[8]: one scale and one delta per 32 values
         const uint32_t qh = u16_at(x + 34 + 2 * ib);
@@ -801,6 +817,10 @@ __device__ __forceinline__ void mma_k32(int (&c)[4], int a0, int a1, int a2, int
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+
+// int32 to f32 without the 16-per-clock conversion unit: exact for |c| < 2^22 (an int8 mma's k32
+// sums stay below 2^19), one integer and one float add.
+__device__ __forceinline__ float i2f_mma(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
 
 __device__ __forceinline__ void mma_f16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                         uint32_t b0, uint32_t b1) {
@@ -1868,6 +1888,14 @@ VELOX_API int velox_5060_linear_ggml_from(const int8_t* xq, const float* xd, int
         return launch_any<kIq4Nl>(w, k / 32 * block_bytes(kIq4Nl), row_begin, rows, static_cast<int>(k / 32), xq, xd,
                                   m, y, ldy, mode);
     }
+    // Q6_K (output heads): dp4a up to 16 tokens, rows 2-byte aligned (210-byte blocks).
+    if (type == kQ6K) {
+        if (m < 1 || m > 16 || rows <= 0 || k <= 0 || k % 256 != 0 || reinterpret_cast<uintptr_t>(w) % 16 != 0 ||
+            mode < 0 || mode > 1)
+            return VELOX_ERR_UNSUPPORTED;
+        return launch_t<kQ6K>(w, k / 256 * block_bytes(kQ6K), row_begin, rows, static_cast<int>(k / 32), xq, xd, m, y,
+                              ldy, mode);
+    }
     if (m < 1 || m > 65536 || rows <= 0 || k % 256 != 0 || type < 0 || (type > 8 && type != kIq1S))
         return VELOX_ERR_UNSUPPORTED;
     const long long row_bytes = k / 256 * block_bytes(type);
@@ -2065,15 +2093,22 @@ __device__ __forceinline__ void span_store(uint4* dst, int lane, const Span<N>& 
 
 // Most uint4 per lane a staged span takes, and the bytes that bounds a span to.
 // IQ4_NL (4.5 bits per value) takes wider spans: two gate rows of K = 2560 are 2880 bytes, as are
-// eight down rows of K = 640 (Qwen3.8-Flash-Next's MTP experts).
+// eight down rows of K = 640 (Qwen3.8-Flash-Next's MTP experts). So do the 3- and 4-bit types at
+// Qwen4-35B-A3B's geometry: two gate rows of K = 2048 in Q4_K / IQ4_XS are 2304 / 2176 bytes, and
+// eight down rows of K = 512 in IQ3_XXS / IQ3_S / IQ4_XS / Q4_K are 1568..2304 bytes. Without the
+// wider span those launches report unsupported and the whole call runs the portable kernels.
 constexpr int kSpanUp = 4, kSpanDown = 3;
 template <int T>
+__host__ __device__ constexpr bool wide_span() {
+    return T == kIq4Nl || T == kIq4Xs || T == kQ4K || T == kIq3S || T == kIq3Xxs;
+}
+template <int T>
 __host__ __device__ constexpr int span_up() {
-    return T == kIq4Nl ? 6 : kSpanUp;
+    return wide_span<T>() ? 6 : kSpanUp;
 }
 template <int T>
 __host__ __device__ constexpr int span_down() {
-    return T == kIq4Nl ? 6 : kSpanDown;
+    return wide_span<T>() ? 6 : kSpanDown;
 }
 __host__ __device__ constexpr int span_cap(int n) { return n * VELOX_WARP * 16 - 16; }
 
@@ -2088,19 +2123,21 @@ __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
     __shared__ uint32_t sg[GW];
     __shared__ uint8_t sks[128];
     __shared__ uint4 stage[kMoeWarps][2][N * VELOX_WARP];
-    moe_load_tables<T>(sg, sks);
-    __syncthreads();
     const int p = blockIdx.y, lane = threadIdx.x % VELOX_WARP, warp = threadIdx.x / VELOX_WARP;
     const int r0 = (blockIdx.x * kMoeWarps + warp) * R;
-    if (r0 >= d.width) return;
-    const int rows = min(R, d.width - r0);
+    // The weight loads go out before the table copy and its barrier (every warp reaches it).
+    const bool live = r0 < d.width;
+    const int rows = live ? min(R, d.width - r0) : 1;
     const int tok = p / k, subs = d.hidden / 32;
     const uint8_t* rec = moe_record(d, static_cast<int>(__float_as_uint(ids[p])));
     const int row_bytes = subs / SPB * BB;
-    const long long first = static_cast<long long>(r0) * row_bytes;
+    const long long first = live ? static_cast<long long>(r0) * row_bytes : 0;  // in bounds when idle
     Span<N> sgate, sup;
     span_load(rec + d.gate_off + first, rows * row_bytes, lane, sgate);
     span_load(rec + d.up_off + first, rows * row_bytes, lane, sup);
+    moe_load_tables<T>(sg, sks);
+    __syncthreads();
+    if (!live) return;
     span_store(stage[warp][0], lane, sgate);
     span_store(stage[warp][1], lane, sup);
     __syncwarp();
@@ -2139,21 +2176,23 @@ __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
     __shared__ uint32_t sg[GW];
     __shared__ uint8_t sks[128];
     __shared__ uint4 stage[kMoeWarps][N * VELOX_WARP];
-    moe_load_tables<T>(sg, sks);
-    __syncthreads();
     const int tok = blockIdx.y, lane = threadIdx.x % VELOX_WARP, warp = threadIdx.x / VELOX_WARP;
     const int c0 = (blockIdx.x * kMoeWarps + warp) * kMoeDownRows;
-    if (c0 >= d.hidden) return;
-    const int rows = min(kMoeDownRows, d.hidden - c0);
+    // The first span's loads go out before the table copy and its barrier.
+    const bool live = c0 < d.hidden;
+    const int rows = live ? min(kMoeDownRows, d.hidden - c0) : 1;
     const int c = c0 + lane / L, sl = lane % L, subs = d.width / 32;
     const int row_bytes = subs / SPB * BB;
     const int mine = min(lane / L, rows - 1) * row_bytes;
     auto span_of = [&](int j) {
         return moe_record(d, static_cast<int>(__float_as_uint(ids[tok * k + j]))) + d.down_off +
-               static_cast<long long>(c0) * row_bytes;
+               static_cast<long long>(live ? c0 : 0) * row_bytes;
     };
     Span<N> next;
     span_load(span_of(0), rows * row_bytes, lane, next);
+    moe_load_tables<T>(sg, sks);
+    __syncthreads();
+    if (!live) return;
     float acc = 0.0f;
     for (int j = 0; j < k; ++j) {
         const int p = tok * k + j;
@@ -2707,8 +2746,8 @@ __global__ void __launch_bounds__(128)
                         mma_k32(c, a0, a1, a2, a3, b0, b1);
 #pragma unroll
                         for (int q = 0; q < 2; ++q) {
-                            va[q] = S.ws[ra][u][0] * static_cast<float>(c[q]);
-                            vb[q] = S.ws[rb][u][0] * static_cast<float>(c[2 + q]);
+                            va[q] = S.ws[ra][u][0] * i2f_mma(c[q]);
+                            vb[q] = S.ws[rb][u][0] * i2f_mma(c[2 + q]);
                         }
                     } else {
                         int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
@@ -2716,9 +2755,9 @@ __global__ void __launch_bounds__(128)
                         mma_k16(hi, a2, a3, b1);
 #pragma unroll
                         for (int q = 0; q < 2; ++q) {
-                            va[q] = S.ws[ra][u][0] * static_cast<float>(lo[q]) + S.ws[ra][u][1] * static_cast<float>(hi[q]);
-                            vb[q] = S.ws[rb][u][0] * static_cast<float>(lo[2 + q]) +
-                                    S.ws[rb][u][1] * static_cast<float>(hi[2 + q]);
+                            va[q] = S.ws[ra][u][0] * i2f_mma(lo[q]) + S.ws[ra][u][1] * i2f_mma(hi[q]);
+                            vb[q] = S.ws[rb][u][0] * i2f_mma(lo[2 + q]) +
+                                    S.ws[rb][u][1] * i2f_mma(hi[2 + q]);
                         }
                     }
 #pragma unroll
@@ -2764,6 +2803,230 @@ __global__ void __launch_bounds__(128)
     }
 }
 
+// Pipelined variant: the block's weight rows are not staged whole (56 KB of IQ3_S rows held one
+// 4-warp block per SM, 8% occupancy, with every load exposed). Each K step instead copies the
+// rows' bytes for that step and the gathered activations of up to 32 * WT pairs with cp.async,
+// double-buffered, so step s + 1 loads while step s decodes and multiplies. WT warp columns split
+// the pairs (warp w: rows 16 (w % 4), pairs 32 (w / 4)); the pair loop walks (pair tile, step).
+template <int T, int WT>
+struct Gm2 {
+    using C = Gm<T>;
+    static constexpr int kTok = 32 * WT;
+    static constexpr int kStepBytes = C::kStep / (sub_per_block<T>() * 32) * block_bytes(T);
+    static constexpr int kRawRow = (kStepBytes + 30) / 16 * 16 + 16;  // a widened span, any lead
+    struct Smem {
+        uint8_t raw[2][kGmRows * kRawRow];
+        int8_t act[2][kTok * C::kStride];
+        float xd[2][kTok][C::kSu];
+        int8_t codes[kGmRows * C::kStride];
+        float ws[kGmRows][C::kSu][C::G];
+        float wo[C::kOff ? kGmRows : 1][C::kSu][C::G];
+        int xsum[C::kOff ? kTok : 1][C::kSu][C::G];
+    };
+};
+
+template <int T, int WT>
+__global__ void __launch_bounds__(128 * WT)
+    moe_mma2_kernel(MoeDesc d, long long mat_off, int rows, int K, const int* __restrict__ offsets,
+                    const int* __restrict__ list, int k, const int8_t* __restrict__ aq, const float* __restrict__ ad,
+                    int mode, float* __restrict__ out) {
+    using C = Gm<T>;
+    using M = Gm2<T, WT>;
+    constexpr int G = C::G, SU = C::kSu, ST = C::kStride, SPB = sub_per_block<T>(), BB = block_bytes(T);
+    constexpr int TOK = M::kTok, SB = M::kStepBytes, RR = M::kRawRow, NTH = 128 * WT, N16 = RR / 16;
+    constexpr int GW = moe_grid_words<T>() > 0 ? moe_grid_words<T>() : 1;
+    __shared__ uint32_t sg[GW];
+    __shared__ uint8_t sks[128];
+    extern __shared__ __align__(16) uint8_t smem[];
+    auto& S = *reinterpret_cast<typename M::Smem*>(smem);
+    const int e = blockIdx.y, begin = offsets[e], count = offsets[e + 1] - begin;
+    if (count == 0) return;
+    moe_load_tables<T>(sg, sks);
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP, g = lane / 4, t = lane % 4;
+    const int wr = warp % 4, tb = (warp / 4) * 32;
+    const int r0 = blockIdx.x * kGmRows;
+    const uint8_t* wbase = moe_record(d, e) + mat_off;
+    const long long row_bytes = static_cast<long long>(K / (SPB * 32)) * BB;
+    const int subs = K / 32, steps = K / C::kStep;
+    const int live_rows = min(kGmRows, rows - r0);
+    const int total = (count + TOK - 1) / TOK * steps;
+    auto row_at = [&](int rr, int step) {
+        return reinterpret_cast<uintptr_t>(wbase + static_cast<long long>(r0 + min(rr, live_rows - 1)) * row_bytes +
+                                           static_cast<long long>(step) * SB);
+    };
+    auto issue = [&](int it) {
+        const int buf = it & 1, tg = it / steps * TOK, step = it % steps, nt = min(TOK, count - tg);
+        for (int i = threadIdx.x; i < kGmRows * N16; i += NTH) {
+            const int rr = i / N16, c = i % N16;
+            const uintptr_t a = row_at(rr, step);
+            if (c < static_cast<int>(((a & 15) + SB + 15) / 16))
+                cp_async16(&S.raw[buf][rr * RR + 16 * c], reinterpret_cast<const uint4*>(a & ~uintptr_t{15}) + c);
+        }
+        for (int i = threadIdx.x; i < TOK * (C::kStep / 16); i += NTH) {
+            const int tk = i / (C::kStep / 16), c = i % (C::kStep / 16);
+            int8_t* dst = &S.act[buf][tk * ST + c * 16];
+            if (tk < nt) {
+                const int p = list[begin + tg + tk], row = mode < 2 ? p / k : p;
+                cp_async16(dst, aq + static_cast<long long>(row) * K + step * C::kStep + c * 16);
+            } else {
+                *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+            }
+        }
+        for (int i = threadIdx.x; i < TOK * SU; i += NTH) {
+            const int tk = i / SU, u = i % SU;
+            float* dst = &S.xd[buf][tk][u];
+            if (tk < nt) {
+                const int p = list[begin + tg + tk], row = mode < 2 ? p / k : p;
+                cp_async4(dst, ad + static_cast<long long>(row) * subs + step * SU + u);
+            } else {
+                *dst = 0.0f;
+            }
+        }
+        cp_async_commit();
+    };
+    float acc[4][4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    issue(0);
+    for (int it = 0; it < total; ++it) {
+        const int buf = it & 1, step = it % steps, tg = it / steps * TOK, nt = min(TOK, count - tg);
+        if (it + 1 < total) {
+            issue(it + 1);
+            cp_async_wait1();
+        } else {
+            cp_async_wait0();
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < kGmRows * SU; i += NTH) {
+            const int rr = i / SU, u = i % SU;
+            const uint8_t* x = &S.raw[buf][rr * RR + (row_at(rr, step) & 15) + (u / SPB) * BB];
+            const Sub<T> s = decode_smem<T>(x, u % SPB, sg, sks);
+            int4* cp = reinterpret_cast<int4*>(&S.codes[rr * ST + u * 32]);
+            cp[0] = make_int4(s.w[0], s.w[1], s.w[2], s.w[3]);
+            cp[1] = make_int4(s.w[4], s.w[5], s.w[6], s.w[7]);
+#pragma unroll
+            for (int q = 0; q < G; ++q) {
+                S.ws[rr][u][q] = s.s[q];
+                if constexpr (C::kOff) S.wo[rr][u][q] = s.o[q];
+            }
+        }
+        if constexpr (C::kOff) {
+            for (int i = threadIdx.x; i < TOK * SU * G; i += NTH) {
+                const int tk = i / (SU * G), u = (i / G) % SU, q = i % G;
+                const int* w4 = reinterpret_cast<const int*>(&S.act[buf][tk * ST + u * 32 + q * (32 / G)]);
+                int z = 0;
+#pragma unroll
+                for (int j = 0; j < 8 / G; ++j) z = __dp4a(w4[j], 0x01010101, z);
+                S.xsum[tk][u][q] = z;
+            }
+        }
+        __syncthreads();
+        const int ra = wr * 16 + g, rb = ra + 8;
+        if (tb < nt) {
+#pragma unroll
+            for (int u = 0; u < SU; ++u) {
+                const int* ca = reinterpret_cast<const int*>(&S.codes[ra * ST + u * 32]);
+                const int* cb = reinterpret_cast<const int*>(&S.codes[rb * ST + u * 32]);
+                const int a0 = ca[t], a1 = cb[t], a2 = ca[t + 4], a3 = cb[t + 4];
+                float wa[G], wb[G];
+#pragma unroll
+                for (int q = 0; q < G; ++q) wa[q] = S.ws[ra][u][q], wb[q] = S.ws[rb][u][q];
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    // No early exit: pairs past nt are zero (activations and scales); a break kept
+                    // the four mmas from overlapping.
+                    const int* xb = reinterpret_cast<const int*>(&S.act[buf][(tb + n * 8 + g) * ST + u * 32]);
+                    const int b0 = xb[t], b1 = xb[t + 4];
+                    float va[2], vb[2];
+                    if constexpr (G == 1) {
+                        int c[4] = {0, 0, 0, 0};
+                        mma_k32(c, a0, a1, a2, a3, b0, b1);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            va[q] = wa[0] * i2f_mma(c[q]);
+                            vb[q] = wb[0] * i2f_mma(c[2 + q]);
+                        }
+                    } else {
+                        int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+                        mma_k16(lo, a0, a1, b0);
+                        mma_k16(hi, a2, a3, b1);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            va[q] = wa[0] * i2f_mma(lo[q]) + wa[1] * i2f_mma(hi[q]);
+                            vb[q] = wb[0] * i2f_mma(lo[2 + q]) + wb[1] * i2f_mma(hi[2 + q]);
+                        }
+                    }
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {
+                        const int tk = tb + n * 8 + 2 * t + q;
+                        if constexpr (C::kOff) {
+#pragma unroll
+                            for (int h = 0; h < G; ++h) {
+                                const float z = static_cast<float>(S.xsum[tk][u][h]);
+                                va[q] += S.wo[ra][u][h] * z;
+                                vb[q] += S.wo[rb][u][h] * z;
+                            }
+                        }
+                        const float xs = S.xd[buf][tk][u];
+                        acc[n][q] += xs * va[q];
+                        acc[n][2 + q] += xs * vb[q];
+                    }
+                }
+            }
+        }
+        if (step == steps - 1) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int tk = tb + n * 8 + 2 * t + q;
+                    if (tk < nt) {
+                        const long long p = list[begin + tg + tk];
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int r = r0 + wr * 16 + g + 8 * h;
+                            if (r >= rows) continue;
+                            float* o = out + p * rows + r;
+                            const float v = acc[n][2 * h + q];
+                            if (mode == 1) {
+                                const float gt = *o;
+                                *o = gt / (1.0f + __expf(-gt)) * v;
+                            } else {
+                                *o = v;
+                            }
+                        }
+                    }
+                }
+                acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+            }
+        }
+        __syncthreads();  // the next issue refills this buffer
+    }
+}
+
+template <int T, int WT>
+int moe_mma2_launch(const MoeDesc& d, long long mat_off, int rows, int K, int experts, const int* offsets,
+                    const int* list, int k, const int8_t* aq, const float* ad, int mode, float* out) {
+    using M = Gm2<T, WT>;
+    constexpr int smem = static_cast<int>(sizeof(typename M::Smem));
+    if (smem + 4 * moe_grid_words<T>() + 128 > 99 * 1024) return VELOX_ERR_UNSUPPORTED;
+    static const cudaError_t attr =
+        cudaFuncSetAttribute(moe_mma2_kernel<T, WT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (attr != cudaSuccess) return static_cast<int>(attr);
+    const dim3 grid((rows + kGmRows - 1) / kGmRows, experts);
+    moe_mma2_kernel<T, WT><<<grid, 128 * WT, smem>>>(d, mat_off, rows, K, offsets, list, k, aq, ad, mode, out);
+    return velox_launch_status();
+}
+
+// VELOX_MOE_MMA: 0 the staged-rows kernel, 1 / 2 (default) the pipelined one with 32 / 64 pairs.
+inline int moe_mma_pick() {
+    static const int v = [] {
+        const char* e = getenv("VELOX_MOE_MMA");
+        return e && *e ? atoi(e) : 2;
+    }();
+    return v;
+}
+
 template <int T>
 int moe_mma_launch(const MoeDesc& d, long long mat_off, int rows, int K, int experts, const int* offsets,
                    const int* list, int k, const int8_t* aq, const float* ad, int mode, float* out) {
@@ -2772,6 +3035,11 @@ int moe_mma_launch(const MoeDesc& d, long long mat_off, int rows, int K, int exp
         return VELOX_ERR_UNSUPPORTED;
     } else {
         if (K % C::kStep != 0) return VELOX_ERR_UNSUPPORTED;
+        if (const int v = moe_mma_pick(); v == 1 || v == 2) {
+            const int e = v == 1 ? moe_mma2_launch<T, 1>(d, mat_off, rows, K, experts, offsets, list, k, aq, ad, mode, out)
+                                 : moe_mma2_launch<T, 2>(d, mat_off, rows, K, experts, offsets, list, k, aq, ad, mode, out);
+            if (e != VELOX_ERR_UNSUPPORTED) return e;
+        }
         const long long row_bytes = static_cast<long long>(K / (sub_per_block<T>() * 32)) * block_bytes(T);
         const long long raw = (kGmRows * row_bytes + 31) / 16 * 16;
         if (raw > kGmRawMax) return VELOX_ERR_UNSUPPORTED;
