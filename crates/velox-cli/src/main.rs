@@ -94,6 +94,10 @@ COMMANDS:
                           payload keeps only referenced objects
       [--take-components <id,...>]  add the alternate's components (e.g. dflash2 with
                           --match 'dflash2/*' --replace 'dflash2/*')
+  extract                 Some bindings (and components) of a weight file, with their objects -> .vi
+      --artifact <path> --match <glob,...> --output <.vi> [--components <id,...>]
+                          (a vision tower: --match 'vision/*' --components vision; Qwen4's n-gram
+                          table: --match 'text/layers/*/ple/table', for import-qwen4-gguf --ple-artifact)
   import-gguf             Qwen3.5/3.8 GGUF text weights + a donor artifact's config, tokenizer,
                           vision tower and DFlash2 drafter -> .vi (GGML blocks kept as stored)
       --gguf <path> --donor <.ninfer|.vi> --output <.vi>
@@ -101,6 +105,8 @@ COMMANDS:
                           + the checkpoint's config, tokenizer and chat template -> .vi for serve
                           (GGML blocks kept, Q5_K as bf16, the BF16 n-gram table as NF4)
       --gguf <first file> --hf-dir <dir> --output <.vi> [--threads 16]
+      [--ple-artifact <.vi>]  the NF4 n-gram table from a pack (velox extract) instead of
+                          encoding it from the GGUF's second file, which may then be absent
   import-hf               Qwen3.5/3.6 Hugging Face checkpoint (safetensors; BF16, compressed-tensors
                           FP8 / NVFP4) text stack, MTP head, tokenizer and chat template -> .vi
       --hf-dir <dir> --output <.vi>
@@ -113,7 +119,7 @@ COMMANDS:
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
   vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
-      --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98]
+      --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98] [--vision-only true]
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
   import-qwen3-embedding  Qwen3-Embedding checkpoint (HF, BF16 safetensors) -> a standalone .vi with
                           the qwen3_embed component (serve --embed-artifact: /v1/embeddings, rank prefilter)
@@ -272,6 +278,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("inspect") => weights::inspect(a),
         Some("convert") => weights::convert(a),
         Some("compose") => weights::compose(a),
+        Some("extract") => weights::extract(a),
         Some("import-gguf") => weights::import_gguf(a),
         Some("import-qwen4-gguf") => weights::import_qwen4_gguf(a),
         Some("import-hf") => weights::import_hf(a),

@@ -159,8 +159,9 @@ pub fn import_qwen4_gguf(a: &Args) -> Result<ExitCode> {
     );
     let output = Path::new(required(a, "output")?);
     let threads: usize = a.parse("threads", 16)?;
+    let ple = a.get("ple-artifact").map(Path::new);
     let t0 = std::time::Instant::now();
-    let r = velox_models::qwen3_5::gguf_qwen4::import(gguf, hf, output, threads, &mut |line| {
+    let r = velox_models::qwen3_5::gguf_qwen4::import(gguf, hf, output, threads, ple, &mut |line| {
         eprintln!("[import] {line}")
     })?;
     for (format, objects, bytes) in &r.formats {
@@ -366,6 +367,33 @@ fn glob(pattern: &str, name: &str) -> bool {
         }
     }
     rest.is_empty()
+}
+
+/// `extract`: the bindings of `--artifact` matching one of the comma-separated `--match` globs
+/// (with the objects they name) and the `--components` listed, as a `.vi` of their own: a vision
+/// tower (`--match 'vision/*' --components vision`) or a binding pack such as Qwen4's n-gram table
+/// (`--match 'text/layers/*/ple/table'`, which `import-qwen4-gguf --ple-artifact` takes).
+pub fn extract(a: &Args) -> Result<ExitCode> {
+    let art = open(required(a, "artifact")?)?;
+    let out = Path::new(required(a, "output")?);
+    let globs: Vec<&str> = required(a, "match")?.split(',').filter(|g| !g.is_empty()).collect();
+    let comps: Vec<&str> = a
+        .get("components")
+        .map_or(Vec::new(), |c| c.split(',').filter(|c| !c.is_empty()).collect());
+    let keep = |b: &str| globs.iter().any(|g| glob(g, b));
+    let limit = a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?;
+    let t0 = std::time::Instant::now();
+    let (bindings, objects, bytes) = velox_weights::extract(&art, out, &keep, &comps, limit)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    // The written file must pass the reader's structural checks.
+    Artifact::open(out).map_err(|e| Error::Config(e.to_string()))?;
+    println!(
+        "wrote {} ({:.3} GB): {bindings} bindings, {objects} objects, components {comps:?} in {:.1}s; structure ok",
+        out.display(),
+        gb(bytes),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `compose`: `--base` plus `--alt`'s bindings whose names match one of the comma-separated

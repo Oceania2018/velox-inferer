@@ -369,3 +369,41 @@ fn composes_taken_component() {
     let s2 = ComposeSpec { take_components: &["text"], ..s };
     assert!(compose_alternates(&base, &alt, &s2, &out2, DEFAULT_PART_LIMIT).is_err());
 }
+
+#[test]
+fn extracts_binding_packs_and_a_lone_vision_tower() {
+    let t = TempDir::new("extract");
+    // The fixture's mtp component stands in for a vision tower: rename it, targeting text.
+    let src = Artifact::open(write_ninfer(&t.0, |d| {
+        let comps = d["components"].as_object_mut().unwrap();
+        let mut v = comps.remove("mtp").unwrap();
+        v["resources"] = json!({"preprocessor_config.json": "r.tok"});
+        comps.insert("vision".into(), v);
+        d["bindings"]["vision/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+
+    // A binding pack: no components, only the objects its bindings name.
+    let pack = t.0.join("pack.vi");
+    let keep = |b: &str| b == "text/k";
+    let (bindings, objects, bytes) = extract(&src, &pack, &keep, &[], DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!((bindings, objects, bytes), (1, 1, 256));
+    let p = Artifact::open(&pack).unwrap();
+    assert!(p.components().is_empty());
+    assert_eq!(p.read_object("w.qk").unwrap(), src.read_object("w.qk").unwrap());
+    assert_eq!(p.directory["bindings"]["text/k"], src.directory["bindings"]["text/k"]);
+    assert!(p.object("w.norm").is_none() && p.object("r.tok").is_none());
+
+    // A vision tower alone keeps its resources and opens despite targeting a missing text.
+    let vis = t.0.join("vision.vi");
+    let keep = |b: &str| b.starts_with("vision/");
+    let (bindings, objects, _) = extract(&src, &vis, &keep, &["vision"], DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!((bindings, objects), (1, 2));
+    let v = Artifact::open(&vis).unwrap();
+    assert_eq!(v.read_object("r.tok").unwrap(), src.read_object("r.tok").unwrap());
+    assert_eq!(v.read_object("w.norm").unwrap(), src.read_object("w.norm").unwrap());
+
+    // Nothing matching is an error, as is a component another one targets left out elsewhere.
+    assert!(extract(&src, &t.0.join("none.vi"), &|_| false, &[], DEFAULT_PART_LIMIT).is_err());
+    assert!(extract(&src, &t.0.join("nope.vi"), &keep, &["nope"], DEFAULT_PART_LIMIT).is_err());
+}

@@ -6,7 +6,11 @@
 //! wrong name mapping or row order fails instead of producing a broken tower.
 //!
 //!   velox vision-requant --artifact <model .vi> --mmproj <mmproj BF16 .gguf>
-//!       --format nvfp4|bf16 --output <.vi> [--min-cos 0.98]
+//!       --format nvfp4|bf16 --output <.vi> [--min-cos 0.98] [--vision-only true]
+//!
+//! `--vision-only true` writes only the vision component (its bindings and objects), for
+//! `velox compose --base <model .vi> --alt <it> --take-components vision --match 'vision/*'
+//! --replace 'vision/*'`.
 //!
 //! NVFP4 needs N % 128 and K % 64: an MLP width that is not a multiple of 128 (Qwen4: 4304) is
 //! zero-padded (fc1 rows and bias, fc2 columns) and the component's `intermediate_size` raised to
@@ -238,29 +242,50 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     v.insert("vision_requant".into(), tag.into());
     dir.insert("velox".into(), Value::Object(v));
     println!("payload {:.2} GB + {:.3} GB new", base as f64 / 1e9, tail.len() as f64 / 1e9);
-    write_container(
-        out,
-        dir,
-        Container::VeloxV1,
-        a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?,
-        velox_weights::new_artifact_id(),
-        cursor,
-        &mut |at, buf| {
-            let mut done = 0usize;
-            if at < base {
-                let n = ((base - at) as usize).min(buf.len());
-                art.read_range(at, &mut buf[..n])?;
-                done = n;
-            }
-            if done < buf.len() {
-                let from = (at + done as u64 - base) as usize;
-                let n = buf.len() - done;
-                buf[done..].copy_from_slice(&tail[from..from + n]);
-            }
-            Ok(())
-        },
-    )
-    .map_err(cfg_err)?;
+    // The source payload followed by the new objects, as one logical payload.
+    let read_src = |at: u64, buf: &mut [u8]| -> velox_weights::Result<()> {
+        let mut done = 0usize;
+        if at < base {
+            let n = ((base - at) as usize).min(buf.len());
+            art.read_range(at, &mut buf[..n])?;
+            done = n;
+        }
+        if done < buf.len() {
+            let from = (at + done as u64 - base) as usize;
+            let n = buf.len() - done;
+            buf[done..].copy_from_slice(&tail[from..from + n]);
+        }
+        Ok(())
+    };
+    let part_limit = a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?;
+    if a.get("vision-only") == Some("true") {
+        // The vision component alone (`compose --take-components vision` takes it into a model).
+        let keep = |b: &str| b.starts_with("vision/");
+        let (dir, segments, payload) = velox_weights::subset(&dir, &keep, &["vision"]).map_err(cfg_err)?;
+        println!("vision only: {} objects, {:.3} GB", segments.len(), payload as f64 / 1e9);
+        write_container(
+            out,
+            dir,
+            Container::VeloxV1,
+            part_limit,
+            velox_weights::new_artifact_id(),
+            payload,
+            &mut |at, buf| velox_weights::copy_segments(&segments, &mut |s, b| read_src(s, b), at, buf),
+        )
+        .map_err(cfg_err)?;
+    } else {
+        write_container(
+            out,
+            dir,
+            Container::VeloxV1,
+            part_limit,
+            velox_weights::new_artifact_id(),
+            cursor,
+            &mut |at, buf| read_src(at, buf),
+        )
+        .map_err(cfg_err)?;
+    }
     println!("wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
 }
+
