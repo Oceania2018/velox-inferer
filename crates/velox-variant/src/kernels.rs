@@ -1642,6 +1642,7 @@ extern "C" {
         width: i32,
         hidden: i32,
         experts: i32,
+        g256: i32,
     ) -> i64;
     #[allow(clippy::too_many_arguments)]
     fn velox_5060_moe_grouped(
@@ -1665,6 +1666,7 @@ extern "C" {
         experts: i32,
         y: *mut f32,
         scratch: *mut f32,
+        g256: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_5060_moe_experts(
@@ -1693,6 +1695,28 @@ extern "C" {
 /// Most rows the decode MoE kernels take (decode and verify windows); larger chunks run the
 /// kernels grouped by expert.
 const MOE_DECODE_MAX: usize = 16;
+
+/// From this many rows the grouped MoE kernels take Int8G256 activations and the per-expert pre2
+/// tile (rtx5060_ggml.cu moe_pre2_kernel: weights decoded straight into the A fragments, int32
+/// sums scaled once per super-block), as the dense GGML linears do at prefill widths; below it the
+/// Int8G32 grouped kernel. `VELOX_MOE_G32=1` keeps every width on Int8G32 (A/B).
+const MOE_G256_MIN_ROWS: usize = 64;
+
+/// Whether `moe_experts` runs the Int8G256 path at `rows` (types 0..=8 of GgmlType::ALL, K a
+/// multiple of 256; the kernel's own checks, so it cannot refuse after the declaration).
+fn moe_g256(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VELOX_MOE_G32").is_ok_and(|v| v == "1"))
+        || rows < MOE_G256_MIN_ROWS
+        || bank.hidden() % 256 != 0
+        || bank.width() % 256 != 0
+        || bank.record_bytes % 4 != 0
+        || bank.slot_bytes % 4 != 0
+    {
+        return false;
+    }
+    matches!(moe_types(bank, rows), Some((tu, td)) if tu <= 8 && td <= 8)
+}
 
 extern "C" {
     fn velox_5060_moe_nvfp4_scratch(
@@ -2213,7 +2237,14 @@ impl CudaKernels for Rtx5090Kernels {
             if rows <= MOE_DECODE_MAX {
                 velox_5060_moe_scratch(r, kk, w, h)
             } else {
-                velox_5060_moe_grouped_scratch(r, kk, w, h, bank.experts as i32)
+                velox_5060_moe_grouped_scratch(
+                    r,
+                    kk,
+                    w,
+                    h,
+                    bank.experts as i32,
+                    i32::from(moe_g256(bank, rows)),
+                )
             }
         };
         portable.max((bytes as usize).div_ceil(4))
@@ -2475,7 +2506,9 @@ impl CudaKernels for Rtx5090Kernels {
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
-        if moe_types(bank, rows).is_some() {
+        if moe_g256(bank, rows) {
+            ActQuant::Int8G256
+        } else if moe_types(bank, rows).is_some() {
             ActQuant::Int8G32
         } else if let Some(act) = moe_verify(bank, rows) {
             act
@@ -2649,6 +2682,7 @@ impl CudaKernels for Rtx5090Kernels {
                         to_i32("experts", bank.experts)?,
                         y.as_mut_ptr(),
                         scratch.as_mut_ptr(),
+                        i32::from(moe_g256(bank, rows)),
                     )
                 },
                 "rtx5060 moe_experts (grouped)",
