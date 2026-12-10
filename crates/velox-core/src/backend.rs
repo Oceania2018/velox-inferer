@@ -2118,6 +2118,28 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: GdnShape,
     ) -> Result<()>;
+    /// [`Self::conv1d_silu`] of `x` into `conv_out`, then [`Self::gated_delta_net`] over it (both
+    /// states advanced as those two leave them; `conv` and `gdn` cover the same rows). `conv_out`
+    /// is scratch here: a fused implementation may convolve the rows as the recurrence reads them
+    /// and leave it holding anything. The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &Self::Buffer,
+        conv_weight: &Self::Buffer,
+        conv_state: &mut Self::Buffer,
+        conv_out: &mut Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        state: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.conv1d_silu(x, conv_weight, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, state, out, gdn)
+    }
 
     /// `y[m, n] = x[m, k] · w[n, k]ᵀ` (weights stored as output rows, like PyTorch Linear).
     fn matmul(
@@ -2926,6 +2948,84 @@ pub trait Backend {
         self.linear(lo, up, gate, shape.rows)?;
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
+    /// One whole hyper-connection pre-mix: [`Self::hc_lo`] then [`Self::hc_mix_up`] (`r` and, with
+    /// `inject`, `inj` as hc_lo leaves them; `h` as hc_mix_up writes it). `xn`, `lo` and `gate` are
+    /// scratch here: a fused implementation may leave them holding anything (prefill kernels skip
+    /// the `[rows, wide]` normalised copy and recompute it from `r`). The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut Self::Buffer,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+    /// Whether [`Self::hc_premix_bf16r`] runs natively for `shape` (its default is the f32 ops
+    /// plus conversions: correct but slower than [`Self::hc_premix`]). Models keep the residual in
+    /// bf16 only where this holds.
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+    /// `dst[i]` = `src[i]` rounded to bf16 (RNE) for `i < n`, packed two per slot: value `2j` in
+    /// the low 16 bits of slot `j`, `2j + 1` in the high bits.
+    fn f32_to_bf16(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("f32_to_bf16".into()))
+    }
+    /// The `n` bf16 values packed in `src` ([`Self::f32_to_bf16`]'s layout) widened into `dst`.
+    fn bf16_to_f32(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("bf16_to_f32".into()))
+    }
+    /// [`Self::hc_premix`] with the residual kept in bf16: `rb` holds `[rows, wide]` bf16 values
+    /// ([`Self::f32_to_bf16`]'s layout). The residual is read from the f32 `r` when `r_live`
+    /// (`combine` must then be None), else from `rb` (`r` is then `[rows, wide]` f32 scratch).
+    /// After the write-back (with `combine`) it is rounded to bf16 and stored to `rb`; the norm,
+    /// projections and mix read those rounded values. `r` holds anything afterwards.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut Self::Buffer,
+        r: &mut Self::Buffer,
+        r_live: bool,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.
@@ -2991,6 +3091,27 @@ pub trait Backend {
         self.rms_norm(x, weight, &mut y, rows, dim, eps, kind)?;
         self.sigmoid_mul(&mut y, gate, n)?;
         self.copy(&y, 0, gate, 0, n)
+    }
+    /// [`Self::rms_norm_sigmoid_gated`] over `rows * dim` (`tokens` rows of `rows / tokens * dim`
+    /// gated values each), then `y = linear(gate, w, tokens)`. `gate` is scratch after it: a fused
+    /// implementation may feed the projection without storing the gated rows. The default runs the
+    /// two.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
     }
     /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
     /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
@@ -3102,6 +3223,57 @@ pub trait Backend {
         self.moe_route(logits, ids, weights, None, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
     }
+    /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of
+    /// the shared expert's down projection into `y`, then [`Self::moe_experts_add`] onto it, instead
+    /// of `moe_experts` and [`Self::sigmoid_scale_rows_add`]: true only where both are served
+    /// natively (the defaults compose them in more passes). `gate` / `up` / `down` are the shared
+    /// expert's views.
+    #[allow(clippy::too_many_arguments)]
+    fn serves_moe_add(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _gate: &WeightView<'_, Self::Buffer>,
+        _up: &WeightView<'_, Self::Buffer>,
+        _down: &WeightView<'_, Self::Buffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+    /// [`Self::linear`] then [`Self::sigmoid_scale_rows`] of `y`: `y = sigmoid(gate row) · (x ·
+    /// w^T)`, the product rounded once more as the two ops round it.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_gate(
+        &self,
+        x: &Self::Buffer,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        m: usize,
+        gate: &Self::Buffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        self.linear(x, w, y, m)?;
+        self.sigmoid_scale_rows(y, gate, shape)
+    }
+    /// `y += moe_experts(x)` (`[rows, hidden]`): [`Self::moe_experts`] into `routed`, then
+    /// [`Self::add`]. A fused implementation adds the routed sum into `y` directly; with a fixed
+    /// summation order it must equal the default bit for bit (`routed` is then left unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &Self::Buffer,
+        ids: &Self::Buffer,
+        weights: &Self::Buffer,
+        bank: &ExpertBank<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        routed: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
+        self.add(y, routed, rows * bank.hidden())
+    }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(
@@ -3139,6 +3311,31 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: PleEmbedShape,
     ) -> Result<()>;
+    /// [`Self::ple_embed`] that may run concurrently with the work queued after it, until
+    /// [`Self::ple_join`]: until then the caller neither reads `out` / `hist_out` nor changes the
+    /// inputs, and no other op touches them. The default runs it in order.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed_ahead(
+        &self,
+        table: &Self::Buffer,
+        lut: &Self::Buffer,
+        ctl: &Self::Buffer,
+        ids: &Self::Buffer,
+        ids_offset: usize,
+        hist_in: &Self::Buffer,
+        hist_out: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        self.ple_embed(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
+    }
+    /// Orders the work queued after this call after a pending [`Self::ple_embed_ahead`] (nothing
+    /// when none is pending).
+    fn ple_join(&self) -> Result<()> {
+        Ok(())
+    }
     /// QSA selection; see [`QsaSelectShape`]. `q` is `[tokens, heads, dim]`, `pooled` holds at
     /// least the complete blocks of the last query, `sel` is `[tokens, sel_len]` and `scratch`
     /// at least `tokens * complete_blocks(tokens - 1)` slots.
