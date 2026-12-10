@@ -88,9 +88,13 @@ where
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
         // replay, 1024 -> 2048: prefill p50 1.40 -> 1.19 s, decode 128 -> 122 tok/s (fewer expert
         // slots), end to end 2.34 -> 2.08 s; 3072 and 4096 lose more slots than they save.
+        // Qwen4-35B-A3B (experts on the device): 4096, as NInfer runs it. Twice the tokens per
+        // expert tile; a cold 32K prefill 1,363 -> 1,290 ms.
         chunk: a.parse(
             "prefill-chunk",
-            if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
+            if cfg.qwen4.is_some() {
+                4096
+            } else if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
                 2048
             } else {
                 512
