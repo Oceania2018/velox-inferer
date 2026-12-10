@@ -3,13 +3,73 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    LinearDst, NormKind, WeightView,
+    HcCombineIn, HcPreShape, LinearDst, NormKind, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
 use velox_cuda::{graph_mode, portable, status, CudaBuffer, CudaKernels, GraphMode};
 
 extern "C" {
+    fn velox_4090_hc_premix(
+        r: *mut f32,
+        gain: *const f32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        down: *const u8,
+        dparent: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        inj: *mut f32,
+        up: *const u8,
+        uparent: i64,
+        urow0: i64,
+        rank: i32,
+        inv: *mut f32,
+        lo: *mut f32,
+        h: *mut f32,
+        m: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+        rb: *mut u16,
+        rmode: i32,
+    ) -> i32;
+    fn velox_4090_attention_sparse_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_4090_attention_sparse_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        split: i32,
+        params: *const i64,
+    ) -> i32;
     fn velox_4090_matmul_small_m(
         x: *const f32,
         w: *const f32,
@@ -495,6 +555,47 @@ fn fp8_pv(s: &AttnShape) -> bool {
         && s.kv_len() >= FP8_PV_MIN_KEYS
         && s.kv_heads <= 8
 }
+
+/// From this many tokens (prefill chunks) attention_sparse over an FP8 or NVFP4 cache with head_dim
+/// 256 and 8 query heads per KV head (Qwen4's QSA layers) takes the tensor-core kernel of
+/// rtx4090_sparse_attn.cu; decode and verify widths keep the portable kernels.
+const SPARSE_MMA_MIN_TOKENS: usize = 32;
+
+fn sparse_mma(s: &AttnShape) -> bool {
+    sparse_kv(s)
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// FP8 caches always; NVFP4 unless VELOX_QSA_NVFP4=0 (back to the portable kernel).
+fn sparse_kv(s: &AttnShape) -> bool {
+    static NVFP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match s.kv {
+        KvFormat::Fp8 => true,
+        KvFormat::Nvfp4 => {
+            *NVFP4.get_or_init(|| std::env::var("VELOX_QSA_NVFP4").map_or(true, |v| v != "0"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the NVFP4 prefill kernel runs its exact two-term products (AttnPrecision::Exact); with
+/// VELOX_QSA_NVFP4_F16=1 it rounds Q and P to f16 as the FP8 kernel does (AttnPrecision::F16).
+fn sparse_nvfp4_split() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").map_or(true, |v| v != "1"))
+}
+
+/// `VELOX_NO_HC_PREFILL=1`: the unfused hyper-connection pre-mix at prefill widths (A/B).
+fn hc_prefill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
+}
+
+/// From this many rows hc_premix takes rtx4090_hc.cu's fused kernels (Qwen4's prefill chunks).
+const HC_PREFILL_MIN_ROWS: usize = 64;
 
 /// Decode, verify and prefill over an NVFP4 cache: f16 tensor-core flash attention that decodes
 /// the cache tiles in shared memory (the f32-cache prefill kernel does not read packed caches).
@@ -989,6 +1090,7 @@ extern "C" {
         width: i32,
         hidden: i32,
         experts: i32,
+        g256: i32,
     ) -> i64;
     #[allow(clippy::too_many_arguments)]
     fn velox_4090_moe_grouped(
@@ -1012,6 +1114,7 @@ extern "C" {
         experts: i32,
         y: *mut f32,
         scratch: *mut f32,
+        g256: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_4090_moe_experts(
@@ -1040,6 +1143,28 @@ extern "C" {
 /// Most rows the decode MoE kernels take (decode and verify windows); larger chunks run the
 /// kernels grouped by expert.
 const MOE_DECODE_MAX: usize = 16;
+
+/// From this many rows the grouped MoE kernels take Int8G256 activations and the per-expert pre2
+/// tile (rtx4090_ggml.cu moe_pre2_kernel: weights decoded straight into the A fragments, int32
+/// sums scaled once per super-block), as the dense GGML linears do at prefill widths; below it the
+/// Int8G32 grouped kernel. `VELOX_MOE_G32=1` keeps every width on Int8G32 (A/B).
+const MOE_G256_MIN_ROWS: usize = 64;
+
+/// Whether `moe_experts` runs the Int8G256 path at `rows` (types 0..=8 of GgmlType::ALL, K a
+/// multiple of 256; the kernel's own checks, so it cannot refuse after the declaration).
+fn moe_g256(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("VELOX_MOE_G32").is_ok_and(|v| v == "1"))
+        || rows < MOE_G256_MIN_ROWS
+        || bank.hidden() % 256 != 0
+        || bank.width() % 256 != 0
+        || bank.record_bytes % 4 != 0
+        || bank.slot_bytes % 4 != 0
+    {
+        return false;
+    }
+    matches!(moe_types(bank, rows), Some((tu, td)) if tu <= 8 && td <= 8)
+}
 
 extern "C" {
     fn velox_4090_moe_nvfp4_scratch(
@@ -1147,6 +1272,7 @@ impl CudaKernels for Rtx4090Kernels {
             Op::AttentionFull,
             Op::LinearSwiglu,
             Op::MoeExperts,
+            Op::AttentionSparse,
         ]
     }
 
@@ -1204,14 +1330,23 @@ impl CudaKernels for Rtx4090Kernels {
             if rows <= MOE_DECODE_MAX {
                 velox_4090_moe_scratch(r, kk, w, h)
             } else {
-                velox_4090_moe_grouped_scratch(r, kk, w, h, bank.experts as i32)
+                velox_4090_moe_grouped_scratch(
+                    r,
+                    kk,
+                    w,
+                    h,
+                    bank.experts as i32,
+                    i32::from(moe_g256(bank, rows)),
+                )
             }
         };
         portable.max((bytes as usize).div_ceil(4))
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
-        if moe_types(bank, rows).is_some() {
+        if moe_g256(bank, rows) {
+            ActQuant::Int8G256
+        } else if moe_types(bank, rows).is_some() {
             ActQuant::Int8G32
         } else if moe_nvfp4(bank, rows) && moe_nvfp4_mode(rows) >= 2 {
             ActQuant::Bf16
@@ -1295,6 +1430,7 @@ impl CudaKernels for Rtx4090Kernels {
                         to_i32("experts", bank.experts)?,
                         y.as_mut_ptr(),
                         scratch.as_mut_ptr(),
+                        i32::from(moe_g256(bank, rows)),
                     )
                 },
                 "rtx4090 moe_experts (grouped)",
@@ -1331,6 +1467,194 @@ impl CudaKernels for Rtx4090Kernels {
         );
         or_fallback(r, || {
             portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
+        })
+    }
+
+    /// The fused prefill pre-mix (rtx4090_hc.cu) for Qwen4's shape when every projection of the
+    /// unfused path would run under bf16 activations (the rounding the fused kernels reproduce);
+    /// otherwise hc_lo then hc_mix_up.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if self.hc_premix_fusable(down, up, &inject, &shape)
+            && self.hc_premix_fused(
+                r.as_mut_ptr(),
+                std::ptr::null_mut(),
+                0,
+                norm,
+                down,
+                up,
+                &mut inject,
+                &combine,
+                xn,
+                lo,
+                h,
+                &shape,
+            )?
+        {
+            return Ok(());
+        }
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        hc_prefill_on()
+            && shape.rows >= HC_PREFILL_MIN_ROWS
+            && shape.streams == 4
+            && shape.dim == 2048
+            && i32::try_from(shape.rows).is_ok()
+    }
+
+    /// The fused pre-mix reading and storing the residual as bf16 (rmode 1 from rb, 2 from the
+    /// live f32 r); the trait's conversions otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        if self.serves_hc_bf16r(&shape)
+            && self.hc_premix_fusable(down, up, &inject, &shape)
+            && self.hc_premix_fused(
+                r.as_mut_ptr(),
+                rb.as_mut_ptr().cast(),
+                if r_live { 2 } else { 1 },
+                norm,
+                down,
+                up,
+                &mut inject,
+                &combine,
+                xn,
+                lo,
+                h,
+                &shape,
+            )?
+        {
+            return Ok(());
+        }
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
+
+    fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
+        if sparse_mma(s) && !(s.kv == KvFormat::Nvfp4 && sparse_nvfp4_split()) {
+            AttnPrecision::F16
+        } else {
+            AttnPrecision::Exact
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_sparse(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        sel: &CudaBuffer,
+        sel_len: usize,
+        out: &mut CudaBuffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        if !sparse_mma(&s) {
+            return portable::attention_sparse(q, k, v, sel, sel_len, out, s);
+        }
+        // Graph steps stage the caches, as the portable kernel does.
+        let Some(params) = portable::graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])? else {
+            return Ok(());
+        };
+        let (sl, t, h, kvh, hd) = (
+            to_i32("sel_len", sel_len)?,
+            to_i32("tokens", s.tokens)?,
+            to_i32("heads", s.heads)?,
+            to_i32("kv_heads", s.kv_heads)?,
+            to_i32("head_dim", s.head_dim)?,
+        );
+        let norm = velox_core::kv::hadamard_norm(s.head_dim);
+        // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected positions
+        // index rows below kv_len; params is null or the staged [k, v] device pointers.
+        let r = if s.kv == KvFormat::Nvfp4 {
+            status(
+                unsafe {
+                    velox_4090_attention_sparse_nvfp4(
+                        q.as_ptr(),
+                        k.as_ptr().cast(),
+                        v.as_ptr().cast(),
+                        sel.as_ptr(),
+                        sl,
+                        out.as_mut_ptr(),
+                        t,
+                        h,
+                        kvh,
+                        hd,
+                        s.scale(),
+                        norm,
+                        i32::from(sparse_nvfp4_split()),
+                        params,
+                    )
+                },
+                "rtx4090 attention_sparse (nvfp4)",
+            )
+        } else {
+            status(
+                unsafe {
+                    velox_4090_attention_sparse_fp8(
+                        q.as_ptr(),
+                        k.as_ptr().cast(),
+                        v.as_ptr().cast(),
+                        sel.as_ptr(),
+                        sl,
+                        out.as_mut_ptr(),
+                        t,
+                        h,
+                        kvh,
+                        hd,
+                        s.scale(),
+                        norm,
+                        params,
+                    )
+                },
+                "rtx4090 attention_sparse (fp8)",
+            )
+        };
+        or_fallback(r, || {
+            portable::attention_sparse(q, k, v, sel, sel_len, out, s)
         })
     }
 
@@ -2490,6 +2814,114 @@ impl CudaKernels for Rtx4090Kernels {
                     "rtx4090 linear rowsplit",
                 )
             }
+        }
+    }
+}
+
+impl Rtx4090Kernels {
+    /// Whether [`velox_4090_hc_premix`] reproduces the unfused pre-mix for these weights.
+    fn hc_premix_fusable(
+        &self,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: &Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        shape: &HcPreShape,
+    ) -> bool {
+        let t = shape.rows;
+        let bf16_act =
+            |w: &WeightView<'_, CudaBuffer>| matches!(self.linear_act(w, t), ActQuant::Bf16);
+        hc_prefill_on()
+            && t >= HC_PREFILL_MIN_ROWS
+            && shape.streams == 4
+            && shape.dim == 2048
+            && down.format == WeightFormat::Fp8RowBf16
+            && down.rows == 256
+            && down.k == shape.wide()
+            && bf16_act(down)
+            && up.format == WeightFormat::Fp8RowBf16
+            && up.rows == shape.wide()
+            && up.k == 256
+            && bf16_act(up)
+            && inject.as_ref().is_none_or(|(w, _)| {
+                w.format == WeightFormat::Bf16 && w.rows == 4 && w.k == shape.wide() && bf16_act(w)
+            })
+            && i32::try_from(t).is_ok()
+    }
+
+    /// Runs the fused pre-mix; Ok(false) when the kernel reports the shape unsupported (nothing
+    /// written then).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_fused(
+        &self,
+        r: *mut f32,
+        rb: *mut u16,
+        rmode: i32,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: &mut Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: &Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: &HcPreShape,
+    ) -> Result<bool> {
+        let (injw, irow0, irows, inj) = match inject.as_mut() {
+            Some((w, inj)) => (
+                w.buf.as_ptr().cast::<u8>(),
+                w.row_begin as i64,
+                w.rows as i32,
+                inj.as_mut_ptr(),
+            ),
+            None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+        };
+        let (y, injp, ld, col) = match combine {
+            Some(c) => (
+                c.y.as_ptr(),
+                c.inject.as_ptr(),
+                to_i32("inject_ld", c.inject_ld)?,
+                to_i32("inject_col", c.inject_col)?,
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
+        // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up; xn holds
+        // rows * wide >= rows * 4 floats) and by hc_premix_bf16r for rb; VELOX_ERR_UNSUPPORTED
+        // returns before anything is written.
+        let code = unsafe {
+            velox_4090_hc_premix(
+                r,
+                norm.as_ptr(),
+                y,
+                injp,
+                ld,
+                col,
+                down.buf.as_ptr().cast(),
+                down.parent_rows as i64,
+                down.row_begin as i64,
+                down.rows as i32,
+                injw,
+                irow0,
+                irows,
+                inj,
+                up.buf.as_ptr().cast(),
+                up.parent_rows as i64,
+                up.row_begin as i64,
+                up.k as i32,
+                xn.as_mut_ptr(),
+                lo.as_mut_ptr(),
+                h.as_mut_ptr(),
+                shape.rows as i32,
+                4,
+                2048,
+                shape.eps,
+                rb,
+                rmode,
+            )
+        };
+        match status(code, "rtx4090 hc_premix") {
+            Err(Error::Unsupported(_)) => Ok(false),
+            Err(e) => Err(e),
+            Ok(()) => Ok(true),
         }
     }
 }
