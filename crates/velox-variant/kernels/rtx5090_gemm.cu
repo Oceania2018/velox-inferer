@@ -512,30 +512,51 @@ __device__ __forceinline__ void store_tile(const float (&acc)[C::MT][C::NT][4], 
         }
         return;
     }
-    const uint8_t* wscale = p.w + (p.parent_rows * p.kb + 255) / 256 * 256;  // FP8 BF16 row scales
+    // Every scale is loaded before the first store: the stores go through a plain float pointer the
+    // compiler cannot tell apart from the scale arrays, so a load after a store would wait out its
+    // L2 latency once per column group (the epilogue was ~30% of a large FP8 GEMM). Same products.
+    const uint16_t* wscale =
+        reinterpret_cast<const uint16_t*>(p.w + (p.parent_rows * p.kb + 255) / 256 * 256);  // FP8 BF16 row scales
+    float f[C::NT][2], xs[C::MT][2], sg[C::MT][2];
+    const bool gated = p.rgate != nullptr && gridDim.z == 1;
 #pragma unroll
     for (int nt = 0; nt < C::NT; ++nt) {
         const int n = n0 + wn * (C::NT * 8) + nt * 8 + 2 * q;
-        float f0 = p.alpha, f1 = p.alpha;
+        f[nt][0] = f[nt][1] = p.alpha;
         if (KIND == kFp8) {
             const long long r0 = p.row_begin + n;
-            const uint16_t* sp = reinterpret_cast<const uint16_t*>(wscale);
-            f0 = n < p.rows ? __uint_as_float(static_cast<uint32_t>(sp[r0]) << 16) : 0.0f;
-            f1 = n + 1 < p.rows ? __uint_as_float(static_cast<uint32_t>(sp[r0 + 1]) << 16) : 0.0f;
+            f[nt][0] = n < p.rows ? __uint_as_float(static_cast<uint32_t>(wscale[r0]) << 16) : 0.0f;
+            f[nt][1] = n + 1 < p.rows ? __uint_as_float(static_cast<uint32_t>(wscale[r0 + 1]) << 16) : 0.0f;
         }
+    }
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
+            xs[mt][h] = KIND == kFp8 && t < p.m ? p.a_row[t] : 1.0f;
+            sg[mt][h] = gated && t < p.m ? p.rgate[p.rg_off + static_cast<long long>(t) * p.rg_stride] : 0.0f;
+        }
+    if (gated) {
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) sg[mt][h] = rg_sigmoid(sg[mt][h]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < C::NT; ++nt) {
+        const int n = n0 + wn * (C::NT * 8) + nt * 8 + 2 * q;
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
                 if (t >= p.m) continue;
-                const float xs = KIND == kFp8 ? p.a_row[t] : 1.0f;
                 float* out = y + static_cast<long long>(t) * p.rows + n;
-                float v0 = acc[mt][nt][2 * h] * f0 * xs, v1 = acc[mt][nt][2 * h + 1] * f1 * xs;
-                if (p.rgate != nullptr && gridDim.z == 1) {
-                    const float sg = rg_sigmoid(p.rgate[p.rg_off + static_cast<long long>(t) * p.rg_stride]);
-                    v0 = __fmul_rn(v0, sg);
-                    v1 = __fmul_rn(v1, sg);
+                float v0 = acc[mt][nt][2 * h] * f[nt][0] * xs[mt][h], v1 = acc[mt][nt][2 * h + 1] * f[nt][1] * xs[mt][h];
+                if (gated) {
+                    v0 = __fmul_rn(v0, sg[mt][h]);
+                    v1 = __fmul_rn(v1, sg[mt][h]);
                 }
                 if (n + 1 < p.rows && (p.rows & 1) == 0) {
                     *reinterpret_cast<float2*>(out) = make_float2(v0, v1);
