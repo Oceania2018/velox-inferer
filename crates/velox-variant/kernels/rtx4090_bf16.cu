@@ -202,9 +202,12 @@ __global__ void f8_act_bf16(const float4* __restrict__ x, int m, int k4, int m_p
 
 __global__ void __launch_bounds__(kF8Threads)
     fp8_gemm_kernel(const __nv_bfloat16* __restrict__ xb, int m, int kp, const uint8_t* __restrict__ w, int k,
-                    int rows, const uint16_t* __restrict__ scale, float* __restrict__ y, long long ldy) {
+                    int rows, const uint16_t* __restrict__ scale, float* __restrict__ y, long long ldy, int kchunk) {
     __shared__ __align__(16) F8Smem s;
     const int m0 = blockIdx.x * kF8BM, n0 = blockIdx.y * kF8BN;
+    // Split-K (grid z): this block's K range starts at kb; its partial goes to plane z of y.
+    const int kb = blockIdx.z * kchunk;
+    y += static_cast<long long>(blockIdx.z) * m * ldy;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int wm = (warp % 2) * 64, wn = (warp / 2) * 32;
     // Weights: 128 rows x 32 bytes, 16 bytes (16 values) per thread.
@@ -212,7 +215,7 @@ __global__ void __launch_bounds__(kF8Threads)
     const uint8_t* wsrc = w + static_cast<long long>(min(n0 + br, rows - 1)) * k + bc;
     uint4 rb;
     auto load_b = [&](int k0) {
-        rb = k0 + bc < k ? *reinterpret_cast<const uint4*>(wsrc + k0) : make_uint4(0u, 0u, 0u, 0u);
+        rb = kb + k0 + bc < k ? *reinterpret_cast<const uint4*>(wsrc + kb + k0) : make_uint4(0u, 0u, 0u, 0u);
     };
     auto store_b = [&](int buf) {
         const uint32_t v[4] = {rb.x, rb.y, rb.z, rb.w};
@@ -229,12 +232,12 @@ __global__ void __launch_bounds__(kF8Threads)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int idx = threadIdx.x + i * kF8Threads, r = idx / 4, c = (idx % 4) * 8;
-            cp16(&s.a[buf][r][c], xb + static_cast<long long>(m0 + r) * kp + k0 + c);
+            cp16(&s.a[buf][r][c], xb + static_cast<long long>(m0 + r) * kp + kb + k0 + c);
         }
     };
     // The mma accumulators restart every 1024 values and fold into `tot` with ordinary f32 adds.
     float acc[4][4][4] = {}, tot[4][4][4] = {};
-    const int steps = kp / kF8BK;
+    const int steps = min(kchunk, kp - kb) / kF8BK;
     load_a(0, 0);
     cp_commit();
     load_b(0);
@@ -320,6 +323,26 @@ VELOX_API int velox_4090_linear_fp8_mma(const float* x, int m, const uint8_t* w,
     const long long scale_off = (parent_rows * k + 255) / 256 * 256;
     const uint16_t* scale = reinterpret_cast<const uint16_t*>(w + scale_off) + row_begin;
     fp8_gemm_kernel<<<grid, kF8Threads>>>(xb, m, static_cast<int>(kp), w + row_begin * k, static_cast<int>(k), rows,
-                                          scale, y, ldy);
+                                          scale, y, ldy, static_cast<int>(kp));
+    return velox_launch_status();
+}
+
+// velox_4090_linear_fp8_mma's GEMM from activations already rounded to bf16 (xb [m_pad, kp], zero
+// padded, m_pad a multiple of 128 and kp of 32), split over K into `splits` partial planes
+// part[z][m][rows] (each times the row scale: the planes sum to y). For narrow outputs (the
+// hyper-connection down, 256 rows) the 128 x 128 tiles alone leave most SMs idle.
+VELOX_API int velox_4090_fp8_gemm_bf16x(const void* xb, int m, int m_pad, int kp, const uint8_t* w, long long parent_rows,
+                                        long long k, long long row_begin, int rows, float* part, int splits) {
+    if (m < 1 || rows < 1 || splits < 1 || k % 16 != 0 || kp % kF8BK != 0 || kp < k || m_pad % kF8BM != 0 ||
+        m_pad < m || row_begin + rows > parent_rows || reinterpret_cast<uintptr_t>(w) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const int kchunk = (kp / kF8BK + splits - 1) / splits * kF8BK;
+    if ((splits - 1) * kchunk >= kp) return VELOX_ERR_UNSUPPORTED;  // an empty split
+    const dim3 grid(m_pad / kF8BM, (rows + kF8BN - 1) / kF8BN, splits);
+    if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
+    const long long scale_off = (parent_rows * k + 255) / 256 * 256;
+    const uint16_t* scale = reinterpret_cast<const uint16_t*>(w + scale_off) + row_begin;
+    fp8_gemm_kernel<<<grid, kF8Threads>>>(static_cast<const __nv_bfloat16*>(xb), m, kp, w + row_begin * k,
+                                          static_cast<int>(k), rows, scale, part, rows, kchunk);
     return velox_launch_status();
 }
