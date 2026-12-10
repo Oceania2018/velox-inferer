@@ -120,6 +120,8 @@ enum Src {
     },
     /// Bytes computed here.
     Data(Vec<u8>),
+    /// Bytes of the `--ple-artifact` pack from this payload offset (an NF4 shard as stored).
+    Pack { at: u64 },
     /// PLE shard `shard` encoded as NF4 from `rows` BF16 rows of `row_dim` at `at` of file `f`.
     Ple {
         f: usize,
@@ -914,30 +916,76 @@ fn check_geometry(g: &velox_weights::gguf::Gguf, c: &TextConfig) -> Result<()> {
     Ok(())
 }
 
+/// The NF4 shards of a Qwen4 n-gram (PLE) table pack (`velox extract --match
+/// 'text/layers/*/ple/table'`): the shards' (payload offset, bytes), rows per shard, row width.
+fn ple_pack(pack: &Artifact) -> Result<(Vec<(u64, u64)>, u64, u64)> {
+    let bindings = pack.directory["bindings"].as_object().into_iter().flatten();
+    let tables: Vec<&Value> = bindings.filter(|(k, _)| k.ends_with("/ple/table")).map(|(_, v)| v).collect();
+    let [table] = tables[..] else {
+        return Err(Error::Config(format!("--ple-artifact holds {} PLE tables, want 1", tables.len())));
+    };
+    let mut shards = Vec::new();
+    let mut geometry = None;
+    for p in table["parts"].as_array().into_iter().flatten() {
+        let id = p["object"].as_str().unwrap_or_default();
+        let o = pack.object(id).ok_or_else(|| Error::Config(format!("PLE pack: no object {id}")))?;
+        let velox_weights::ObjectKind::Tensor { shape, format, layout } = &o.kind else {
+            return Err(Error::Config(format!("PLE pack: {id} is not a tensor")));
+        };
+        if format != "nf4_g16_e4m3fn" || layout != "row_paged_g16_4k_v1" || shape.len() != 2 {
+            return Err(Error::Config(format!("PLE pack: {id} is {format} / {layout} {shape:?}")));
+        }
+        if *geometry.get_or_insert((shape[0], shape[1])) != (shape[0], shape[1]) {
+            return Err(Error::Config("PLE pack: shards of different shapes".into()));
+        }
+        shards.push((o.offset, o.bytes));
+    }
+    let (rows, row_dim) = geometry.ok_or_else(|| Error::Config("PLE pack: empty table".into()))?;
+    Ok((shards, rows, row_dim))
+}
+
+/// The GGUF's files when the PLE table comes from a pack: the first, and the siblings present (the
+/// table's own file may be absent).
+fn shards_without_table(first: &Path) -> Result<Shards> {
+    match Shards::open(first) {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(Shards { files: vec![velox_weights::gguf::Gguf::open(first).map_err(werr)?] }),
+    }
+}
+
 /// Writes `out` from the GGUF (`gguf`: its first file; the PLE table is its second) and the
-/// checkpoint directory `hf_dir`. `progress` gets a line per written gigabyte.
+/// checkpoint directory `hf_dir`. With `ple`, the PLE table's NF4 shards are copied from that pack
+/// (`velox extract`) instead of encoded from the GGUF's BF16 table, whose file may then be absent.
+/// `progress` gets a line per written gigabyte.
 pub fn import(
     gguf: &Path,
     hf_dir: &Path,
     out: &Path,
     threads: usize,
+    ple: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Qwen4ImportReport> {
-    let shards = Shards::open(gguf)?;
+    let pack = ple.map(Artifact::open).transpose().map_err(werr)?;
+    let shards = if pack.is_some() { shards_without_table(gguf)? } else { Shards::open(gguf)? };
     let g = shards.first();
-    // The PLE table and its hash constants.
-    let (table_f, table) = {
-        let b = Builder { shards: &shards, outs: Vec::new(), bindings: Map::new(), uses: Vec::new() };
-        b.find("per_layer_token_embd.weight")?
-    };
-    if table.ggml_type != GGUF_BF16 {
-        return Err(Error::Unsupported(format!(
-            "PLE table of ggml type {} (the BF16 table is imported)",
-            table.ggml_type
-        )));
-    }
-    let [row_dim, table_rows] = table.dims[..] else {
-        return Err(Error::Config("per_layer_token_embd is not a matrix".into()));
+    // The PLE table: the GGUF's BF16 tensor, or the pack's NF4 shards.
+    let packed = pack.as_ref().map(ple_pack).transpose()?;
+    let (table, row_dim, table_rows) = match &packed {
+        Some((s, rows, row_dim)) => (None, *row_dim, rows * s.len() as u64),
+        None => {
+            let b = Builder { shards: &shards, outs: Vec::new(), bindings: Map::new(), uses: Vec::new() };
+            let (f, t) = b.find("per_layer_token_embd.weight")?;
+            if t.ggml_type != GGUF_BF16 {
+                return Err(Error::Unsupported(format!(
+                    "PLE table of ggml type {} (the BF16 table is imported)",
+                    t.ggml_type
+                )));
+            }
+            let [row_dim, table_rows] = t.dims[..] else {
+                return Err(Error::Config("per_layer_token_embd is not a matrix".into()));
+            };
+            (Some((f, t.offset)), row_dim, table_rows)
+        }
     };
     let cfg_json = text_config(hf_dir, g, table_rows, row_dim)?;
     let c = TextConfig::from_json(&cfg_json)?;
@@ -973,24 +1021,33 @@ pub fn import(
     let shard_rows = pc.shard_rows;
     let (_, _, shard_bytes) = ple_geometry(shard_rows, pc.row_dim);
     let mut parts = Vec::with_capacity(pc.shards);
+    if let Some((s, rows, _)) = &packed {
+        if s.len() != pc.shards || *rows != shard_rows as u64 || s.iter().any(|x| x.1 != shard_bytes as u64) {
+            return Err(Error::Config(format!(
+                "--ple-artifact: {} shards of {rows} rows, the config wants {} of {shard_rows} ({shard_bytes} bytes)",
+                s.len(),
+                pc.shards
+            )));
+        }
+    }
     for s in 0..pc.shards {
         let entry = Builder::tensor_entry(
             json!([shard_rows, pc.row_dim]),
             "nf4_g16_e4m3fn",
             "row_paged_g16_4k_v1",
         );
-        let id = b.push(
-            &format!("ple/table/{s:03}"),
-            entry,
-            shard_bytes as u64,
-            Src::Ple {
-                f: table_f,
-                at: table.offset + (s * shard_rows * pc.row_dim * 2) as u64,
+        let src = match (&packed, table) {
+            (Some((shards, ..)), _) => Src::Pack { at: shards[s].0 },
+            (None, Some((f, at))) => Src::Ple {
+                f,
+                at: at + (s * shard_rows * pc.row_dim * 2) as u64,
                 rows: shard_rows,
                 row_dim: pc.row_dim,
                 shard: s,
             },
-        );
+            (None, None) => unreachable!("a PLE table from the GGUF or a pack"),
+        };
+        let id = b.push(&format!("ple/table/{s:03}"), entry, shard_bytes as u64, src);
         parts.push(json!({ "object": id, "range": [0, shard_rows * pc.row_dim] }));
     }
     b.bindings
@@ -1101,7 +1158,11 @@ pub fn import(
                 "file_type": g.metadata.get("general.file_type"),
             },
             "hf_dir": file_name(hf_dir),
-            "ple_table": "nf4_g16_e4m3fn from the GGUF's BF16 table",
+            "ple_table": if pack.is_some() {
+                "nf4_g16_e4m3fn from a --ple-artifact pack"
+            } else {
+                "nf4_g16_e4m3fn from the GGUF's BF16 table"
+            },
             "mtp": mtp,
         }),
     );
@@ -1125,6 +1186,9 @@ pub fn import(
             match &o.src {
                 Src::Raw { f, at: off } => files[*f].read_at(off + rel, dst)?,
                 Src::Data(v) => dst.copy_from_slice(&v[rel as usize..rel as usize + dst.len()]),
+                Src::Pack { at: off } => {
+                    pack.as_ref().expect("a PLE pack").read_range(off + rel, dst)?
+                }
                 Src::Rows { f, at: base, row_bytes, rows } => {
                     let mut done = 0;
                     while done < dst.len() {

@@ -496,6 +496,11 @@ impl Artifact {
                 SIDECAR_COMPONENTS.contains(&k.as_str())
                     || (k == "vision" && comps.contains_key("qwen3_vl_rerank"))
             });
+        // A vision tower on its own (`velox vision-requant --vision-only`) is composed into a model
+        // artifact (`compose --take-components vision`), and a binding pack (`velox extract`, no
+        // components: e.g. Qwen4's n-gram table) feeds a compose or an importer; neither is served.
+        let vision_only = comps.len() == 1 && comps.contains_key("vision");
+        let drafter_only = drafter_only || vision_only || comps.is_empty();
         if !comps.contains_key("text") && !drafter_only {
             return bad("components must include 'text'");
         }
@@ -503,7 +508,8 @@ impl Artifact {
             if !c.get("config").is_some_and(Value::is_object) {
                 return bad(format!("component '{cid}' needs a config object"));
             }
-            if let Some(t) = c.get("target").and_then(Value::as_str) {
+            // A vision tower on its own names a target it is composed into later.
+            if let Some(t) = c.get("target").and_then(Value::as_str).filter(|_| !vision_only) {
                 if !comps.contains_key(t) {
                     return bad(format!("component '{cid}' targets missing component '{t}'"));
                 }
@@ -1083,6 +1089,135 @@ pub fn compose_alternates(
         bytes: added,
         payload_bytes: cursor,
     })
+}
+
+/// `(new offset, bytes, source offset)` of each object a [`subset`] keeps, in increasing offsets.
+pub type Segments = Vec<(u64, u64, u64)>;
+
+/// `dir` reduced to the bindings `keep` accepts (and the uses naming them), the components named
+/// in `components`, and the objects those bindings and the components' resources name, laid out
+/// back to back (256-aligned) in source order. Returns the directory, where each kept object comes
+/// from, and the new payload length; [`copy_segments`] fills the payload. An artifact with no
+/// components is a binding pack: the `--alt` of a compose, or a donor of an importer.
+pub fn subset(
+    dir: &Map<String, Value>,
+    keep: &dyn Fn(&str) -> bool,
+    components: &[&str],
+) -> Result<(Map<String, Value>, Segments, u64)> {
+    let mut out = dir.clone();
+    let mut wanted = std::collections::HashSet::new();
+    let mut comps = Map::new();
+    for id in components {
+        let c = dir["components"]
+            .get(*id)
+            .ok_or_else(|| Error::Format(format!("no component '{id}'")))?;
+        for r in c["resources"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()) {
+            wanted.insert(r.to_string());
+        }
+        comps.insert(id.to_string(), c.clone());
+    }
+    let bindings: Map<String, Value> = dir["bindings"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| keep(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if bindings.is_empty() {
+        return bad("no binding matches");
+    }
+    for b in bindings.values() {
+        let parts = b["parts"].as_array().into_iter().flatten().map(|p| &p["object"]);
+        for o in std::iter::once(&b["object"]).chain(parts).filter_map(Value::as_str) {
+            wanted.insert(o.to_string());
+        }
+    }
+    let uses: Vec<Value> = dir["uses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| u["parameter"].as_str().is_some_and(keep))
+        .cloned()
+        .collect();
+    // Objects a kept use names (activation divisors).
+    for u in &uses {
+        for aux in u["auxiliaries"].as_object().into_iter().flatten().map(|(_, a)| a) {
+            if let Some(o) = aux["object"].as_str() {
+                wanted.insert(o.to_string());
+            }
+        }
+    }
+    let mut objects = Vec::new();
+    let mut segments = Vec::new();
+    let mut cursor = 0u64;
+    for o in dir["objects"].as_array().into_iter().flatten() {
+        let Some(id) = o["id"].as_str().filter(|id| wanted.contains(*id)) else {
+            continue;
+        };
+        wanted.remove(id);
+        let (src, bytes) = (o["offset"].as_u64().unwrap_or(0), o["bytes"].as_u64().unwrap_or(0));
+        let at = align_up(cursor, 256);
+        let mut e = o.clone();
+        e["offset"] = at.into();
+        objects.push(e);
+        segments.push((at, bytes, src));
+        cursor = at + bytes;
+    }
+    if let Some(id) = wanted.iter().next() {
+        return bad(format!("kept bindings name missing object {id}"));
+    }
+    out.insert("components".into(), Value::Object(comps));
+    out.insert("bindings".into(), Value::Object(bindings));
+    out.insert("uses".into(), Value::Array(uses));
+    out.insert("objects".into(), Value::Array(objects));
+    Ok((out, segments, cursor))
+}
+
+/// Fills `buf` (logical offset `at` of a [`subset`] payload) from the source payload through
+/// `segments`; the alignment gaps are zeros.
+pub fn copy_segments(
+    segments: &Segments,
+    read_src: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    at: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    buf.fill(0);
+    let end = at + buf.len() as u64;
+    let first = segments.partition_point(|s| s.0 + s.1 <= at);
+    for &(off, bytes, src) in segments[first..].iter().take_while(|s| s.0 < end) {
+        let (lo, hi) = (off.max(at), (off + bytes).min(end));
+        read_src(src + (lo - off), &mut buf[(lo - at) as usize..(hi - at) as usize])?;
+    }
+    Ok(())
+}
+
+/// Writes the [`subset`] of `src` that `keep` and `components` select as a `.vi` at `out`;
+/// returns (bindings, objects, payload bytes).
+pub fn extract(
+    src: &Artifact,
+    out: &Path,
+    keep: &dyn Fn(&str) -> bool,
+    components: &[&str],
+    part_limit: u64,
+) -> Result<(usize, usize, u64)> {
+    let (mut dir, segments, payload) = subset(&src.directory, keep, components)?;
+    let mut v = Map::new();
+    v.insert("format_version".into(), 1.into());
+    v.insert("source_container".into(), src.container.to_string().into());
+    v.insert("source_artifact_id".into(), hex(&src.artifact_id).into());
+    v.insert("extracted".into(), true.into());
+    dir.insert("velox".into(), Value::Object(v));
+    let bindings = dir["bindings"].as_object().map_or(0, Map::len);
+    write_container(
+        out,
+        dir,
+        Container::VeloxV1,
+        part_limit,
+        new_artifact_id(),
+        payload,
+        &mut |at, buf| copy_segments(&segments, &mut |a, b| src.read_range(a, b), at, buf),
+    )?;
+    Ok((bindings, segments.len(), payload))
 }
 
 /// A new artifact id from time and process entropy (not cryptographic; it only pairs files).
