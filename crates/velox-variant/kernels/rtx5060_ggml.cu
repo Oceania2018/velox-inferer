@@ -1570,11 +1570,40 @@ __device__ __forceinline__ void int_scales(const uint8_t* __restrict__ x, int ib
     }
 }
 
-template <int T, int TOK, int WARPS>
+struct MoeDesc {
+    const uint8_t* records;
+    const uint8_t* slots;
+    const float* map;  // i32 bits: slot of expert e, or -1
+    long long record_bytes, slot_bytes;
+    long long gate_off, up_off, down_off;
+    int width, hidden;
+};
+
+__device__ __forceinline__ const uint8_t* moe_record(const MoeDesc& d, int e) {
+    const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
+    return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
+                     : d.records + static_cast<long long>(e) * d.record_bytes;
+}
+
+// The grouped-MoE form of ggml_pre2_kernel (MOE = true): block z is expert z, whose pairs
+// list[offsets[z] ..] the block walks in token tiles; token row i is activation row list[.] / k
+// (gate, up: per token) or list[.] (down: per pair), and results go to output row list[.].
+struct MoeGather {
+    MoeDesc d;
+    long long mat_off;
+    const int* offsets;
+    const int* list;
+    int k, by_pair;
+    // Down only, when set: y[pair / k] += wts[pair] * result with float atomics (y cleared first),
+    // the weighted sum over the k experts without the [pairs, hidden] rows and moe_sum_kernel.
+    const float* wts;
+};
+
+template <int T, int TOK, int WARPS, bool MOE = false>
 __global__ void __launch_bounds__(WARPS * VELOX_WARP)
     ggml_pre2_kernel(const int8_t* __restrict__ xq, const float* __restrict__ sx, int stride, int m,
                      const uint8_t* __restrict__ w, long long row_bytes, long long row_begin, int rows, int k,
-                     float* __restrict__ y, long long ldy, int mode) {
+                     float* __restrict__ y, long long ldy, int mode, MoeGather mg) {
     constexpr int BB = block_bytes(T);
     constexpr int NT = TOK / 8;
     // Q2_K: code q <= 3 times its 4-bit scale stays <= 45, so the per-16 scales fold into the
@@ -1610,6 +1639,8 @@ __global__ void __launch_bounds__(WARPS * VELOX_WARP)
     __shared__ __align__(16) __half xs[kOff ? TOK : 1][18];
     __shared__ uint32_t sg[Grid<T>::kWords];
     __shared__ uint8_t sks[128];
+    // MOE: activation and output rows of the current token tile.
+    __shared__ int srow[MOE ? TOK : 1], sout[MOE ? TOK : 1];
     if constexpr (Grid<T>::kWords > 1) {
         const uint32_t* src = Grid<T>::source();
         for (int i = threadIdx.x; i < Grid<T>::kWords; i += blockDim.x) sg[i] = __ldg(src + i);
@@ -1618,7 +1649,14 @@ __global__ void __launch_bounds__(WARPS * VELOX_WARP)
         if (threadIdx.x < 128) sks[threadIdx.x] = kKsignsIq2xs[threadIdx.x];
     }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
-    const int t0 = blockIdx.x * TOK;
+    int t0 = blockIdx.x * TOK, begin = 0;
+    if constexpr (MOE) {
+        begin = mg.offsets[blockIdx.z];
+        m = mg.offsets[blockIdx.z + 1] - begin;
+        if (m == 0) return;  // block-uniform, before any barrier
+        w = moe_record(mg.d, blockIdx.z) + mg.mat_off;
+        t0 = 0;
+    }
     const int r0 = blockIdx.y * (16 * WARPS) + warp * 16;
     // A warp past the last row stages the last row (its results are not stored): its own rows
     // would be outside the weights.
@@ -1629,7 +1667,7 @@ __global__ void __launch_bounds__(WARPS * VELOX_WARP)
     auto stage = [&](int buf, int kb) {
         for (int i = threadIdx.x; i < TOK * 16; i += blockDim.x) {
             const int r = i >> 4, c = i & 15;
-            const int tok = min(t0 + r, m - 1);
+            const int tok = MOE ? srow[r] : min(t0 + r, m - 1);
             cp_async16(&act[buf][act_at(r, c)], xq + static_cast<long long>(tok) * k + kb * 256 + c * 16);
         }
         // This warp's rows (one commit group with the activations).
@@ -1645,9 +1683,20 @@ __global__ void __launch_bounds__(WARPS * VELOX_WARP)
         // every super-block, and the block barrier the rest.
         if (threadIdx.x < TOK)
             cp_async4(&sxs[buf][threadIdx.x],
-                      sx + static_cast<long long>(kb) * stride + min(t0 + static_cast<int>(threadIdx.x), m - 1));
+                      sx + static_cast<long long>(kb) * stride +
+                          (MOE ? srow[threadIdx.x] : min(t0 + static_cast<int>(threadIdx.x), m - 1)));
         cp_async_commit();
     };
+    // Dense: one token tile (this block's). MOE: every tile of the expert's pairs in turn.
+    for (;; t0 += TOK) {
+    if constexpr (MOE) {
+        for (int i = threadIdx.x; i < TOK; i += blockDim.x) {
+            const int p = mg.list[begin + min(t0 + i, m - 1)];
+            srow[i] = mg.by_pair ? p : p / mg.k;
+            sout[i] = p;
+        }
+        __syncthreads();
+    }
     float acc[NT][4];
 #pragma unroll
     for (int n = 0; n < NT; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
@@ -1801,9 +1850,22 @@ __global__ void __launch_bounds__(WARPS * VELOX_WARP)
         for (int q = 0; q < 2; ++q) {
             const int tok = t0 + n * 8 + 2 * t + q;
             if (tok >= m) continue;
-            if (r0 + g < rows) put(y + static_cast<long long>(tok) * ldy + r0 + g, acc[n][q], mode);
-            if (r0 + g + 8 < rows) put(y + static_cast<long long>(tok) * ldy + r0 + g + 8, acc[n][2 + q], mode);
+            const long long yr = MOE ? sout[n * 8 + 2 * t + q] : tok;
+            if constexpr (MOE) {
+                if (mg.wts != nullptr) {
+                    const float wt = mg.wts[yr];
+                    float* yp = y + yr / mg.k * ldy + r0 + g;
+                    if (r0 + g < rows) atomicAdd(yp, wt * acc[n][q]);
+                    if (r0 + g + 8 < rows) atomicAdd(yp + 8, wt * acc[n][2 + q]);
+                    continue;
+                }
+            }
+            if (r0 + g < rows) put(y + yr * ldy + r0 + g, acc[n][q], mode);
+            if (r0 + g + 8 < rows) put(y + yr * ldy + r0 + g + 8, acc[n][2 + q], mode);
         }
+    if (!MOE || t0 + TOK >= m) break;
+    __syncthreads();  // sout is refilled for the next tile
+    }
 }
 
 // Static shared bytes of ggml_pre2_kernel<T, TOK, WARPS> (the per-block limit is 99 KiB).
@@ -1820,7 +1882,7 @@ int launch_pre2_cfg(const int8_t* xq, const float* sx, int stride, int m, const 
     const dim3 grid((m + TOK - 1) / TOK, (rows + 16 * WARPS - 1) / (16 * WARPS));
     if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
     ggml_pre2_kernel<T, TOK, WARPS>
-        <<<grid, WARPS * VELOX_WARP>>>(xq, sx, stride, m, w, row_bytes, rb, rows, k, y, ldy, mode);
+        <<<grid, WARPS * VELOX_WARP>>>(xq, sx, stride, m, w, row_bytes, rb, rows, k, y, ldy, mode, MoeGather{});
     return velox_launch_status();
 }
 
@@ -1845,6 +1907,77 @@ int launch_pre2(const int8_t* xq, const float* sx, int stride, int m, const uint
             return launch_pre2_cfg<T, 128, 8>(xq, sx, stride, m, w, row_bytes, rb, rows, k, y, ldy, mode);
     }
     return launch_pre2_cfg<T, 64, 8>(xq, sx, stride, m, w, row_bytes, rb, rows, k, y, ldy, mode);
+}
+
+// Grouped MoE on the pre2 tiles: grid (1, 128-row tiles, experts), each block walking its expert's
+// pairs 64 at a time (a 2048-row chunk at k 8 over 256 experts averages 64 pairs per expert).
+// Activations are ActQuant::Int8G256 rows (moe_quant256_kernel), so a super-block's eight
+// sub-blocks accumulate in int32 and take one float epilogue, where moe_mma2_kernel paid one per
+// 32 values and held one 72 KB block per SM.
+template <int T>
+int launch_moe_pre2(const MoeGather& mg, const int8_t* xq, const float* sx, int stride, int K, int rows,
+                    int experts, float* y, int mode) {
+    constexpr int TOK = 64, WARPS = 8;
+    const long long row_bytes = static_cast<long long>(K / 256) * block_bytes(T);
+    const dim3 grid(1, (rows + 16 * WARPS - 1) / (16 * WARPS), experts);
+    if (grid.z > 65535) return VELOX_ERR_UNSUPPORTED;
+    ggml_pre2_kernel<T, TOK, WARPS, true><<<grid, WARPS * VELOX_WARP>>>(xq, sx, stride, 0, nullptr, row_bytes, 0, rows,
+                                                                      K, y, rows, mode, mg);
+    return velox_launch_status();
+}
+
+// Whether launch_moe_pre2 covers a GGML type.
+inline bool moe_pre2_type(int type) { return (type >= kQ2K && type <= kIq4Xs) || type == kIq1S; }
+
+int moe_pre2_any(int type, const MoeGather& mg, const int8_t* xq, const float* sx, int stride, int K, int rows,
+                 int experts, float* y, int mode) {
+    switch (type) {
+        case kQ2K: return launch_moe_pre2<kQ2K>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kQ4K: return launch_moe_pre2<kQ4K>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq1M: return launch_moe_pre2<kIq1M>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq2Xxs: return launch_moe_pre2<kIq2Xxs>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq2Xs: return launch_moe_pre2<kIq2Xs>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq2S: return launch_moe_pre2<kIq2S>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq3Xxs: return launch_moe_pre2<kIq3Xxs>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq3S: return launch_moe_pre2<kIq3S>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq1S: return launch_moe_pre2<kIq1S>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        case kIq4Xs: return launch_moe_pre2<kIq4Xs>(mg, xq, sx, stride, K, rows, experts, y, mode);
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
+}
+
+// x [n, K] (K % 256 == 0) as ActQuant::Int8G256: codes [n, K], scales sx[group * stride + row].
+// A warp per (row, 256-value group), 8 values per lane.
+__global__ void moe_quant256_kernel(const float* __restrict__ x, int n, int K, int8_t* __restrict__ q,
+                                    float* __restrict__ sx, int stride) {
+    const long long gi = (static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x) / VELOX_WARP;
+    const int lane = threadIdx.x % VELOX_WARP, groups = K / 256;
+    if (gi >= static_cast<long long>(n) * groups) return;
+    const long long row = gi / groups;
+    const int grp = static_cast<int>(gi % groups);
+    const long long at = row * K + grp * 256 + lane * 8;
+    const float4 a = reinterpret_cast<const float4*>(x + at)[0], b = reinterpret_cast<const float4*>(x + at)[1];
+    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    amax = velox_warp_max(amax);
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    unsigned c[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = static_cast<unsigned>(__float2int_rn(v[i] * inv)) & 0xffu;
+    *reinterpret_cast<uint2*>(q + at) =
+        make_uint2(c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24, c[4] | c[5] << 8 | c[6] << 16 | c[7] << 24);
+    if (lane == 0) sx[static_cast<long long>(grp) * stride + row] = amax / 127.0f;
+}
+
+// VELOX_MOE_PRE2=0: the per-32 moe_mma2 / grouped kernels instead of launch_moe_pre2.
+inline bool moe_pre2_on() {
+    static const bool on = [] {
+        const char* e = getenv("VELOX_MOE_PRE2");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
 }
 
 VeloxScratch g_act;
@@ -1961,20 +2094,6 @@ VELOX_API int velox_5060_linear_ggml_q8(const void* blob, int m, const uint8_t* 
 // expert's down rows (records may sit in mapped system RAM, where every PCIe transaction counts).
 namespace {
 
-struct MoeDesc {
-    const uint8_t* records;
-    const uint8_t* slots;
-    const float* map;  // i32 bits: slot of expert e, or -1
-    long long record_bytes, slot_bytes;
-    long long gate_off, up_off, down_off;
-    int width, hidden;
-};
-
-__device__ __forceinline__ const uint8_t* moe_record(const MoeDesc& d, int e) {
-    const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
-    return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
-                     : d.records + static_cast<long long>(e) * d.record_bytes;
-}
 
 // Warp per (row, sub-block): int8 codes and scale per 32 values, ActQuant::Int8G32 bit for bit.
 __global__ void moe_quant_kernel(const float* __restrict__ x, int n, int subs, int8_t* __restrict__ q,
@@ -3117,6 +3236,39 @@ VELOX_API int velox_5060_moe_grouped(const float* x, const float* ids, const flo
     moe_scan_kernel<<<1, 256>>>(counts, offsets, cursor, experts);
     moe_fill_kernel<<<velox_grid_1d(pairs, threads), threads>>>(ids, static_cast<int>(pairs), experts, offsets, cursor,
                                                                list);
+    // Int8G256 activations on the pre2 tiles where both types have them and every row starts
+    // 4-byte aligned (the tiles copy rows by words). xd / hd hold the per-256 scales (they are
+    // sized for per-32 ones).
+    if (moe_pre2_on() && moe_pre2_type(up_type) && moe_pre2_type(down_type) &&
+        (record_bytes | slot_bytes | gate_off | up_off | down_off) % 4 == 0 && hidden % 256 == 0 && width % 256 == 0 &&
+        reinterpret_cast<uintptr_t>(records) % 4 == 0 && reinterpret_cast<uintptr_t>(slots) % 4 == 0 &&
+        pairs <= (1LL << 31) / 2) {
+        moe_quant256_kernel<<<static_cast<unsigned>((xs / 256 * VELOX_WARP + threads - 1) / threads), threads>>>(
+            x, rows, hidden, xq, xd, rows);
+        for (int mode = 0; mode < 2; ++mode) {
+            const MoeGather g{d, mode ? up_off : gate_off, offsets, list, k, 0};
+            if (const int e = moe_pre2_any(up_type, g, xq, xd, rows, hidden, width, experts, h, mode)) return e;
+        }
+        moe_quant256_kernel<<<static_cast<unsigned>((hw / 256 * VELOX_WARP + threads - 1) / threads), threads>>>(
+            h, static_cast<int>(pairs), width, hq, hd, static_cast<int>(pairs));
+        // The k contributions per row go straight into y with float atomics (summation order, so
+        // the last bits, vary by run); VELOX_MOE_ATOMIC=0: per-pair rows and moe_sum_kernel.
+        static const bool atomic = [] {
+            const char* v = getenv("VELOX_MOE_ATOMIC");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (atomic) {
+            if (cudaError_t e = cudaMemsetAsync(y, 0, sizeof(float) * rows * hidden, 0)) return static_cast<int>(e);
+        }
+        const MoeGather g{d, down_off, offsets, list, k, 1, atomic ? wts : nullptr};
+        if (const int e = moe_pre2_any(down_type, g, hq, hd, static_cast<int>(pairs), width, hidden, experts,
+                                       atomic ? y : o, 0))
+            return e;
+        if (!atomic)
+            moe_sum_kernel<<<velox_grid_1d(static_cast<long long>(rows) * hidden, threads), threads>>>(o, wts, rows, k,
+                                                                                                     hidden, y);
+        return velox_launch_status();
+    }
     moe_quant_kernel<<<static_cast<unsigned>((xs / 32 * VELOX_WARP + threads - 1) / threads), threads>>>(
         x, rows, hidden / 32, xq, xd);
     // Tensor cores where the type's scales cover 16 or 32 values; dp4a otherwise (IQ1_M).
