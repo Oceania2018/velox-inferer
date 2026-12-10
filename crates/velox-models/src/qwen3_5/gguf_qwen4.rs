@@ -50,7 +50,9 @@ fn as_bf16(name: &str, ty: u32) -> bool {
 }
 
 /// Whether GGUF tensor `name` of type `ty` is re-encoded as FP8 rows (`fp8_e4m3fn_row_bf16`), via
-/// bf16: the other Q8_0 layer matrices, the Q6_K GDN output projections and the Q5_K ones (QSA key,
+/// bf16: the other Q8_0 layer matrices, the Q6_K GDN and attention output projections (no GGML
+/// prefill kernel takes Q6_K: blk.15 / blk.19 attn_output ran the portable f32 GEMM, 8.4 ms (ncu) per
+/// 2048-token chunk each on the laptop 5090) and the Q5_K ones (QSA key,
 /// value, output and indexer: bf16 they took two bytes a weight in decode, FP8 one). FP8 runs on tensor
 /// cores at any batch (Q8_0 prefill GEMMs reached ~6 TFLOPS, Q6_K ~23, FP8 50-120) and reads the
 /// same bytes per token in decode as Q8_0 (Q6_K: +22% of a small matrix); the GDN output then
@@ -58,7 +60,7 @@ fn as_bf16(name: &str, ty: u32) -> bool {
 /// blocks.
 fn as_fp8(name: &str, ty: u32) -> bool {
     ((ty == GGUF_Q8_0 && !name.contains("hc_"))
-        || (ty == GGUF_Q6_K && name.contains("ssm_out"))
+        || (ty == GGUF_Q6_K && (name.contains("ssm_out") || name.contains("attn_output")))
         || ty == GGUF_Q5_K)
         && name.starts_with("blk.")
         && std::env::var("VELOX_QWEN4_KEEP_Q8").map_or(true, |v| v != "1")

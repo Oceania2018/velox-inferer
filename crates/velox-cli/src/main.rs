@@ -6,6 +6,7 @@ mod bench;
 mod bench_verify;
 mod clip;
 mod vision_check;
+mod vision_requant;
 mod drafter;
 mod embed;
 mod generate;
@@ -111,6 +112,8 @@ COMMANDS:
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
+  vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
+      --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98]
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
   import-qwen3-embedding  Qwen3-Embedding checkpoint (HF, BF16 safetensors) -> a standalone .vi with
                           the qwen3_embed component (serve --embed-artifact: /v1/embeddings, rank prefilter)
@@ -276,6 +279,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("clip-check") => clip::run(a),
         Some("vision-check") => vision_check::run(a),
+        Some("vision-requant") => vision_requant::run(a),
         Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
         Some("embed-check") => embed::run(a),
         Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),
