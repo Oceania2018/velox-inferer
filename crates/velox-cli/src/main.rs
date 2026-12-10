@@ -91,6 +91,8 @@ COMMANDS:
       [--replace <glob,...>]  matched bindings that replace the base's (no alternate)
       [--drop <glob,...>] [--drop-components <id,...>]  leave out (e.g. mtp/* and mtp); the
                           payload keeps only referenced objects
+      [--take-components <id,...>]  add the alternate's components (e.g. dflash2 with
+                          --match 'dflash2/*' --replace 'dflash2/*')
   import-gguf             Qwen3.5/3.8 GGUF text weights + a donor artifact's config, tokenizer,
                           vision tower and DFlash2 drafter -> .vi (GGML blocks kept as stored)
       --gguf <path> --donor <.ninfer|.vi> --output <.vi>
@@ -139,7 +141,7 @@ COMMANDS:
   generate                Greedy generation from token ids with a real artifact
       --artifact <path> (--prompt <text> | --ids <1,2,3>) [--chat-template <file>]
       [--max-tokens 64] [--chunk 256] [--capacity 4096] [--mtp N | --dflash N] (speculative)
-      [--kv-format f32|bf16|fp8|nvfp4] (attention KV cache storage, default f32)
+      [--kv-format f32|bf16|fp8|nvfp4] (attention KV cache storage, default nvfp4)
       [--host-weights <list>|none] (matrices kept in system RAM, default text/token_embedding)
       --gguf <first shard> --hf-dir <dir> (prompt | --prompts-file) instead of --artifact:
                             Qwen4-Exp (Qwen3.8-Flash-Next) GGUFs; routed experts stay in system
@@ -165,7 +167,7 @@ COMMANDS:
                             (a request with \"tool_preamble\": <tokens>|true writes up to that
                             much text first, and still always calls)
       --stream-content on|off (on)    streaming requests get their text as it is generated
-      --kv-format <fmt>     attention KV cache storage: f32 | bf16 | fp8 | nvfp4 (f32)
+      --kv-format <fmt>     attention KV cache storage: f32 | bf16 | fp8 | nvfp4 (nvfp4)
       --host-state-dtype <fmt>  context-store recurrent states: f32 | bf16 | nvfp4 (bf16)
       --device-state-dtype <fmt>  device checkpoints (lane heads, spares): f32 | bf16 | nvfp4 (f32)
       --mtp-drafts <n>      most MTP drafts per round, adapted to acceptance (7; 0 disables)

@@ -174,6 +174,7 @@ fn spec<'a>(
         replace,
         drop: &|_| false,
         drop_components: &[],
+        take_components: &[],
         suffix,
     }
 }
@@ -311,6 +312,7 @@ fn composes_without_dropped_or_replaced_objects() {
         replace: &|_| true,
         drop: &|n| n == "text/final_norm",
         drop_components: &["mtp"],
+        take_components: &[],
         suffix: "alt",
     };
     let r = compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
@@ -327,4 +329,43 @@ fn composes_without_dropped_or_replaced_objects() {
         alt.read_object("w.qk").unwrap()
     );
     assert!(c.payload_bytes() < base.payload_bytes());
+}
+
+#[test]
+fn composes_taken_component() {
+    let t = TempDir::new("take");
+    // The base lacks the drafter; the alternate has it (bindings under drafter/, no resources).
+    let base = Artifact::open(write_ninfer(&t.0, |_| {})).unwrap();
+    let alt_dir = t.0.join("alt");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let alt = Artifact::open(write_ninfer(&alt_dir, |d| {
+        d["components"]["drafter"] = json!({"config": {"architectures": ["DFlash2DraftModel"]}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let out = t.0.join("taken.vi");
+    let s = ComposeSpec {
+        pick: &|n| n.starts_with("drafter/"),
+        replace: &|n| n.starts_with("drafter/"),
+        drop: &|_| false,
+        drop_components: &[],
+        take_components: &["drafter"],
+        suffix: "d",
+    };
+    let r = compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!(r.bindings, 1);
+    let c = Artifact::open(&out).unwrap();
+    assert_eq!(
+        c.components()["drafter"]["config"]["architectures"][0],
+        "DFlash2DraftModel"
+    );
+    assert_eq!(c.directory["bindings"]["drafter/proj"]["object"], "d/w.norm");
+    assert_eq!(
+        c.read_object("d/w.norm").unwrap(),
+        alt.read_object("w.norm").unwrap()
+    );
+    // A component the base has already, or one with resources, is refused.
+    let out2 = t.0.join("taken2.vi");
+    let s2 = ComposeSpec { take_components: &["text"], ..s };
+    assert!(compose_alternates(&base, &alt, &s2, &out2, DEFAULT_PART_LIMIT).is_err());
 }

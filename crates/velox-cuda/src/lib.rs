@@ -3625,6 +3625,7 @@ impl Backend for CudaBackend {
     }
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer> {
+        alloc_trace(len);
         CudaBuffer::new(len)
     }
 
@@ -4716,4 +4717,24 @@ mod graph_key_tests {
         g.slot_for(bucket(2), bucket(2)).unwrap();
         assert_eq!((g.adoptions, g.next), (0, 2));
     }
+}
+
+/// `VELOX_ALLOC_TRACE`: device allocations of 8 MiB and more to stderr with the velox frames
+/// that asked for them (memory accounting; off by default).
+fn alloc_trace(len: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VELOX_ALLOC_TRACE").is_some()) || len * 4 < (8 << 20) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = bt
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            (l.contains("velox_models::") || l.contains("velox_engine::") || l.contains("velox_cli::"))
+                && !l.starts_with("at ")
+        })
+        .take(4)
+        .collect();
+    eprintln!("alloc {:8.1} MiB  {}", (len * 4) as f64 / (1 << 20) as f64, frames.join(" <- "));
 }

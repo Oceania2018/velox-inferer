@@ -47,7 +47,7 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
     let max_tokens: usize = a.parse("max-tokens", 64)?;
     let chunk: usize = a.parse("chunk", 256)?;
     let capacity: usize = a.parse("capacity", 4096)?;
-    let kv_format = KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?;
+    let kv_format = KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?;
     let art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
     let template = match a.get("chat-template") {
         Some(p) => {

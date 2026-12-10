@@ -397,6 +397,8 @@ pub fn compose(a: &Args) -> Result<ExitCode> {
             .collect()
     };
     let (drop, drop_components) = (list("drop"), list("drop-components"));
+    let take_components = list("take-components");
+    let take_components: Vec<&str> = take_components.iter().map(String::as_str).collect();
     let drop_components: Vec<&str> = drop_components.iter().map(String::as_str).collect();
     let limit = a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?;
     let t0 = std::time::Instant::now();
@@ -405,6 +407,7 @@ pub fn compose(a: &Args) -> Result<ExitCode> {
         replace: &|name| replace.iter().any(|p| glob(p, name)),
         drop: &|name| drop.iter().any(|p| glob(p, name)),
         drop_components: &drop_components,
+        take_components: &take_components,
         suffix,
     };
     let r = velox_weights::compose_alternates(&base, &alt, &spec, output, limit)

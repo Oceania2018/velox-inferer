@@ -766,6 +766,9 @@ pub struct ComposeSpec<'a> {
     pub drop: &'a dyn Fn(&str) -> bool,
     /// Components of the base to remove.
     pub drop_components: &'a [&'a str],
+    /// Components of the alternate to add (their config copied; bindings under them that `pick`
+    /// and `replace` select are added under their own names). Components with resources are refused.
+    pub take_components: &'a [&'a str],
     pub suffix: &'a str,
 }
 
@@ -849,6 +852,30 @@ pub fn compose_alternates(
     let mut dir = base.directory.clone();
     let rename = |id: &str| format!("{suffix}/{id}");
     let mut wanted: Vec<String> = Vec::new();
+    let taken = |name: &str| {
+        spec.take_components
+            .iter()
+            .any(|c| name.strip_prefix(*c).is_some_and(|r| r.starts_with('/')))
+    };
+    for id in spec.take_components {
+        let Some(c) = alt.directory["components"].get(*id) else {
+            return bad(format!("alternate has no component '{id}'"));
+        };
+        if c.get("resources")
+            .and_then(Value::as_object)
+            .is_some_and(|r| !r.is_empty())
+        {
+            return bad(format!("component '{id}' has resources: not taken"));
+        }
+        let comps = dir
+            .get_mut("components")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| Error::Format("components must be an object".into()))?;
+        if comps.contains_key(*id) {
+            return bad(format!("base already has component '{id}'"));
+        }
+        comps.insert(id.to_string(), c.clone());
+    }
     {
         let bindings = dir
             .get_mut("bindings")
@@ -856,7 +883,7 @@ pub fn compose_alternates(
             .ok_or_else(|| Error::Format("bindings must be an object".into()))?;
         for (name, v) in &picked {
             let new = if replace(name) {
-                if !bindings.contains_key(*name) {
+                if !bindings.contains_key(*name) && !taken(name) {
                     return bad(format!("base has no binding '{name}' to replace"));
                 }
                 name.to_string()

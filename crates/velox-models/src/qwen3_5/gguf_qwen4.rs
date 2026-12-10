@@ -20,7 +20,9 @@
 //! - `nextn.eh_proj = [fc_embedding | fc_hidden]` along the input: split into the two.
 //! - Q5_K matrices (no velox kernels) are decoded to bf16, and so are the Q8_0 hyper-connection
 //!   matrices: the fused decode kernels (`hc_lo`, `hc_mix_up`) read bf16 / FP8-row weights only,
-//!   and Q8_0 ran each pre-mix as six kernels (a quarter of decode time).
+//!   and Q8_0 ran each pre-mix as six kernels (a quarter of decode time). Down and up are then
+//!   re-encoded as FP8 rows (`hc_fp8`; inject rows stay bf16), and so are the other Q8_0 layer
+//!   matrices (`as_fp8`).
 //! - The n-gram (PLE) table, BF16 in the GGUF's second file, is encoded as ninfer's
 //!   `nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` shards (one divisor per shard, an E4M3 scale per
 //!   16 values chosen for the least squared error of the decoded values).
@@ -38,18 +40,61 @@ use velox_weights::{Artifact, Container};
 
 use super::config::{LayerKind, TextConfig};
 use crate::ggml_extra::{
-    q5_k_to_bf16, q8_0_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, GGUF_Q8_0, Q5_K_BLOCK,
+    q5_k_to_bf16, q8_0_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, GGUF_Q6_K, GGUF_Q8_0,
+    Q5_K_BLOCK,
 };
 
 /// Whether GGUF tensor `name` of type `ty` is stored decoded to bf16 (see the module notes).
 fn as_bf16(name: &str, ty: u32) -> bool {
-    ty == GGUF_Q5_K || (ty == GGUF_Q8_0 && name.contains("hc_"))
+    ty == GGUF_Q5_K || as_fp8(name, ty) || (ty == GGUF_Q8_0 && name.contains("hc_"))
+}
+
+/// Whether GGUF tensor `name` of type `ty` is re-encoded as FP8 rows (`fp8_e4m3fn_row_bf16`), via
+/// bf16: the other Q8_0 layer matrices, the Q6_K GDN output projections and the Q5_K ones (QSA key,
+/// value, output and indexer: bf16 they took two bytes a weight in decode, FP8 one). FP8 runs on tensor
+/// cores at any batch (Q8_0 prefill GEMMs reached ~6 TFLOPS, Q6_K ~23, FP8 50-120) and reads the
+/// same bytes per token in decode as Q8_0 (Q6_K: +22% of a small matrix); the GDN output then
+/// takes the fused gated-norm FP8 kernel. Set `VELOX_QWEN4_KEEP_Q8=1` at import to keep the GGML
+/// blocks.
+fn as_fp8(name: &str, ty: u32) -> bool {
+    ((ty == GGUF_Q8_0 && !name.contains("hc_"))
+        || (ty == GGUF_Q6_K && name.contains("ssm_out"))
+        || ty == GGUF_Q5_K)
+        && name.starts_with("blk.")
+        && std::env::var("VELOX_QWEN4_KEEP_Q8").map_or(true, |v| v != "1")
+}
+
+/// Whether hyper-connection matrix object `id` (from Q8_0 tensor `name`) is stored as FP8 rows: down
+/// and up, not inject. `VELOX_QWEN4_HC_BF16=1` at import keeps them bf16.
+fn hc_fp8(name: &str, id: &str, ty: u32) -> bool {
+    ty == GGUF_Q8_0
+        && name.contains("hc_")
+        && !id.ends_with("_inject")
+        && !id.ends_with("_inject.weight")
+        && std::env::var("VELOX_QWEN4_HC_BF16").map_or(true, |v| v != "1")
+}
+
+/// bf16 words of an `[n, k]` matrix as FP8 rows.
+fn bf16_to_fp8_rows(words: &[u8], n: usize, k: usize) -> Vec<u8> {
+    let x: Vec<f32> = words
+        .chunks_exact(2)
+        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect();
+    crate::qwen3_5::hf::encode_fp8_rows(&x, n, k)
 }
 
 /// Blocks of a type [`as_bf16`] accepts, decoded to bf16 words.
 fn to_bf16(ty: u32, blocks: &[u8]) -> Vec<u8> {
     if ty == GGUF_Q8_0 {
         q8_0_to_bf16(blocks)
+    } else if ty == GGUF_Q6_K {
+        let mut y = [0f32; 256];
+        let mut out = Vec::with_capacity(blocks.len() / 210 * 512);
+        for b in blocks.chunks_exact(210) {
+            velox_core::ggml::decode_block(GgmlType::Q6K, b, &mut y);
+            out.extend(y.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()));
+        }
+        out
     } else {
         q5_k_to_bf16(blocks)
     }
@@ -107,6 +152,9 @@ struct Builder<'a> {
 
 /// (container format, layout) of a GGUF tensor type as stored ([`as_bf16`] tensors as bf16).
 fn format_names(name: &str, ty: u32) -> Result<(String, &'static str)> {
+    if as_fp8(name, ty) {
+        return Ok(("fp8_e4m3fn_row_bf16".into(), "row_scale_v1"));
+    }
     if as_bf16(name, ty) {
         return Ok(("bf16".into(), "contiguous_le_v1"));
     }
@@ -204,7 +252,7 @@ impl<'a> Builder<'a> {
             json!({ "parts": [{ "object": id, "range": [r0 * k, (r0 + rows) * k] }] })
         };
         self.bindings.insert(binding.into(), b);
-        if format.starts_with("ggml_") {
+        if format.starts_with("ggml_") || format.starts_with("fp8_") {
             self.uses.push(json!({
                 "parameter": binding, "input": "activation", "activation_policy": "AllowA8"
             }));
@@ -223,7 +271,14 @@ impl<'a> Builder<'a> {
         let (f, t) = self.find(name)?;
         let (n_src, k) = rows_k(t)?;
         let rb = src_row_bytes(name, t.ggml_type, k)?;
-        let (format, layout) = format_names(name, t.ggml_type)?;
+        // Hyper-connection down / up rows as FP8 too (the fused HC kernels' weights); inject rows
+        // stay bf16, as those kernels read them.
+        let fp8 = as_fp8(name, t.ggml_type) || hc_fp8(name, id, t.ggml_type);
+        let (format, layout) = if fp8 {
+            ("fp8_e4m3fn_row_bf16".to_string(), "row_scale_v1")
+        } else {
+            format_names(name, t.ggml_type)?
+        };
         if let Some(r) = &rows {
             if let Some(&bad) = r.iter().find(|&&x| u64::from(x) >= n_src) {
                 return Err(Error::Config(format!("{name}: row {bad} of {n_src}")));
@@ -243,7 +298,10 @@ impl<'a> Builder<'a> {
                     })
                     .collect(),
             };
-            let v = to_bf16(t.ggml_type, &picked);
+            let mut v = to_bf16(t.ggml_type, &picked);
+            if fp8 {
+                v = bf16_to_fp8_rows(&v, n as usize, k as usize);
+            }
             (v.len() as u64, Src::Data(v))
         } else {
             let src = match rows {
@@ -298,7 +356,15 @@ impl<'a> Builder<'a> {
             let at = (r * rb + b0) as usize;
             v.extend_from_slice(&raw[at..at + bn as usize]);
         }
-        let (format, layout) = format_names(name, ty)?;
+        let fp8 = as_fp8(name, t.ggml_type);
+        if fp8 {
+            v = bf16_to_fp8_rows(&v, n as usize, cols as usize);
+        }
+        let (format, layout) = if fp8 {
+            ("fp8_e4m3fn_row_bf16".to_string(), "row_scale_v1")
+        } else {
+            format_names(name, ty)?
+        };
         let entry = Self::tensor_entry(json!([n, cols]), &format, layout);
         let bytes = v.len() as u64;
         let id = self.push(id, entry, bytes, Src::Data(v));

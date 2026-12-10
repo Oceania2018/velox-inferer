@@ -1010,7 +1010,10 @@ impl<B: Backend> Qwen35Text<B> {
                 let blocks = (pos0 + t) / ratio + 1;
                 let need = t * blocks;
                 if q4.scratch.as_ref().is_none_or(|x| b.len(x) < need) {
-                    q4.scratch = Some(b.alloc(need.next_power_of_two())?);
+                    // Doubling, but never past what this chunk can need at the session's
+                    // capacity: at 4096 rows x 72K that is 302 MiB, not the next power of two (512).
+                    let most = t * (s.capacity / ratio + 1);
+                    q4.scratch = Some(b.alloc(need.next_power_of_two().min(most).max(need))?);
                 }
                 q4.scratch.as_mut().expect("allocated above")
             };
