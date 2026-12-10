@@ -2079,11 +2079,11 @@ __host__ __device__ constexpr int span_cap(int n) { return n * VELOX_WARP * 16 -
 
 // h[p][i] = silu(gate_i . x) * (up_i . x) for pair p = row * k + j (expert ids[p]): warp per R
 // consecutive rows, whose gate rows and up rows (one span each) are staged into shared memory.
-template <int T>
+template <int T, int N>
 __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
     moe_gate_up_kernel(MoeDesc d, const float* __restrict__ ids, int k, const int8_t* __restrict__ xq,
                        const float* __restrict__ xd, float* __restrict__ h) {
-    constexpr int R = kMoeUpRows, SPB = sub_per_block<T>(), BB = block_bytes(T), N = span_up<T>();
+    constexpr int R = kMoeUpRows, SPB = sub_per_block<T>(), BB = block_bytes(T);
     constexpr int GW = moe_grid_words<T>() > 0 ? moe_grid_words<T>() : 1;
     __shared__ uint32_t sg[GW];
     __shared__ uint8_t sks[128];
@@ -2130,11 +2130,11 @@ __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
 // y[tok][c] = sum_j w[p] * (down_c . h[p]) over the token's pairs p = tok * k + j in order: warp
 // per 8 consecutive output rows (one span of each expert's down rows), four lanes per row. The
 // next expert's span is loaded into registers while the current one is used.
-template <int T>
+template <int T, int N>
 __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
     moe_down_kernel(MoeDesc d, const float* __restrict__ ids, const float* __restrict__ wts, int k,
                     const int8_t* __restrict__ hq, const float* __restrict__ hd, float* __restrict__ y) {
-    constexpr int SPB = sub_per_block<T>(), BB = block_bytes(T), L = VELOX_WARP / kMoeDownRows, N = span_down<T>();
+    constexpr int SPB = sub_per_block<T>(), BB = block_bytes(T), L = VELOX_WARP / kMoeDownRows;
     constexpr int GW = moe_grid_words<T>() > 0 ? moe_grid_words<T>() : 1;
     __shared__ uint32_t sg[GW];
     __shared__ uint8_t sks[128];
@@ -2178,13 +2178,29 @@ __global__ void __launch_bounds__(kMoeWarps* VELOX_WARP)
     if (sl == 0 && c < d.hidden) y[static_cast<long long>(tok) * d.hidden + c] = acc;
 }
 
+// Smallest staged-span size (uint4 per lane) of {3, 4, 6, 8} that holds `bytes`, or 0. The
+// kernels' fixed spans (kSpanUp / kSpanDown) were sized for Qwen3.8-Flash-Next (K = 640 down rows);
+// wider blocks at other geometries (Qwen4-35B-A3B: IQ3_S / IQ3_XXS / Q4_K / IQ4_XS down rows of
+// K = 512, Q4_K / IQ4_XS gate rows of K = 2048) overflowed them and sent the whole call to the
+// portable kernels (~35x slower at decode widths).
+inline int span_fit(int bytes, int floor_n) {
+    for (const int n : {3, 4, 6, 8})
+        if (n >= floor_n && bytes <= span_cap(n)) return n;
+    return 0;
+}
+
 template <int T>
 int moe_up_launch(const MoeDesc& d, const float* ids, int pairs, int k, const int8_t* xq, const float* xd, float* h) {
     const int per_block = kMoeWarps * kMoeUpRows;
     const int row_bytes = d.hidden / 32 / sub_per_block<T>() * block_bytes(T);
-    if (kMoeUpRows * row_bytes > span_cap(span_up<T>())) return VELOX_ERR_UNSUPPORTED;
     const dim3 grid((d.width + per_block - 1) / per_block, pairs);
-    moe_gate_up_kernel<T><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, k, xq, xd, h);
+    switch (span_fit(kMoeUpRows * row_bytes, span_up<T>())) {
+        case 3: moe_gate_up_kernel<T, 3><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, k, xq, xd, h); break;
+        case 4: moe_gate_up_kernel<T, 4><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, k, xq, xd, h); break;
+        case 6: moe_gate_up_kernel<T, 6><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, k, xq, xd, h); break;
+        // No 8: two staged spans of 8 plus IQ1_M's grid would pass 48 KiB of static shared memory.
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
     return velox_launch_status();
 }
 
@@ -2193,9 +2209,14 @@ int moe_down_launch(const MoeDesc& d, const float* ids, const float* wts, int ro
                     const float* hd, float* y) {
     const int per_block = kMoeWarps * kMoeDownRows;
     const int row_bytes = d.width / 32 / sub_per_block<T>() * block_bytes(T);
-    if (kMoeDownRows * row_bytes > span_cap(span_down<T>())) return VELOX_ERR_UNSUPPORTED;
     const dim3 grid((d.hidden + per_block - 1) / per_block, rows);
-    moe_down_kernel<T><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, wts, k, hq, hd, y);
+    switch (span_fit(kMoeDownRows * row_bytes, span_down<T>())) {
+        case 3: moe_down_kernel<T, 3><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, wts, k, hq, hd, y); break;
+        case 4: moe_down_kernel<T, 4><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, wts, k, hq, hd, y); break;
+        case 6: moe_down_kernel<T, 6><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, wts, k, hq, hd, y); break;
+        case 8: moe_down_kernel<T, 8><<<grid, kMoeWarps * VELOX_WARP>>>(d, ids, wts, k, hq, hd, y); break;
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
     return velox_launch_status();
 }
 
