@@ -1016,6 +1016,20 @@ VELOX_API int velox_5060_q8_quantize(const float* x, int m, long long k, int lay
     return quantize(x, m, static_cast<int>(k), layout, a);
 }
 
+// Quantizes x [m, k] (ActQuant::Int8G256, layout 0) into a caller blob of velox_5060_q8_act_bytes
+// (read back with velox_5060_q8_view); the shared scratch and the last quantization stay as they
+// were.
+VELOX_API int velox_5060_q8_quantize_into(const float* x, int m, long long k, void* blob) {
+    if (m < 1 || k % 256 != 0 || k > (1ll << 30) || reinterpret_cast<uintptr_t>(x) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(blob) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const Act a = act_of(blob, m, static_cast<int>(k));
+    const long long threads = static_cast<long long>(m) * (k / 8);
+    quantize_act<<<static_cast<unsigned>((threads + 255) / 256), 256>>>(
+        x, m, static_cast<int>(k), const_cast<int8_t*>(a.xq), const_cast<float*>(a.sx), a.stride, 0);
+    return velox_launch_status();
+}
+
 // The int8 activations other files' GEMMs read: the last velox_5060_q8_quantize when `blob` is
 // null (it must match m, k and layout), else a caller blob of velox_5060_q8_act_bytes (an int8
 // twin). xq [m, k] int8, sx [k / 256][stride] f32.
