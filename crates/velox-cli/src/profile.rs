@@ -1028,6 +1028,89 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &B::Buffer,
+        conv_weight: &B::Buffer,
+        conv_state: &mut B::Buffer,
+        conv_out: &mut B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        state: &mut B::Buffer,
+        out: &mut B::Buffer,
+        conv: velox_core::ConvShape,
+        gdn: velox_core::GdnShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_gated_delta_net", || {
+            self.inner.conv1d_silu_gated_delta_net(
+                x,
+                conv_weight,
+                conv_state,
+                conv_out,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out,
+                conv,
+                gdn,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut B::Buffer,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, s)
+        })
+    }
+    fn serves_hc_bf16r(&self, s: &HcPreShape) -> bool {
+        self.inner.serves_hc_bf16r(s)
+    }
+    fn f32_to_bf16(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("f32_to_bf16", || self.inner.f32_to_bf16(src, dst, n))
+    }
+    fn bf16_to_f32(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("bf16_to_f32", || self.inner.bf16_to_f32(src, dst, n))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut B::Buffer,
+        r: &mut B::Buffer,
+        r_live: bool,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner.hc_premix_bf16r(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, s,
+            )
+        })
+    }
     fn hc_combine(
         &self,
         res: &mut B::Buffer,
@@ -1124,6 +1207,26 @@ impl<B: Backend> Backend for Profiled<B> {
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear", || {
+            self.inner.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
+    }
     fn norm_rope(
         &self,
         parts: &mut [NormRopePart<'_, '_, B::Buffer>],
@@ -1166,6 +1269,48 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_experts_act(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize) -> ActQuant {
         self.inner.moe_experts_act(bank, rows)
     }
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, B::Buffer>,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.inner.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+    fn linear_row_gate(
+        &self,
+        x: &B::Buffer,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        m: usize,
+        gate: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("linear_row_gate", || {
+            self.inner.linear_row_gate(x, w, y, m, gate, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &B::Buffer,
+        ids: &B::Buffer,
+        weights: &B::Buffer,
+        bank: &ExpertBank<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        routed: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.time("moe_experts_add", || {
+            self.inner
+                .moe_experts_add(x, ids, weights, bank, y, routed, scratch, rows, k)
+        })
+    }
     fn qsa_pool(
         &self,
         raw: &B::Buffer,
@@ -1205,6 +1350,26 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner
                 .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
         })
+    }
+    fn ple_embed_ahead(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed_ahead", || {
+            self.inner
+                .ple_embed_ahead(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
+    }
+    fn ple_join(&self) -> Result<()> {
+        self.inner.ple_join()
     }
     fn qsa_select(
         &self,

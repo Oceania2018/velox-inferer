@@ -24,6 +24,15 @@ use super::*;
 pub(super) struct Q4Bufs<B: Backend> {
     /// The residual streams `[t, wide]`.
     r: B::Buffer,
+    /// The residual as bf16 (`[t, wide]`, two per slot) while `rb_mode`: a prefill chunk on a
+    /// backend serving [`Backend::hc_premix_bf16r`] keeps it there across the layers, and `r`
+    /// holds it (widened) only while `r_live`, for the PLE block and the final mixer.
+    rb: B::Buffer,
+    rb_mode: bool,
+    r_live: bool,
+    /// The chunk's PLE lookup was queued ahead ([`Backend::ple_embed_ahead`]): the PLE block
+    /// joins it instead of looking up.
+    ple_ahead: bool,
     /// Per-stream normalised residual and mixer gates `[t, wide]`.
     xn: B::Buffer,
     gate: B::Buffer,
@@ -85,6 +94,10 @@ impl<B: Backend> Qwen35Text<B> {
         let sel_len = q.qsa.budget + q.qsa.ratio - 1;
         Ok(Some(Q4Bufs {
             r: a(t * wide)?,
+            rb: a((t * wide).div_ceil(2))?,
+            rb_mode: false,
+            r_live: true,
+            ple_ahead: false,
             xn: a(t * wide)?,
             gate: a(t * wide)?,
             lo: a(t * q.hc_rank)?,
@@ -168,8 +181,23 @@ impl<B: Backend> Qwen35Text<B> {
         combine: bool,
         t: usize,
     ) -> Result<()> {
-        let Q4Bufs { r, xn, lo, gate, inj, inj_ffn, .. } = q4;
-        let (out, prev) = if ffn { (inj_ffn, &*inj) } else { (inj, &*inj_ffn) };
+        let Q4Bufs {
+            r,
+            rb,
+            rb_mode,
+            r_live,
+            xn,
+            lo,
+            gate,
+            inj,
+            inj_ffn,
+            ..
+        } = q4;
+        let (out, prev) = if ffn {
+            (inj_ffn, &*inj)
+        } else {
+            (inj, &*inj_ffn)
+        };
         let combine = combine.then(|| HcCombineIn {
             y,
             inject: prev,
@@ -177,19 +205,40 @@ impl<B: Backend> Qwen35Text<B> {
             inject_col: 0,
         });
         let inj = hc.inject.as_ref().map(|_| out);
-        self.hc_premix(b, hc, r, xn, lo, gate, inj, combine, h, t)
+        let bf = rb_mode.then(|| (rb, std::mem::replace(r_live, false)));
+        self.hc_premix(b, hc, r, bf, xn, lo, gate, inj, combine, h, t)
+    }
+
+    /// The HC pre-mix shape of `t` rows.
+    fn hc_shape(&self, t: usize) -> HcPreShape {
+        HcPreShape {
+            rows: t,
+            streams: self.q4().streams,
+            dim: self.cfg.hidden,
+            eps: self.cfg.eps,
+        }
+    }
+
+    /// Makes `r` hold the residual (widening `rb` when it is the live copy).
+    fn q4_r_live(&self, b: &B, q4: &mut Q4Bufs<B>, t: usize) -> Result<()> {
+        if q4.rb_mode && !q4.r_live {
+            b.bf16_to_f32(&q4.rb, &mut q4.r, t * self.cfg.wide())?;
+            q4.r_live = true;
+        }
+        Ok(())
     }
 
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
     /// `xn`, down + SiLU into `lo`, the inject gates into `inj` (when the mixer has them), up into
-    /// `gate` (scratch), mix. Two fused ops (`hc_lo`, `hc_mix_up`); backends without them run the
-    /// six-op sequence.
+    /// `gate` (scratch), mix: `hc_premix` (`hc_lo` + `hc_mix_up`; `xn`, `lo` and `gate` are scratch
+    /// after it); backends without the fused ops run the six-op sequence.
     #[allow(clippy::too_many_arguments)]
     fn hc_premix(
         &self,
         b: &B,
         hc: &HcWeights,
         r: &mut B::Buffer,
+        bf: Option<(&mut B::Buffer, bool)>,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         gate: &mut B::Buffer,
@@ -198,26 +247,50 @@ impl<B: Backend> Qwen35Text<B> {
         out: &mut B::Buffer,
         t: usize,
     ) -> Result<()> {
-        let (c, w) = (&self.cfg, &self.w);
-        let shape = HcPreShape {
-            rows: t,
-            streams: self.q4().streams,
-            dim: c.hidden,
-            eps: c.eps,
-        };
+        let w = &self.w;
+        let shape = self.hc_shape(t);
         let inject_view = hc.inject.as_ref().map(|d| w.view(d));
         let inject = match (&inject_view, inj) {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
-        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, combine, xn, lo, shape)?;
-        b.hc_mix_up(xn, lo, &w.view(&hc.up), gate, out, shape)
+        if let Some((rb, r_live)) = bf {
+            return b.hc_premix_bf16r(
+                rb,
+                r,
+                r_live,
+                w.param(hc.norm),
+                &w.view(&hc.down),
+                &w.view(&hc.up),
+                inject,
+                combine,
+                xn,
+                lo,
+                gate,
+                out,
+                shape,
+            );
+        }
+        b.hc_premix(
+            r,
+            w.param(hc.norm),
+            &w.view(&hc.down),
+            &w.view(&hc.up),
+            inject,
+            combine,
+            xn,
+            lo,
+            gate,
+            out,
+            shape,
+        )
     }
 
     /// The FFN block's write-back `R += y · 2 sigmoid(inj_ffn)` per stream on its own, for a
     /// reader of `R` other than the next layer's `hc_lo` (the PLE layer, the final mixer).
     fn hc_post(&self, b: &B, q4: &mut Q4Bufs<B>, y: &B::Buffer, t: usize) -> Result<()> {
         let q = self.q4();
+        self.q4_r_live(b, q4, t)?;
         b.hc_combine(
             &mut q4.r,
             y,
@@ -244,7 +317,7 @@ impl<B: Backend> Qwen35Text<B> {
         b.copy(&q4.r, row * wide, &mut q4.ple_gv, 0, wide)?;
         let _ = (last, q);
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, None, last_n, 1)
+        self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, last_n, 1)
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -273,6 +346,9 @@ impl<B: Backend> Qwen35Text<B> {
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
+        // A lookup an earlier chunk queued ahead and never joined (it failed in between) must not
+        // overlap this chunk's writes to its buffers.
+        b.ple_join()?;
         match ids {
             Ids::Host(ids) => b.embed(ids, &w.view(&w.embed), &mut ws.x)?,
             Ids::Slot(n) => b.embed_from(&ws.next_id, 0, n, &w.view(&w.embed), &mut ws.x)?,
@@ -314,6 +390,9 @@ impl<B: Backend> Qwen35Text<B> {
                     },
                 )?;
             }
+            // Prefill chunks keep the residual in bf16 between the layers where served.
+            q4.rb_mode = !q4.graph_step && b.serves_hc_bf16r(&self.hc_shape(t));
+            q4.r_live = true;
             // Token ids for the PLE hash: the slot already holds them, host ids are staged.
             if q.ple.is_some() {
                 if let Ids::Host(ids) = ids {
@@ -324,6 +403,16 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let n_gdn = s.ssm.len();
         let n_attn = c.attention_layers();
+        // Prefill chunks queue the PLE lookup (host table reads over PCIe) ahead, to overlap the
+        // layers before the PLE block.
+        if let Some(pc) = &q.ple {
+            let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
+            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+            if t > FUSE_MAX_TOKENS && !q4.graph_step && !recording {
+                self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, true)?;
+                ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead = true;
+            }
+        }
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
             if GRAPH_SEGMENT_STARTS.contains(&li) {
@@ -339,6 +428,7 @@ impl<B: Backend> Qwen35Text<B> {
                     self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
                     pending = false;
                 }
+                self.q4_r_live(b, ws.q4.as_mut().expect("Qwen4 workspace"), t)?;
                 self.ple_block(b, s, ws, pw, pc, ids, pos0, t, &cuts, snaps, n_gdn)?;
             }
             {
@@ -408,10 +498,19 @@ impl<B: Backend> Qwen35Text<B> {
                                 b.conv1d_silu_from(qkv_buf, cw, &s_conv[gi], sc, so, cs)?;
                                 b.gated_delta_net_out(so, ab_buf, al, dt, &s_ssm[gi], ss, &mut ws.o, gs)?;
                             }
-                            None => {
-                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
-                                b.gated_delta_net(&ws.conv_out, ab_buf, al, dt, &mut s_ssm[gi], &mut ws.o, gs)?;
-                            }
+                            None => b.conv1d_silu_gated_delta_net(
+                                qkv_buf,
+                                cw,
+                                &mut s_conv[gi],
+                                &mut ws.conv_out,
+                                ab_buf,
+                                al,
+                                dt,
+                                &mut s_ssm[gi],
+                                &mut ws.o,
+                                cs,
+                                gs,
+                            )?,
                         }
                         for cp in snaps.iter_mut().filter(|cp| cp.pos == pos0 + end) {
                             cp.put_layer(b, gi, &s_conv[gi], &s_ssm[gi])?;
@@ -422,8 +521,8 @@ impl<B: Backend> Qwen35Text<B> {
                     let rows = t * c.gdn_v_heads;
                     let o = if tiled { &ws.conv_out } else { &ws.o };
                     if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)), the gated rows written over z.
-                        b.rms_norm_sigmoid_gated(
+                        // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
+                        b.rms_norm_sigmoid_gated_linear(
                             o,
                             w.param(*norm),
                             &mut ws.z,
@@ -431,6 +530,9 @@ impl<B: Backend> Qwen35Text<B> {
                             c.gdn_v_dim,
                             c.eps,
                             NormKind::Plain,
+                            &w.view(out),
+                            &mut ws.y,
+                            t,
                         )?;
                     } else {
                         b.rms_norm_gated(
@@ -442,8 +544,8 @@ impl<B: Backend> Qwen35Text<B> {
                             c.eps,
                             NormKind::Plain,
                         )?;
+                        b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     }
-                    b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     gi += 1;
                 }
                 Mixer::Attention { .. } => {
@@ -512,6 +614,67 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
+    /// The PLE n-gram rows of the chunk's ids into `ple_e` (and the n-gram context after them into
+    /// `hist`), in order or queued `ahead` ([`Backend::ple_embed_ahead`]).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_lookup(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pc: &super::config::PleConfig,
+        ids: Ids<'_>,
+        t: usize,
+        n_gdn: usize,
+        ahead: bool,
+    ) -> Result<()> {
+        let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        let Workspace { q4, next_id, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        let ids_buf: &B::Buffer = match ids {
+            Ids::Host(_) => &q4.ids,
+            Ids::Slot(_) => &*next_id,
+        };
+        let shape = PleEmbedShape {
+            tokens: t,
+            heads_per_ngram: pc.heads_per_ngram,
+            row_dim: pc.row_dim,
+            eos: pc.eos,
+            shards: pc.shards,
+            shard_rows: pc.shard_rows,
+            shard_stride: table.shard_stride,
+            rows_per_page: table.rows_per_page,
+            row_bytes: table.row_bytes,
+        };
+        let hist_in = &s.conv[n_gdn + 1];
+        let (tb, lut, ctl) = (&table.table, &table.lut, &table.ctl);
+        if ahead {
+            b.ple_embed_ahead(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        } else {
+            b.ple_embed(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        }
+    }
+
     /// The PLE block: `R += gated values + their dilated convolution`, from the n-gram rows of
     /// the chunk's ids. Fills the PLE entries of `snaps` inside the chunk.
     #[allow(clippy::too_many_arguments)]
@@ -532,35 +695,16 @@ impl<B: Backend> Qwen35Text<B> {
         let (c, w) = (&self.cfg, &self.w);
         let q = self.q4();
         let (st, hd, wide) = (q.streams, c.hidden, c.wide());
-        let table = w.ple_table.as_ref().expect("Qwen4 PLE table");
-        let Workspace { q4, next_id, .. } = &mut *ws;
-        let q4 = q4.as_mut().expect("Qwen4 workspace");
-        let (ids_buf, ids_off): (&B::Buffer, usize) = match ids {
-            Ids::Host(_) => (&q4.ids, 0),
-            Ids::Slot(_) => (&*next_id, 0),
-        };
+        if std::mem::replace(
+            &mut ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead,
+            false,
+        ) {
+            b.ple_join()?;
+        } else {
+            self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, false)?;
+        }
         let (conv_i, hist_i) = (n_gdn, n_gdn + 1);
-        b.ple_embed(
-            &table.table,
-            &table.lut,
-            &table.ctl,
-            ids_buf,
-            ids_off,
-            &s.conv[hist_i],
-            &mut q4.hist,
-            &mut q4.ple_e,
-            PleEmbedShape {
-                tokens: t,
-                heads_per_ngram: pc.heads_per_ngram,
-                row_dim: pc.row_dim,
-                eos: pc.eos,
-                shards: pc.shards,
-                shard_rows: pc.shard_rows,
-                shard_stride: table.shard_stride,
-                rows_per_page: table.rows_per_page,
-                row_bytes: table.row_bytes,
-            },
-        )?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         // key -> ple_gv (scratch), value -> ple_val; kn -> xn, qn -> gate.
         b.linear(&q4.ple_e, &w.view(&pw.key), &mut q4.ple_gv, t)?;
         b.linear(&q4.ple_e, &w.view(&pw.value), &mut q4.ple_val, t)?;
@@ -1012,7 +1156,7 @@ impl<B: Backend> Qwen35Text<B> {
         let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
         let _ = (c, q);
         let Q4Bufs { r, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, r, xn, lo, gate, None, None, out, t)
+        self.hc_premix(b, hc, r, None, xn, lo, gate, None, None, out, t)
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
