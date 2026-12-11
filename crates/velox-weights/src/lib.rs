@@ -499,7 +499,9 @@ impl Artifact {
         // A vision tower on its own (`velox vision-requant --vision-only`) is composed into a model
         // artifact (`compose --take-components vision`), and a binding pack (`velox extract`, no
         // components: e.g. Qwen4's n-gram table) feeds a compose or an importer; neither is served.
-        let vision_only = comps.len() == 1 && comps.contains_key("vision");
+        // So does a DFlash2 drafter on its own (`velox import-dflash`).
+        let vision_only = comps.len() == 1
+            && (comps.contains_key("vision") || comps.contains_key("dflash2"));
         let drafter_only = drafter_only || vision_only || comps.is_empty();
         if !comps.contains_key("text") && !drafter_only {
             return bad("components must include 'text'");
@@ -883,8 +885,11 @@ pub fn compose_alternates(
             .get_mut("components")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| Error::Format("components must be an object".into()))?;
-        if comps.contains_key(*id) {
-            return bad(format!("base already has component '{id}'"));
+        // Taken and dropped: the alternate's component replaces the base's (a new drafter, say).
+        if comps.contains_key(*id) && !spec.drop_components.contains(id) {
+            return bad(format!(
+                "base already has component '{id}' (also --drop-components it to replace it)"
+            ));
         }
         comps.insert(id.to_string(), c);
     }
@@ -956,6 +961,9 @@ pub fn compose_alternates(
     }
     if let Some(c) = dir.get_mut("components").and_then(Value::as_object_mut) {
         for id in spec.drop_components {
+            if spec.take_components.contains(id) {
+                continue; // replaced above
+            }
             if c.remove(*id).is_none() {
                 return bad(format!("base has no component '{id}'"));
             }
