@@ -4124,6 +4124,20 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn argmax_rows_to(
+        &self,
+        x: &CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.timed("argmax_rows_to", || {
+            portable::argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
+
     fn sample_to(
         &self,
         x: &CudaBuffer,
