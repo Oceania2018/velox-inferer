@@ -313,6 +313,31 @@ VELOX_API int velox_portable_argmax_to(const float* x, long long row_len, int li
     return velox_launch_status();
 }
 
+namespace {
+
+// One block per row: the row's best of its first `limit` values (as argmax_slices + merge: value
+// desc, index asc, NaN last) as a u32 into dst[row]. No scratch, so a recorded graph keeps no
+// address that could move.
+__global__ void __launch_bounds__(1024) argmax_rows_kernel(const float* __restrict__ x, long long row_len, int limit,
+                                                           unsigned int* __restrict__ dst) {
+    const float* xr = x + static_cast<long long>(blockIdx.x) * row_len;
+    float v = -INFINITY;
+    int i = -1;
+    for (int j = threadIdx.x; j < limit; j += 1024) keep_best(v, i, rank_key(xr[j]), j);
+    block_best<1024>(v, i);
+    if (threadIdx.x == 0) dst[blockIdx.x] = static_cast<unsigned int>(i < 0 ? 0 : i);
+}
+
+}  // namespace
+
+// See velox_core::Backend::argmax_rows_to.
+VELOX_API int velox_portable_argmax_rows_to(const float* x, int rows, long long row_len, int limit,
+                                            unsigned int* dst) {
+    if (rows <= 0 || rows > 65535 || limit <= 0 || row_len < limit) return VELOX_ERR_UNSUPPORTED;
+    argmax_rows_kernel<<<rows, 1024>>>(x, row_len, limit, dst);
+    return velox_launch_status();
+}
+
 // Queues a copy of the u32 at src into pinned slot `slot` (0 <= slot < 8) behind the work queued
 // so far, with an event; `velox_portable_fetch_u32_wait` waits for that event and reads the slot.
 VELOX_API int velox_portable_fetch_u32_begin(const unsigned int* src, int slot) {

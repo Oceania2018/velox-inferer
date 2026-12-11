@@ -156,6 +156,25 @@ pub fn snake_beta(x: usize, alpha: usize, inv_beta: usize, rows: usize, dim: usi
 /// Largest `limit` [`crate::Backend::sample_to`] accepts (one 1024-thread block sorts 4096).
 pub const SAMPLE_MAX: usize = 4096;
 
+/// Arguments of `argmax_rows_to`: `[rows, row_len]` values, the first `limit` of each row ranked,
+/// one u32 per row into `dst[dst_offset..]`.
+pub fn argmax_rows_to(
+    x: usize,
+    rows: usize,
+    row_len: usize,
+    limit: usize,
+    dst: usize,
+    dst_offset: usize,
+) -> Result<()> {
+    if rows == 0 || rows > 65535 || limit == 0 || limit > row_len || limit > i32::MAX as usize {
+        return Err(Error::Shape(format!(
+            "argmax_rows_to: {rows} rows, limit {limit} of {row_len}"
+        )));
+    }
+    need("argmax_rows_to x", x, rows * row_len)?;
+    need("argmax_rows_to dst", dst, dst_offset + rows)
+}
+
 pub fn sample_to(x: usize, limit: usize, k: usize, dst: usize, dst_offset: usize) -> Result<()> {
     if limit == 0 || limit > x || limit > SAMPLE_MAX {
         return Err(Error::Shape(format!(
