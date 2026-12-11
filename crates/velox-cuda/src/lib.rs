@@ -1995,6 +1995,7 @@ struct GraphKeys {
     steps: HashMap<u64, GraphStep>,
     /// Released slots, reused before new ones.
     free: Vec<i32>,
+    /// Fresh slots this instance has taken (see [`fresh_slot`]).
     next: i32,
     clock: u64,
     /// Device bytes recorded graphs may hold (0: unbounded).
@@ -2044,15 +2045,17 @@ impl GraphKeys {
         }
         let s = match self.free.pop() {
             Some(s) => s,
-            None if self.next < GRAPH_SLOTS => {
-                self.next += 1;
-                self.next - 1
-            }
-            None => {
-                let victim = self.lru(step)?;
-                self.release(victim).ok()?;
-                self.free.pop()?
-            }
+            None => match fresh_slot() {
+                Some(s) => {
+                    self.next += 1;
+                    s
+                }
+                None => {
+                    let victim = self.lru(step)?;
+                    self.release(victim).ok()?;
+                    self.free.pop()?
+                }
+            },
         };
         self.slots.insert(seg_key, s);
         self.steps.entry(step).or_default().segs.push(s);
@@ -2155,6 +2158,20 @@ impl GraphKeys {
 
 /// Graph slots the shim keeps (`kGraphSlots`).
 const GRAPH_SLOTS: i32 = 4096;
+
+/// A slot no backend of this process has taken yet. The shim's slots are process-wide while each
+/// backend keeps its own [`GraphKeys`]: two engines in one process (`serve --asr-gguf`) each
+/// numbering from 0 overwrote each other's executable graphs and staging regions (CUDA error 700).
+/// Slots a backend frees go back to its own free list only.
+fn fresh_slot() -> Option<i32> {
+    static NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    NEXT.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |n| (n < GRAPH_SLOTS).then_some(n + 1),
+    )
+    .ok()
+}
 
 /// What this thread is doing inside [`Backend::graph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4004,7 +4021,7 @@ impl Backend for CudaBackend {
         // SAFETY: no arguments.
         status(
             unsafe { ffi::velox_cuda_synchronize() },
-            "cudaDeviceSynchronize",
+            "cudaStreamSynchronize",
         )
     }
 
@@ -4876,6 +4893,15 @@ mod graph_key_tests {
         }
         assert_eq!(g.adoptions, 0);
         assert_eq!(g.next, 5);
+    }
+
+    #[test]
+    fn two_backends_never_share_a_slot() {
+        // Two engines in one process (serve --asr-gguf): the shim's slots are process-wide.
+        let (mut g, mut h) = (keys(false), keys(false));
+        let mine: Vec<i32> = (1..6).map(|b| g.slot_for(bucket(b), bucket(b)).unwrap()).collect();
+        let theirs: Vec<i32> = (1..6).map(|b| h.slot_for(bucket(b), bucket(b)).unwrap()).collect();
+        assert!(mine.iter().all(|s| !theirs.contains(s)), "{mine:?} vs {theirs:?}");
     }
 
     #[test]

@@ -170,6 +170,8 @@ COMMANDS:
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
       --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
+      --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;
+                                --asr-kv-rows, --asr-max-batch, --asr-model-id as serve-asr's flags)
                                 (runs on the engine worker, between chat forward calls)
       --embed-artifact <.vi>    Qwen3-Embedding (import-qwen3-embedding): POST /v1/embeddings and System
                                 One rank prefilter (embedding top-k before the chat model grades)

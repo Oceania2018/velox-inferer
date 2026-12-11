@@ -295,7 +295,8 @@ static bool velox_pool_trim(unsigned long long keep) {
 // every unused pool byte. Returns whether a retry can help.
 static bool velox_pool_give_back() {
     if (!velox_pool().pool) return false;
-    cudaDeviceSynchronize();
+    // This thread's pending frees (a device-wide wait fails while another engine thread captures).
+    cudaStreamSynchronize(cudaStreamPerThread);
     cudaGetLastError();
     return velox_pool_trim(0);
 }
@@ -349,7 +350,10 @@ VELOX_API int velox_cuda_copy_batch(void* const* dsts, const void* const* srcs, 
         cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &idx, 1, cudaStreamPerThread));
 }
 
-VELOX_API int velox_cuda_synchronize() { return static_cast<int>(cudaDeviceSynchronize()); }
+// Waits for the calling thread's work: every kernel and copy of an engine thread is queued on its
+// per-thread default stream. Not the whole device: another engine thread of the same process
+// (`serve --asr-gguf`) may be capturing a graph, and a device-wide wait then fails (CUDA error 900).
+VELOX_API int velox_cuda_synchronize() { return static_cast<int>(cudaStreamSynchronize(cudaStreamPerThread)); }
 
 VELOX_API const char* velox_cuda_error_string(int code) {
     return cudaGetErrorString(static_cast<cudaError_t>(code));
@@ -378,8 +382,29 @@ struct StageRing {
     unsigned char* dev = nullptr;
     size_t size = 0, off = 0;
 };
-StageRing g_stage;
+StageRing g_stage;  // its mutex guards the graph slots; the rings are per thread (below)
 constexpr size_t kStageBytes = 8u << 20;
+
+// Each thread stages through its own ring, copied on its own (per-thread default) stream, so a
+// wrap waits for that stream only. One shared ring had to wait for every thread's copies, and
+// with two engines in one process (`serve --asr-gguf`) a device-wide wait fails while the other
+// engine is capturing a graph (CUDA error 900). A ring outlives its thread on a free list.
+struct ThreadRing {
+    unsigned char* host = nullptr;
+    unsigned char* dev = nullptr;
+    size_t off = 0;
+    ~ThreadRing();
+};
+std::mutex g_spare_mu;
+std::vector<std::pair<unsigned char*, unsigned char*>> g_spare_rings;
+ThreadRing::~ThreadRing() {
+    if (!host) return;
+    cudaStreamSynchronize(cudaStreamPerThread);  // its queued copies still read the ring
+    cudaGetLastError();
+    std::lock_guard<std::mutex> lock(g_spare_mu);
+    g_spare_rings.emplace_back(host, dev);
+}
+thread_local ThreadRing t_ring;
 
 constexpr size_t kRegionBytes = 64u << 10;
 constexpr int kGraphSlots = 4096;
@@ -393,8 +418,11 @@ struct GraphSlot {
 };
 std::vector<GraphSlot> g_slots(kGraphSlots);
 size_t g_graph_bytes = 0;  // sum of the slots' bytes
-int g_region = -1;  // slot whose region stage() fills, -1 outside graphs
-size_t g_region_off = 0;
+// Per thread: each engine thread captures and replays its own graphs on its own stream (two
+// engines in one process, `serve --asr-gguf`); the slots themselves are disjoint between them
+// (the Rust side hands out fresh slots process-wide).
+thread_local int g_region = -1;  // slot whose region stage() fills, -1 outside graphs
+thread_local size_t g_region_off = 0;
 
 // Allocates the slot's region and event on first use and waits until its previous launch has
 // consumed the region, so the host may rewrite it.
@@ -445,8 +473,8 @@ VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
 }
 
 VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
-    std::lock_guard<std::mutex> lock(g_stage.mu);
     if (g_region >= 0) {
+        std::lock_guard<std::mutex> lock(g_stage.mu);
         GraphSlot& s = g_slots[g_region];
         const size_t n = (bytes + 15) / 16 * 16;
         if (g_region_off + n > kRegionBytes) return VELOX_ERR_UNSUPPORTED;
@@ -456,21 +484,40 @@ VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
         return 0;
     }
     if (bytes > kStageBytes / 2) return VELOX_ERR_UNSUPPORTED;
-    if (!g_stage.host) {
-        if (cudaError_t e = cudaMallocHost(&g_stage.host, kStageBytes)) return static_cast<int>(e);
-        if (cudaError_t e = cudaMalloc(&g_stage.dev, kStageBytes)) return static_cast<int>(e);
-        g_stage.size = kStageBytes;
+    ThreadRing& r = t_ring;
+    if (!r.host) {
+        {
+            std::lock_guard<std::mutex> lock(g_spare_mu);
+            if (!g_spare_rings.empty()) {
+                r.host = g_spare_rings.back().first;
+                r.dev = g_spare_rings.back().second;
+                g_spare_rings.pop_back();
+            }
+        }
+        if (!r.host) {
+            unsigned char* h = nullptr;
+            unsigned char* d = nullptr;
+            if (cudaError_t e = cudaMallocHost(&h, kStageBytes)) return static_cast<int>(e);
+            if (cudaError_t e = cudaMalloc(&d, kStageBytes)) {
+                cudaFreeHost(h);
+                return static_cast<int>(e);
+            }
+            r.host = h;
+            r.dev = d;
+        }
+        r.off = 0;
     }
     const size_t n = (bytes + 255) / 256 * 256;
-    if (g_stage.off + n > g_stage.size) {
-        if (cudaError_t e = cudaStreamSynchronize(0)) return static_cast<int>(e);
-        g_stage.off = 0;
+    if (r.off + n > kStageBytes) {
+        // Only this thread's copies read this ring, all queued on its stream.
+        if (cudaError_t e = cudaStreamSynchronize(cudaStreamPerThread)) return static_cast<int>(e);
+        r.off = 0;
     }
-    std::memcpy(g_stage.host + g_stage.off, src, bytes);
-    void* d = g_stage.dev + g_stage.off;
-    if (cudaError_t e = cudaMemcpyAsync(d, g_stage.host + g_stage.off, bytes, cudaMemcpyHostToDevice, 0))
+    std::memcpy(r.host + r.off, src, bytes);
+    void* d = r.dev + r.off;
+    if (cudaError_t e = cudaMemcpyAsync(d, r.host + r.off, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread))
         return static_cast<int>(e);
-    g_stage.off += n;
+    r.off += n;
     *dev_out = d;
     return 0;
 }
@@ -492,13 +539,14 @@ VELOX_API int velox_cuda_event_elapsed(void* start, void* end, float* ms) {
 }
 VELOX_API int velox_cuda_event_destroy(void* e) { return static_cast<int>(cudaEventDestroy(static_cast<cudaEvent_t>(e))); }
 
-// Fences (Backend::fence): an event without timing recorded on the legacy default stream, which
-// orders after all prior work of every blocking stream (the default stream and
-// cudaStreamPerThread, which is all this library queues on).
+// Fences (Backend::fence): an event without timing recorded on the calling thread's default
+// stream, after all of its prior work (everything an engine thread queues is on that stream). Not
+// the legacy stream: it orders after every blocking stream, so it fails while another engine thread
+// of the process is capturing a graph (CUDA error 900).
 VELOX_API int velox_cuda_fence_record(void** e) {
     cudaEvent_t ev = nullptr;
     if (cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)) return static_cast<int>(err);
-    if (cudaError_t err = cudaEventRecord(ev, cudaStreamLegacy)) {
+    if (cudaError_t err = cudaEventRecord(ev, cudaStreamPerThread)) {
         cudaEventDestroy(ev);
         return static_cast<int>(err);
     }

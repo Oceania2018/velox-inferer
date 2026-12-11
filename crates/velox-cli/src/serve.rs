@@ -373,6 +373,23 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let port: u16 = a.parse("port", 8010)?;
     let profile = crate::select::profile(a)?.map_or("unknown", |p| p.id);
 
+    // --asr-gguf / --asr-mmproj / --asr-tokenizer (and --asr-kv-rows, --asr-max-batch, ...: the
+    // serve-asr flags with an asr- prefix): Qwen3-ASR on its own engine thread in this process,
+    // answering /v1/chat/completions for --asr-model-id (default qwen3-asr-1.7b). One CUDA context
+    // for both models instead of a second process. Loaded first, so the chat engine's
+    // --vram-budget-mib (device memory in use, every process) already counts it.
+    let mut side: Vec<std::sync::Arc<dyn velox_serve::SideService>> = Vec::new();
+    if let Some(o) = crate::serve_asr::AsrOpts::from_args(a, "asr-")? {
+        let t = Instant::now();
+        let asr = crate::serve_asr::AsrService::start(crate::select::backend(a)?, o)?;
+        eprintln!(
+            "{} ready in {:.1}s (beside the chat model)",
+            velox_serve::SideService::model_id(&asr),
+            t.elapsed().as_secs_f64()
+        );
+        side.push(std::sync::Arc::new(asr));
+    }
+
     let engine: Box<dyn ChatEngine> =
         if architecture == DENSE_ARCHITECTURE
             || architecture == MOE_ARCHITECTURE
@@ -406,7 +423,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = ["draft-artifact", "clip-artifact", "embed-artifact", "rerank-artifact"]
+    let draft = ["draft-artifact", "clip-artifact", "embed-artifact", "rerank-artifact", "asr-gguf"]
         .iter()
         .filter_map(|k| a.get(k))
         .filter(|p| !p.is_empty() && *p != "none")
@@ -419,7 +436,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         velox_variant::INFO.id,
         velox_serve::build_info::describe()
     );
-    Server::new(cfg, engine)
+    Server::with_side(cfg, engine, side)
         .serve(listener)
         .map_err(|e| Error::Backend(e.to_string()))?;
     Ok(ExitCode::SUCCESS)
