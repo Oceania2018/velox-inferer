@@ -116,10 +116,21 @@ bf16, fp8 and nvfp4 all give CER 0 on the greedy sentences; nvfp4 (the default) 
 talker row in 28 x 8 x 2 x 80 bytes = 36 KB against 229 KB for f32, so a 20 s utterance's
 cache is ~10 MB.
 
-Speed (single request, sampled, q8, 5090 generic build, warm): 15.5-21 ms per 80 ms frame
-(talker step + 15 predictor steps, sampling on the device), vocoder ~1.2 ms per frame, prefill
-~12 ms: 5.9 s of English in 1.26-1.64 s, a 23.6 s paragraph in 5.2-5.4 s, 4-4.7x real time.
-The first request after load is slower (first-use kernel loading in prefill).
+Speed (single request, sampled, q8, 5090 generic build, warm): 3.6-4.0 ms per 80 ms frame
+(talker step + 15 predictor steps), vocoder ~1.2 ms per frame: 5.9 s of English in 0.38 s, a
+22.3 s paragraph in 1.4 s, ~15x real time. Two things got it there from 16-21 ms:
+
+- Fused layer passes, as the ASR batch pass: one GEMV for `q | k | v` and one for `gate | up`,
+  `qk_norm_rope_kv` (q/k norms, rotary from one `rope_cos_sin` table per pass, K / V into the
+  cache), `swiglu`, and the residual add fused with the next norm: ~9 kernels per layer instead
+  of 16 (10.6-15.5 ms per frame alone, still launch-bound).
+- Each frame step (frame f's predictor and the talker step that samples code 0 of frame f + 1,
+  ~650 kernels) is recorded once as a static CUDA graph and replayed: sampled ids are written to
+  fixed slots of a small buffer and moved with copies, whose offsets are per-call values, as are
+  `sample_to`'s seed and counter and `repetition_penalty_ids`' count. The key carries the KV
+  bucket, an allocation count of the buffers it replays on, and the sampling settings (top k,
+  temperatures and penalty are baked in). Frame 0 (EOS still masked) and traced runs stay eager.
+  Replayed audio is identical to eager (same seed: equal samples).
 
 ## Streaming
 

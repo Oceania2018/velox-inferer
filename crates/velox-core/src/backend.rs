@@ -1770,7 +1770,8 @@ pub trait Backend {
     /// device. Gumbel-max: candidate `i` scores [`crate::rng::gumbel_score`]`(x[i], 1 /
     /// temperature, `[`crate::rng::counter_uniform`]`(seed, counter, i))`; the best score wins,
     /// ties to the better-ranked candidate. Temperature ≤ 0 or `k` = 1 is [`Self::argmax_to`].
-    /// `limit` ≤ 4096 and `k` ≤ `limit` on every backend.
+    /// `limit` ≤ 4096 and `k` ≤ min(`limit`, 256) on every backend. Under a static
+    /// [`Self::graph`] key `seed` and `counter` are per-call values; `dst_offset` is not.
     #[allow(clippy::too_many_arguments)]
     fn sample_to(
         &self,
@@ -1807,7 +1808,8 @@ pub trait Backend {
     /// HF repetition penalty from ids on the device: for every distinct id among the `count` u32
     /// ids at `ids[offset..]` (as [`Self::sample_to`] writes them) that is below `len`, `x[id]`
     /// becomes `x[id] * penalty` when negative, else `x[id] / penalty`. Applied once per distinct
-    /// id; `count` may be 0.
+    /// id; `count` may be 0. Under a static [`Self::graph`] key `count` is a per-call value;
+    /// `offset` is not.
     fn repetition_penalty_ids(
         &self,
         x: &mut Self::Buffer,
