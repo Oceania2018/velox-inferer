@@ -1619,3 +1619,78 @@ fn image_route_per_question_judged_counts() {
     assert_eq!(s, 400, "{out}");
     assert!(out.contains("at most 256"), "{out}");
 }
+
+/// A side model that echoes what it was asked (see [`SideService`]).
+struct Echo;
+
+impl SideService for Echo {
+    fn model_id(&self) -> &str {
+        "asr"
+    }
+
+    fn chat(&self, request: &Value) -> Result<Value, ApiError> {
+        match request["messages"][0]["content"].as_str() {
+            Some("bad") => Err(ApiError::invalid("bad audio")),
+            other => Ok(json!({"model": "asr", "heard": other})),
+        }
+    }
+}
+
+#[test]
+fn side_model_answers_requests_that_name_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = Config { model_id: "m".into(), max_concurrency: 1, info: vec![] };
+    let server = Server::with_side(cfg, Box::new(Scripted), vec![Arc::new(Echo)]);
+    std::thread::spawn(move || server.serve(listener));
+
+    // Named: the side model answers.
+    let (status, body) = http(port, "POST", "/v1/chat/completions",
+        r#"{"model":"asr","messages":[{"role":"user","content":"x"}]}"#);
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["heard"], "x");
+    // Its errors keep their status.
+    let (status, body) = http(port, "POST", "/v1/chat/completions",
+        r#"{"model":"asr","messages":[{"role":"user","content":"bad"}]}"#);
+    assert_eq!(status, 400);
+    assert!(body.contains("bad audio"));
+    // The id only inside a message is not a request to it: the chat engine answers.
+    let (status, body) = http(port, "POST", "/v1/chat/completions",
+        r#"{"model":"m","messages":[{"role":"user","content":"\"asr\""}]}"#);
+    assert_eq!(status, 200);
+    assert!(body.contains("hi"));
+    // Listed with the chat model.
+    let (_, body) = http(port, "GET", "/v1/models", "");
+    let ids: Vec<String> = serde_json::from_str::<Value>(&body).unwrap()["data"]
+        .as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["m", "asr"]);
+}
+
+/// A side model whose engine has stopped.
+struct Stopped;
+
+impl SideService for Stopped {
+    fn model_id(&self) -> &str {
+        "asr"
+    }
+
+    fn chat(&self, _: &Value) -> Result<Value, ApiError> {
+        Err(ApiError::internal("stopped"))
+    }
+
+    fn lost(&self) -> Option<String> {
+        Some("engine stopped".into())
+    }
+}
+
+#[test]
+fn a_lost_side_model_fails_health() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = Config { model_id: "m".into(), max_concurrency: 1, info: vec![] };
+    let server = Server::with_side(cfg, Box::new(Scripted), vec![Arc::new(Stopped)]);
+    std::thread::spawn(move || server.serve(listener));
+    let (status, body) = http(port, "GET", "/health", "");
+    assert_eq!(status, 503);
+    assert!(body.contains("asr: engine stopped"), "{body}");
+}
