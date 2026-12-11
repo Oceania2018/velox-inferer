@@ -65,6 +65,21 @@ impl ApiError {
     }
 }
 
+/// A model this process serves next to the chat engine, on the same device and CUDA context
+/// (e.g. `serve --asr-gguf`: speech recognition beside the 27B, instead of a second process with
+/// its own context, workspaces and allocator slack). A `POST /v1/chat/completions` whose `model`
+/// is [`SideService::model_id`] goes to it, outside the chat lanes: it has its own scheduler.
+pub trait SideService: Send + Sync {
+    fn model_id(&self) -> &str;
+    /// Answers one chat completion request (non-streaming) addressed to this model.
+    fn chat(&self, request: &Value) -> Result<Value, ApiError>;
+    /// Why it can no longer serve, if it can't (as [`ChatEngine::lost`]: `GET /health` answers
+    /// 503 and the process exits after the current response, for the restart policy).
+    fn lost(&self) -> Option<String> {
+        None
+    }
+}
+
 /// Incremental output of a generation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delta {
@@ -618,6 +633,8 @@ pub struct Server {
     cached_tokens: AtomicU64,
     latency: Mutex<Latency>,
     started: u64,
+    /// Models served beside the engine (see [`SideService`]).
+    side: Vec<Arc<dyn SideService>>,
 }
 
 fn unix_now() -> u64 {
@@ -728,6 +745,15 @@ fn sse(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
 
 impl Server {
     pub fn new(cfg: Config, engine: Box<dyn ChatEngine>) -> Arc<Self> {
+        Self::with_side(cfg, engine, Vec::new())
+    }
+
+    /// [`Server::new`] with models served beside the engine (see [`SideService`]).
+    pub fn with_side(
+        cfg: Config,
+        engine: Box<dyn ChatEngine>,
+        side: Vec<Arc<dyn SideService>>,
+    ) -> Arc<Self> {
         let lanes = Lanes {
             free: Mutex::new(cfg.max_concurrency.max(1)),
             cv: Condvar::new(),
@@ -744,6 +770,7 @@ impl Server {
             cached_tokens: AtomicU64::new(0),
             latency: Mutex::default(),
             started: unix_now(),
+            side,
         })
     }
 
@@ -767,7 +794,7 @@ impl Server {
             return Ok(());
         };
         let r = self.route(&mut w, &req);
-        if let Some(reason) = self.engine.lost() {
+        if let Some(reason) = self.lost() {
             // The response (a 500 for this request) is out; nothing more can be served, so let
             // the restart policy start a fresh process instead of failing every request.
             let _ = w.flush();
@@ -780,9 +807,36 @@ impl Server {
         r
     }
 
+    /// Why the process can no longer serve: the engine's reason, else a side model's.
+    fn lost(&self) -> Option<String> {
+        self.engine
+            .lost()
+            .or_else(|| self.side.iter().find_map(|s| s.lost().map(|r| format!("{}: {r}", s.model_id()))))
+    }
+
+    /// The side model a chat request names, with the parsed request. Only bodies that contain a
+    /// side model's id are parsed here: chat requests (images included) are not parsed twice.
+    fn side_request(&self, body: &[u8]) -> Option<(&Arc<dyn SideService>, Value)> {
+        let named = |id: &str| {
+            let quoted = format!("\"{id}\"");
+            body.windows(quoted.len()).any(|w| w == quoted.as_bytes())
+        };
+        let side = self.side.iter().find(|s| named(s.model_id()))?;
+        let request: Value = serde_json::from_slice(body).ok()?;
+        (request["model"].as_str() == Some(side.model_id())).then_some((side, request))
+    }
+
     fn route(&self, w: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            if let Some((side, request)) = self.side_request(&req.body) {
+                return match side.chat(&request) {
+                    Ok(v) => respond_json(w, 200, &v),
+                    Err(e) => respond_json(w, e.status, &e.body()),
+                };
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => match self.engine.lost() {
+            ("GET", "/health") => match self.lost() {
                 None => respond_json(w, 200, &json!({"status": "ok"})),
                 Some(reason) => {
                     respond_json(w, 503, &json!({"status": "device_lost", "reason": reason}))
@@ -799,6 +853,9 @@ impl Server {
                 let mut data = vec![json!({"id": self.cfg.model_id, "object": "model", "created": self.started, "owned_by": "velox-inferer"})];
                 if let Some(id) = self.engine.embedder() {
                     data.push(json!({"id": id, "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
+                }
+                for s in &self.side {
+                    data.push(json!({"id": s.model_id(), "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
                 }
                 respond_json(w, 200, &json!({"object": "list", "data": data}))
             }

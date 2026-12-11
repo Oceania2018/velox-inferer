@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -61,95 +61,167 @@ struct Done {
     queued: std::time::Duration,
 }
 
-pub fn run(a: &Args) -> Result<ExitCode> {
-    let need = |k: &str| {
-        a.get(k)
-            .map(PathBuf::from)
-            .ok_or_else(|| Error::Config(format!("--{k} is required")))
-    };
-    let (text, mmproj, tok_path) = (need("gguf")?, need("mmproj")?, need("tokenizer")?);
-    let host = a.get("host").unwrap_or("0.0.0.0").to_string();
-    let port: u16 = a.parse("port", 8080)?;
-    let max_batch: usize = a.parse("max-batch", MAX_BATCH)?;
-    let default_max_new: usize = a.parse("max-tokens", 512)?;
-    // KV bytes per row are layers * 2 * kv_heads * KvFormat::row_bytes(head_dim): for 1.7B, fp8
-    // (K Hadamard-rotated, E4M3 with one scale per row) 63 KB, f32 224 KB. fp8 keeps accuracy
-    // (LibriSpeech test-clean WER 1.91% vs 1.89% f32) and its attention is faster; nvfp4 does not
-    // (7.3%, see docs/qwen3_asr.md).
-    let kv_rows: usize = a.parse("kv-rows", 8192)?;
-    let kv_format = velox_core::KvFormat::parse(a.get("kv-format").unwrap_or("fp8"))?;
-    let tok = Arc::new(PlainTokenizer::from_file(&tok_path)?);
-    let warm_prompt = tok.encode(
-        "<|im_start|>system
+/// What runs Qwen3-ASR: its files and the engine's limits. `serve-asr` takes them as `--gguf`,
+/// `--mmproj`, ...; `serve` as `--asr-gguf`, `--asr-mmproj`, ... (see [`AsrService`]).
+pub(crate) struct AsrOpts {
+    text: PathBuf,
+    mmproj: PathBuf,
+    tok_path: PathBuf,
+    max_batch: usize,
+    default_max_new: usize,
+    kv_rows: usize,
+    kv_format: velox_core::KvFormat,
+    model_id: String,
+}
+
+impl AsrOpts {
+    /// The options under `prefix` (`""` or `"asr-"`); None when `--{prefix}gguf` is absent,
+    /// empty or "none".
+    pub(crate) fn from_args(a: &Args, prefix: &str) -> Result<Option<Self>> {
+        let key = |k: &str| format!("{prefix}{k}");
+        let Some(text) = a.get(&key("gguf")).filter(|p| !p.is_empty() && *p != "none") else {
+            return Ok(None);
+        };
+        let need = |k: &str| {
+            a.get(&key(k)).map(PathBuf::from).ok_or_else(|| {
+                Error::Config(format!("--{} is required with --{}", key(k), key("gguf")))
+            })
+        };
+        Ok(Some(AsrOpts {
+            text: PathBuf::from(text),
+            mmproj: need("mmproj")?,
+            tok_path: need("tokenizer")?,
+            max_batch: a.parse(&key("max-batch"), MAX_BATCH)?,
+            default_max_new: a.parse(&key("max-tokens"), 512)?,
+            // KV bytes per row are layers * 2 * kv_heads * KvFormat::row_bytes(head_dim): for
+            // 1.7B, fp8 (K Hadamard-rotated, E4M3 with one scale per row) 63 KB, f32 224 KB. fp8
+            // keeps accuracy (LibriSpeech test-clean WER 1.91% vs 1.89% f32) and its attention is
+            // faster; nvfp4 does not (7.3%, see docs/qwen3_asr.md).
+            kv_rows: a.parse(&key("kv-rows"), 8192)?,
+            kv_format: velox_core::KvFormat::parse(a.get(&key("kv-format")).unwrap_or("fp8"))?,
+            model_id: a.get(&key("model-id")).unwrap_or(MODEL_NAME).to_string(),
+        }))
+    }
+}
+
+/// Qwen3-ASR on its own engine thread, which binds the device and owns the model, its KV pool and
+/// workspaces; requests reach it through a channel. `serve-asr` puts it behind its own HTTP
+/// server; `serve --asr-gguf` beside the chat model in the same process (one CUDA context, no
+/// second set of workspaces), as a [`velox_serve::SideService`].
+pub(crate) struct AsrService {
+    tx: Mutex<Sender<Job>>,
+    tok: Arc<PlainTokenizer>,
+    mel: Arc<MelFrontend>,
+    default_max_new: usize,
+    model_id: String,
+    engine: std::thread::JoinHandle<()>,
+}
+
+impl AsrService {
+    /// Loads the model on a new engine thread and returns once it is warmed up.
+    pub(crate) fn start(sel: Selected, o: AsrOpts) -> Result<Self> {
+        let tok = Arc::new(PlainTokenizer::from_file(&o.tok_path)?);
+        let warm_prompt = tok.encode(
+            "<|im_start|>system
 <|im_end|>
 <|im_start|>user
 <|audio_start|><|audio_pad|><|audio_end|><|im_end|>
 <|im_start|>assistant
 language English<asr_text>",
-    )?;
-    let mel = Arc::new(MelFrontend::new());
-    let (tx, rx) = mpsc::channel::<Job>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-    std::thread::scope(|sc| -> Result<ExitCode> {
-        let engine = sc.spawn(move || {
-            let sel = match crate::select::backend(a) {
-                Ok(s) => s,
-                Err(e) => {
+        )?;
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let (text, mmproj, max_batch, kv_rows, kv_format) =
+            (o.text, o.mmproj, o.max_batch, o.kv_rows, o.kv_format);
+        let engine = std::thread::Builder::new()
+            .name("asr-engine".into())
+            .spawn(move || {
+                let r = match sel {
+                    Selected::Cpu(b) => engine(
+                        &b, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
+                        &ready_tx,
+                    ),
+                    #[cfg(feature = "cuda")]
+                    Selected::Cuda(b) => engine(
+                        &b, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
+                        &ready_tx,
+                    ),
+                };
+                if let Err(e) = r {
+                    eprintln!("asr engine stopped: {e}");
                     let _ = ready_tx.send(Err(e));
-                    return;
                 }
-            };
-            let r = match sel {
-                Selected::Cpu(b) => engine(
-                    &b,
-                    &text,
-                    &mmproj,
-                    rx,
-                    max_batch,
-                    kv_rows,
-                    kv_format,
-                    warm_prompt.clone(),
-                    &ready_tx,
-                ),
-                #[cfg(feature = "cuda")]
-                Selected::Cuda(b) => engine(
-                    &b,
-                    &text,
-                    &mmproj,
-                    rx,
-                    max_batch,
-                    kv_rows,
-                    kv_format,
-                    warm_prompt.clone(),
-                    &ready_tx,
-                ),
-            };
-            if let Err(e) = r {
-                eprintln!("engine stopped: {e}");
-                let _ = ready_tx.send(Err(e));
-            }
-        });
+            })
+            .map_err(|e| Error::Backend(format!("asr engine thread: {e}")))?;
         ready_rx
             .recv()
-            .map_err(|_| Error::Backend("engine exited during load".into()))??;
-        let listener = TcpListener::bind((host.as_str(), port))
-            .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
-        eprintln!(
-            "serve-asr listening on {host}:{port} (max batch {max_batch}) | {}",
-            velox_serve::build_info::describe()
-        );
-        for stream in listener.incoming() {
-            if engine.is_finished() {
-                break;
-            }
-            let Ok(stream) = stream else { continue };
-            let (tx, tok, mel) = (tx.clone(), tok.clone(), mel.clone());
-            std::thread::spawn(move || {
-                let _ = connection(stream, &tx, &tok, &mel, default_max_new);
-            });
+            .map_err(|_| Error::Backend("asr engine exited during load".into()))??;
+        Ok(AsrService {
+            tx: Mutex::new(tx),
+            tok,
+            mel: Arc::new(MelFrontend::new()),
+            default_max_new: o.default_max_new,
+            model_id: o.model_id,
+            engine,
+        })
+    }
+
+    /// Whether the engine thread has ended (a device error): nothing more can be served.
+    fn stopped(&self) -> bool {
+        self.engine.is_finished()
+    }
+
+    /// One chat completion request (see [`chat`]).
+    fn complete(&self, req: &Value) -> std::result::Result<Value, (u16, String)> {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        chat(req, &tx, &self.tok, &self.mel, self.default_max_new, &self.model_id)
+    }
+}
+
+impl velox_serve::SideService for AsrService {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn lost(&self) -> Option<String> {
+        self.stopped().then(|| "the speech recognition engine stopped".to_string())
+    }
+
+    fn chat(&self, request: &Value) -> std::result::Result<Value, velox_serve::ApiError> {
+        if self.stopped() {
+            return Err(velox_serve::ApiError::internal("the speech recognition engine stopped"));
         }
-        Ok(ExitCode::FAILURE)
-    })
+        self.complete(request).map_err(|(code, msg)| match code {
+            400 => velox_serve::ApiError::invalid(msg),
+            _ => velox_serve::ApiError::internal(msg),
+        })
+    }
+}
+
+pub fn run(a: &Args) -> Result<ExitCode> {
+    let host = a.get("host").unwrap_or("0.0.0.0").to_string();
+    let port: u16 = a.parse("port", 8080)?;
+    let o = AsrOpts::from_args(a, "")?
+        .ok_or_else(|| Error::Config("--gguf is required".into()))?;
+    let max_batch = o.max_batch;
+    let svc = Arc::new(AsrService::start(crate::select::backend(a)?, o)?);
+    let listener = TcpListener::bind((host.as_str(), port))
+        .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
+    eprintln!(
+        "serve-asr listening on {host}:{port} (max batch {max_batch}) | {}",
+        velox_serve::build_info::describe()
+    );
+    for stream in listener.incoming() {
+        if svc.stopped() {
+            break;
+        }
+        let Ok(stream) = stream else { continue };
+        let svc = svc.clone();
+        std::thread::spawn(move || {
+            let _ = connection(stream, &svc);
+        });
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 /// KV rows reserved for a request's output: ASR output is bounded by the audio (about 3 tokens
@@ -739,13 +811,7 @@ fn respond(s: &mut TcpStream, code: u16, body: &Value, keep_alive: bool) -> std:
     s.flush()
 }
 
-fn connection(
-    stream: TcpStream,
-    tx: &Sender<Job>,
-    tok: &PlainTokenizer,
-    mel: &MelFrontend,
-    default_max_new: usize,
-) -> std::io::Result<()> {
+fn connection(stream: TcpStream, svc: &AsrService) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut out = stream.try_clone()?;
     let mut r = BufReader::new(stream);
@@ -755,10 +821,12 @@ fn connection(
             ("GET", "/version") => (200, velox_serve::build_info::json()),
             ("GET", "/v1/models") => (
                 200,
-                json!({"object": "list", "data": [{"id": MODEL_NAME, "object": "model"}]}),
+                json!({"object": "list", "data": [{"id": svc.model_id, "object": "model"}]}),
             ),
             ("POST", "/v1/chat/completions") => {
-                match chat(&req.body, tx, tok, mel, default_max_new) {
+                let parsed = serde_json::from_slice::<Value>(&req.body)
+                    .map_err(|e| (400u16, format!("invalid JSON: {e}")));
+                match parsed.and_then(|v| svc.complete(&v)) {
                     Ok(v) => (200, v),
                     Err((code, msg)) => (code, json!({"error": {"message": msg, "code": code}})),
                 }
@@ -785,14 +853,14 @@ fn text_of(content: &Value) -> String {
 }
 
 fn chat(
-    body: &[u8],
+    req: &Value,
     tx: &Sender<Job>,
     tok: &PlainTokenizer,
     mel: &MelFrontend,
     default_max_new: usize,
+    model_id: &str,
 ) -> std::result::Result<Value, (u16, String)> {
     let bad = |m: String| (400u16, m);
-    let req: Value = serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
     let messages = req["messages"]
         .as_array()
         .ok_or_else(|| bad("messages must be an array".into()))?;
@@ -885,7 +953,7 @@ fn chat(
         "id": format!("chatcmpl-velox-asr-{created}"),
         "object": "chat.completion",
         "created": created,
-        "model": MODEL_NAME,
+        "model": model_id,
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": format!("{prefix}{text}")},
