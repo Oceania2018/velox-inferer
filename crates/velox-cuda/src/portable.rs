@@ -745,6 +745,7 @@ extern "C" {
         pos0: i64,
         format: i32,
         norm: f32,
+        params: *const i64,
     ) -> i32;
     fn velox_portable_qk_norm_rope_kvq(
         qkv: *const f32,
@@ -2541,6 +2542,16 @@ pub fn kv_load(
     s: KvStoreShape,
 ) -> Result<()> {
     check::kv_load(k_cache.len(), v_cache.len(), k.len(), v.len(), &s)?;
+    // Inside a graph step the source rows are per-call values, as kv_store's destination: one
+    // recording decodes whichever cache a replay names (DSpine's context rings of any sequence).
+    let Some(params) = graph_params(&[
+        s.pos0 as i64,
+        k_cache.as_ptr() as i64,
+        v_cache.as_ptr() as i64,
+    ])?
+    else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above.
     status(
         unsafe {
@@ -2555,6 +2566,7 @@ pub fn kv_load(
                 s.pos0 as i64,
                 kv_format_code(s.format),
                 hadamard_norm(s.head_dim),
+                params,
             )
         },
         "portable kv_load",
