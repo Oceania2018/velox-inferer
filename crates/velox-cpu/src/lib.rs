@@ -746,6 +746,25 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn snake_beta(
+        &self,
+        x: &mut Vec<f32>,
+        alpha: &Vec<f32>,
+        inv_beta: &Vec<f32>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        check::snake_beta(x.len(), alpha.len(), inv_beta.len(), rows, dim)?;
+        for r in 0..rows {
+            for c in 0..dim {
+                let v = f64::from(x[r * dim + c]);
+                let s = (v * f64::from(alpha[c])).sin();
+                x[r * dim + c] = (v + f64::from(inv_beta[c]) * s * s) as f32;
+            }
+        }
+        Ok(())
+    }
+
     fn gelu(&self, x: &mut Vec<f32>, len: usize, kind: GeluKind) -> Result<()> {
         check::elementwise("gelu", &[x.len()], len)?;
         for v in &mut x[..len] {

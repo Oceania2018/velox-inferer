@@ -1242,6 +1242,17 @@ pub trait CudaKernels: Send + Sync {
         portable::add_bias(x, bias, rows, dim)
     }
 
+    fn snake_beta(
+        &self,
+        x: &mut CudaBuffer,
+        alpha: &CudaBuffer,
+        inv_beta: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        portable::snake_beta(x, alpha, inv_beta, rows, dim)
+    }
+
     fn gelu(&self, x: &mut CudaBuffer, len: usize, kind: GeluKind) -> Result<()> {
         portable::gelu(x, len, kind)
     }
@@ -4676,6 +4687,20 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::add_bias(x.len, bias.len, rows, dim)?;
         self.timed("add_bias", || self.kernels.add_bias(x, bias, rows, dim))
+    }
+
+    fn snake_beta(
+        &self,
+        x: &mut CudaBuffer,
+        alpha: &CudaBuffer,
+        inv_beta: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        check::snake_beta(x.len, alpha.len, inv_beta.len, rows, dim)?;
+        self.timed("snake_beta", || {
+            self.kernels.snake_beta(x, alpha, inv_beta, rows, dim)
+        })
     }
 
     fn gelu(&self, x: &mut CudaBuffer, len: usize, kind: GeluKind) -> Result<()> {
