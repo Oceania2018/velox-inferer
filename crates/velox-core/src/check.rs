@@ -142,6 +142,17 @@ pub fn add_bias(x: usize, bias: usize, rows: usize, dim: usize) -> Result<()> {
     need("add_bias bias", bias, dim)
 }
 
+pub fn snake_beta(x: usize, alpha: usize, inv_beta: usize, rows: usize, dim: usize) -> Result<()> {
+    if rows == 0 || dim == 0 {
+        return Err(Error::Shape(
+            "snake_beta rows and dim must be non-zero".into(),
+        ));
+    }
+    need("snake_beta x", x, product(&[rows, dim])?)?;
+    need("snake_beta alpha", alpha, dim)?;
+    need("snake_beta inv_beta", inv_beta, dim)
+}
+
 pub fn rope_positions(x: usize, positions: &[u32], s: &RopePosShape) -> Result<()> {
     let pairs = s.rotary_dim / 2;
     if s.rotary_dim == 0

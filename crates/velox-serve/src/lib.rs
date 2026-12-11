@@ -73,6 +73,11 @@ pub trait SideService: Send + Sync {
     fn model_id(&self) -> &str;
     /// Answers one chat completion request (non-streaming) addressed to this model.
     fn chat(&self, request: &Value) -> Result<Value, ApiError>;
+    /// Answers one OpenAI `POST /v1/audio/speech` request: the audio bytes and their content
+    /// type. `None` when this model does not synthesize speech.
+    fn speech(&self, _request: &Value) -> Option<Result<(Vec<u8>, &'static str), ApiError>> {
+        None
+    }
     /// Why it can no longer serve, if it can't (as [`ChatEngine::lost`]: `GET /health` answers
     /// 503 and the process exits after the current response, for the restart policy).
     fn lost(&self) -> Option<String> {
@@ -826,6 +831,32 @@ impl Server {
         (request["model"].as_str() == Some(side.model_id())).then_some((side, request))
     }
 
+    /// `POST /v1/audio/speech`: the side model the request's `model` names, else the first that
+    /// synthesizes speech.
+    fn speech(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+        let request: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return respond_json(w, 400, &ApiError::invalid(format!("invalid JSON: {e}")).body()),
+        };
+        let named = request["model"].as_str();
+        let mut order: Vec<&Arc<dyn SideService>> =
+            self.side.iter().filter(|s| Some(s.model_id()) == named).collect();
+        order.extend(self.side.iter().filter(|s| Some(s.model_id()) != named));
+        for s in order {
+            if let Some(r) = s.speech(&request) {
+                return match r {
+                    Ok((audio, content_type)) => respond(w, 200, content_type, &audio),
+                    Err(e) => respond_json(w, e.status, &e.body()),
+                };
+            }
+        }
+        respond_json(
+            w,
+            404,
+            &json!({"error": {"message": "no speech synthesis model is served here", "type": "invalid_request_error", "code": "model_not_found"}}),
+        )
+    }
+
     fn route(&self, w: &mut TcpStream, req: &Request) -> std::io::Result<()> {
         if req.method == "POST" && req.path == "/v1/chat/completions" {
             if let Some((side, request)) = self.side_request(&req.body) {
@@ -881,6 +912,7 @@ impl Server {
                 self.engine.idle();
                 r
             }
+            ("POST", "/v1/audio/speech") => self.speech(w, &req.body),
             ("POST", "/v1/slots/reserve") => self.slot_reserve(w, &req.body),
             ("POST", "/v1/slots/release") => self.slot_release(w, &req.body),
             ("GET", "/v1/slots") => match self.engine.slot_status() {
