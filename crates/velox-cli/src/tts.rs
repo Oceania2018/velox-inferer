@@ -10,7 +10,9 @@ use std::time::Instant;
 
 use velox_core::{Backend, Error, KvFormat, Result};
 use velox_frontend::PlainTokenizer;
-use velox_models::qwen3_tts::{CodecWorkspace, GenTrace, Precision, Qwen3Tts, Sampling, Voice};
+use velox_models::qwen3_tts::{
+    CodecWorkspace, GenTrace, Precision, Qwen3Tts, Sampling, TtsState, Voice, STREAM_CONTEXT,
+};
 
 use crate::args::Args;
 use crate::select::Selected;
@@ -141,14 +143,58 @@ fn tts<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
         sub_temperature: a.parse("temperature", 0.9)?,
         repetition_penalty: a.parse("repetition-penalty", 1.05)?,
         streaming: a.get("streaming").is_some_and(|v| v != "0" && v != "false"),
+        stream_context: a.parse("stream-context", STREAM_CONTEXT)?,
         ..Sampling::default()
     };
     let repeat: usize = a.parse("repeat", 1)?;
+    let stream = a.get("stream").is_some_and(|v| v != "0" && v != "false");
+    let mut st = TtsState::default();
     for run in 0..repeat {
         let mut tr = GenTrace::default();
-        let s = m.synthesize(b, &ids, &voice, &sp, dump.is_some().then_some(&mut tr))?;
+        let t = Instant::now();
+        let mut first: Option<std::time::Duration> = None;
+        let mut chunks = 0;
+        let mut on_audio = |_: &[f32]| {
+            first.get_or_insert_with(|| t.elapsed());
+            chunks += 1;
+            true
+        };
+        let s = m.synthesize(
+            b,
+            &mut st,
+            &ids,
+            &voice,
+            &sp,
+            dump.is_some().then_some(&mut tr),
+            stream.then_some(&mut on_audio as &mut dyn FnMut(&[f32]) -> bool),
+        )?;
         let secs = s.wav.len() as f64 / f64::from(s.sample_rate);
         let total = s.prefill + s.generate + s.vocode;
+        if let Some(f) = first {
+            // How far the chunked (streamed) audio is from one decode of all the codes.
+            let whole = m
+                .codec()
+                .decode(b, &mut CodecWorkspace::default(), &s.codes)?;
+            let diff = whole
+                .iter()
+                .zip(&s.wav)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            let (sig, err) = whole
+                .iter()
+                .zip(&s.wav)
+                .fold((0f64, 0f64), |(sg, er), (x, y)| {
+                    (sg + f64::from(*x).powi(2), er + f64::from(x - y).powi(2))
+                });
+            let snr = 10.0 * (sig / err.max(1e-30)).log10();
+            println!(
+                "run {run}: stream {chunks} chunks (context {}), first audio after {:.1} ms; streamed vs whole decode: SNR {snr:.1} dB, max diff {diff:.2e} ({} vs {} samples)",
+                sp.stream_context,
+                f.as_secs_f64() * 1e3,
+                s.wav.len(),
+                whole.len()
+            );
+        }
         println!(
             "run {run}: {} text tokens -> {} frames, {secs:.2} s audio | prefill {:.1} ms | generate {:.1} ms ({:.1} ms/frame) | vocode {:.1} ms | total {:.1} ms = {:.1}x realtime",
             ids.len(),
