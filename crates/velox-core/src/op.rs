@@ -71,6 +71,7 @@ pub enum Op {
     SigmoidScaleRowsAdd,
     RmsNormSigmoidGated,
     NormRope,
+    SnakeBeta,
 }
 
 impl Op {
@@ -139,6 +140,7 @@ impl Op {
         Op::SigmoidScaleRowsAdd,
         Op::RmsNormSigmoidGated,
         Op::NormRope,
+        Op::SnakeBeta,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -207,6 +209,7 @@ impl Op {
             Op::SigmoidScaleRowsAdd => "sigmoid_scale_rows_add",
             Op::RmsNormSigmoidGated => "rms_norm_sigmoid_gated",
             Op::NormRope => "norm_rope",
+            Op::SnakeBeta => "snake_beta",
         }
     }
 }
