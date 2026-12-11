@@ -110,7 +110,11 @@ COMMANDS:
   import-hf               Qwen3.5/3.6 Hugging Face checkpoint (safetensors; BF16, compressed-tensors
                           FP8 / NVFP4) text stack, MTP head, tokenizer and chat template -> .vi
       --hf-dir <dir> --output <.vi>
-  import-dspine           DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
+  import-dflash           DFlash2 drafter checkpoint alone (HF DFlash2DraftModel) -> a .vi with only the
+                          dflash2 component, sized for --target's text (compose --take-components
+                          dflash2 --match 'dflash2/*' --replace 'dflash2/*' puts it in)
+      --dir <dir> --target <.vi> --output <.vi> [--nvfp4 true] (MLP matrices as NVFP4)
+  import-dspine          DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
@@ -282,6 +286,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-gguf") => weights::import_gguf(a),
         Some("import-qwen4-gguf") => weights::import_qwen4_gguf(a),
         Some("import-hf") => weights::import_hf(a),
+        Some("import-dflash") => weights::import_dflash(a),
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("clip-check") => clip::run(a),

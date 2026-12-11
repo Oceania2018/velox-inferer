@@ -227,6 +227,54 @@ pub fn import_hf(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `velox import-dflash`: a DFlash2 drafter checkpoint alone -> a `.vi` with the `dflash2`
+/// component, sized for `--target`'s text component (to compose into it).
+pub fn import_dflash(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let target = open(required(a, "target")?)?;
+    let text = target
+        .components()
+        .get("text")
+        .and_then(|c| c.get("config"))
+        .ok_or_else(|| Error::Config("--target has no text component".into()))?;
+    // Qwen4 nests the text fields under text_config in some checkpoints.
+    let tc = text.get("text_config").unwrap_or(text);
+    let field = |k: &str| -> Result<usize> {
+        tc.get(k)
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .ok_or_else(|| Error::Config(format!("--target text config has no {k}")))
+    };
+    let (hidden, layers, vocab) = (
+        field("hidden_size")?,
+        field("num_hidden_layers")?,
+        field("vocab_size")?,
+    );
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::hf::import_dflash(
+        dir,
+        output,
+        hidden,
+        layers,
+        vocab,
+        a.get("nvfp4").is_some(),
+        &mut |line| eprintln!("[import] {line}"),
+    )?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    open(&output.to_string_lossy())?;
+    println!(
+        "wrote {} ({:.2} GB, {} bindings; target hidden {hidden}, {layers} layers, vocab {vocab}) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.bindings,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn import_dspine(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "dir")?);
     let output = Path::new(required(a, "output")?);

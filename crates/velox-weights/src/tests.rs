@@ -371,6 +371,43 @@ fn composes_taken_component() {
 }
 
 #[test]
+fn composes_a_replacement_component() {
+    let t = TempDir::new("replace-comp");
+    // The base has a drafter already (an old one, with a binding the new one lacks).
+    let base = Artifact::open(write_ninfer(&t.0, |d| {
+        d["components"]["drafter"] = json!({"config": {"name": "old"}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+        d["bindings"]["drafter/head"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let alt_dir = t.0.join("alt");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let alt = Artifact::open(write_ninfer(&alt_dir, |d| {
+        d["components"]["drafter"] = json!({"config": {"name": "new"}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let s = ComposeSpec {
+        pick: &|n| n.starts_with("drafter/"),
+        replace: &|n| n.starts_with("drafter/"),
+        drop: &|n| n == "drafter/head",
+        drop_components: &["drafter"],
+        take_components: &["drafter"],
+        suffix: "d",
+    };
+    // Taking it without dropping it is refused; taking and dropping it replaces it.
+    let out = t.0.join("refused.vi");
+    let keep = ComposeSpec { drop_components: &[], ..s };
+    assert!(compose_alternates(&base, &alt, &keep, &out, DEFAULT_PART_LIMIT).is_err());
+    let out = t.0.join("replaced.vi");
+    compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
+    let c = Artifact::open(&out).unwrap();
+    assert_eq!(c.components()["drafter"]["config"]["name"], "new");
+    assert_eq!(c.directory["bindings"]["drafter/proj"]["object"], "d/w.norm");
+    assert!(c.directory["bindings"].get("drafter/head").is_none());
+}
+
+#[test]
 fn extracts_binding_packs_and_a_lone_vision_tower() {
     let t = TempDir::new("extract");
     // The fixture's mtp component stands in for a vision tower: rename it, targeting text.
