@@ -1,0 +1,118 @@
+# Qwen3-TTS (12 Hz, CustomVoice)
+
+velox runs Qwen3-TTS-12Hz-0.6B-CustomVoice (and the 1.7B, same code) straight from the Hugging
+Face checkpoint directory: `config.json`, `model.safetensors`, `speech_tokenizer/{config.json,
+model.safetensors}`, plus a Qwen2 BPE `tokenizer.json` (the Qwen3-ASR one has the same vocabulary
+and merges). Code: `crates/velox-models/src/qwen3_tts/`; CLI `velox tts`; in-process service
+`velox serve --tts-model-dir`.
+
+## Pipeline
+
+1. **Text.** `text_projection(text_embedding(id))`: the 152 K x 2048 BF16 table (622 MB) stays in
+   host memory and only the prompt's rows are uploaded; fc1 2048→2048 + bias, SiLU, fc2 2048→1024.
+2. **Talker** (Qwen3 dense, 28 layers, hidden 1024, 16 q / 8 kv heads x 128, q/k RMS norm, rope
+   1e6; its interleaved MRoPE reduces to plain RoPE for text positions). Each step emits code
+   group 0 of one 80 ms frame from `codec_head` (3072 classes).
+3. **Code predictor** (5 layers, same widths), run afresh per frame: prefill
+   `[talker post-norm hidden, codec_embedding(code0)]`, then one row per code; `lm_head[g-1]`
+   emits group g and `codec_embedding[g-1]` (predictor's) embeds it for the next step.
+4. **Next talker input** = `codec_embedding(code0) + Σ predictor embeddings of codes 1..15`
+   + the next trailing text row, or `tts_pad` once the text is used up.
+5. **Codec decoder** (speech tokenizer, 24 kHz, 1920 samples per frame): RVQ codebooks
+   (`embedding_sum / max(cluster_usage, 1e-5)`), output projections, causal conv k3,
+   8-layer transformer (512 wide, sliding window 72, layer scales folded into o / down), two x2
+   transposed-conv + ConvNeXt stages, then conv k7 and four SnakeBeta / transposed conv / 3
+   dilated residual unit blocks (rates 8, 5, 4, 3), SnakeBeta, conv k7 → 1, clamp. Decoded in
+   chunks of 300 frames with 25 frames of left context, as the reference does.
+
+Everything is time-major. A causal conv is an im2col (`copy2d` per tap) and one `linear`; a
+depthwise conv is a block-diagonal matrix; a transposed conv of stride s and kernel 2s is two
+`linear`s (taps 0..s on row t, taps s..2s on row t-1). The decoder conv stack runs in tiles of 64
+rows (50 Hz) with 32 rows of left context (its receptive field is ~20), so tiling is exact. One
+new op: `snake_beta` (`x + inv_beta · sin²(alpha · x)`, alpha and inv_beta mapped at load).
+
+## Prompt
+
+`<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`; `te(id)` is the projected
+text row, `ce(id)` the talker's codec embedding.
+
+| rows | text part | + codec part |
+|---|---|---|
+| 0-2 | te(`<|im_start|>`), te(`assistant`), te(`\n`) | — |
+| 3.. | te(tts_pad) | ce(think), ce(think_bos), ce(language), ce(think_eos), ce(speaker) |
+| next | te(tts_bos) | ce(codec_pad) |
+
+With `language` auto the think tags become nothink, think_bos, think_eos (one row fewer); dialect
+speakers (eric, dylan) asked for Chinese or auto use their dialect's id as the language. Then:
+
+- **non-streaming** (the default, as `generate_custom_voice`): te(text[i]) + ce(codec_pad) for
+  every text token, te(tts_eos) + ce(codec_pad), te(tts_pad) + ce(codec_bos); every frame adds
+  te(tts_pad).
+- **streaming** (`Sampling::streaming`): te(text[0]) + ce(codec_bos); frame j adds te(text[j+1]),
+  then te(tts_eos), then te(tts_pad). Greedy decoding can loop on this layout (the reference
+  does too: English hit 600 frames without EOS).
+
+## Sampling
+
+Talker, as the checkpoint's generation config: repetition penalty 1.05 over the code-0 ids
+generated so far (not the prompt), codec ids 2048-3071 suppressed except EOS 2150, EOS masked for
+the first two frames, then top-k 50 at temperature 0.9. Code predictor: top-k 50 at 0.9 and no
+other processor. Generation stops when code 0 is EOS (that frame is dropped).
+
+## Verification
+
+`velox tts --dump <dir>` writes the prompt rows, the first talker logits, the frame-0 predictor
+logits, codes and waveform; the reference dumps come from the unmodified `qwen-tts` 0.1.1 package
+on CPU in FP32 (hooks only). With `--precision exact` (BF16 weights as stored, F32 codec, F32 KV),
+greedy, on the RTX 5090:
+
+| case | prompt rows | talker logits rel | predictor logits rel | codes | waveform rel |
+|---|---|---|---|---|---|
+| zh (vivian) | 23, 1.6e-8 | ≤ 5.6e-7 | ≤ 2.5e-6, argmax 15/15 | 70/70 frames identical | 5.7e-6 |
+| en (ryan) | 24, 1.8e-8 | ≤ 1.1e-6 | ≤ 1.7e-6, argmax 15/15 | 61/61 frames identical | 5.2e-6 |
+
+The codec alone on the reference codes: F32 rel 5.7e-6, BF16 rel 1.6e-2 (correlation 0.99998).
+
+## Precision and memory
+
+`--precision` (`--tts-precision` in serve) picks the talker / predictor matrix format; heads, text
+projection and embeddings stay BF16, the codec BF16 (F32 for `exact`). `--kv-format`
+(`--tts-kv-format`) picks the KV cache format (f32, bf16, fp8, nvfp4).
+
+Measured on the RTX 5090 (generic main build, 0.6B): device weights, talker logits error at the
+first step against the FP32 reference, and Qwen3-ASR transcripts of the output (greedy zh / en
+golden sentences, plus four sampled sentences zh / en / poem).
+
+| weights | device weights | talker step-0 logits rel | ASR CER greedy zh / en | sampled sentences |
+|---|---|---|---|---|
+| exact (BF16 + F32 codec) | 1190 + 515 MB | 5.6e-7 | 0 / 0 | — |
+| bf16 | 1190 + 274 MB | — | 0 / 0 | 4/4 intelligible |
+| **q8** (Q8G32, FP16 scale per 32) | 703 + 274 MB | 9.2e-3 | 0 / 0 | 4/4 intelligible |
+| nvfp4 (weight-only) | 444 + 274 MB | 1.5e-1 | 0 / 0 | English sentence garbled; a poem ran to 27 s |
+
+NVFP4 weights are not reliable for this 0.6B model: the predictor's residual-code logits move by
+up to 90%. Q8 matches BF16 in every check and is the default. KV formats (with q8 weights): f32,
+bf16, fp8 and nvfp4 all give CER 0 on the greedy sentences; nvfp4 (the default) stores a
+talker row in 28 x 8 x 2 x 80 bytes = 36 KB against 229 KB for f32, so a 20 s utterance's
+cache is ~10 MB.
+
+Speed (single request, sampled, 5090 generic build): 20-26 ms per 80 ms frame (talker step +
+15 predictor steps, each with a host round trip for sampling), vocoder ~1 ms per frame, prefill
+~10 ms warm: about 3x faster than real time. The first request after load is slower (~300 ms of
+first-use kernel loading in prefill).
+
+## Serving
+
+`velox serve ... --tts-model-dir <dir> [--tts-precision q8] [--tts-kv-format nvfp4]` (both the
+defaults) loads the
+model on its own engine thread before the chat engine (so `--vram-budget-mib` counts it) and
+answers OpenAI `POST /v1/audio/speech`:
+
+```json
+{"model": "qwen3-tts-0.6b", "input": "你好。", "voice": "vivian", "language": "chinese",
+ "response_format": "wav", "seed": 1, "temperature": 0.9}
+```
+
+`voice` is a CustomVoice speaker (default vivian), `language` a config language or auto (default),
+`response_format` wav (default) or pcm (16-bit 24 kHz mono), `temperature` ≤ 0 is greedy.
+Requests are synthesized one at a time. Input is capped at 2,000 characters.
