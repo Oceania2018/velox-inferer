@@ -72,6 +72,8 @@ pub enum Op {
     RmsNormSigmoidGated,
     NormRope,
     SnakeBeta,
+    SampleTo,
+    RepetitionPenaltyIds,
 }
 
 impl Op {
@@ -141,6 +143,8 @@ impl Op {
         Op::RmsNormSigmoidGated,
         Op::NormRope,
         Op::SnakeBeta,
+        Op::SampleTo,
+        Op::RepetitionPenaltyIds,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -210,6 +214,8 @@ impl Op {
             Op::RmsNormSigmoidGated => "rms_norm_sigmoid_gated",
             Op::NormRope => "norm_rope",
             Op::SnakeBeta => "snake_beta",
+            Op::SampleTo => "sample_to",
+            Op::RepetitionPenaltyIds => "repetition_penalty_ids",
         }
     }
 }

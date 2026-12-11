@@ -400,6 +400,36 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.argmax_to(x, limit, dst, dst_offset)
         })
     }
+    fn sample_to(
+        &self,
+        x: &B::Buffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("sample_to", || {
+            self.inner
+                .sample_to(x, limit, k, temperature, seed, counter, dst, dst_offset)
+        })
+    }
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut B::Buffer,
+        len: usize,
+        ids: &B::Buffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        self.time("repetition_penalty_ids", || {
+            self.inner
+                .repetition_penalty_ids(x, len, ids, offset, count, penalty)
+        })
+    }
     fn fetch_u32_begin(&self, src: &B::Buffer, offset: usize, slot: usize) -> Result<()> {
         self.inner.fetch_u32_begin(src, offset, slot)
     }

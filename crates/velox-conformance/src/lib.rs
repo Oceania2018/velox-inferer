@@ -1483,6 +1483,88 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `sample_to` must draw the candidate the CPU reference draws for each counter. Kernels may
+    /// round the Gumbel score differently in the last bit, so the error is how far the chosen
+    /// candidate's reference score falls below the best one's (0 when they agree); a choice outside
+    /// the top k is NaN.
+    fn sample_to(&mut self, limit: usize, k: usize, temperature: f32) -> Result<()> {
+        let mut x = self.rng.vec(limit + 3, 3.0);
+        x[2] = f32::NAN;
+        x[limit / 2] = f32::NEG_INFINITY;
+        let top = CpuBackend
+            .top_k(&x, 1, x.len(), limit, k)?
+            .pop()
+            .unwrap_or_default();
+        let inv_t = 1.0 / temperature;
+        let seed = 0x5eed_u64;
+        let xd = self.b.upload(&x)?;
+        let mut slot = self.b.upload(&[0.0f32; 4])?;
+        let mut worst = 0f32;
+        for counter in 0..16u64 {
+            self.b
+                .sample_to(&xd, limit, k, temperature, seed, counter, &mut slot, 2)?;
+            let got = fetch(self.b, &slot, 4)?[2].to_bits();
+            let score = |i: u32| {
+                let v = top.iter().find(|c| c.0 == i).map(|c| c.1);
+                v.map(|v| {
+                    velox_core::rng::gumbel_score(
+                        v,
+                        inv_t,
+                        velox_core::rng::counter_uniform(seed, counter, i),
+                    )
+                })
+            };
+            let best = top
+                .iter()
+                .filter_map(|c| score(c.0))
+                .fold(f32::NEG_INFINITY, f32::max);
+            worst = match score(got) {
+                Some(s) if best.is_finite() => worst.max(best - s),
+                Some(_) => worst,
+                None => f32::NAN,
+            };
+        }
+        self.record(
+            format!("sample_to limit={limit} k={k} t={temperature}"),
+            Some(Op::SampleTo),
+            &[worst],
+            &[0.0],
+            1e-4,
+        );
+        Ok(())
+    }
+
+    /// `repetition_penalty_ids` must match the reference exactly: duplicates penalized once,
+    /// ids at or past `len` ignored, values past `len` untouched.
+    fn repetition_penalty_ids(&mut self, len: usize, count: usize) -> Result<()> {
+        let x = self.rng.vec(len + 5, 2.0);
+        let ids: Vec<f32> = (0..count + 2)
+            .map(|i| {
+                let id = match i % 5 {
+                    0 => (i * 7) % len,
+                    1 => len + i,
+                    _ => (i * 13) % (len / 4).max(1),
+                };
+                f32::from_bits(id as u32)
+            })
+            .collect();
+        let mut want = x.clone();
+        CpuBackend.repetition_penalty_ids(&mut want, len, &ids, 2, count, 1.05)?;
+        let mut xd = self.b.upload(&x)?;
+        let idd = self.b.upload(&ids)?;
+        self.b
+            .repetition_penalty_ids(&mut xd, len, &idd, 2, count, 1.05)?;
+        let got = fetch(self.b, &xd, x.len())?;
+        self.record(
+            format!("repetition_penalty_ids len={len} count={count}"),
+            Some(Op::RepetitionPenaltyIds),
+            &got,
+            &want,
+            0.0,
+        );
+        Ok(())
+    }
+
     /// `embed_from` must embed ids held in a device buffer (at an offset, as `argmax_to` leaves
     /// them) exactly as `embed` embeds them from the host.
     fn embed_from(&mut self, fmt: WeightFormat, n: usize, k: usize, ids: &[u32]) -> Result<()> {
@@ -4513,6 +4595,13 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.argmax_to(248_320, 248_077, false)?;
     s.argmax_to(5000, 4097, true)?;
     s.argmax_to(50, 50, false)?;
+    s.sample_to(3072, 50, 0.9)?;
+    s.sample_to(2048, 50, 0.9)?;
+    s.sample_to(4096, 256, 1.3)?;
+    s.sample_to(37, 5, 0.5)?;
+    s.repetition_penalty_ids(3072, 300)?;
+    s.repetition_penalty_ids(4096, 0)?;
+    s.repetition_penalty_ids(17, 40)?;
     s.embed_from(WeightFormat::Q8G32, 64, 256, &[3, 0, 63, 17])?;
     s.embed_from(WeightFormat::Q4G64, 40, 128, &[39, 39, 2])?;
     s.top_k(3, 9000, 5, 8, false)?;

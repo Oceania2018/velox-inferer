@@ -23,7 +23,8 @@ and merges). Code: `crates/velox-models/src/qwen3_tts/`; CLI `velox tts`; in-pro
    8-layer transformer (512 wide, sliding window 72, layer scales folded into o / down), two x2
    transposed-conv + ConvNeXt stages, then conv k7 and four SnakeBeta / transposed conv / 3
    dilated residual unit blocks (rates 8, 5, 4, 3), SnakeBeta, conv k7 → 1, clamp. Decoded in
-   chunks of 300 frames with 25 frames of left context, as the reference does.
+   chunks of 300 frames with 25 frames of left context, as the reference does (streamed chunks:
+   see [Streaming](#streaming)).
 
 Everything is time-major. A causal conv is an im2col (`copy2d` per tap) and one `linear`; a
 depthwise conv is a block-diagonal matrix; a transposed conv of stride s and kernel 2s is two
@@ -59,6 +60,18 @@ generated so far (not the prompt), codec ids 2048-3071 suppressed except EOS 215
 the first two frames, then top-k 50 at temperature 0.9. Code predictor: top-k 50 at 0.9 and no
 other processor. Generation stops when code 0 is EOS (that frame is dropped).
 
+Sampling runs on the device, so a frame never waits for the host: `repetition_penalty_ids`
+(penalty once per distinct id in a device id list) and `sample_to` (Gumbel-max over the top k:
+`argmax_i v_i / t − ln(−ln u_i)`, `u = counter_uniform(seed, counter, i)` from splitmix64, the
+talker at counter `f·16`, predictor group g at `f·16 + g`) write each code straight into the code
+buffer the next embedding reads. The host fetches code 0 asynchronously only to stop at EOS,
+after queueing the frame's predictor. A seed therefore gives the same audio on every backend.
+Sessions and workspaces (`TtsState`) are kept between requests.
+
+Sampling is the model's: the official package also garbles the start of a long paragraph now and
+then (4 of 12 seeds on the 58-token paragraph had a wrong first word, one dropped the first
+sentence; velox: 1 of 12).
+
 ## Verification
 
 `velox tts --dump <dir>` writes the prompt rows, the first talker logits, the frame-0 predictor
@@ -75,9 +88,11 @@ The codec alone on the reference codes: F32 rel 5.7e-6, BF16 rel 1.6e-2 (correla
 
 ## Precision and memory
 
-`--precision` (`--tts-precision` in serve) picks the talker / predictor matrix format; heads, text
-projection and embeddings stay BF16, the codec BF16 (F32 for `exact`). `--kv-format`
-(`--tts-kv-format`) picks the KV cache format (f32, bf16, fp8, nvfp4).
+`--precision` (`--tts-precision` in serve) picks the weight formats: `q8` (the default: Q8G32
+everywhere, codec included), `q8-bf16-codec`, `nvfp4`, `bf16`, `exact`, or
+`<lm>:<heads>:<codec>` from f32, bf16, nvfp4, q4, q5, q6, q8 (lm = talker and predictor
+matrices; heads = output heads, text projection, codec embeddings). `--kv-format`
+(`--tts-kv-format`) picks the KV cache format (f32, bf16, fp8, nvfp4; default nvfp4).
 
 Measured on the RTX 5090 (generic main build, 0.6B): device weights, talker logits error at the
 first step against the FP32 reference, and Qwen3-ASR transcripts of the output (greedy zh / en
@@ -87,8 +102,13 @@ golden sentences, plus four sampled sentences zh / en / poem).
 |---|---|---|---|---|
 | exact (BF16 + F32 codec) | 1190 + 515 MB | 5.6e-7 | 0 / 0 | — |
 | bf16 | 1190 + 274 MB | — | 0 / 0 | 4/4 intelligible |
-| **q8** (Q8G32, FP16 scale per 32) | 703 + 274 MB | 9.2e-3 | 0 / 0 | 4/4 intelligible |
+| q8-bf16-codec (Q8G32 matrices, heads Q8) | 632 + 257 MB | 9.2e-3 | 0 / 0 | 9/9 as below |
+| **q8** (Q8G32 everywhere, FP16 scale per 32) | 632 + 145 MB | 9.2e-3 | 0 / 0 | 9/9, transcripts identical to q8-bf16-codec |
 | nvfp4 (weight-only) | 444 + 274 MB | 1.5e-1 | 0 / 0 | English sentence garbled; a poem ran to 27 s |
+
+The Q8 codec alone, on the reference codes: waveform 35.6 dB from the exact one (BF16 codec
+42.8 dB), and the nine sampled sentences (three seeds of a zh, an en and a poem sentence)
+transcribe identically with either codec.
 
 NVFP4 weights are not reliable for this 0.6B model: the predictor's residual-code logits move by
 up to 90%. Q8 matches BF16 in every check and is the default. KV formats (with q8 weights): f32,
@@ -96,10 +116,21 @@ bf16, fp8 and nvfp4 all give CER 0 on the greedy sentences; nvfp4 (the default) 
 talker row in 28 x 8 x 2 x 80 bytes = 36 KB against 229 KB for f32, so a 20 s utterance's
 cache is ~10 MB.
 
-Speed (single request, sampled, 5090 generic build): 20-26 ms per 80 ms frame (talker step +
-15 predictor steps, each with a host round trip for sampling), vocoder ~1 ms per frame, prefill
-~10 ms warm: about 3x faster than real time. The first request after load is slower (~300 ms of
-first-use kernel loading in prefill).
+Speed (single request, sampled, q8, 5090 generic build, warm): 15.5-21 ms per 80 ms frame
+(talker step + 15 predictor steps, sampling on the device), vocoder ~1.2 ms per frame, prefill
+~12 ms: 5.9 s of English in 1.26-1.64 s, a 23.6 s paragraph in 5.2-5.4 s, 4-4.7x real time.
+The first request after load is slower (first-use kernel loading in prefill).
+
+## Streaming
+
+With a callback (`velox tts --stream 1`, or a streamed request in serve) audio is decoded and
+handed out while frames are still generated: after 4 frames (320 ms), 8 more, then every 16.
+Each chunk is decoded by `Codec::decode_tail` with up to 300 frames of left context that only the
+codec transformer runs over; the convolutional decoder (most of the cost) runs on the new frames
+plus its own tile context. The transformer's 8 layers of 72-frame windows reach back ~570 frames:
+at 25 frames of context the streamed audio was 17 dB from one decode of all the codes (clicks at
+chunk seams), at 100 41 dB, at 300 it equals it (121 dB) for the same decode time (~620 ms per
+23.6 s streamed vs ~350 ms in one piece). First audio: 90-130 ms warm.
 
 ## Serving
 
@@ -116,3 +147,10 @@ answers OpenAI `POST /v1/audio/speech`:
 `voice` is a CustomVoice speaker (default vivian), `language` a config language or auto (default),
 `response_format` wav (default) or pcm (16-bit 24 kHz mono), `temperature` ≤ 0 is greedy.
 Requests are synthesized one at a time. Input is capped at 2,000 characters.
+
+Streaming, as OpenAI: `"stream_format": "audio"` (or `"stream": true`) returns the audio as a
+chunked body while it is generated (`wav`: a header with maximal sizes, then 16-bit PCM; `pcm`:
+PCM only); `"stream_format": "sse"` returns `text/event-stream` with
+`{"type":"speech.audio.delta","audio":"<base64 PCM>"}` events and a final
+`{"type":"speech.audio.done"}` (or an `error` event). A client that disconnects cancels the
+synthesis.
