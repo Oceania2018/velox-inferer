@@ -1765,6 +1765,27 @@ pub trait Backend {
         let one = self.upload(&[f32::from_bits(best)])?;
         self.copy(&one, 0, dst, dst_offset, 1)
     }
+    /// [`Self::argmax_to`] of every row of `x` (`[rows, row_len]`, the first `limit` values of
+    /// each): row `r`'s index into `dst[dst_offset + r]`, in one call (a batched decode step's
+    /// greedy ids).
+    fn argmax_rows_to(
+        &self,
+        x: &Self::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut Self::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        crate::check::argmax_rows_to(self.len(x), rows, row_len, limit, self.len(dst), dst_offset)?;
+        let best: Vec<f32> = self
+            .top_k(x, rows, row_len, limit, 1)?
+            .iter()
+            .map(|row| f32::from_bits(row.first().map_or(0, |c| c.0)))
+            .collect();
+        let tmp = self.upload(&best)?;
+        self.copy(&tmp, 0, dst, dst_offset, rows)
+    }
     /// Samples one of the top `k` of the first `limit` values of `x` (ranked as [`Self::top_k`])
     /// at `temperature` and writes its index as a u32 (its bits) into `dst[dst_offset]` on the
     /// device. Gumbel-max: candidate `i` scores [`crate::rng::gumbel_score`]`(x[i], 1 /

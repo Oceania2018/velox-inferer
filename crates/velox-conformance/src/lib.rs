@@ -1483,6 +1483,37 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `argmax_rows_to` must select, for every row, the id `top_k` (k = 1) does (ties and NaN
+    /// included) into its slot, leaving the slots around the range untouched.
+    fn argmax_rows_to(&mut self, rows: usize, row_len: usize, limit: usize) -> Result<()> {
+        let mut x = self.rng.vec(rows * row_len, 4.0);
+        for r in 0..rows {
+            let row = &mut x[r * row_len..(r + 1) * row_len];
+            // Coarse values: ties everywhere; a NaN and an exact duplicate of the max.
+            row.iter_mut().for_each(|v| *v = (*v * 2.0).round() / 2.0);
+            row[(r * 7) % limit] = f32::NAN;
+            if r % 2 == 0 {
+                row[limit - 1] = 9.0;
+                row[limit / 2] = 9.0;
+            }
+        }
+        let want = CpuBackend.top_k(&x, rows, row_len, limit, 1)?;
+        let xd = self.b.upload(&x)?;
+        let mut dst = self.b.upload(&vec![f32::from_bits(u32::MAX); rows + 3])?;
+        self.b.argmax_rows_to(&xd, rows, row_len, limit, &mut dst, 2)?;
+        let got = fetch(self.b, &dst, rows + 3)?;
+        let same = (0..rows).all(|r| got[2 + r].to_bits() == want[r][0].0)
+            && [0, 1, rows + 2].iter().all(|&i| got[i].to_bits() == u32::MAX);
+        self.record(
+            format!("argmax_rows_to rows={rows} len={row_len} limit={limit}"),
+            Some(Op::ArgmaxRowsTo),
+            &[if same { 0.0 } else { f32::NAN }],
+            &[0.0],
+            0.0,
+        );
+        Ok(())
+    }
+
     /// `sample_to` must draw the candidate the CPU reference draws for each counter. Kernels may
     /// round the Gumbel score differently in the last bit, so the error is how far the chosen
     /// candidate's reference score falls below the best one's (0 when they agree); a choice outside
@@ -5663,6 +5694,10 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.hc_premix_bf16r_case(1600, false)?;
     s.hc_premix_bf16r_case(1600, true)?;
     s.hc_premix_bf16r_case(100, false)?;
+    // Last among the shared-seed cases: a case added before others shifts their random inputs.
+    s.argmax_rows_to(32, 151_936, 151_936)?;
+    s.argmax_rows_to(3, 5000, 4097)?;
+    s.argmax_rows_to(1, 50, 50)?;
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);

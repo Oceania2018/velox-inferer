@@ -1280,10 +1280,8 @@ impl<B: Backend> Qwen3Asr<B> {
             &mut bw.logits,
             heads,
         )?;
-        for i in 0..heads {
-            b.copy(&bw.logits, i * t.vocab, &mut bw.row, 0, t.vocab)?;
-            b.argmax_to(&bw.row, t.vocab, &mut bw.ids, i)?;
-        }
+        // Every row's greedy id in one kernel.
+        b.argmax_rows_to(&bw.logits, heads, t.vocab, t.vocab, &mut bw.ids, 0)?;
         Ok(())
     }
 
