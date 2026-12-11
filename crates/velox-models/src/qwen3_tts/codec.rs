@@ -137,8 +137,8 @@ impl<B: Backend> Codec<'_, B> {
             } else {
                 start
             };
-            let chunk = self.forward(b, ws, &codes[(start - ctx) * g..end * g], None)?;
-            wav.extend_from_slice(&chunk[ctx * spf..]);
+            let chunk = self.forward(b, ws, &codes[(start - ctx) * g..end * g], ctx, None)?;
+            wav.extend_from_slice(&chunk);
             start = end;
         }
         for v in &mut wav {
@@ -147,12 +147,38 @@ impl<B: Backend> Codec<'_, B> {
         Ok(wav)
     }
 
-    /// One chunk (unclamped samples), filling `trace` when given.
+    /// Waveform (clamped) of the frames of `codes` from `skip` on, the first `skip` frames
+    /// being left context only: the transformer sees all of them, the convolutional decoder
+    /// (most of the cost) only the kept frames and its own few rows of context. Streaming
+    /// decodes each new chunk this way.
+    pub fn decode_tail(
+        &self,
+        b: &B,
+        ws: &mut CodecWorkspace<B>,
+        codes: &[u32],
+        skip: usize,
+    ) -> Result<Vec<f32>> {
+        let g = self.cfg.quantizers;
+        if codes.is_empty() || codes.len() % g != 0 || skip >= codes.len() / g {
+            return Err(Error::Shape(format!(
+                "codec: {} codes for {g} groups, {skip} context frames",
+                codes.len()
+            )));
+        }
+        let mut wav = self.forward(b, ws, codes, skip, None)?;
+        for v in &mut wav {
+            *v = v.clamp(-1.0, 1.0);
+        }
+        Ok(wav)
+    }
+
+    /// One chunk (unclamped samples of the frames from `skip` on), filling `trace` when given.
     pub fn forward(
         &self,
         b: &B,
         ws: &mut CodecWorkspace<B>,
         codes: &[u32],
+        skip: usize,
         mut trace: Option<&mut CodecTrace>,
     ) -> Result<Vec<f32>> {
         let (w, c) = (self.w, self.cfg);
@@ -284,8 +310,8 @@ impl<B: Backend> Codec<'_, B> {
         // Convolutional decoder over tiles of the 50 Hz latents.
         let lat_all = download(b, x.get(b, m * lat)?, m * lat)?;
         let per_row: usize = c.upsample_rates.iter().product();
-        let mut wav = Vec::with_capacity(m * per_row);
-        let mut a = 0;
+        let mut a = skip * (m / n);
+        let mut wav = Vec::with_capacity((m - a) * per_row);
         while a < m {
             let e = (a + TILE_ROWS).min(m);
             let lo = a.saturating_sub(TILE_CONTEXT);

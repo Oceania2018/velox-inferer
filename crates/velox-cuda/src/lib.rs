@@ -4124,6 +4124,40 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn sample_to(
+        &self,
+        x: &CudaBuffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        check::sample_to(x.len, limit, k, dst.len, dst_offset)?;
+        if temperature <= 0.0 || k == 1 {
+            return self.argmax_to(x, limit, dst, dst_offset);
+        }
+        self.timed("sample_to", || {
+            portable::sample_to(x, limit, k, temperature, seed, counter, dst, dst_offset)
+        })
+    }
+
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut CudaBuffer,
+        len: usize,
+        ids: &CudaBuffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        self.timed("repetition_penalty_ids", || {
+            portable::repetition_penalty_ids(x, len, ids, offset, count, penalty)
+        })
+    }
+
     fn fetch_u32_begin(&self, src: &CudaBuffer, offset: usize, slot: usize) -> Result<()> {
         portable::fetch_u32_begin(src, offset, slot)
     }
