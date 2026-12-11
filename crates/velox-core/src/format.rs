@@ -224,6 +224,50 @@ pub fn row_split_at(rs: RowSplit, payload: &[u8], n: usize, k: usize, r: usize, 
     s * q as f32
 }
 
+/// Binary16 bits of `x`, which must already be an exactly representable, finite, non-negative
+/// binary16 value (e.g. from [`crate::quant::round_f16`]).
+fn f16_bits_exact(x: f32) -> u16 {
+    if x == 0.0 {
+        return 0;
+    }
+    let e = x.log2().floor() as i32;
+    if e < -14 {
+        return (x / 2f32.powi(-24)).round() as u16;
+    }
+    let m = ((x / 2f32.powi(e) - 1.0) * 1024.0).round() as u16;
+    (((e + 15) as u16) << 10) | m
+}
+
+/// Quantizes a row-major `[n, k]` matrix to `q8_g32_fp16` / `row_split_k128_v1` (the layout
+/// [`row_split_at`] decodes): per group of 32 along a row, `s = f16(amax / 127)` and codes
+/// `round_ties_even(x / s)` clamped to [-127, 127]; columns past `k` (padding to 128) are zero.
+pub fn encode_q8g32(x: &[f32], n: usize, k: usize) -> Vec<u8> {
+    debug_assert_eq!(x.len(), n * k);
+    let rs = WeightFormat::Q8G32.row_split().expect("q8 row split");
+    let gpr = rs.groups_per_row(k);
+    let (_, scale_off, total) = rs.planes(n, k);
+    let mut p = vec![0u8; total];
+    for r in 0..n {
+        let row = &x[r * k..(r + 1) * k];
+        for g in 0..gpr {
+            let c0 = g * rs.group;
+            let vals = &row[c0.min(k)..(c0 + rs.group).min(k)];
+            let amax = vals.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let s = crate::quant::round_f16(amax / 127.0);
+            let gi = r * gpr + g;
+            if s > 0.0 && s.is_finite() {
+                for (lane, &v) in vals.iter().enumerate() {
+                    let q = (v / s).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    p[gi * rs.base + lane] = q as u8;
+                }
+            }
+            let bits = if s.is_finite() { f16_bits_exact(s) } else { 0 };
+            p[scale_off + 2 * gi..scale_off + 2 * gi + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    p
+}
+
 /// Values per IQ3_XXS block (one binary16 scale) and code bytes per block.
 pub const IQ3_XXS_BLOCK: usize = 256;
 pub const IQ3_XXS_CODE_BYTES: usize = 96;
@@ -743,6 +787,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn q8g32_encode_round_trips() {
+        // k = 200 exercises the padding of the last 128-column tile.
+        let (n, k) = (3, 200);
+        let mut rng = crate::rng::Rng::new(5);
+        let x: Vec<f32> = (0..n * k).map(|i| rng.uniform() * (1 + i % 7) as f32 * 0.01).collect();
+        let p = encode_q8g32(&x, n, k);
+        let rs = WeightFormat::Q8G32.row_split().unwrap();
+        assert_eq!(p.len(), rs.planes(n, k).2);
+        for r in 0..n {
+            for g in 0..k.div_ceil(32) {
+                let cols = g * 32..((g + 1) * 32).min(k);
+                let amax = cols.clone().map(|c| x[r * k + c].abs()).fold(0f32, f32::max);
+                let s = crate::quant::round_f16(amax / 127.0);
+                for c in cols {
+                    let got = row_split_at(rs, &p, n, k, r, c);
+                    assert!((got - x[r * k + c]).abs() <= 0.5 * s * 1.0001, "[{r},{c}]");
+                }
+            }
+        }
+        assert_eq!(f16_bits_exact(1.0), 0x3c00);
+        assert_eq!(f16_bits_exact(2f32.powi(-24)), 1);
+        assert_eq!(f16_bits_exact(65504.0), 0x7bff);
+    }
 
     #[test]
     fn e4m3fn_reference_values() {
