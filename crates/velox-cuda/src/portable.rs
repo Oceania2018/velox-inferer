@@ -356,6 +356,31 @@ pub fn argmax_to(
     )
 }
 
+/// See [`velox_core::backend::Backend::argmax_rows_to`].
+pub fn argmax_rows_to(
+    x: &CudaBuffer,
+    rows: usize,
+    row_len: usize,
+    limit: usize,
+    dst: &mut CudaBuffer,
+    dst_offset: usize,
+) -> Result<()> {
+    velox_core::check::argmax_rows_to(x.len(), rows, row_len, limit, dst.len(), dst_offset)?;
+    // SAFETY: extents checked above.
+    status(
+        unsafe {
+            velox_portable_argmax_rows_to(
+                x.as_ptr(),
+                to_i32("rows", rows)?,
+                row_len as i64,
+                to_i32("limit", limit)?,
+                dst.as_mut_ptr().add(dst_offset).cast(),
+            )
+        },
+        "portable argmax_rows_to",
+    )
+}
+
 /// See [`velox_core::backend::Backend::sample_to`] (temperature > 0, k > 1: the caller routes the
 /// rest to `argmax_to`).
 #[allow(clippy::too_many_arguments)]
@@ -2011,6 +2036,13 @@ extern "C" {
         params: *const i64,
     ) -> i32;
     fn velox_portable_argmax_to(x: *const f32, row_len: i64, limit: i32, dst: *mut u32) -> i32;
+    fn velox_portable_argmax_rows_to(
+        x: *const f32,
+        rows: i32,
+        row_len: i64,
+        limit: i32,
+        dst: *mut u32,
+    ) -> i32;
     fn velox_portable_sample_to(
         x: *const f32,
         limit: i32,

@@ -400,6 +400,20 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.argmax_to(x, limit, dst, dst_offset)
         })
     }
+    fn argmax_rows_to(
+        &self,
+        x: &B::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("argmax_rows_to", || {
+            self.inner
+                .argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
     fn sample_to(
         &self,
         x: &B::Buffer,
