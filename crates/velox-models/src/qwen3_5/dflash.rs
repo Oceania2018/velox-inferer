@@ -14,7 +14,10 @@
 //! ```
 //!
 //! Context K/V live in per-layer rings of `window` rows (position `p` at row `p % window`); the
-//! drafter's live interval is `[lo, end)`. Rewinding (prefix reuse) only shrinks it.
+//! drafter's live interval is `[lo, end)`. Rewinding (prefix reuse) only shrinks it. The rings
+//! hold rows in a KV cache format ([`DFlashModel::set_context_format`]: f32 as computed, or
+//! encoded as `kv_store` encodes them); a quantized ring is decoded (`kv_load`) into one f32 pair
+//! the workspace holds, right before block attention reads it.
 //!
 //! The same model runs DSpine drafters ([`DraftKind::DSpine`], `dspine/`; see [`dspine`]): no
 //! convolutions, block-causal attention, a code-bridge write after every layer and an exact
@@ -23,12 +26,13 @@
 mod dspine;
 
 use serde_json::Value;
+use velox_core::backend::KvStoreShape;
 use velox_core::backend::{
     Backend, BlockAttnShape, DynConvShape, NormKind, NormRopePart, NormRopeShape, RopeShape,
     WeightView,
 };
 use velox_core::format::WeightFormat;
-use velox_core::{CopySpec, Error, Result, GRAPH_STATIC};
+use velox_core::{CopySpec, Error, KvFormat, Result, GRAPH_STATIC};
 use velox_weights::{Artifact, ObjectKind};
 
 use super::weights::{fuse, Loader, WDesc};
@@ -221,6 +225,8 @@ pub struct DFlashModel<B: Backend> {
     /// DSpine proposes over the target's full output head instead of its draft vocabulary head
     /// (`proposal/`, the one DFlash2 uses), when the target has one.
     full_head: bool,
+    /// Storage format of the context rings and of saved context pages.
+    ctx_format: KvFormat,
     pub bytes: u64,
 }
 
@@ -275,6 +281,10 @@ pub struct DFlashWorkspace<B: Backend> {
     id: u64,
     ctx_rows: usize,
     block: usize,
+    /// One sequence's context rings decoded to f32 (`[window, kv_dim]` each) for block attention,
+    /// when they are stored quantized (otherwise unused, one slot each).
+    rk: B::Buffer,
+    rv: B::Buffer,
     ctx_raw: B::Buffer,
     /// Feature rows staged from an offset of the target's capture (batched verify).
     feat: B::Buffer,
@@ -490,6 +500,7 @@ impl<B: Backend> DFlashModel<B> {
             succ,
             bridge: None,
             full_head: false,
+            ctx_format: KvFormat::F32,
             bytes,
         }))
     }
@@ -507,7 +518,7 @@ impl<B: Backend> DFlashModel<B> {
     }
 
     pub fn state(&self, b: &B) -> Result<DFlashState<B>> {
-        let n = self.cfg.window * self.cfg.kv_dim();
+        let n = self.cfg.window * self.ring_row_slots();
         let alloc =
             || -> Result<Vec<B::Buffer>> { (0..self.cfg.layers).map(|_| b.alloc(n)).collect() };
         Ok(DFlashState {
@@ -544,6 +555,8 @@ impl<B: Backend> DFlashModel<B> {
             id: NEXT_DRAFTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ctx_rows,
             block: w,
+            rk: b.alloc(self.ring_decode_len())?,
+            rv: b.alloc(self.ring_decode_len())?,
             ctx_raw: b.alloc(r * h)?,
             feat: b.alloc(r.max(super::VERIFY_MAX) * self.feature_projection.k)?,
             ctx: b.alloc(r * h)?,
@@ -594,6 +607,64 @@ impl<B: Backend> DFlashModel<B> {
         self.full_head = full && self.bridge.is_some();
     }
 
+    /// Stores the context rings (and saved context pages) in `format` (the loaded default: f32).
+    /// Quantized rings take a fraction of the memory (NVFP4: 80 of f32's 512 bytes per row at
+    /// head_dim 128); each proposal decodes a sequence's ring before attention reads it. Call
+    /// before creating states, workspaces or context pages.
+    pub fn set_context_format(&mut self, format: KvFormat) -> Result<()> {
+        format.check_head_dim(self.cfg.head_dim)?;
+        self.ctx_format = format;
+        Ok(())
+    }
+
+    pub fn context_format(&self) -> KvFormat {
+        self.ctx_format
+    }
+
+    /// f32 slots of one ring row (every kv head of one position) in the context format.
+    fn ring_row_slots(&self) -> usize {
+        self.cfg.kv_heads * self.ctx_format.row_slots(self.cfg.head_dim)
+    }
+
+    /// f32 slots of the workspace's decoded ring (one slot when rings are f32).
+    fn ring_decode_len(&self) -> usize {
+        match self.ctx_format {
+            KvFormat::F32 => 1,
+            _ => self.cfg.window * self.cfg.kv_dim(),
+        }
+    }
+
+    /// Layer `li`'s context K/V of `st` as f32 rows for block attention: the rings themselves, or
+    /// (quantized rings) the whole window decoded into `rk` / `rv`. Rows outside the live interval
+    /// decode to whatever they hold; attention never reads them.
+    fn ring_f32<'a>(
+        &self,
+        b: &B,
+        st: &'a DFlashState<B>,
+        li: usize,
+        rk: &'a mut B::Buffer,
+        rv: &'a mut B::Buffer,
+    ) -> Result<(&'a B::Buffer, &'a B::Buffer)> {
+        if self.ctx_format == KvFormat::F32 {
+            return Ok((&st.k[li], &st.v[li]));
+        }
+        let c = &self.cfg;
+        b.kv_load(
+            &st.k[li],
+            &st.v[li],
+            rk,
+            rv,
+            KvStoreShape {
+                tokens: c.window,
+                kv_heads: c.kv_heads,
+                head_dim: c.head_dim,
+                pos0: 0,
+                format: self.ctx_format,
+            },
+        )?;
+        Ok((rk, rv))
+    }
+
     /// The head proposals score and, for a draft vocabulary head, its rows' token ids.
     pub(super) fn proposal_head<'a>(
         &self,
@@ -613,7 +684,7 @@ impl<B: Backend> DFlashModel<B> {
     }
 
     pub fn context_page_len(&self) -> usize {
-        2 * self.cfg.layers * DRAFT_PAGE_ROWS * self.cfg.kv_dim()
+        2 * self.cfg.layers * DRAFT_PAGE_ROWS * self.ring_row_slots()
     }
 
     /// The live context rows of `st` below `hi` as `(lo, hi)`, if any.
@@ -681,7 +752,7 @@ impl<B: Backend> DFlashModel<B> {
             )));
         }
         let mut ctx = self.blank_context(b, lo, hi, page)?;
-        let kvd = self.cfg.kv_dim();
+        let kvd = self.ring_row_slots();
         let mut ops = Vec::new();
         for p in 0..ctx.pages.len() {
             let r0 = lo + p * DRAFT_PAGE_ROWS;
@@ -715,7 +786,7 @@ impl<B: Backend> DFlashModel<B> {
         if ctx.hi - ctx.lo > self.cfg.window {
             return Err(Error::Shape("dflash2 context exceeds the window".into()));
         }
-        let kvd = self.cfg.kv_dim();
+        let kvd = self.ring_row_slots();
         // Destinations: K rings in layer order, then V rings.
         let layers = self.cfg.layers;
         let mut ops = Vec::new();
@@ -835,7 +906,26 @@ impl<B: Backend> DFlashModel<B> {
                     rope: norm.is_some(),
                 };
                 let k_norm = Some((&self.params[l.k_norm], NormKind::Plain));
-                if first == n {
+                if self.ctx_format != KvFormat::F32 {
+                    // Rotated keys staged in kn, then K and V encoded into the rings at the slot.
+                    b.norm_rope(&mut [part(&dw.kr, k_norm, &mut dw.kn, 0)], shape)?;
+                    let store = |tokens, pos0| KvStoreShape {
+                        tokens,
+                        kv_heads: c.kv_heads,
+                        head_dim: c.head_dim,
+                        pos0,
+                        format: self.ctx_format,
+                    };
+                    let (k_ring, v_ring) = (&mut st.k[li], &mut st.v[li]);
+                    b.kv_store(&dw.kn, &dw.vr, k_ring, v_ring, store(first, slot))?;
+                    if first < n {
+                        // The rows wrap around the ring: the rest moved to row 0 (kr is free once
+                        // kn holds the rotated keys; kn once its first rows are stored).
+                        b.copy(&dw.kn, first * kvd, &mut dw.kr, 0, (n - first) * kvd)?;
+                        b.copy(&dw.vr, first * kvd, &mut dw.kn, 0, (n - first) * kvd)?;
+                        b.kv_store(&dw.kr, &dw.kn, k_ring, v_ring, store(n - first, 0))?;
+                    }
+                } else if first == n {
                     // k normed and rotated, v as is, straight into the ring at the slot.
                     let (k_ring, v_ring) = (&mut st.k[li], &mut st.v[li]);
                     b.norm_rope(
@@ -922,10 +1012,11 @@ impl<B: Backend> DFlashModel<B> {
                         eps: c.eps,
                     },
                 )?;
+                let (k_ctx, v_ctx) = self.ring_f32(b, st, li, &mut dw.rk, &mut dw.rv)?;
                 b.attention_block(
                     &dw.qn,
-                    &st.k[li],
-                    &st.v[li],
+                    k_ctx,
+                    v_ctx,
                     &dw.bkn,
                     &dw.v,
                     &mut dw.attn,
@@ -1087,10 +1178,11 @@ impl<B: Backend> DFlashModel<B> {
                     };
                     b.rope(&mut dw.sq, rope(c.heads))?;
                     b.rope(&mut dw.sk, rope(c.kv_heads))?;
+                    let (k_ctx, v_ctx) = self.ring_f32(b, st, li, &mut dw.rk, &mut dw.rv)?;
                     b.attention_block(
                         &dw.sq,
-                        &st.k[li],
-                        &st.v[li],
+                        k_ctx,
+                        v_ctx,
                         &dw.sk,
                         &dw.sv,
                         &mut dw.sattn,
