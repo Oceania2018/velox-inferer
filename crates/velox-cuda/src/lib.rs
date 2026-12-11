@@ -4256,7 +4256,7 @@ impl Backend for CudaBackend {
         s: KvStoreShape,
     ) -> Result<()> {
         check::kv_load(k_cache.len, v_cache.len, k.len, v.len, &s)?;
-        self.timed("kv_load", || {
+        self.staged("kv_load", || {
             self.kernels.kv_load(k_cache, v_cache, k, v, s)
         })
     }
