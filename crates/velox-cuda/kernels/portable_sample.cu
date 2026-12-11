@@ -399,3 +399,80 @@ VELOX_API int velox_portable_log_softmax_gather(const float* x, int rows, long l
     memcpy(host_out, stage + id_bytes, out_bytes);
     return 0;
 }
+
+namespace {
+
+constexpr int kSampleMax = 4096;  // velox_core::check::SAMPLE_MAX: one 1024-thread block sorts it
+
+__device__ __forceinline__ unsigned long long splitmix64(unsigned long long x) {
+    unsigned long long z = x + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// velox_core::rng::counter_uniform: integer hash, then an exact 24-bit conversion.
+__device__ __forceinline__ float counter_uniform(unsigned long long seed, unsigned long long counter, unsigned int index) {
+    const unsigned long long h = splitmix64(splitmix64(seed ^ splitmix64(counter)) ^ static_cast<unsigned long long>(index));
+    return (static_cast<float>(h >> 40) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+// One block: sorts the first `limit` values (limit <= 4096) best first, then picks among the top
+// k by Gumbel-max (velox_core::rng::gumbel_score, no FMA contraction), ties to the better rank.
+__global__ void __launch_bounds__(1024) sample_top_k_to(const float* __restrict__ x, int limit, int k, float inv_t,
+                                                        unsigned long long seed, unsigned long long counter,
+                                                        unsigned int* __restrict__ dst) {
+    __shared__ float sv[kSampleMax];
+    __shared__ int si[kSampleMax];
+    for (int j = threadIdx.x; j < limit; j += 1024) sv[j] = rank_key(x[j]), si[j] = j;
+    block_top_k<1024, kSampleMax / 1024>(sv, si, limit, k, sv, si);
+    __syncthreads();
+    float best = -INFINITY;
+    int rank = -1;
+    for (int r = threadIdx.x; r < k; r += 1024) {
+        const float v = sv[r];
+        float s = -INFINITY;
+        if (isfinite(v)) {
+            const float u = counter_uniform(seed, counter, static_cast<unsigned int>(si[r]));
+            s = __fsub_rn(__fmul_rn(v, inv_t), logf(-logf(u)));
+        }
+        keep_best(best, rank, s, r);
+    }
+    block_best<1024>(best, rank);
+    if (threadIdx.x == 0) *dst = static_cast<unsigned int>(rank < 0 ? 0 : si[rank]);
+}
+
+// One block: applies the HF repetition penalty once per distinct id among ids[0..count) below len.
+__global__ void __launch_bounds__(1024) repetition_penalty_ids_kernel(float* __restrict__ x, int len,
+                                                                      const unsigned int* __restrict__ ids, int count,
+                                                                      float penalty) {
+    __shared__ int seen[kSampleMax];
+    for (int j = threadIdx.x; j < len; j += 1024) seen[j] = 0;
+    __syncthreads();
+    for (int j = threadIdx.x; j < count; j += 1024) {
+        const unsigned int id = ids[j];
+        if (id < static_cast<unsigned int>(len) && atomicExch(&seen[id], 1) == 0) {
+            const float v = x[id];
+            x[id] = v < 0.0f ? __fmul_rn(v, penalty) : __fdiv_rn(v, penalty);
+        }
+    }
+}
+
+}  // namespace
+
+// See velox_core::Backend::sample_to (limit <= 4096, 1 <= k <= limit, temperature > 0).
+VELOX_API int velox_portable_sample_to(const float* x, int limit, int k, float inv_t, unsigned long long seed,
+                                       unsigned long long counter, unsigned int* dst) {
+    if (limit <= 0 || limit > kSampleMax || k <= 0 || k > limit) return VELOX_ERR_UNSUPPORTED;
+    sample_top_k_to<<<1, 1024>>>(x, limit, k, inv_t, seed, counter, dst);
+    return velox_launch_status();
+}
+
+// See velox_core::Backend::repetition_penalty_ids (len <= 4096).
+VELOX_API int velox_portable_repetition_penalty_ids(float* x, int len, const unsigned int* ids, int count,
+                                                    float penalty) {
+    if (len <= 0 || len > kSampleMax || count < 0) return VELOX_ERR_UNSUPPORTED;
+    if (count == 0) return 0;
+    repetition_penalty_ids_kernel<<<1, 1024>>>(x, len, ids, count, penalty);
+    return velox_launch_status();
+}

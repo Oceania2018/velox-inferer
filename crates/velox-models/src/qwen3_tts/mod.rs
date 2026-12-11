@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use velox_core::backend::{AttnShape, KvStoreShape, NormKind, RopeShape};
 use velox_core::format::bf16_to_f32;
-use velox_core::rng::Rng;
 use velox_core::{Backend, Error, KvFormat, Result};
 
 pub use codec::{Codec, CodecTrace, CodecWorkspace};
@@ -59,6 +58,8 @@ pub struct Sampling {
     pub max_frames: usize,
     /// Feed the text one row per frame instead of all of it in the prompt.
     pub streaming: bool,
+    /// Left-context frames the codec transformer sees when a streamed chunk is decoded.
+    pub stream_context: usize,
 }
 
 impl Default for Sampling {
@@ -74,6 +75,7 @@ impl Default for Sampling {
             seed: 0,
             max_frames: 0,
             streaming: false,
+            stream_context: STREAM_CONTEXT,
         }
     }
 }
@@ -148,6 +150,82 @@ impl<B: Backend> LmWorkspace<B> {
             normed: b.alloc(h)?,
             logits: b.alloc(logits)?,
         })
+    }
+}
+
+/// Streaming: frames in the first audio chunk (320 ms), the second, and every later one.
+pub const STREAM_FIRST: usize = 4;
+pub const STREAM_SECOND: usize = 8;
+pub const STREAM_CHUNK: usize = 16;
+/// Frames of left context the codec transformer sees for each streamed chunk. Its 8 layers of
+/// 72-frame windows reach back ~570 frames; 300 (one whole-decode chunk) makes the streamed
+/// audio equal one decode of all the codes (121 dB vs 17 at 25 frames, 41 at 100), and costs
+/// nothing measurable since only the transformer runs over the context.
+pub const STREAM_CONTEXT: usize = codec::CHUNK_FRAMES;
+
+/// A KV session and workspace of one stack, kept across requests and regrown when a request
+/// needs more rows.
+pub struct StackState<B: Backend> {
+    inner: Option<(LmSession<B>, LmWorkspace<B>)>,
+}
+
+impl<B: Backend> Default for StackState<B> {
+    fn default() -> Self {
+        StackState { inner: None }
+    }
+}
+
+impl<B: Backend> StackState<B> {
+    /// The session (position reset to 0) and workspace for `cap` KV rows and passes of `rows`.
+    fn get(
+        &mut self,
+        b: &B,
+        c: &LmConfig,
+        cap: usize,
+        rows: usize,
+        logits: usize,
+        kv: KvFormat,
+    ) -> Result<(&mut LmSession<B>, &mut LmWorkspace<B>)> {
+        let fits = self
+            .inner
+            .as_ref()
+            .is_some_and(|(s, w)| s.cap >= cap && s.kv == kv && w.rows >= rows);
+        if !fits {
+            let (old_cap, old_rows) = self.inner.as_ref().map_or((0, 0), |(s, w)| (s.cap, w.rows));
+            // Free the old buffers first, and grow with headroom so a slightly longer request
+            // does not reallocate.
+            self.inner = None;
+            let cap = cap.max(old_cap).next_multiple_of(256);
+            let rows = rows.max(old_rows).next_multiple_of(16);
+            self.inner = Some((
+                session(b, c, cap, kv)?,
+                LmWorkspace::new(b, c, rows, logits)?,
+            ));
+        }
+        let (s, w) = self.inner.as_mut().expect("allocated above");
+        s.pos = 0;
+        Ok((s, w))
+    }
+}
+
+/// Device buffers of [`Qwen3Tts::synthesize`], reused across requests.
+pub struct TtsState<B: Backend> {
+    talker: StackState<B>,
+    predictor: StackState<B>,
+    codec: CodecWorkspace<B>,
+    hist: Option<B::Buffer>,
+    codes: Option<B::Buffer>,
+}
+
+impl<B: Backend> Default for TtsState<B> {
+    fn default() -> Self {
+        TtsState {
+            talker: StackState::default(),
+            predictor: StackState::default(),
+            codec: CodecWorkspace::default(),
+            hist: None,
+            codes: None,
+        }
     }
 }
 
@@ -264,37 +342,6 @@ pub fn argmax(x: &[f32]) -> u32 {
     best as u32
 }
 
-/// Top-k sampling at `temperature` (greedy when `greedy`), with a uniform draw from `rng`.
-fn sample(logits: &[f32], greedy: bool, top_k: usize, temperature: f32, rng: &mut Rng) -> u32 {
-    if greedy || temperature <= 0.0 {
-        return argmax(logits);
-    }
-    let mut idx: Vec<u32> = (0..logits.len() as u32)
-        .filter(|&i| logits[i as usize].is_finite())
-        .collect();
-    idx.sort_by(|&a, &b| {
-        logits[b as usize]
-            .partial_cmp(&logits[a as usize])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    idx.truncate(top_k.max(1));
-    let top = logits[idx[0] as usize];
-    let p: Vec<f64> = idx
-        .iter()
-        .map(|&i| (f64::from(logits[i as usize] - top) / f64::from(temperature)).exp())
-        .collect();
-    let total: f64 = p.iter().sum();
-    let mut u = (f64::from(rng.uniform()) * 0.5 + 0.5) * total;
-    for (j, pj) in p.iter().enumerate() {
-        u -= pj;
-        if u <= 0.0 {
-            return idx[j];
-        }
-    }
-    idx[idx.len() - 1]
-}
-
 impl<B: Backend> Qwen3Tts<B> {
     /// Loads a checkpoint directory (`config.json`, `model.safetensors`,
     /// `speech_tokenizer/{config.json,model.safetensors}`).
@@ -385,13 +432,21 @@ impl<B: Backend> Qwen3Tts<B> {
     }
 
     /// Synthesizes `text_ids` (the BPE ids of the text alone) as `voice`.
+    ///
+    /// `st` holds the device buffers across calls (they grow to the largest request). With
+    /// `on_audio`, audio is vocoded and handed over while the frames are generated: the first
+    /// [`STREAM_FIRST`] frames, then [`STREAM_SECOND`], then every [`STREAM_CHUNK`] (each chunk
+    /// decoded with [`STREAM_CONTEXT`] frames of left context); returning false stops generation.
+    #[allow(clippy::too_many_arguments)]
     pub fn synthesize(
         &self,
         b: &B,
+        st: &mut TtsState<B>,
         text_ids: &[u32],
         voice: &Voice,
         sp: &Sampling,
         mut trace: Option<&mut GenTrace>,
+        mut on_audio: Option<&mut dyn FnMut(&[f32]) -> bool>,
     ) -> Result<Synthesis> {
         if text_ids.is_empty() {
             return Err(Error::Config("empty text".into()));
@@ -439,8 +494,9 @@ impl<B: Backend> Qwen3Tts<B> {
         } else {
             (30 + 15 * n_text).min(2048)
         };
-        let mut ts = session(b, t, prompt + max_frames + 1, self.kv)?;
-        let mut tw = LmWorkspace::new(b, t, prompt, t.vocab)?;
+        let (ts, tw) = st
+            .talker
+            .get(b, t, prompt + max_frames + 1, prompt, t.vocab, self.kv)?;
         b.copy(&proj, 0, &mut tw.x, 0, 3 * h)?;
         let mut cx = b.alloc(nr * h)?;
         b.embed(&codec_ids, &self.codec_embed().view(), &mut cx)?;
@@ -463,101 +519,189 @@ impl<B: Backend> Qwen3Tts<B> {
         }
 
         // Prefill.
-        lm_pass(b, &self.talker.stack, t, &mut ts, &mut tw, prompt)?;
-        let mut rng = Rng::new(sp.seed);
-        let mut history: Vec<u32> = Vec::new();
-        let suppress_lo = t.vocab.saturating_sub(1024);
-        let next_code0 =|b: &B, tw: &mut LmWorkspace<B>, history: &[u32], rng: &mut Rng, tr: Option<&mut GenTrace>| -> Result<u32> {
-            b.linear(&tw.normed, &self.talker.codec_head.view(), &mut tw.logits, 1)?;
-            let mut l = download(b, &tw.logits, t.vocab)?;
+        lm_pass(b, &self.talker.stack, t, ts, tw, prompt)?;
+        let groups = c.groups;
+        let vocab = t.vocab;
+        // Device-side choices: code 0 of every frame (the repetition penalty's history), and all
+        // codes `[frame, groups]`; ids as u32 bits in f32 slots (as sample_to writes them).
+        let hist = &mut st.hist;
+        let codes_dev = &mut st.codes;
+        let need = |b: &B, buf: &mut Option<B::Buffer>, len: usize| -> Result<()> {
+            if buf.as_ref().is_none_or(|x| b.len(x) < len) {
+                *buf = Some(b.alloc(len)?);
+            }
+            Ok(())
+        };
+        need(b, hist, max_frames + 1)?;
+        need(b, codes_dev, (max_frames + 1) * groups)?;
+        let (hist, codes_dev) = (hist.as_mut().unwrap(), codes_dev.as_mut().unwrap());
+        // Processors as additive biases: codec ids past the codebook are suppressed except EOS,
+        // and EOS too for the first two frames (min_new_tokens 2).
+        let suppress_lo = vocab.saturating_sub(1024);
+        let mut bias = vec![0f32; vocab];
+        for (i, v) in bias.iter_mut().enumerate().skip(suppress_lo) {
+            if i as u32 != ids.codec_eos {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+        let suppress = b.upload(&bias)?;
+        bias[ids.codec_eos as usize] = f32::NEG_INFINITY;
+        let suppress_eos = b.upload(&bias)?;
+        let talker_temp = if sp.greedy { 0.0 } else { sp.temperature };
+        let sub_temp = if sp.sub_greedy {
+            0.0
+        } else {
+            sp.sub_temperature
+        };
+        let head = self.talker.codec_head.view();
+        let talker_sample = |b: &B,
+                             tw: &mut LmWorkspace<B>,
+                             hist: &mut B::Buffer,
+                             codes_dev: &mut B::Buffer,
+                             f: usize,
+                             tr: Option<&mut GenTrace>|
+         -> Result<()> {
+            b.linear(&tw.normed, &head, &mut tw.logits, 1)?;
             if let Some(tr) = tr {
                 if tr.talker_logits.len() < 4 {
-                    tr.talker_logits.push(l.clone());
+                    tr.talker_logits.push(download(b, &tw.logits, vocab)?);
                 }
             }
-            let mut seen = history.to_vec();
-            seen.sort_unstable();
-            seen.dedup();
-            for &id in &seen {
-                let v = &mut l[id as usize];
-                *v = if *v < 0.0 {
-                    *v * sp.repetition_penalty
-                } else {
-                    *v / sp.repetition_penalty
-                };
+            if sp.repetition_penalty != 1.0 {
+                b.repetition_penalty_ids(&mut tw.logits, vocab, hist, 0, f, sp.repetition_penalty)?;
             }
-            for (i, v) in l.iter_mut().enumerate().skip(suppress_lo) {
-                if i as u32 != ids.codec_eos {
-                    *v = f32::NEG_INFINITY;
-                }
-            }
-            if history.len() < 2 {
-                l[ids.codec_eos as usize] = f32::NEG_INFINITY;
-            }
-            Ok(sample(&l, sp.greedy, sp.top_k, sp.temperature, rng))
+            b.add(
+                &mut tw.logits,
+                if f < 2 { &suppress_eos } else { &suppress },
+                vocab,
+            )?;
+            let counter = (f * groups) as u64;
+            b.sample_to(
+                &tw.logits,
+                vocab,
+                sp.top_k.min(vocab),
+                talker_temp,
+                sp.seed,
+                counter,
+                hist,
+                f,
+            )?;
+            b.copy(hist, f, codes_dev, f * groups, 1)?;
+            b.fetch_u32_begin(hist, f, f % 8)
         };
-        let mut code0 = next_code0(b, &mut tw, &history, &mut rng, trace.as_deref_mut())?;
-        history.push(code0);
+        talker_sample(b, tw, hist, codes_dev, 0, trace.as_deref_mut())?;
         let prefill = t0.elapsed();
 
-        // Frames.
+        // Frames. Code 0 of frame f is sampled at the end of the talker step before it; the host
+        // reads it back only to stop at EOS, after queueing the frame's code predictor (which is
+        // wasted on the EOS frame), so the device never waits for the host.
         let t1 = Instant::now();
-        let groups = c.groups;
-        let mut ps = session(b, pc, groups + 1, self.kv)?;
-        let mut pw = LmWorkspace::new(b, pc, 2, pc.vocab)?;
+        let (ps, pw) = st.predictor.get(b, pc, groups + 1, 2, pc.vocab, self.kv)?;
         let mut acc = b.alloc(h)?;
         let mut e = b.alloc(h)?;
-        let mut codes: Vec<u32> = Vec::new();
-        let mut frame = 0;
-        while code0 != ids.codec_eos && frame < max_frames {
-            let mut fc = vec![code0];
+        let spf = c.codec.samples_per_frame();
+        let mut wav: Vec<f32> = Vec::new();
+        let mut emitted = 0;
+        let mut vocode = Duration::ZERO;
+        let mut frames = 0;
+        let mut cancelled = false;
+        let emit = |b: &B,
+                    st_codec: &mut CodecWorkspace<B>,
+                    codes_dev: &B::Buffer,
+                    from: usize,
+                    to: usize,
+                    wav: &mut Vec<f32>|
+         -> Result<Vec<f32>> {
+            let ctx = from.saturating_sub(sp.stream_context);
+            let all = download(b, codes_dev, to * groups)?;
+            let codes: Vec<u32> = all[ctx * groups..].iter().map(|v| v.to_bits()).collect();
+            let chunk = self.codec().decode_tail(b, st_codec, &codes, from - ctx)?;
+            debug_assert_eq!(chunk.len(), (to - from) * spf);
+            wav.extend_from_slice(&chunk);
+            Ok(chunk)
+        };
+        for f in 0..max_frames {
             // Code predictor: [talker hidden, embed(code 0)], then one row per code.
             ps.pos = 0;
             b.copy(&tw.normed, 0, &mut pw.x, 0, h)?;
-            b.embed(&[code0], &self.codec_embed().view(), &mut acc)?;
+            b.embed_from(hist, f, 1, &self.codec_embed().view(), &mut acc)?;
             b.copy(&acc, 0, &mut pw.x, h, h)?;
             let mut n = 2;
             for gi in 0..groups - 1 {
-                lm_pass(b, &self.pred.stack, pc, &mut ps, &mut pw, n)?;
+                lm_pass(b, &self.pred.stack, pc, ps, pw, n)?;
                 b.linear(&pw.normed, &self.pred.heads[gi].view(), &mut pw.logits, 1)?;
-                let l = download(b, &pw.logits, pc.vocab)?;
-                if frame == 0 {
+                if f == 0 {
                     if let Some(tr) = trace.as_deref_mut() {
-                        tr.predictor_logits.push(l.clone());
+                        tr.predictor_logits.push(download(b, &pw.logits, pc.vocab)?);
                     }
                 }
-                let code = sample(&l, sp.sub_greedy, sp.sub_top_k, sp.sub_temperature, &mut rng);
-                fc.push(code);
-                b.embed(&[code], &self.pred.embeds[gi].view(), &mut e)?;
+                let slot = f * groups + gi + 1;
+                b.sample_to(
+                    &pw.logits,
+                    pc.vocab,
+                    sp.sub_top_k.min(pc.vocab),
+                    sub_temp,
+                    sp.seed,
+                    slot as u64,
+                    codes_dev,
+                    slot,
+                )?;
+                b.embed_from(codes_dev, slot, 1, &self.pred.embeds[gi].view(), &mut e)?;
                 b.add(&mut acc, &e, h)?;
                 b.copy(&e, 0, &mut pw.x, 0, h)?;
                 n = 1;
             }
-            codes.extend_from_slice(&fc);
-            // Talker step: the frame's summed embeddings plus the next text row (or tts_pad).
-            if frame < n_trail {
-                b.copy(&trailing, row(frame), &mut tw.x, 0, h)?;
-            } else {
-                b.copy(&pad, 0, &mut tw.x, 0, h)?;
+            if b.fetch_u32(hist, f, f % 8)? == ids.codec_eos {
+                break;
             }
-            b.add(&mut tw.x, &acc, h)?;
-            lm_pass(b, &self.talker.stack, t, &mut ts, &mut tw, 1)?;
-            code0 = next_code0(b, &mut tw, &history, &mut rng, trace.as_deref_mut())?;
-            history.push(code0);
-            frame += 1;
+            frames = f + 1;
+            if frames < max_frames {
+                // Talker step: the frame's summed embeddings plus the next text row (or tts_pad).
+                if f < n_trail {
+                    b.copy(&trailing, row(f), &mut tw.x, 0, h)?;
+                } else {
+                    b.copy(&pad, 0, &mut tw.x, 0, h)?;
+                }
+                b.add(&mut tw.x, &acc, h)?;
+                lm_pass(b, &self.talker.stack, t, ts, tw, 1)?;
+                talker_sample(b, tw, hist, codes_dev, f + 1, trace.as_deref_mut())?;
+            }
+            if let Some(cb) = on_audio.as_deref_mut() {
+                let due = match emitted {
+                    0 => STREAM_FIRST,
+                    e if e < STREAM_FIRST + STREAM_SECOND => STREAM_SECOND,
+                    _ => STREAM_CHUNK,
+                };
+                if frames - emitted >= due {
+                    let tv = Instant::now();
+                    let chunk = emit(b, &mut st.codec, codes_dev, emitted, frames, &mut wav)?;
+                    vocode += tv.elapsed();
+                    emitted = frames;
+                    if !cb(&chunk) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
         }
-        let generate = t1.elapsed();
+        let codes: Vec<u32> = download(b, codes_dev, frames * groups)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let generate = t1.elapsed().saturating_sub(vocode);
 
         let t2 = Instant::now();
-        let mut cws = CodecWorkspace::default();
-        let wav = if codes.is_empty() {
-            Vec::new()
-        } else {
-            self.codec().decode(b, &mut cws, &codes)?
-        };
-        let vocode = t2.elapsed();
+        if frames > emitted && !cancelled {
+            if let Some(cb) = on_audio.as_deref_mut() {
+                let chunk = emit(b, &mut st.codec, codes_dev, emitted, frames, &mut wav)?;
+                cb(&chunk);
+            } else {
+                wav = self.codec().decode(b, &mut st.codec, &codes)?;
+            }
+        }
+        vocode += t2.elapsed();
         Ok(Synthesis {
-            frames: codes.len() / groups,
+            frames,
             codes,
             wav,
             sample_rate: c.codec.sample_rate,
