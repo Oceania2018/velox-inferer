@@ -4139,8 +4139,16 @@ impl Backend for CudaBackend {
         if temperature <= 0.0 || k == 1 {
             return self.argmax_to(x, limit, dst, dst_offset);
         }
-        self.timed("sample_to", || {
-            portable::sample_to(x, limit, k, temperature, seed, counter, dst, dst_offset)
+        // Seed and counter are staged per call: a replayed graph samples with the new ones.
+        let mut sc = [0u8; 16];
+        sc[..8].copy_from_slice(&seed.to_le_bytes());
+        sc[8..].copy_from_slice(&counter.to_le_bytes());
+        self.staged("sample_to", || {
+            let p = stage(&sc)?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::sample_to(x, limit, k, temperature, p, dst, dst_offset)
         })
     }
 
@@ -4153,8 +4161,15 @@ impl Backend for CudaBackend {
         count: usize,
         penalty: f32,
     ) -> Result<()> {
-        self.timed("repetition_penalty_ids", || {
-            portable::repetition_penalty_ids(x, len, ids, offset, count, penalty)
+        // The id count is staged per call (it grows every frame under one recorded graph).
+        let n = i32::try_from(count)
+            .map_err(|_| Error::Shape(format!("repetition_penalty_ids: count {count}")))?;
+        self.staged("repetition_penalty_ids", || {
+            let p = stage(&n.to_le_bytes())?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::repetition_penalty_ids(x, len, ids, offset, count, p, penalty)
         })
     }
 

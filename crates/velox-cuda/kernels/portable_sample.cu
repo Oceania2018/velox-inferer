@@ -419,9 +419,11 @@ __device__ __forceinline__ float counter_uniform(unsigned long long seed, unsign
 
 // One block: sorts the first `limit` values (limit <= 4096) best first, then picks among the top
 // k by Gumbel-max (velox_core::rng::gumbel_score, no FMA contraction), ties to the better rank.
+// `sc` = {seed, counter} on the device (staged per call, so a recorded graph replays new ones).
 __global__ void __launch_bounds__(1024) sample_top_k_to(const float* __restrict__ x, int limit, int k, float inv_t,
-                                                        unsigned long long seed, unsigned long long counter,
+                                                        const unsigned long long* __restrict__ sc,
                                                         unsigned int* __restrict__ dst) {
+    const unsigned long long seed = sc[0], counter = sc[1];
     __shared__ float sv[kSampleMax];
     __shared__ int si[kSampleMax];
     for (int j = threadIdx.x; j < limit; j += 1024) sv[j] = rank_key(x[j]), si[j] = j;
@@ -444,8 +446,9 @@ __global__ void __launch_bounds__(1024) sample_top_k_to(const float* __restrict_
 
 // One block: applies the HF repetition penalty once per distinct id among ids[0..count) below len.
 __global__ void __launch_bounds__(1024) repetition_penalty_ids_kernel(float* __restrict__ x, int len,
-                                                                      const unsigned int* __restrict__ ids, int count,
-                                                                      float penalty) {
+                                                                      const unsigned int* __restrict__ ids,
+                                                                      const int* __restrict__ count_p, float penalty) {
+    const int count = *count_p;
     __shared__ int seen[kSampleMax];
     for (int j = threadIdx.x; j < len; j += 1024) seen[j] = 0;
     __syncthreads();
@@ -460,19 +463,20 @@ __global__ void __launch_bounds__(1024) repetition_penalty_ids_kernel(float* __r
 
 }  // namespace
 
-// See velox_core::Backend::sample_to (limit <= 4096, 1 <= k <= limit, temperature > 0).
-VELOX_API int velox_portable_sample_to(const float* x, int limit, int k, float inv_t, unsigned long long seed,
-                                       unsigned long long counter, unsigned int* dst) {
+// See velox_core::Backend::sample_to (limit <= 4096, 1 <= k <= limit, temperature > 0); `sc` is
+// {seed, counter} in device memory.
+VELOX_API int velox_portable_sample_to(const float* x, int limit, int k, float inv_t, const void* sc,
+                                       unsigned int* dst) {
     if (limit <= 0 || limit > kSampleMax || k <= 0 || k > limit) return VELOX_ERR_UNSUPPORTED;
-    sample_top_k_to<<<1, 1024>>>(x, limit, k, inv_t, seed, counter, dst);
+    sample_top_k_to<<<1, 1024>>>(x, limit, k, inv_t, static_cast<const unsigned long long*>(sc), dst);
     return velox_launch_status();
 }
 
-// See velox_core::Backend::repetition_penalty_ids (len <= 4096).
-VELOX_API int velox_portable_repetition_penalty_ids(float* x, int len, const unsigned int* ids, int count,
+// See velox_core::Backend::repetition_penalty_ids (len <= 4096); `count` is an int in device
+// memory. Launched even for count 0, so a recorded graph keeps one structure.
+VELOX_API int velox_portable_repetition_penalty_ids(float* x, int len, const unsigned int* ids, const void* count,
                                                     float penalty) {
-    if (len <= 0 || len > kSampleMax || count < 0) return VELOX_ERR_UNSUPPORTED;
-    if (count == 0) return 0;
-    repetition_penalty_ids_kernel<<<1, 1024>>>(x, len, ids, count, penalty);
+    if (len <= 0 || len > kSampleMax) return VELOX_ERR_UNSUPPORTED;
+    repetition_penalty_ids_kernel<<<1, 1024>>>(x, len, ids, static_cast<const int*>(count), penalty);
     return velox_launch_status();
 }
