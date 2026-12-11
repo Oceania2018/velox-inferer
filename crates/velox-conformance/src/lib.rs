@@ -4190,6 +4190,10 @@ pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         results: Vec::new(),
     };
     qwen4_ops::cases(&mut s)?;
+    s.hc_premix_case(1600)?;
+    s.hc_premix_bf16r_case(1600, false)?;
+    s.hc_premix_bf16r_case(1600, true)?;
+    s.hc_premix_bf16r_case(100, false)?;
     Ok(s.results)
 }
 
@@ -5525,6 +5529,34 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     for (pos0, tokens) in [(4000, 1), (300, 8), (70, 300)] {
         s.kv_store(KvFormat::Nvfp4, 2, 256, pos0, tokens)?;
     }
+    // GGML experts at Qwen4-35B-A3B's geometry (width 512, hidden 2048, top-8), as the GSQ-RCO
+    // GGUF import binds them: down rows of IQ3_S / IQ3_XXS / Q4_K / IQ4_XS and Q4_K / IQ4_XS gate
+    // rows need wider staged spans than the Qwen3.8-Flash-Next ones (last, to keep the cases
+    // above on their random inputs).
+    {
+        use velox_core::ggml::GgmlType::{Iq2S, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q4K};
+        use WeightFormat::Ggml;
+        let a8 = ActPolicy::AllowA8;
+        for (gate, down) in [(Iq3S, Iq3S), (Iq2S, Iq3S), (Iq2Xxs, Iq3Xxs), (Q4K, Q4K), (Iq4Xs, Iq4Xs)] {
+            for rows in [1, 8, 16] {
+                s.moe_experts(Ggml(gate), Ggml(down), 24, 512, 2048, rows, 8, a8, a8)?;
+            }
+        }
+        // Prefill widths (the grouped kernels: several token tiles per expert, a ragged last
+        // tile), IQ1_M gate rows included.
+        use velox_core::ggml::GgmlType::Iq1M;
+        for (gate, down) in [(Iq3S, Iq3S), (Iq2S, Iq3S), (Iq1M, Iq2Xxs), (Q4K, Q4K), (Iq4Xs, Iq4Xs)] {
+            for rows in [70, 300] {
+                s.moe_experts(Ggml(gate), Ggml(down), 24, 512, 2048, rows, 8, a8, a8)?;
+            }
+        }
+    }
+    // The whole hyper-connection pre-mix at a prefill chunk wide enough for the backends' fused
+    // prefill kernels.
+    s.hc_premix_case(1600)?;
+    s.hc_premix_bf16r_case(1600, false)?;
+    s.hc_premix_bf16r_case(1600, true)?;
+    s.hc_premix_bf16r_case(100, false)?;
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);

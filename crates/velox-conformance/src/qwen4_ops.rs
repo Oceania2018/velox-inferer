@@ -4,8 +4,8 @@
 //! other caches; the fused hyper-connection pre-mix (`hc_lo`, `hc_mix_up`).
 
 use velox_core::backend::{
-    ple_hash_ctl, ActQuant, AttnShape, Backend, HcCombineIn, HcPreShape, PleEmbedShape,
-    QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
+    ple_hash_ctl, ActQuant, AttnShape, Backend, HcCombineIn, HcCombineShape, HcPreShape,
+    PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
 use velox_core::quant::quantize_activations;
@@ -489,6 +489,217 @@ impl<B: Backend> Suite<'_, B> {
             &h_g,
             &h_w,
             1e-4,
+        );
+        Ok(())
+    }
+
+    /// The whole `hc_premix` (write-back, norm, down, SiLU, inject, up, mix) at Qwen4-35B-A3B's
+    /// shape against the oracle: `r` exactly, the inject logits and `h` against the unfused ops in
+    /// f32 with each projection's activations rounded as the backend declares (linear_act), or
+    /// exact when it does not round. The oracle's `xn` and `lo` differ from any device's in the
+    /// last f32 bits, so a rounded projection input sometimes lands one bf16 (or E4M3) step away;
+    /// with random weights the gates are large enough that one such step moves `h` by about
+    /// 1e-3 (the unfused path on the RTX 4090 included): `inj` gets 5e-4 and `h` 3e-3, while a
+    /// wrong layout or scale is off by order one.
+    pub(crate) fn hc_premix_case(&mut self, rows: usize) -> Result<()> {
+        self.hc_premix_run(rows, None)
+    }
+
+    /// [`Self::hc_premix_case`] through `hc_premix_bf16r`: with `r_live` the residual is read
+    /// from the f32 `r` (no write-back), else from its bf16 store with the write-back. The
+    /// stored residual must be the oracle's rounded to bf16; the device's write-back differs from
+    /// the oracle's in the last f32 bits, so a value sometimes rounds one bf16 step away
+    /// (up to 2^-7 relative, under 8e-3 in this metric), while a wrong value is off by order one.
+    pub(crate) fn hc_premix_bf16r_case(&mut self, rows: usize, r_live: bool) -> Result<()> {
+        self.hc_premix_run(rows, Some(r_live))
+    }
+
+    fn hc_premix_run(&mut self, rows: usize, bf16r: Option<bool>) -> Result<()> {
+        let bf16_round = |v: f32| bf16_to_f32(f32_to_bf16(v));
+        let (streams, dim, rank) = (4, 2048, 256);
+        let shape = HcPreShape {
+            rows,
+            streams,
+            dim,
+            eps: 1e-6,
+        };
+        if bf16r.is_some() && !self.b.serves_hc_bf16r(&shape) {
+            // Models keep the residual in bf16 only where the backend serves it.
+            return Ok(());
+        }
+        let wide = shape.wide();
+        let with_combine = bf16r != Some(true);
+        let tag = format!(
+            "t={rows} {streams}x{dim} rank={rank} fp8 down/up, bf16 inject x4{}{}",
+            if with_combine { " +combine" } else { "" },
+            match bf16r {
+                None => "",
+                Some(true) => " bf16r from r",
+                Some(false) => " bf16r from rb",
+            }
+        );
+        let n = rows * wide;
+        const F8: WeightFormat = WeightFormat::Fp8RowBf16;
+        let mut r = self.rng.vec(rows * wide, 2.0);
+        for (i, v) in r.iter_mut().enumerate() {
+            *v *= 1.0 + ((i / dim) % 5) as f32;
+        }
+        if bf16r == Some(false) {
+            // The residual arrives from its bf16 store.
+            for v in r.iter_mut() {
+                *v = bf16_round(*v);
+            }
+        }
+        let norm = self.rng.vec(wide, 0.05);
+        let dbytes = random_weight(&mut self.rng, F8, rank, wide);
+        let ibytes = random_weight(&mut self.rng, WeightFormat::Bf16, 4, wide);
+        let ubytes = random_weight(&mut self.rng, F8, wide, rank);
+        let y = self.rng.vec(rows * dim, 1.0);
+        let inj_prev = self.rng.vec(rows * 4, 2.0);
+
+        // Device.
+        let (dd, id, ud) = (
+            self.b.upload_bytes(&dbytes)?,
+            self.b.upload_bytes(&ibytes)?,
+            self.b.upload_bytes(&ubytes)?,
+        );
+        let dview = WeightView::full(&dd, F8, rank, wide);
+        let iview = WeightView::full(&id, WeightFormat::Bf16, 4, wide);
+        let uview = WeightView::full(&ud, F8, wide, rank);
+        let (act_d, act_i, act_u) = (
+            self.b.linear_act(&dview, rows),
+            self.b.linear_act(&iview, rows),
+            self.b.linear_act(&uview, rows),
+        );
+        let (mut rd, nd) = (self.b.upload(&r)?, self.b.upload(&norm)?);
+        let (yd, ipd) = (self.b.upload(&y)?, self.b.upload(&inj_prev)?);
+        let mut xnd = self.b.alloc(rows * wide)?;
+        let mut lod = self.b.alloc(rows * rank)?;
+        let mut gd = self.b.alloc(rows * wide)?;
+        let mut injd = self.b.alloc(rows * 4)?;
+        let mut hd = self.b.alloc(rows * dim)?;
+        let combine = with_combine.then_some(HcCombineIn {
+            y: &yd,
+            inject: &ipd,
+            inject_ld: 4,
+            inject_col: 0,
+        });
+        let r_g = match bf16r {
+            None => {
+                self.b.hc_premix(
+                    &mut rd,
+                    &nd,
+                    &dview,
+                    &uview,
+                    Some((&iview, &mut injd)),
+                    combine,
+                    &mut xnd,
+                    &mut lod,
+                    &mut gd,
+                    &mut hd,
+                    shape,
+                )?;
+                fetch(self.b, &rd, n)?
+            }
+            Some(r_live) => {
+                let mut rbd = self.b.alloc(n.div_ceil(2))?;
+                if !r_live {
+                    self.b.f32_to_bf16(&rd, &mut rbd, n)?;
+                    // r is scratch from here: what it held must not leak in.
+                    rd = self.b.upload(&vec![f32::NAN; n])?;
+                }
+                self.b.hc_premix_bf16r(
+                    &mut rbd,
+                    &mut rd,
+                    r_live,
+                    &nd,
+                    &dview,
+                    &uview,
+                    Some((&iview, &mut injd)),
+                    combine,
+                    &mut xnd,
+                    &mut lod,
+                    &mut gd,
+                    &mut hd,
+                    shape,
+                )?;
+                let mut out = self.b.alloc(n)?;
+                self.b.bf16_to_f32(&rbd, &mut out, n)?;
+                fetch(self.b, &out, n)?
+            }
+        };
+        let inj_g = fetch(self.b, &injd, rows * 4)?;
+        let h_g = fetch(self.b, &hd, rows * dim)?;
+
+        // Oracle: the unfused ops, each projection's input rounded as declared.
+        let (dc, ic, uc) = (
+            CpuBackend.upload_bytes(&dbytes)?,
+            CpuBackend.upload_bytes(&ibytes)?,
+            CpuBackend.upload_bytes(&ubytes)?,
+        );
+        let dview_c = WeightView::full(&dc, F8, rank, wide);
+        let iview_c = WeightView::full(&ic, WeightFormat::Bf16, 4, wide);
+        let uview_c = WeightView::full(&uc, F8, wide, rank);
+        let mut r_w = r;
+        if with_combine {
+            CpuBackend.hc_combine(
+                &mut r_w,
+                &y,
+                &inj_prev,
+                HcCombineShape {
+                    rows,
+                    streams,
+                    dim,
+                    inject_ld: 4,
+                    inject_col: 0,
+                },
+            )?;
+        }
+        if bf16r.is_some() {
+            for v in r_w.iter_mut() {
+                *v = bf16_round(*v);
+            }
+        }
+        let mut xn = vec![0.0; rows * wide];
+        CpuBackend.rms_norm_groups(&r_w, &norm, &mut xn, rows, streams, dim, shape.eps)?;
+        let rounded = |x: &[f32], k: usize, act: ActQuant| -> Vec<f32> {
+            let mut q = x.to_vec();
+            if act != ActQuant::Exact {
+                quantize_activations(&mut q, k, act);
+            }
+            q
+        };
+        let mut lo = vec![0.0; rows * rank];
+        CpuBackend.linear(&rounded(&xn, wide, act_d), &dview_c, &mut lo, rows)?;
+        CpuBackend.silu(&mut lo, rows * rank)?;
+        let mut inj_w = vec![0.0; rows * 4];
+        CpuBackend.linear(&rounded(&xn, wide, act_i), &iview_c, &mut inj_w, rows)?;
+        let mut gate = vec![0.0; rows * wide];
+        CpuBackend.linear(&rounded(&lo, rank, act_u), &uview_c, &mut gate, rows)?;
+        let mut h_w = vec![0.0; rows * dim];
+        CpuBackend.hc_mix(&xn, &gate, &mut h_w, rows, streams, dim)?;
+
+        let r_tol = if bf16r.is_some() { 8e-3 } else { 1e-6 };
+        self.record(
+            format!("hc_premix r {tag}"),
+            Some(Op::HcLo),
+            &r_g,
+            &r_w,
+            r_tol,
+        );
+        self.record(
+            format!("hc_premix inj {tag}"),
+            Some(Op::HcLo),
+            &inj_g,
+            &inj_w,
+            5e-4,
+        );
+        self.record(
+            format!("hc_premix h {tag}"),
+            Some(Op::HcMixUp),
+            &h_g,
+            &h_w,
+            3e-3,
         );
         Ok(())
     }
