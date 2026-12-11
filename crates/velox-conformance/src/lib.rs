@@ -3796,7 +3796,7 @@ impl<B: Backend> Suite<'_, B> {
         );
 
         // SnakeBeta: alpha up to ~e^1.5 and inputs up to ~|8| put sin arguments near 30.
-        let alpha: Vec<f32> = (0..dim).map(|c| (0.3 + 0.004 * c as f32).exp()).collect();
+        let alpha: Vec<f32> = (0..dim).map(|c| (0.3 + 0.004 * (c % 300) as f32).exp()).collect();
         let inv_beta: Vec<f32> = (0..dim).map(|c| 1.0 / ((c % 7) as f32 * 0.2 - 0.5).exp()).collect();
         let (ad, ibd) = (self.b.upload(&alpha)?, self.b.upload(&inv_beta)?);
         let mut want = x.clone();
