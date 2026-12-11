@@ -744,7 +744,7 @@ impl<B: Backend> Qwen3Asr<B> {
             eps,
             NormKind::Plain,
         )?;
-        b.linear(&ws.normed, &self.dec.lm_head.view(), &mut ws.logits, 1)?;
+        b.linear(&ws.normed, &self.dec.lm_head().view(), &mut ws.logits, 1)?;
         b.argmax_to(&ws.logits, t.vocab, &mut ws.next_id, 0)
     }
 
@@ -1274,7 +1274,12 @@ impl<B: Backend> Qwen3Asr<B> {
                 m
             }
         };
-        b.linear(&bw.normed, &self.dec.lm_head.view(), &mut bw.logits, heads)?;
+        b.linear(
+            &bw.normed,
+            &self.dec.lm_head().view(),
+            &mut bw.logits,
+            heads,
+        )?;
         for i in 0..heads {
             b.copy(&bw.logits, i * t.vocab, &mut bw.row, 0, t.vocab)?;
             b.argmax_to(&bw.row, t.vocab, &mut bw.ids, i)?;
