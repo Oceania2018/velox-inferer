@@ -389,6 +389,19 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         );
         side.push(std::sync::Arc::new(asr));
     }
+    // --tts-model-dir (and --tts-precision q8|nvfp4|bf16|exact, --tts-kv-format, --tts-tokenizer,
+    // --tts-model-id): Qwen3-TTS beside the chat model, answering POST /v1/audio/speech. Also
+    // loaded before the chat engine, for the same --vram-budget-mib accounting.
+    if let Some(o) = crate::serve_tts::TtsOpts::from_args(a)? {
+        let t = Instant::now();
+        let tts = crate::serve_tts::TtsService::start(crate::select::backend(a)?, o)?;
+        eprintln!(
+            "{} ready in {:.1}s (beside the chat model)",
+            velox_serve::SideService::model_id(&tts),
+            t.elapsed().as_secs_f64()
+        );
+        side.push(std::sync::Arc::new(tts));
+    }
 
     let engine: Box<dyn ChatEngine> =
         if architecture == DENSE_ARCHITECTURE

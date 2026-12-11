@@ -683,6 +683,19 @@ impl<B: Backend> Backend for Profiled<B> {
     fn add_bias(&self, x: &mut B::Buffer, bias: &B::Buffer, rows: usize, dim: usize) -> Result<()> {
         self.time("add_bias", || self.inner.add_bias(x, bias, rows, dim))
     }
+
+    fn snake_beta(
+        &self,
+        x: &mut B::Buffer,
+        alpha: &B::Buffer,
+        inv_beta: &B::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        self.time("snake_beta", || {
+            self.inner.snake_beta(x, alpha, inv_beta, rows, dim)
+        })
+    }
     fn gelu(&self, x: &mut B::Buffer, len: usize, kind: GeluKind) -> Result<()> {
         self.time("gelu", || self.inner.gelu(x, len, kind))
     }
