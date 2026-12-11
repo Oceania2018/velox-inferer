@@ -364,13 +364,12 @@ pub fn sample_to(
     limit: usize,
     k: usize,
     temperature: f32,
-    seed: u64,
-    counter: u64,
+    seed_counter: *const std::ffi::c_void,
     dst: &mut CudaBuffer,
     dst_offset: usize,
 ) -> Result<()> {
     velox_core::check::sample_to(x.len(), limit, k, dst.len(), dst_offset)?;
-    // SAFETY: extents checked above.
+    // SAFETY: extents checked above; `seed_counter` is a staged device {u64 seed, u64 counter}.
     status(
         unsafe {
             velox_portable_sample_to(
@@ -378,8 +377,7 @@ pub fn sample_to(
                 to_i32("limit", limit)?,
                 to_i32("k", k)?,
                 1.0 / temperature,
-                seed,
-                counter,
+                seed_counter,
                 dst.as_mut_ptr().add(dst_offset).cast(),
             )
         },
@@ -394,17 +392,18 @@ pub fn repetition_penalty_ids(
     ids: &CudaBuffer,
     offset: usize,
     count: usize,
+    count_dev: *const std::ffi::c_void,
     penalty: f32,
 ) -> Result<()> {
     velox_core::check::repetition_penalty_ids(x.len(), len, ids.len(), offset, count)?;
-    // SAFETY: extents checked above.
+    // SAFETY: extents checked above; `count_dev` is a staged device i32 equal to `count`.
     status(
         unsafe {
             velox_portable_repetition_penalty_ids(
                 x.as_mut_ptr(),
                 to_i32("len", len)?,
                 ids.as_ptr().add(offset).cast(),
-                to_i32("count", count)?,
+                count_dev,
                 penalty,
             )
         },
@@ -2017,15 +2016,14 @@ extern "C" {
         limit: i32,
         k: i32,
         inv_t: f32,
-        seed: u64,
-        counter: u64,
+        seed_counter: *const std::ffi::c_void,
         dst: *mut u32,
     ) -> i32;
     fn velox_portable_repetition_penalty_ids(
         x: *mut f32,
         len: i32,
         ids: *const u32,
-        count: i32,
+        count: *const std::ffi::c_void,
         penalty: f32,
     ) -> i32;
     fn velox_portable_fetch_u32_begin(src: *const u32, slot: i32) -> i32;
