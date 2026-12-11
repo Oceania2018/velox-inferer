@@ -1211,6 +1211,13 @@ extern "C" {
     ) -> i32;
     fn velox_portable_add_bias(x: *mut f32, bias: *const f32, len: i64, dim: i32) -> i32;
     fn velox_portable_gelu(x: *mut f32, len: i64, erf_kind: i32) -> i32;
+    fn velox_portable_snake_beta(
+        x: *mut f32,
+        alpha: *const f32,
+        inv_beta: *const f32,
+        len: i64,
+        dim: i32,
+    ) -> i32;
     fn velox_portable_rope_positions(
         x: *mut f32,
         pos: *const u32,
@@ -1433,6 +1440,29 @@ pub fn add_bias(x: &mut CudaBuffer, bias: &CudaBuffer, rows: usize, dim: usize) 
             )
         },
         "portable add_bias",
+    )
+}
+
+pub fn snake_beta(
+    x: &mut CudaBuffer,
+    alpha: &CudaBuffer,
+    inv_beta: &CudaBuffer,
+    rows: usize,
+    dim: usize,
+) -> Result<()> {
+    check::snake_beta(x.len(), alpha.len(), inv_beta.len(), rows, dim)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_snake_beta(
+                x.as_mut_ptr(),
+                alpha.as_ptr(),
+                inv_beta.as_ptr(),
+                (rows * dim) as i64,
+                to_i32("dim", dim)?,
+            )
+        },
+        "portable snake_beta",
     )
 }
 

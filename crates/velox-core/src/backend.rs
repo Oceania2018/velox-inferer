@@ -2426,6 +2426,17 @@ pub trait Backend {
     ) -> Result<()>;
     /// `x[i] = gelu(x[i])` for the first `len` elements.
     fn gelu(&self, x: &mut Self::Buffer, len: usize, kind: GeluKind) -> Result<()>;
+    /// SnakeBeta activation (BigVGAN) per column of `rows` rows of width `dim`:
+    /// `x[r, c] += inv_beta[c] * sin(x[r, c] * alpha[c])²`. The checkpoint's log-scale parameters
+    /// are passed already mapped: `alpha = exp(a)`, `inv_beta = 1 / (exp(b) + 1e-9)`.
+    fn snake_beta(
+        &self,
+        x: &mut Self::Buffer,
+        alpha: &Self::Buffer,
+        inv_beta: &Self::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()>;
     /// Column blocks of `src` (`[rows, src_cols]`) into separate buffers: `out.0[r] =
     /// src[r][out.1 .. out.1 + out.2]` for each `(buffer, column offset, columns)`.
     fn split_cols(
