@@ -185,6 +185,8 @@ COMMANDS:
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
                                 its draft vocabulary head (draft: cheaper, fewer drafts accepted)
+      --draft-kv <fmt>          drafter context rings: auto (nvfp4 for dspine, f32 for dflash2) |
+                                f32 | bf16 | fp8 | nvfp4 (quantized: a fraction of the VRAM)
       --score-branch-rows <n>  System One rank candidates per forward pass (100; 0 rejects rank)
       --score-pass-rows <n>    System One tokens per scoring pass (0: score-branch-rows x 6; at
                                most the prefill chunk; more rows = fewer passes for many questions)
