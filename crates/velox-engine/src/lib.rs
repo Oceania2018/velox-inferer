@@ -224,6 +224,8 @@ struct Lane<B: Backend> {
     drafter: Option<Drafter<B>>,
     /// Speculative rounds of the current request: (rounds, drafted, accepted).
     spec_stats: (usize, usize, usize),
+    /// The subset of `spec_stats` whose window was a prompt-lookup draft (see `lookup_draft`).
+    lookup_stats: (usize, usize, usize),
     /// Admission clock value of the lane's latest request (least recently used lanes go first).
     last_used: u64,
     /// The lane's latest request was a scoring request: its state is not worth keeping for
@@ -327,6 +329,65 @@ fn mixed_chunk() -> usize {
 fn solo_draft() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("VELOX_SOLO_DRAFT").is_ok_and(|v| v == "1"))
+}
+
+/// Shortest suffix match (in tokens, the pending one included) for which a DFlash request's round
+/// verifies a continuation copied from its own context instead of DFlash drafts
+/// (`VELOX_LOOKUP_MIN`; 0 turns lookup drafting off). Agent loops re-emit tool-call JSON, URLs and
+/// element names that are already in the prompt; on recorded CUA sessions a match of 12+ tokens
+/// accepted ~7.7 tokens per round, where DFlash averaged ~2.
+fn lookup_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_LOOKUP_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12)
+    })
+}
+
+/// Longest suffix match `lookup_draft` measures (a full match ends the scan).
+const LOOKUP_MAX_MATCH: usize = 16;
+
+/// Prompt-lookup draft: the continuation, after the most recent earlier occurrence, of the longest
+/// suffix of `keys ++ [pending]` (at most `LOOKUP_MAX_MATCH` tokens) that also occurs earlier, if
+/// that suffix has at least `min_match` tokens. Up to `max` tokens, stopping at the first that is
+/// no text token (image keys carry bit 31; ids past `vocab`). The continuation may run into the
+/// suffix itself (repeating text).
+fn lookup_draft(
+    keys: &[u32],
+    pending: u32,
+    min_match: usize,
+    max: usize,
+    vocab: usize,
+) -> Option<Vec<u32>> {
+    let len = keys.len() + 1;
+    let at = |i: usize| if i == keys.len() { pending } else { keys[i] };
+    let (mut best, mut from) = (0usize, 0usize);
+    for j in (0..keys.len()).rev() {
+        if keys[j] != pending {
+            continue;
+        }
+        let mut n = 1;
+        while n < LOOKUP_MAX_MATCH && n <= j && keys[j - n] == at(len - 1 - n) {
+            n += 1;
+        }
+        if n > best {
+            (best, from) = (n, j + 1);
+            if n == LOOKUP_MAX_MATCH {
+                break;
+            }
+        }
+    }
+    if min_match == 0 || best < min_match {
+        return None;
+    }
+    let out: Vec<u32> = (from..len)
+        .map(at)
+        .take_while(|&t| (t as usize) < vocab)
+        .take(max)
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 /// Below this much shared prefix a request counts as unrelated to a lane.
@@ -1229,6 +1290,7 @@ where
                 spare: Vec::new(),
                 chain: None,
                 spec_stats: (0, 0, 0),
+                lookup_stats: (0, 0, 0),
                 zero,
                 drafter,
                 last_used: 0,
@@ -2989,6 +3051,7 @@ impl<B: Backend> Core<B> {
             return Ok(());
         }
         lane.spec_stats = (0, 0, 0);
+        lane.lookup_stats = (0, 0, 0);
         a.c = a.job.sampler.sample(&cands);
         a.cands = cands;
         a.t1 = Instant::now();
@@ -3161,8 +3224,9 @@ impl<B: Backend> Core<B> {
         let lane = &st.lanes[a.lane];
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() && lane.drafter.is_some() {
             let (rounds, drafted, accepted) = lane.spec_stats;
+            let (lr, ld, la) = lane.lookup_stats;
             eprintln!(
-                "[decode] lane {} {} tokens in {predicted_ms:.0} ms, {rounds} rounds, accepted {accepted}/{drafted} drafts, {:.2} tokens/round",
+                "[decode] lane {} {} tokens in {predicted_ms:.0} ms, {rounds} rounds, accepted {accepted}/{drafted} drafts, {:.2} tokens/round; lookup {lr} rounds, accepted {la}/{ld}",
                 a.lane,
                 a.out.len(),
                 a.out.len() as f64 / rounds.max(1) as f64
@@ -3409,6 +3473,7 @@ impl<B: Backend> Core<B> {
         keep: usize,
         feat_row: usize,
         next: Option<u32>,
+        lookup: bool,
     ) -> Result<(), ApiError> {
         let dm = self
             .dflash
@@ -3422,7 +3487,14 @@ impl<B: Backend> Core<B> {
         lane.spec_stats.2 += keep - 1;
         d.commit_rows(&self.b, dm, dw, ws, feat_row, p, keep)
             .map_err(core)?;
-        d.observe(keep - 1);
+        if lookup {
+            // A copied window says nothing about how well DFlash predicts: no adaptation.
+            lane.lookup_stats.0 += 1;
+            lane.lookup_stats.1 += window.len() - 1;
+            lane.lookup_stats.2 += keep - 1;
+        } else {
+            d.observe(keep - 1);
+        }
         lane.keys.extend_from_slice(&window[..keep]);
         if a.finish.is_none() {
             a.c = next.expect("a window ends with a sampled token");
@@ -3435,8 +3507,25 @@ impl<B: Backend> Core<B> {
         let Lanes { ws, lanes, dw, .. } = st;
         let dw = dw.as_mut().expect("DFlash lanes have a workspace");
         let lane = &mut lanes[a.lane];
-        let (window, qs) = self.dflash_window(lane, dw, ws, a, false)?;
+        // A long enough suffix match verifies the context's own continuation (one-hot proposals:
+        // exact speculative sampling), else DFlash drafts.
         let p = lane.session.pos;
+        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
+            .min(a.job.max_tokens.saturating_sub(a.out.len()))
+            .min(lane.session.capacity.saturating_sub(p + 1));
+        let copied = (room > 0)
+            .then(|| lookup_draft(&lane.keys, a.c, lookup_min(), room, self.fe.public_vocab))
+            .flatten();
+        let lookup = copied.is_some();
+        let (window, qs) = match copied {
+            Some(drafts) => {
+                let qs = drafts.iter().map(|&t| vec![(t, 1.0)]).collect();
+                let mut window = vec![a.c];
+                window.extend(drafts);
+                (window, qs)
+            }
+            None => self.dflash_window(lane, dw, ws, a, false)?,
+        };
         let rows = self
             .model
             .verify(
@@ -3452,7 +3541,7 @@ impl<B: Backend> Core<B> {
         self.model
             .commit(&self.b, &mut lane.session, ws, keep)
             .map_err(core)?;
-        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next)
+        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup)
     }
 
     /// Several DFlash requests' round: every window verified in one forward pass, with the next
@@ -3661,7 +3750,9 @@ impl<B: Backend> Core<B> {
                 self.model
                     .commit_batched(&self.b, &mut lane.session, bw, keep)
                     .map_err(core)?;
-                self.after_commit(lane, dw, ws, a, window, starts[j], keep, feat_row, next)?;
+                self.after_commit(
+                    lane, dw, ws, a, window, starts[j], keep, feat_row, next, false,
+                )?;
                 feat_row += window.len();
             }
             if timing {
@@ -5575,6 +5666,25 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lookup_draft_copies_the_continuation_of_the_longest_recent_match() {
+        // "1 2 3 4 [5 6 7]" earlier; suffix "... 2 3 4" + pending.
+        let keys = [9, 1, 2, 3, 4, 5, 6, 7, 8, 2, 3];
+        assert_eq!(lookup_draft(&keys, 4, 3, 8, 100), Some(vec![5, 6, 7, 8, 2, 3, 4]));
+        // Below the minimum match, or turned off.
+        assert_eq!(lookup_draft(&keys, 4, 4, 8, 100), None);
+        assert_eq!(lookup_draft(&keys, 4, 0, 8, 100), None);
+        // `max` and the vocabulary (image keys) bound the draft.
+        assert_eq!(lookup_draft(&keys, 4, 3, 2, 100), Some(vec![5, 6]));
+        let img = [1, 2, 3, 0x8000_0001, 7, 1, 2];
+        assert_eq!(lookup_draft(&img, 3, 3, 8, 100), None);
+        // The most recent of equally long matches wins.
+        let keys = [1, 2, 7, 1, 2, 8, 1];
+        assert_eq!(lookup_draft(&keys, 2, 2, 1, 100), Some(vec![8]));
+        // No earlier occurrence of the pending token.
+        assert_eq!(lookup_draft(&[1, 2, 3], 4, 1, 8, 100), None);
+    }
 
     #[test]
     fn messages_follow_ninfer_shape() {
