@@ -3478,8 +3478,10 @@ impl<B: Backend> Suite<'_, B> {
         let windows = s.tokens / wlen;
         let stride = (s.pos0 + wlen) / s.ratio;
         let blocks = stride + (windows - 1) * (wshift / s.ratio);
-        let q = self.rng.vec(s.tokens * s.heads * s.dim, 1.0);
-        let pooled = self.rng.vec(blocks.max(1) * s.dim, 1.0);
+        // Its own generator: the cases after it keep the inputs they had before it existed.
+        let mut rng = Rng::new(0x51e1 + s.pos0 as u64);
+        let q = rng.vec(s.tokens * s.heads * s.dim, 1.0);
+        let pooled = rng.vec(blocks.max(1) * s.dim, 1.0);
         let len = s.tokens * s.sel_len();
         let mut want = vec![0.0; len];
         let mut scratch = vec![0.0; (s.tokens * stride).max(1)];
