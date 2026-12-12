@@ -4859,68 +4859,109 @@ impl<B: Backend> Core<B> {
             // to fit in one pass: however many there are, they take far fewer weight reads than
             // prefilling every question whole.
             if fork > 0 && (text || imaged) && longest <= self.score_cap {
-                let mut candidates: Vec<u32> = Vec::new();
-                let mut answers = Vec::new();
-                for &i in &plain {
-                    let cols = qs[i]
-                        .candidates
-                        .iter()
-                        .map(|c| match candidates.iter().position(|x| x == c) {
-                            Some(j) => j,
-                            None => {
-                                candidates.push(*c);
-                                candidates.len() - 1
-                            }
-                        })
-                        .collect();
-                    answers.push((i, cols));
-                }
-                let windows = plain
-                    .iter()
-                    .map(|&i| qs[i].p.ids[fork..].to_vec())
-                    .collect();
-                let q = &qs[plain[0]];
-                if imaged {
-                    // The prefix is text (positions equal indices); the job's images are the
-                    // windows', one each, in window order.
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: None,
-                        rope_delta: 0,
-                        runs: Vec::new(),
-                    };
-                    let mut images = Vec::with_capacity(plain.len());
-                    let mut media = Vec::with_capacity(plain.len());
+                // each_image over several questions: one job per question (the prompts that share
+                // everything before their image), so a job's prefix holds its question and scale
+                // and its windows only the image and the answer format, instead of every window
+                // repeating its question after the request's shared state. The jobs run one after
+                // another from the state's checkpoint (`fork` below).
+                let groups: Vec<Vec<usize>> = if imaged {
+                    let mut gs: Vec<Vec<usize>> = Vec::new();
                     for &i in &plain {
-                        let run = one_image(i).expect("checked above");
-                        let all = qs[i]
-                            .p
-                            .positions
-                            .as_ref()
-                            .expect("a prompt with an image has MRoPE positions");
-                        media.push(Some(WindowImage {
-                            image: images.len(),
-                            start: run.start - fork,
-                            len: run.len,
-                            positions: all[fork..].to_vec(),
-                        }));
-                        images.push(qs[i].images[run.image].clone());
+                        let head = one_image(i).expect("checked above").start;
+                        let same = |g: &Vec<usize>| {
+                            let h = one_image(g[0]).expect("checked above").start;
+                            h == head && qs[g[0]].p.keys[..h] == qs[i].p.keys[..head]
+                        };
+                        match gs.iter_mut().find(|g| same(g)) {
+                            Some(g) => g.push(i),
+                            None => gs.push(vec![i]),
+                        }
                     }
-                    let mut job = score_job(p, images, candidates, windows);
-                    if let Some(s) = job.score.as_mut() {
-                        s.media = media;
+                    if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
+                        gs
+                    } else {
+                        vec![plain.clone()]
                     }
-                    plan.push((job, answers));
                 } else {
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
-                        rope_delta: q.p.rope_delta,
-                        runs: q.p.runs.clone(),
+                    vec![plain.clone()]
+                };
+                for group in &groups {
+                    let group = &group[..];
+                    let gfork = if groups.len() > 1 {
+                        group
+                            .iter()
+                            .map(|&i| {
+                                common_prefix(&qs[group[0]].p.keys, &qs[i].p.keys)
+                                    .min(one_image(i).expect("checked above").start)
+                            })
+                            .min()
+                            .unwrap_or(fork)
+                    } else {
+                        fork
                     };
-                    plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    let mut candidates: Vec<u32> = Vec::new();
+                    let mut answers = Vec::new();
+                    for &i in group {
+                        let cols = qs[i]
+                            .candidates
+                            .iter()
+                            .map(|c| match candidates.iter().position(|x| x == c) {
+                                Some(j) => j,
+                                None => {
+                                    candidates.push(*c);
+                                    candidates.len() - 1
+                                }
+                            })
+                            .collect();
+                        answers.push((i, cols));
+                    }
+                    let windows = group
+                        .iter()
+                        .map(|&i| qs[i].p.ids[gfork..].to_vec())
+                        .collect();
+                    let q = &qs[group[0]];
+                    if imaged {
+                        // The prefix is text (positions equal indices); the job's images are the
+                        // windows', one each, in window order.
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: None,
+                            rope_delta: 0,
+                            runs: Vec::new(),
+                        };
+                        let mut images = Vec::with_capacity(group.len());
+                        let mut media = Vec::with_capacity(group.len());
+                        for &i in group {
+                            let run = one_image(i).expect("checked above");
+                            let all = qs[i]
+                                .p
+                                .positions
+                                .as_ref()
+                                .expect("a prompt with an image has MRoPE positions");
+                            media.push(Some(WindowImage {
+                                image: images.len(),
+                                start: run.start - gfork,
+                                len: run.len,
+                                positions: all[gfork..].to_vec(),
+                            }));
+                            images.push(qs[i].images[run.image].clone());
+                        }
+                        let mut job = score_job(p, images, candidates, windows);
+                        if let Some(s) = job.score.as_mut() {
+                            s.media = media;
+                        }
+                        plan.push((job, answers));
+                    } else {
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: q.p.positions.as_ref().map(|v| v[..gfork].to_vec()),
+                            rope_delta: q.p.rope_delta,
+                            runs: q.p.runs.clone(),
+                        };
+                        plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    }
                 }
                 batched = true;
             }
