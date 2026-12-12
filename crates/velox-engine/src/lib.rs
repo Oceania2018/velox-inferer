@@ -2170,10 +2170,8 @@ impl<B: Backend> Core<B> {
                             n as f64 / 1e9,
                             t.elapsed().as_secs_f64() * 1e3
                         ),
-                        Err(e) => {
-                            let _ = c.reply.send(Err(e.into()));
-                            return;
-                        }
+                        // Still runs, reading its weights from system RAM.
+                        Err(e) => eprintln!("[side] {} stays in system RAM: {e}", rr.id),
                     }
                 }
                 *rr.last_use.lock().expect("reranker lock") = Instant::now();
