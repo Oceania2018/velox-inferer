@@ -30,6 +30,9 @@ pub(super) struct Q4Bufs<B: Backend> {
     rb: B::Buffer,
     rb_mode: bool,
     r_live: bool,
+    /// `h`'s bf16 twin `[t, hidden]`, written by the pre-mix where the backend serves
+    /// [`Backend::hc_premix_bf16r_twin`] (allocated only then).
+    hb: Option<B::Buffer>,
     /// The chunk's PLE lookup was queued ahead ([`Backend::ple_embed_ahead`]): the PLE block
     /// joins it instead of looking up.
     ple_ahead: bool,
@@ -75,6 +78,13 @@ pub(super) struct Q4Session {
     pub(super) open_rope: Option<(usize, [u32; 3])>,
 }
 
+impl<B: Backend> Q4Bufs<B> {
+    /// `h`'s bf16 twin buffer, when the workspace has one (current only where [`HTwin::hb`] says).
+    pub(super) fn hb(&self) -> Option<&B::Buffer> {
+        self.hb.as_ref()
+    }
+}
+
 impl<B: Backend> Qwen35Text<B> {
     fn q4(&self) -> &super::config::Qwen4Ext {
         self.cfg.qwen4.as_ref().expect("Qwen4 model")
@@ -97,6 +107,10 @@ impl<B: Backend> Qwen35Text<B> {
             rb: a((t * wide).div_ceil(2))?,
             rb_mode: false,
             r_live: true,
+            hb: match b.serves_hc_twin(&self.hc_shape(t)) {
+                true => Some(a((t * c.hidden).div_ceil(2))?),
+                false => None,
+            },
             ple_ahead: false,
             xn: a(t * wide)?,
             gate: a(t * wide)?,
@@ -180,12 +194,13 @@ impl<B: Backend> Qwen35Text<B> {
         ffn: bool,
         combine: bool,
         t: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Q4Bufs {
             r,
             rb,
             rb_mode,
             r_live,
+            hb,
             xn,
             lo,
             gate,
@@ -205,7 +220,7 @@ impl<B: Backend> Qwen35Text<B> {
             inject_col: 0,
         });
         let inj = hc.inject.as_ref().map(|_| out);
-        let bf = rb_mode.then(|| (rb, std::mem::replace(r_live, false)));
+        let bf = rb_mode.then(|| (rb, std::mem::replace(r_live, false), hb.as_mut()));
         self.hc_premix(b, hc, r, bf, xn, lo, gate, inj, combine, h, t)
     }
 
@@ -231,14 +246,16 @@ impl<B: Backend> Qwen35Text<B> {
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
     /// `xn`, down + SiLU into `lo`, the inject gates into `inj` (when the mixer has them), up into
     /// `gate` (scratch), mix: `hc_premix` (`hc_lo` + `hc_mix_up`; `xn`, `lo` and `gate` are scratch
-    /// after it); backends without the fused ops run the six-op sequence.
+    /// after it); backends without the fused ops run the six-op sequence. `bf`: the bf16
+    /// residual, whether `r` holds it instead, and `out`'s bf16 twin to write where served.
+    /// Returns whether that twin now mirrors `out`.
     #[allow(clippy::too_many_arguments)]
     fn hc_premix(
         &self,
         b: &B,
         hc: &HcWeights,
         r: &mut B::Buffer,
-        bf: Option<(&mut B::Buffer, bool)>,
+        bf: Option<(&mut B::Buffer, bool, Option<&mut B::Buffer>)>,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         gate: &mut B::Buffer,
@@ -246,7 +263,7 @@ impl<B: Backend> Qwen35Text<B> {
         combine: Option<HcCombineIn<'_, B::Buffer>>,
         out: &mut B::Buffer,
         t: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let w = &self.w;
         let shape = self.hc_shape(t);
         let inject_view = hc.inject.as_ref().map(|d| w.view(d));
@@ -254,8 +271,27 @@ impl<B: Backend> Qwen35Text<B> {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
-        if let Some((rb, r_live)) = bf {
-            return b.hc_premix_bf16r(
+        if let Some((rb, r_live, hb)) = bf {
+            if let Some(hb) = hb.filter(|_| b.serves_hc_twin(&shape)) {
+                b.hc_premix_bf16r_twin(
+                    rb,
+                    r,
+                    r_live,
+                    w.param(hc.norm),
+                    &w.view(&hc.down),
+                    &w.view(&hc.up),
+                    inject,
+                    combine,
+                    xn,
+                    lo,
+                    gate,
+                    out,
+                    hb,
+                    shape,
+                )?;
+                return Ok(true);
+            }
+            b.hc_premix_bf16r(
                 rb,
                 r,
                 r_live,
@@ -269,7 +305,8 @@ impl<B: Backend> Qwen35Text<B> {
                 gate,
                 out,
                 shape,
-            );
+            )?;
+            return Ok(false);
         }
         b.hc_premix(
             r,
@@ -283,7 +320,8 @@ impl<B: Backend> Qwen35Text<B> {
             gate,
             out,
             shape,
-        )
+        )?;
+        Ok(false)
     }
 
     /// The FFN block's write-back `R += y · 2 sigmoid(inj_ffn)` per stream on its own, for a
@@ -318,6 +356,7 @@ impl<B: Backend> Qwen35Text<B> {
         let _ = (last, q);
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
         self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, last_n, 1)
+            .map(|_| ())
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -431,11 +470,12 @@ impl<B: Backend> Qwen35Text<B> {
                 self.q4_r_live(b, ws.q4.as_mut().expect("Qwen4 workspace"), t)?;
                 self.ple_block(b, s, ws, pw, pc, ids, pos0, t, &cuts, snaps, n_gdn)?;
             }
-            {
+            // Whether q4.hb mirrors h for the mixer's projections.
+            let attn_twin = {
                 let Workspace { q4, h, y, .. } = &mut *ws;
                 let q4 = q4.as_mut().expect("Qwen4 workspace");
-                self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?;
-            }
+                self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?
+            };
             if li > 0 {
                 self.capture_features_from_h(b, ws, li - 1, t)?;
             }
@@ -470,11 +510,12 @@ impl<B: Backend> Qwen35Text<B> {
                         && c.gdn_sigmoid_gate
                         && !c.gdn_v_tiled
                         && b.gdn_bf16(t);
+                    let hb = ws.q4.as_ref().and_then(|q| q.hb.as_ref()).filter(|_| attn_twin);
                     let bf = gdn_projections(
                         b,
                         |d| w.view(d),
                         &ws.h,
-                        None,
+                        hb,
                         None,
                         (qkv, &mut *qkv_buf),
                         (z, &mut ws.z),
@@ -591,12 +632,12 @@ impl<B: Backend> Qwen35Text<B> {
                     ai += 1;
                 }
             }
-            {
+            let ffn_twin = {
                 let Workspace { q4, h, y, .. } = &mut *ws;
                 let q4 = q4.as_mut().expect("Qwen4 workspace");
-                self.hc_pre(b, &hc.ffn, q4, h, y, true, true, t)?;
-            }
-            self.mlp(b, ws, l, t, HTwin::NONE)?;
+                self.hc_pre(b, &hc.ffn, q4, h, y, true, true, t)?
+            };
+            self.mlp(b, ws, l, t, HTwin { hb: ffn_twin, ..HTwin::NONE })?;
         }
         if !w.layers.is_empty() {
             // The last FFN write-back: the final mixer reads R.
@@ -1199,6 +1240,7 @@ impl<B: Backend> Qwen35Text<B> {
         let _ = (c, q);
         let Q4Bufs { r, xn, lo, gate, .. } = q4;
         self.hc_premix(b, hc, r, None, xn, lo, gate, None, None, out, t)
+            .map(|_| ())
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
@@ -1709,5 +1751,6 @@ impl<B: Backend> Qwen35Text<B> {
         b.copy(src, row * wide, &mut q4.ple_gv, 0, wide)?;
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
         self.hc_premix(b, &mq.final_hc, ple_gv, None, xn, lo, gate, None, None, out, 1)
+            .map(|_| ())
     }
 }

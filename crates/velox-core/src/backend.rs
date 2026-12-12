@@ -3133,6 +3133,35 @@ pub trait Backend {
         self.bf16_to_f32(rb, r, n)?;
         self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
     }
+    /// Whether [`Self::hc_premix_bf16r_twin`] runs for `shape` (it then also writes `h`'s bf16
+    /// twin, which [`Self::linear_bf16`] and `linears` read in place of `h`).
+    fn serves_hc_twin(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+    /// [`Self::hc_premix_bf16r`] that also writes `hb`: `h` rounded to bf16 (RNE, the twin layout
+    /// of [`Self::bf16_twins`], `[rows, dim]`). Only where [`Self::serves_hc_twin`] holds.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r_twin(
+        &self,
+        rb: &mut Self::Buffer,
+        r: &mut Self::Buffer,
+        r_live: bool,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        hb: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let _ = (rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, hb, shape);
+        Err(Error::Unsupported("hc_premix_bf16r_twin".into()))
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.

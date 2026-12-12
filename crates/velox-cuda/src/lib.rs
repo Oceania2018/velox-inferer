@@ -1602,6 +1602,35 @@ pub trait CudaKernels: Send + Sync {
         portable::bf16_to_f32(src, dst, n)
     }
 
+    /// [`Backend::serves_hc_twin`]: none here.
+    fn serves_hc_twin(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+
+    /// [`Backend::hc_premix_bf16r_twin`]: only where a variant serves it.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r_twin(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        hb: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let _ = (rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, hb, shape);
+        Err(Error::Unsupported("hc_premix_bf16r_twin".into()))
+    }
+
     /// [`Backend::hc_premix_bf16r`]: conversions around [`Self::hc_combine`] and
     /// [`Self::hc_premix`].
     #[allow(clippy::too_many_arguments)]
@@ -3351,6 +3380,55 @@ impl Backend for CudaBackend {
         self.timed("hc_premix", || {
             self.kernels.hc_premix_bf16r(
                 rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, shape,
+            )
+        })
+    }
+
+    fn serves_hc_twin(&self, shape: &HcPreShape) -> bool {
+        self.kernels.serves_hc_twin(shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r_twin(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        hb: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r_twin: a write-back needs the residual in rb".into(),
+            ));
+        }
+        check::hc_lo(
+            r.len,
+            norm.len,
+            down,
+            down.buf.len,
+            inject.as_ref().map(|(w, inj)| (*w, w.buf.len, inj.len)),
+            combine.map(|c| (c.y.len, c.inject.len, c.shape(&shape))),
+            xn.len,
+            lo.len,
+            &shape,
+        )?;
+        check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
+        let n = shape.rows * shape.streams * shape.dim;
+        check::bf16_packed("hc_premix_bf16r_twin rb", r.len, rb.len, n)?;
+        check::bf16_packed("hc_premix_bf16r_twin hb", h.len, hb.len, shape.rows * shape.dim)?;
+        self.timed("hc_premix", || {
+            self.kernels.hc_premix_bf16r_twin(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, hb, shape,
             )
         })
     }
