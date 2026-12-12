@@ -229,7 +229,7 @@ impl Frontend {
 }
 
 /// `size.shortest_edge` / `size.longest_edge` (pixel areas) of the vision preprocessor config.
-fn vision_pixels(art: &Artifact) -> Result<Option<(u64, u64)>> {
+pub fn vision_pixels(art: &Artifact) -> Result<Option<(u64, u64)>> {
     let Some(id) = art
         .components()
         .get("vision")
