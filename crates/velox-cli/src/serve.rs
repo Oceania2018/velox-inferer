@@ -144,6 +144,13 @@ where
         // --graph-mib N (default 256): device memory recorded CUDA graphs may hold (a 6-way
         // stress run of production sessions recorded 129 graphs in 0.15 GB).
         graph_budget: a.parse::<usize>("graph-mib", 256)? << 20,
+        // --kv-contexts N (default 2): with experts in system RAM and --expert-slots auto, the
+        // attention pool keeps room for N full-length contexts; every other byte holds experts.
+        expert_kv_contexts: if crate::generate::expert_slots_arg(a)?.is_none() {
+            a.parse("kv-contexts", 2)?
+        } else {
+            0
+        },
         // --ctx-lrfu-lambda F: LRFU decay per request of that store (0: LRU).
         lrfu_lambda: a.parse("ctx-lrfu-lambda", 0.1)?,
         // --ctx-pin-roots N (default 10; 0: off): the N most common roots (system prompts at

@@ -143,6 +143,10 @@ pub struct EngineConfig {
     pub vram_headroom: usize,
     /// Device memory recorded graphs may hold; past it the least recently run are released.
     pub graph_budget: usize,
+    /// Experts in system RAM with automatically sized device slots: the attention pool must hold
+    /// this many full-length contexts, and the expert slots give back device memory after
+    /// warm-up until it does (0: slots stay as allocated).
+    pub expert_kv_contexts: usize,
     /// Device memory in use once started (every process, graph budget included): the attention
     /// pool gets what is left. Takes precedence over `vram_headroom`.
     pub vram_budget: Option<usize>,
@@ -1559,6 +1563,42 @@ impl<B: Backend> Core<B> {
         };
         let set_bytes = per_set * self.b.vm_chunk_len() * 4;
         let full = st.lanes.len() * st.lanes[0].session.kv_sets_for(cfg.capacity);
+        // Auto-sized expert slots: measured now, after warm-up, the pool's shortfall comes out of
+        // the coldest slots (the slots' addresses stay, so recorded graphs stay valid).
+        if cfg.expert_kv_contexts > 0 && cfg.kv_capacity.is_none() && cfg.vram_budget.is_none() {
+            if let Some((free, _)) = self.b.mem_info() {
+                let target =
+                    (cfg.expert_kv_contexts * st.lanes[0].session.kv_sets_for(cfg.capacity)).min(full);
+                let to_come = cfg.graph_budget.saturating_sub(self.b.graph_stats().1);
+                let room = |free: usize| free.saturating_sub(cfg.vram_headroom + to_come) / set_bytes.max(1);
+                // Measure again after each release: under WDDM a card filled past its size
+                // during warm-up spills to system memory, and the first measure undercounts
+                // what must go.
+                let mut free = free;
+                let mut freed = 0;
+                let (mut slots, mut slot_bytes, mut experts) = (0, 0, 0);
+                for _ in 0..16 {
+                    let need = target.saturating_sub(room(free)) * set_bytes;
+                    let (f, s, sb, e) = self.model.trim_expert_slots(&self.b, need)?;
+                    (slots, slot_bytes, experts) = (s, sb, e);
+                    freed += f;
+                    if need == 0 || f == 0 {
+                        break;
+                    }
+                    free = self.b.mem_info().map_or(0, |(free, _)| free);
+                }
+                let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
+                eprintln!(
+                    "expert slots (auto): {slots} of {experts} experts on the device ({:.1}%, \
+                     {:.2} GiB); {:.2} GiB given back so the attention pool holds {} full \
+                     contexts ({target} sets)",
+                    100.0 * slots as f64 / experts.max(1) as f64,
+                    gib(slot_bytes),
+                    gib(freed),
+                    cfg.expert_kv_contexts
+                );
+            }
+        }
         let (graphs, graph_bytes, _) = self.b.graph_stats();
         let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
         let used = self.b.device_in_use();
@@ -3233,9 +3273,19 @@ impl<B: Backend> Core<B> {
             );
             // Cumulative since load: diff consecutive lines for a request's own hit rate.
             if let Some(r) = self.model.expert_report() {
+                // Hot set: the share of experts that serves 50 / 80 / 90 / 95 / 99% of the
+                // selections counted so far (decode only under --cache-decode-only).
+                let cov = self
+                    .model
+                    .expert_coverage(&[0.5, 0.8, 0.9, 0.95, 0.99])
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|f| format!("{:.1}%", 100.0 * f))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
                 eprintln!(
-                    "[experts] hits {} misses {} moves {}",
-                    r.hits, r.misses, r.moves
+                    "[experts] hits {} misses {} moves {} resident {} update {:.0} ms; experts for 50/80/90/95/99% of selections: {cov}",
+                    r.hits, r.misses, r.moves, r.resident, r.update_ms
                 );
             }
         }
