@@ -3382,6 +3382,84 @@ pub trait Backend {
         self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
         self.add(y, routed, rows * bank.hidden())
     }
+    /// Whether the bf16 GDN prefill path serves a chunk of `tokens` rows: the qkv and z
+    /// projections stored as bf16 ([`Self::linears_bf16`]), the conv + recurrence reading that qkv
+    /// and writing its output as bf16 ([`Self::conv1d_silu_gated_delta_net_bf16`]), and the gated
+    /// norm + out projection reading both ([`Self::rms_norm_sigmoid_gated_linear_bf16`]). Every
+    /// state and accumulation stays f32; only these activations round to bf16 (two per slot of
+    /// their buffers), so the outputs differ from the f32 path. Default false.
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        let _ = tokens;
+        false
+    }
+    /// [`Self::linears`] with the destinations whose bit is set in `bf16` (bit i: `dsts[i]`)
+    /// written as bf16 (RNE of the f32 result, two per slot, `[m, ld]` packed). Only where
+    /// [`Self::gdn_bf16`] holds; the default writes nothing.
+    fn linears_bf16(
+        &self,
+        x: &Self::Buffer,
+        dsts: &mut [LinearDst<'_, '_, '_, Self::Buffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        let _ = (x, dsts, bf16, m);
+        Err(Error::Unsupported("linears_bf16".into()))
+    }
+    /// [`Self::conv1d_silu_gated_delta_net`] over bf16 projections `x16` (`[rows, channels]`, two
+    /// per slot) into bf16 outputs `out16` (`[rows, v_heads * v_dim]`, two per slot); the conv and
+    /// recurrence states stay f32 (the conv state keeps the last raw rows, widened). Only where
+    /// [`Self::gdn_bf16`] holds; the default writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &Self::Buffer,
+        conv_weight: &Self::Buffer,
+        conv_state: &mut Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        state: &mut Self::Buffer,
+        out16: &mut Self::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        let _ = (
+            x16,
+            conv_weight,
+            conv_state,
+            ab,
+            a_log,
+            dt_bias,
+            state,
+            out16,
+            conv,
+            gdn,
+        );
+        Err(Error::Unsupported(
+            "conv1d_silu_gated_delta_net_bf16".into(),
+        ))
+    }
+    /// [`Self::rms_norm_sigmoid_gated_linear`] with `x16` and `gate16` bf16 (two per slot);
+    /// `gate16` is left as it was. Only where [`Self::gdn_bf16`] holds; the default writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate16: &Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        let _ = (x16, weight, gate16, rows, dim, eps, kind, w, y, tokens);
+        Err(Error::Unsupported(
+            "rms_norm_sigmoid_gated_linear_bf16".into(),
+        ))
+    }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
     fn qsa_pool(
