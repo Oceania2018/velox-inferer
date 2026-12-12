@@ -909,7 +909,7 @@ impl<B: Backend> Qwen35Text<B> {
         (t, pos0): (usize, usize),
         rope: Rope<'_>,
         positions: Option<&[[u32; 3]]>,
-        windows: Option<(usize, usize)>,
+        windows: Option<(usize, usize, &[[u32; 3]])>,
     ) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
         let q = *self.q4();
@@ -1046,7 +1046,7 @@ impl<B: Backend> Qwen35Text<B> {
         }
         match windows {
             None => self.qsa_attend(b, s, ws, qw, ai, n_attn, (t, pos0), positions)?,
-            Some((n, len)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len)?,
+            Some((n, len, pos)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len, pos)?,
         }
         b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
         b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
@@ -1366,7 +1366,7 @@ impl<B: Backend> Qwen35Text<B> {
         static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let longest = windows.iter().map(|w| w.len()).max().unwrap_or(0);
         if *SERIAL.get_or_init(|| std::env::var_os("VELOX_Q4_SERIAL_SCORE").is_some())
-            || media.iter().any(Option::is_some)
+            || (!media.is_empty() && media.len() != windows.len())
             || longest + 2 > ws.max_tokens
             || s.pos + longest > s.capacity
         {
@@ -1382,7 +1382,7 @@ impl<B: Backend> Qwen35Text<B> {
             // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
             let k = (ws.max_tokens / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
             let (group, tail) = rest.split_at(k);
-            self.score_pass_qwen4(b, s, ws, windows, group, len, targets, limit, &mut out)?;
+            self.score_pass_qwen4(b, s, ws, windows, media, group, len, targets, limit, &mut out)?;
             rest = tail;
         }
         Ok(out)
@@ -1398,6 +1398,7 @@ impl<B: Backend> Qwen35Text<B> {
         s: &mut Session<B>,
         ws: &mut Workspace<B>,
         windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
         group: &[usize],
         len: usize,
         targets: &[u32],
@@ -1423,6 +1424,23 @@ impl<B: Backend> Qwen35Text<B> {
         self.expert_tick(b, t)?;
         b.ple_join()?;
         b.embed(&ids, &w.view(&w.embed), &mut ws.x)?;
+        // Every row's rotary position: a window with an image takes its MRoPE positions, a text
+        // window the session's next ones; padding continues from the window's last.
+        let base = pos0 as i64 + s.rope_delta;
+        let mut win_pos: Vec<[u32; 3]> = Vec::with_capacity(t);
+        for (k, &wi) in group.iter().enumerate() {
+            let n = windows[wi].len();
+            match media.get(wi).and_then(Option::as_ref) {
+                Some(m) => {
+                    // The image's vision embeddings replace its placeholder rows.
+                    b.copy(m.embeds, m.row_offset * hd, &mut ws.x, (k * len + m.start) * hd, m.rows * hd)?;
+                    win_pos.extend_from_slice(&m.positions[..n]);
+                }
+                None => win_pos.extend((0..n).map(|j| [(base + j as i64).max(0) as u32; 3])),
+            }
+            let last = win_pos[win_pos.len() - 1];
+            win_pos.extend((1..=len - n).map(|d| last.map(|v| v + d as u32)));
+        }
         {
             let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
             for k in 0..q.streams {
@@ -1448,11 +1466,7 @@ impl<B: Backend> Qwen35Text<B> {
         if let Some(pc) = &q.ple {
             self.score_ple_lookup(b, s, ws, pc, &ids, nwin, len, n_gdn)?;
         }
-        // Every window's rows rotate from the session's position (text: all three axes equal).
-        let base = pos0 as i64 + s.rope_delta;
-        let axis: Vec<u32> = (0..3 * nwin)
-            .flat_map(|_| (0..len).map(move |j| (base + j as i64).max(0) as u32))
-            .collect();
+        let axis: Vec<u32> = (0..3).flat_map(|a| win_pos.iter().map(move |p| p[a])).collect();
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
             let hc = l.hc.as_ref().expect("Qwen4 layer has hyper-connections");
@@ -1539,7 +1553,8 @@ impl<B: Backend> Qwen35Text<B> {
                 }
                 Mixer::Attention { .. } => {
                     let rope = Rope::Axes(&axis);
-                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, None, Some((nwin, len)))?;
+                    let win = Some((nwin, len, &win_pos[..]));
+                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, None, win)?;
                     ai += 1;
                 }
             }
@@ -1718,12 +1733,13 @@ impl<B: Backend> Qwen35Text<B> {
         n_attn: usize,
         nwin: usize,
         len: usize,
+        pos: &[[u32; 3]],
     ) -> Result<()> {
         let mut sb = std::mem::take(&mut ws.q4.as_mut().expect("Qwen4 workspace").score);
         let batched = if sb.no_batch || nwin == 1 {
             Ok(false)
         } else {
-            match self.qsa_attend_windows_batched(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len) {
+            match self.qsa_attend_windows_batched(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len, pos) {
                 Err(Error::Unsupported(_)) => {
                     sb.no_batch = true;
                     Ok(false)
@@ -1733,7 +1749,7 @@ impl<B: Backend> Qwen35Text<B> {
         };
         let r = match batched {
             Ok(true) => Ok(()),
-            Ok(false) => self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len),
+            Ok(false) => self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len, pos),
             Err(e) => Err(e),
         };
         ws.q4.as_mut().expect("Qwen4 workspace").score = sb;
@@ -1759,6 +1775,7 @@ impl<B: Backend> Qwen35Text<B> {
         n_attn: usize,
         nwin: usize,
         len: usize,
+        pos: &[[u32; 3]],
     ) -> Result<bool> {
         let (c, w) = (&self.cfg, &self.w);
         let q = *self.q4();
@@ -1817,23 +1834,23 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let raw_stride = 2 * kv_row;
         let (pooled_off, pooled_stride) = ((ratio - 1) * raw_stride, ratio * raw_stride);
-        // Each block's rotary position: its logical first token's (the open block's own when the
-        // prompt gave it one).
-        let firsts: Vec<[u32; 3]> = (0..m)
-            .map(|k| {
-                let blk = b0 + k;
-                match s.q4.open_rope {
-                    Some((ob, r)) if ob == blk => r,
-                    _ => [((blk * ratio) as i64 + s.rope_delta).max(0) as u32; 3],
-                }
-            })
-            .collect();
+        // Each block's rotary position: its logical first token's, a window token's own (MRoPE
+        // with an image), else the prompt's (the open block's own when the prompt gave it one).
+        let first = |wi: usize, k: usize| -> [u32; 3] {
+            let p = (b0 + k) * ratio;
+            if p >= pos0 && p - pos0 < len {
+                return pos[wi * len + p - pos0];
+            }
+            match s.q4.open_rope {
+                Some((ob, r)) if ob == b0 + k && p < pos0 => r,
+                _ => [(p as i64 + s.rope_delta).max(0) as u32; 3],
+            }
+        };
+        let firsts: Vec<[u32; 3]> = (0..nwin).flat_map(|wi| (0..m).map(move |k| (wi, k))).map(|(wi, k)| first(wi, k)).collect();
         let blocks = nwin * m;
         let mut tri = Vec::with_capacity(3 * blocks);
         for a in 0..3 {
-            for _ in 0..nwin {
-                tri.extend(firsts.iter().map(|f| f32::from_bits(f[a])));
-            }
+            tri.extend(firsts.iter().map(|f| f32::from_bits(f[a])));
         }
         {
             let (raw, pooled) = &mut s.kv[n_attn + ai];
@@ -1938,6 +1955,7 @@ impl<B: Backend> Qwen35Text<B> {
         n_attn: usize,
         nwin: usize,
         len: usize,
+        pos: &[[u32; 3]],
     ) -> Result<()> {
         let (c, q) = (&self.cfg, *self.q4());
         let pos0 = s.pos;
@@ -1966,7 +1984,7 @@ impl<B: Backend> Qwen35Text<B> {
                 b.copy(got(&sb.ik), i * len * id, &mut q4.ik, 0, len * id)?;
                 b.copy(got(&sb.iqn), i * len * iqd, &mut q4.iqn, 0, len * iqd)?;
             }
-            self.qsa_attend(b, s, ws, qw, ai, n_attn, (len, pos0), None)?;
+            self.qsa_attend(b, s, ws, qw, ai, n_attn, (len, pos0), Some(&pos[i * len..(i + 1) * len]))?;
             if nwin > 1 {
                 b.copy(&ws.attn, 0, sb.attn.as_mut().expect("allocated above"), i * len * qd, len * qd)?;
             }
