@@ -204,6 +204,7 @@ COMMANDS:
       --dflash-short <n>    short block requests start with (7); = --dflash-drafts: no adaptation
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
+      --ple-artifact <.vi>      binding pack (extract) overlaid on --artifact: Qwen4's n-gram table as its own file
       --vision-artifact <.vi>   vision tower from its own file (vision-requant), in place of the artifact's
       --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
       --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;
