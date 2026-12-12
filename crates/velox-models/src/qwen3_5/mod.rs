@@ -206,8 +206,8 @@ fn add_norm_h<B: Backend>(
     if let (Some(layout), Some(hq)) = (q8, twins.as_mut().and_then(|tw| tw.hq.as_mut())) {
         b.add_rms_norm_q8(x, y, weight, h, hq, layout, t, hd, eps, NormKind::Offset)?;
         return Ok(HTwin {
-            bf16: false,
             q8: Some(layout),
+            ..HTwin::NONE
         });
     }
     match twins.as_mut().filter(|_| twin) {
@@ -215,7 +215,7 @@ fn add_norm_h<B: Backend>(
             b.add_rms_norm_twin(x, y, weight, h, &mut tw.h, t, hd, eps, NormKind::Offset)?;
             Ok(HTwin {
                 bf16: true,
-                q8: None,
+                ..HTwin::NONE
             })
         }
         None => {
@@ -822,12 +822,15 @@ struct Twins<B: Backend> {
 struct HTwin {
     bf16: bool,
     q8: Option<u32>,
+    /// The Qwen4 workspace's bf16 twin of `h` (`Q4Bufs::hb`), written by the pre-mix.
+    hb: bool,
 }
 
 impl HTwin {
     const NONE: Self = Self {
         bf16: false,
         q8: None,
+        hb: false,
     };
 }
 
@@ -2340,11 +2343,12 @@ impl<B: Backend> Qwen35Text<B> {
                 .moe
                 .as_mut()
                 .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+            let hb = ws.q4.as_ref().and_then(|q| q.hb()).filter(|_| h_twin.hb);
             match &m.router_score {
-                Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+                Some(d) => linear_from(b, &ws.h, hb, &self.w.view(d), &mut mb.logits, t)?,
                 None => {
-                    b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
-                    b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+                    linear_from(b, &ws.h, hb, &self.w.view(&m.router), &mut mb.logits, t)?;
+                    linear_from(b, &ws.h, hb, &self.w.view(&m.shared_score), &mut mb.score, t)?;
                 }
             }
             let (gate, up) = (self.w.view(&shared_ffn.gate), self.w.view(&shared_ffn.up));
@@ -2395,11 +2399,12 @@ impl<B: Backend> Qwen35Text<B> {
             .as_mut()
             .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
         // Router logits, with the shared expert's gate logit as one more column when fused.
+        let hb = ws.q4.as_ref().and_then(|q| q.hb()).filter(|_| h_twin.hb);
         match &m.router_score {
-            Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+            Some(d) => linear_from(b, &ws.h, hb, &self.w.view(d), &mut mb.logits, t)?,
             None => {
-                b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
-                b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+                linear_from(b, &ws.h, hb, &self.w.view(&m.router), &mut mb.logits, t)?;
+                linear_from(b, &ws.h, hb, &self.w.view(&m.shared_score), &mut mb.score, t)?;
             }
         }
         let route = MoeRouteShape {

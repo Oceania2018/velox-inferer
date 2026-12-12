@@ -671,6 +671,8 @@ impl<B: Backend> Suite<'_, B> {
             inject_ld: 4,
             inject_col: 0,
         });
+        // h's bf16 twin, where the backend writes one (hc_premix_bf16r_twin).
+        let mut twin = None;
         let r_g = match bf16r {
             None => {
                 self.b.hc_premix(
@@ -695,21 +697,42 @@ impl<B: Backend> Suite<'_, B> {
                     // r is scratch from here: what it held must not leak in.
                     rd = self.b.upload(&vec![f32::NAN; n])?;
                 }
-                self.b.hc_premix_bf16r(
-                    &mut rbd,
-                    &mut rd,
-                    r_live,
-                    &nd,
-                    &dview,
-                    &uview,
-                    Some((&iview, &mut injd)),
-                    combine,
-                    &mut xnd,
-                    &mut lod,
-                    &mut gd,
-                    &mut hd,
-                    shape,
-                )?;
+                if self.b.serves_hc_twin(&shape) {
+                    let mut hbd = self.b.alloc((rows * dim).div_ceil(2))?;
+                    self.b.hc_premix_bf16r_twin(
+                        &mut rbd,
+                        &mut rd,
+                        r_live,
+                        &nd,
+                        &dview,
+                        &uview,
+                        Some((&iview, &mut injd)),
+                        combine,
+                        &mut xnd,
+                        &mut lod,
+                        &mut gd,
+                        &mut hd,
+                        &mut hbd,
+                        shape,
+                    )?;
+                    twin = Some(hbd);
+                } else {
+                    self.b.hc_premix_bf16r(
+                        &mut rbd,
+                        &mut rd,
+                        r_live,
+                        &nd,
+                        &dview,
+                        &uview,
+                        Some((&iview, &mut injd)),
+                        combine,
+                        &mut xnd,
+                        &mut lod,
+                        &mut gd,
+                        &mut hd,
+                        shape,
+                    )?;
+                }
                 let mut out = self.b.alloc(n)?;
                 self.b.bf16_to_f32(&rbd, &mut out, n)?;
                 fetch(self.b, &out, n)?
@@ -717,6 +740,20 @@ impl<B: Backend> Suite<'_, B> {
         };
         let inj_g = fetch(self.b, &injd, rows * 4)?;
         let h_g = fetch(self.b, &hd, rows * dim)?;
+        if let Some(hbd) = twin {
+            // The twin is h rounded to bf16 (RNE), exactly.
+            let mut wide_hb = self.b.alloc(rows * dim)?;
+            self.b.bf16_to_f32(&hbd, &mut wide_hb, rows * dim)?;
+            let hb_g = fetch(self.b, &wide_hb, rows * dim)?;
+            let want: Vec<f32> = h_g.iter().map(|&v| bf16_round(v)).collect();
+            self.record(
+                format!("hc_premix h twin {tag}"),
+                Some(Op::HcMixUp),
+                &hb_g,
+                &want,
+                0.0,
+            );
+        }
 
         // Oracle: the unfused ops, each projection's input rounded as declared.
         let (dc, ic, uc) = (
