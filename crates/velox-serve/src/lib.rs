@@ -1847,7 +1847,7 @@ impl Server {
             .iter()
             .map(|&i| {
                 let q = &req.questions[i];
-                // Every candidate of the question's source (its prompt lists at most 256).
+                // Every candidate of the question's source (its prompt lists at most 512).
                 let src = &q.rank.as_ref().expect("a rank question").candidates;
                 RerankGroup {
                     instruction: instruction.unwrap_or(q.instructions.as_str()),
