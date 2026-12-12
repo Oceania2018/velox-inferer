@@ -356,6 +356,86 @@ pub fn argmax_to(
     )
 }
 
+/// See [`velox_core::backend::Backend::argmax_rows_to`].
+pub fn argmax_rows_to(
+    x: &CudaBuffer,
+    rows: usize,
+    row_len: usize,
+    limit: usize,
+    dst: &mut CudaBuffer,
+    dst_offset: usize,
+) -> Result<()> {
+    velox_core::check::argmax_rows_to(x.len(), rows, row_len, limit, dst.len(), dst_offset)?;
+    // SAFETY: extents checked above.
+    status(
+        unsafe {
+            velox_portable_argmax_rows_to(
+                x.as_ptr(),
+                to_i32("rows", rows)?,
+                row_len as i64,
+                to_i32("limit", limit)?,
+                dst.as_mut_ptr().add(dst_offset).cast(),
+            )
+        },
+        "portable argmax_rows_to",
+    )
+}
+
+/// See [`velox_core::backend::Backend::sample_to`] (temperature > 0, k > 1: the caller routes the
+/// rest to `argmax_to`).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_to(
+    x: &CudaBuffer,
+    limit: usize,
+    k: usize,
+    temperature: f32,
+    seed_counter: *const std::ffi::c_void,
+    dst: &mut CudaBuffer,
+    dst_offset: usize,
+) -> Result<()> {
+    velox_core::check::sample_to(x.len(), limit, k, dst.len(), dst_offset)?;
+    // SAFETY: extents checked above; `seed_counter` is a staged device {u64 seed, u64 counter}.
+    status(
+        unsafe {
+            velox_portable_sample_to(
+                x.as_ptr(),
+                to_i32("limit", limit)?,
+                to_i32("k", k)?,
+                1.0 / temperature,
+                seed_counter,
+                dst.as_mut_ptr().add(dst_offset).cast(),
+            )
+        },
+        "portable sample_to",
+    )
+}
+
+/// See [`velox_core::backend::Backend::repetition_penalty_ids`].
+pub fn repetition_penalty_ids(
+    x: &mut CudaBuffer,
+    len: usize,
+    ids: &CudaBuffer,
+    offset: usize,
+    count: usize,
+    count_dev: *const std::ffi::c_void,
+    penalty: f32,
+) -> Result<()> {
+    velox_core::check::repetition_penalty_ids(x.len(), len, ids.len(), offset, count)?;
+    // SAFETY: extents checked above; `count_dev` is a staged device i32 equal to `count`.
+    status(
+        unsafe {
+            velox_portable_repetition_penalty_ids(
+                x.as_mut_ptr(),
+                to_i32("len", len)?,
+                ids.as_ptr().add(offset).cast(),
+                count_dev,
+                penalty,
+            )
+        },
+        "portable repetition_penalty_ids",
+    )
+}
+
 /// See [`velox_core::backend::Backend::fetch_u32_begin`].
 pub fn fetch_u32_begin(src: &CudaBuffer, offset: usize, slot: usize) -> Result<()> {
     if offset >= src.len() {
@@ -1956,6 +2036,28 @@ extern "C" {
         params: *const i64,
     ) -> i32;
     fn velox_portable_argmax_to(x: *const f32, row_len: i64, limit: i32, dst: *mut u32) -> i32;
+    fn velox_portable_argmax_rows_to(
+        x: *const f32,
+        rows: i32,
+        row_len: i64,
+        limit: i32,
+        dst: *mut u32,
+    ) -> i32;
+    fn velox_portable_sample_to(
+        x: *const f32,
+        limit: i32,
+        k: i32,
+        inv_t: f32,
+        seed_counter: *const std::ffi::c_void,
+        dst: *mut u32,
+    ) -> i32;
+    fn velox_portable_repetition_penalty_ids(
+        x: *mut f32,
+        len: i32,
+        ids: *const u32,
+        count: *const std::ffi::c_void,
+        penalty: f32,
+    ) -> i32;
     fn velox_portable_fetch_u32_begin(src: *const u32, slot: i32) -> i32;
     fn velox_portable_fetch_u32_wait(slot: i32, out: *mut u32) -> i32;
     fn velox_portable_copy_param(

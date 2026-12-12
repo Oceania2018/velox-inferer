@@ -174,6 +174,7 @@ fn spec<'a>(
         replace,
         drop: &|_| false,
         drop_components: &[],
+        take_components: &[],
         suffix,
     }
 }
@@ -311,6 +312,7 @@ fn composes_without_dropped_or_replaced_objects() {
         replace: &|_| true,
         drop: &|n| n == "text/final_norm",
         drop_components: &["mtp"],
+        take_components: &[],
         suffix: "alt",
     };
     let r = compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
@@ -327,4 +329,118 @@ fn composes_without_dropped_or_replaced_objects() {
         alt.read_object("w.qk").unwrap()
     );
     assert!(c.payload_bytes() < base.payload_bytes());
+}
+
+#[test]
+fn composes_taken_component() {
+    let t = TempDir::new("take");
+    // The base lacks the drafter; the alternate has it (bindings under drafter/, no resources).
+    let base = Artifact::open(write_ninfer(&t.0, |_| {})).unwrap();
+    let alt_dir = t.0.join("alt");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let alt = Artifact::open(write_ninfer(&alt_dir, |d| {
+        d["components"]["drafter"] = json!({"config": {"architectures": ["DFlash2DraftModel"]}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let out = t.0.join("taken.vi");
+    let s = ComposeSpec {
+        pick: &|n| n.starts_with("drafter/"),
+        replace: &|n| n.starts_with("drafter/"),
+        drop: &|_| false,
+        drop_components: &[],
+        take_components: &["drafter"],
+        suffix: "d",
+    };
+    let r = compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!(r.bindings, 1);
+    let c = Artifact::open(&out).unwrap();
+    assert_eq!(
+        c.components()["drafter"]["config"]["architectures"][0],
+        "DFlash2DraftModel"
+    );
+    assert_eq!(c.directory["bindings"]["drafter/proj"]["object"], "d/w.norm");
+    assert_eq!(
+        c.read_object("d/w.norm").unwrap(),
+        alt.read_object("w.norm").unwrap()
+    );
+    // A component the base has already, or one with resources, is refused.
+    let out2 = t.0.join("taken2.vi");
+    let s2 = ComposeSpec { take_components: &["text"], ..s };
+    assert!(compose_alternates(&base, &alt, &s2, &out2, DEFAULT_PART_LIMIT).is_err());
+}
+
+#[test]
+fn composes_a_replacement_component() {
+    let t = TempDir::new("replace-comp");
+    // The base has a drafter already (an old one, with a binding the new one lacks).
+    let base = Artifact::open(write_ninfer(&t.0, |d| {
+        d["components"]["drafter"] = json!({"config": {"name": "old"}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+        d["bindings"]["drafter/head"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let alt_dir = t.0.join("alt");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let alt = Artifact::open(write_ninfer(&alt_dir, |d| {
+        d["components"]["drafter"] = json!({"config": {"name": "new"}, "target": "text"});
+        d["bindings"]["drafter/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+    let s = ComposeSpec {
+        pick: &|n| n.starts_with("drafter/"),
+        replace: &|n| n.starts_with("drafter/"),
+        drop: &|n| n == "drafter/head",
+        drop_components: &["drafter"],
+        take_components: &["drafter"],
+        suffix: "d",
+    };
+    // Taking it without dropping it is refused; taking and dropping it replaces it.
+    let out = t.0.join("refused.vi");
+    let keep = ComposeSpec { drop_components: &[], ..s };
+    assert!(compose_alternates(&base, &alt, &keep, &out, DEFAULT_PART_LIMIT).is_err());
+    let out = t.0.join("replaced.vi");
+    compose_alternates(&base, &alt, &s, &out, DEFAULT_PART_LIMIT).unwrap();
+    let c = Artifact::open(&out).unwrap();
+    assert_eq!(c.components()["drafter"]["config"]["name"], "new");
+    assert_eq!(c.directory["bindings"]["drafter/proj"]["object"], "d/w.norm");
+    assert!(c.directory["bindings"].get("drafter/head").is_none());
+}
+
+#[test]
+fn extracts_binding_packs_and_a_lone_vision_tower() {
+    let t = TempDir::new("extract");
+    // The fixture's mtp component stands in for a vision tower: rename it, targeting text.
+    let src = Artifact::open(write_ninfer(&t.0, |d| {
+        let comps = d["components"].as_object_mut().unwrap();
+        let mut v = comps.remove("mtp").unwrap();
+        v["resources"] = json!({"preprocessor_config.json": "r.tok"});
+        comps.insert("vision".into(), v);
+        d["bindings"]["vision/proj"] = json!({"object": "w.norm"});
+    }))
+    .unwrap();
+
+    // A binding pack: no components, only the objects its bindings name.
+    let pack = t.0.join("pack.vi");
+    let keep = |b: &str| b == "text/k";
+    let (bindings, objects, bytes) = extract(&src, &pack, &keep, &[], DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!((bindings, objects, bytes), (1, 1, 256));
+    let p = Artifact::open(&pack).unwrap();
+    assert!(p.components().is_empty());
+    assert_eq!(p.read_object("w.qk").unwrap(), src.read_object("w.qk").unwrap());
+    assert_eq!(p.directory["bindings"]["text/k"], src.directory["bindings"]["text/k"]);
+    assert!(p.object("w.norm").is_none() && p.object("r.tok").is_none());
+
+    // A vision tower alone keeps its resources and opens despite targeting a missing text.
+    let vis = t.0.join("vision.vi");
+    let keep = |b: &str| b.starts_with("vision/");
+    let (bindings, objects, _) = extract(&src, &vis, &keep, &["vision"], DEFAULT_PART_LIMIT).unwrap();
+    assert_eq!((bindings, objects), (1, 2));
+    let v = Artifact::open(&vis).unwrap();
+    assert_eq!(v.read_object("r.tok").unwrap(), src.read_object("r.tok").unwrap());
+    assert_eq!(v.read_object("w.norm").unwrap(), src.read_object("w.norm").unwrap());
+
+    // Nothing matching is an error, as is a component another one targets left out elsewhere.
+    assert!(extract(&src, &t.0.join("none.vi"), &|_| false, &[], DEFAULT_PART_LIMIT).is_err());
+    assert!(extract(&src, &t.0.join("nope.vi"), &keep, &["nope"], DEFAULT_PART_LIMIT).is_err());
 }

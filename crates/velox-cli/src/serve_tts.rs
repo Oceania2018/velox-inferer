@@ -11,8 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use velox_core::{Backend, Error, KvFormat, Result};
 use velox_frontend::PlainTokenizer;
-use velox_models::qwen3_tts::{Precision, Qwen3Tts, Sampling, Voice};
-use velox_serve::ApiError;
+use velox_models::qwen3_tts::{Precision, Qwen3Tts, Sampling, TtsState, Voice};
+use velox_serve::{ApiError, ByteStream};
 
 use crate::args::Args;
 use crate::select::Selected;
@@ -51,11 +51,22 @@ impl TtsOpts {
     }
 }
 
+/// How a streamed response encodes its chunks.
+#[derive(Clone, Copy, PartialEq)]
+enum StreamFormat {
+    /// Raw audio: a WAV header (sizes unknown) then 16-bit PCM, or PCM alone.
+    Audio { wav: bool },
+    /// OpenAI SSE: `speech.audio.delta` events with base64 16-bit PCM, then `speech.audio.done`.
+    Sse,
+}
+
 struct Job {
     ids: Vec<u32>,
     voice: Voice,
     sampling: Sampling,
     reply: Sender<std::result::Result<Vec<f32>, String>>,
+    /// Streamed: encoded chunks go here as they are vocoded (the reply then carries no audio).
+    stream: Option<(Sender<Vec<u8>>, StreamFormat)>,
 }
 
 pub(crate) struct TtsService {
@@ -110,7 +121,11 @@ impl TtsService {
         })
     }
 
-    fn synthesize(&self, req: &Value) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
+    /// The validated job of a request (without its reply channels) and its response_format.
+    fn parse(
+        &self,
+        req: &Value,
+    ) -> std::result::Result<(Vec<u32>, Voice, Sampling, String), ApiError> {
         if self.engine.is_finished() {
             return Err(ApiError::internal("the speech synthesis engine stopped"));
         }
@@ -160,17 +175,32 @@ impl TtsService {
             sampling.greedy = t <= 0.0;
             sampling.sub_greedy = t <= 0.0;
         }
-        let (reply, rx) = mpsc::channel();
+        Ok((
+            ids,
+            Voice { speaker, language },
+            sampling,
+            format.to_string(),
+        ))
+    }
+
+    fn submit(&self, job: Job) -> std::result::Result<(), ApiError> {
         self.tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(Job {
-                ids,
-                voice: Voice { speaker, language },
-                sampling,
-                reply,
-            })
-            .map_err(|_| ApiError::internal("the speech synthesis engine stopped"))?;
+            .send(job)
+            .map_err(|_| ApiError::internal("the speech synthesis engine stopped"))
+    }
+
+    fn synthesize(&self, req: &Value) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
+        let (ids, voice, sampling, format) = self.parse(req)?;
+        let (reply, rx) = mpsc::channel();
+        self.submit(Job {
+            ids,
+            voice,
+            sampling,
+            reply,
+            stream: None,
+        })?;
         let wav = rx
             .recv()
             .map_err(|_| ApiError::internal("the speech synthesis engine stopped"))?
@@ -181,6 +211,43 @@ impl TtsService {
             (crate::tts::wav_bytes(&wav, self.sample_rate), "audio/wav")
         })
     }
+
+    /// A streamed request: the engine sends encoded chunks as it vocodes them.
+    fn stream(&self, req: &Value) -> std::result::Result<ByteStream, ApiError> {
+        let (ids, voice, sampling, format) = self.parse(req)?;
+        let (fmt, content_type) = if req["stream_format"].as_str() == Some("sse") {
+            (StreamFormat::Sse, "text/event-stream")
+        } else if format == "pcm" {
+            (StreamFormat::Audio { wav: false }, "audio/pcm")
+        } else {
+            (StreamFormat::Audio { wav: true }, "audio/wav")
+        };
+        let (chunk_tx, chunks) = mpsc::channel();
+        let (reply, _done) = mpsc::channel();
+        self.submit(Job {
+            ids,
+            voice,
+            sampling,
+            reply,
+            stream: Some((chunk_tx, fmt)),
+        })?;
+        Ok(ByteStream {
+            content_type,
+            chunks,
+        })
+    }
+}
+
+/// A WAV header for a stream of unknown length (sizes at their maximum, as players expect).
+fn wav_stream_header(rate: u32) -> Vec<u8> {
+    let mut h = crate::tts::wav_bytes(&[], rate);
+    h[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    h[40..44].copy_from_slice(&(u32::MAX - 36).to_le_bytes());
+    h
+}
+
+fn sse_event(v: &Value) -> Vec<u8> {
+    format!("data: {v}\n\n").into_bytes()
 }
 
 fn pcm16(samples: &[f32]) -> Vec<u8> {
@@ -202,6 +269,7 @@ fn engine<B: Backend>(
     let t = Instant::now();
     let mut m = Qwen3Tts::load(b, dir, precision)?;
     m.kv = kv;
+    let mut st = TtsState::default();
     let mut speakers: Vec<String> = m.cfg.speakers.keys().cloned().collect();
     speakers.sort();
     let mut languages: Vec<String> = m.cfg.languages.keys().cloned().collect();
@@ -212,6 +280,7 @@ fn engine<B: Backend>(
     };
     let s = m.synthesize(
         b,
+        &mut st,
         warm,
         &warm_voice,
         &Sampling {
@@ -220,6 +289,7 @@ fn engine<B: Backend>(
             max_frames: 16,
             ..Sampling::default()
         },
+        None,
         None,
     )?;
     eprintln!(
@@ -239,15 +309,58 @@ fn engine<B: Backend>(
     }));
     for job in rx {
         let t = Instant::now();
-        let r = m.synthesize(b, &job.ids, &job.voice, &job.sampling, None);
+        let rate = m.cfg.codec.sample_rate;
+        let mut first: Option<f64> = None;
+        let r = match &job.stream {
+            None => m.synthesize(b, &mut st, &job.ids, &job.voice, &job.sampling, None, None),
+            Some((tx, fmt)) => {
+                let fmt = *fmt;
+                if let StreamFormat::Audio { wav: true } = fmt {
+                    let _ = tx.send(wav_stream_header(rate));
+                }
+                let mut on_audio = |chunk: &[f32]| {
+                    first.get_or_insert_with(|| t.elapsed().as_secs_f64() * 1e3);
+                    let pcm = pcm16(chunk);
+                    let bytes = match fmt {
+                        StreamFormat::Audio { .. } => pcm,
+                        StreamFormat::Sse => sse_event(&serde_json::json!({
+                            "type": "speech.audio.delta",
+                            "audio": crate::replay::base64(&pcm),
+                        })),
+                    };
+                    // A send fails once the client is gone: stop generating.
+                    tx.send(bytes).is_ok()
+                };
+                let r = m.synthesize(
+                    b,
+                    &mut st,
+                    &job.ids,
+                    &job.voice,
+                    &job.sampling,
+                    None,
+                    Some(&mut on_audio),
+                );
+                if fmt == StreamFormat::Sse {
+                    let done = match &r {
+                        Ok(_) => serde_json::json!({"type": "speech.audio.done"}),
+                        Err(e) => {
+                            serde_json::json!({"type": "error", "error": {"message": e.to_string()}})
+                        }
+                    };
+                    let _ = tx.send(sse_event(&done));
+                }
+                r
+            }
+        };
         match r {
             Ok(s) => {
                 let secs = s.wav.len() as f64 / f64::from(s.sample_rate);
                 eprintln!(
-                    "tts: {} tokens -> {} frames {secs:.2} s audio in {:.0} ms (prefill {:.0}, generate {:.0}, vocode {:.0})",
+                    "tts: {} tokens -> {} frames {secs:.2} s audio in {:.0} ms{} (prefill {:.0}, generate {:.0}, vocode {:.0})",
                     job.ids.len(),
                     s.frames,
                     t.elapsed().as_secs_f64() * 1e3,
+                    first.map_or_else(String::new, |f| format!(", first audio {f:.0} ms")),
                     s.prefill.as_secs_f64() * 1e3,
                     s.generate.as_secs_f64() * 1e3,
                     s.vocode.as_secs_f64() * 1e3,
@@ -281,6 +394,15 @@ impl velox_serve::SideService for TtsService {
 
     fn speech(&self, request: &Value) -> Option<std::result::Result<(Vec<u8>, &'static str), ApiError>> {
         Some(self.synthesize(request))
+    }
+
+    fn speech_stream(&self, request: &Value) -> Option<std::result::Result<ByteStream, ApiError>> {
+        if self.engine.is_finished() {
+            return Some(Err(ApiError::internal(
+                "the speech synthesis engine stopped",
+            )));
+        }
+        Some(self.stream(request))
     }
 
     fn lost(&self) -> Option<String> {
