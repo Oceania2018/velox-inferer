@@ -29,7 +29,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "velox_common.cuh"
@@ -49,6 +53,8 @@ struct MvDesc {
     long long record_bytes, slot_bytes;
     long long off[3];  // gate, up, down matrix offsets inside a record
     int width, hidden, experts;
+    // Device copies of this call's experts without a slot (mv_stage_kernel), or null.
+    const uint8_t* stage;
 };
 
 // One routed expert: the tokens that chose it (bit t) and each one's route slot j (pair t k + j).
@@ -56,12 +62,18 @@ struct alignas(8) MvGroup {
     int expert;
     unsigned tokens;
     uint8_t slot[kMvMaxRows];
+    int stage;  // index in d.stage of this call's copy, or -1: read the slot or the record
 };
 
 __device__ __forceinline__ const uint8_t* mv_record(const MvDesc& d, int e) {
     const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
     return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
                      : d.records + static_cast<long long>(e) * d.record_bytes;
+}
+
+// The record a group reads: its staged copy, else its slot, else system RAM.
+__device__ __forceinline__ const uint8_t* mv_group_record(const MvDesc& d, const MvGroup& g) {
+    return g.stage >= 0 ? d.stage + static_cast<long long>(g.stage) * d.record_bytes : mv_record(d, g.expert);
 }
 
 __host__ __device__ __forceinline__ long long mv_align256(long long x) { return (x + 255) / 256 * 256; }
@@ -259,6 +271,7 @@ struct MvRouteIn {
     int row_len;
     float* ids;
     float* wts;
+    float* counts;  // nullable: selections per expert += 1 per routed pair (moe_route's counts)
 };
 constexpr int kMvRoutePer = 16;  // logits per lane: experts <= 16 * 32
 constexpr int kMvRouteMaxK = 32;
@@ -268,7 +281,7 @@ constexpr int kMvRouteMaxK = 32;
 // to the lower id, NaN below every number; weights expf(v_j - v_0) / sum in slot order), so ids
 // and weights are bit-identical to it. sel (shared) receives the ids for the compaction.
 __device__ __forceinline__ void mv_topk_row(const float* __restrict__ row, int experts, int k, int lane,
-                                            float* ids, float* wts, unsigned* sel_out) {
+                                            float* ids, float* wts, unsigned* sel_out, float* counts) {
     float v[kMvRoutePer];
 #pragma unroll
     for (int i = 0; i < kMvRoutePer; ++i) {
@@ -305,6 +318,7 @@ __device__ __forceinline__ void mv_topk_row(const float* __restrict__ row, int e
         ids[j] = __uint_as_float(static_cast<unsigned>(sel[j]));
         wts[j] = expf(val[j] - val[0]) / sum;
         sel_out[j] = static_cast<unsigned>(sel[j]);
+        if (counts != nullptr) atomicAdd(counts + sel[j], 1.0f);
     }
 }
 
@@ -356,7 +370,7 @@ __global__ void __launch_bounds__(kMvThreads)
         const int lane = threadIdx.x % VELOX_WARP;
         for (int r = threadIdx.x / VELOX_WARP; r < rows; r += kMvThreads / VELOX_WARP)
             mv_topk_row(rt.logits + static_cast<long long>(r) * rt.row_len, experts, k, lane,
-                        rt.ids + static_cast<long long>(r) * k, rt.wts + static_cast<long long>(r) * k, chosen + r * k);
+                        rt.ids + static_cast<long long>(r) * k, rt.wts + static_cast<long long>(r) * k, chosen + r * k, rt.counts);
     }
     for (int e = threadIdx.x; e < experts; e += blockDim.x) mask[e] = 0;
     __syncthreads();
@@ -387,6 +401,7 @@ __global__ void __launch_bounds__(kMvThreads)
             index[e0 + i] = at;
             groups[at].expert = e0 + i;
             groups[at].tokens = m;
+            groups[at].stage = -1;
             ++at;
         }
     }
@@ -395,6 +410,64 @@ __global__ void __launch_bounds__(kMvThreads)
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         const unsigned e = id_at(p);
         if (e < static_cast<unsigned>(experts)) groups[index[e]].slot[p / k] = static_cast<uint8_t>(p % k);
+    }
+}
+
+// Routed experts one call stages at most (larger misses read system RAM in place).
+constexpr int kMvStageMax = 64;
+constexpr int kMvStageUnroll = 4;  // 16-byte loads in flight per thread
+
+// Between route and gate when the bank has experts in system RAM: copies the routed experts
+// without a slot (the first `cap`) into d.stage and points their groups there. The gate and down
+// kernels read a missing expert in small scattered pieces, latency-bound over PCIe (measured
+// ~195 us per 1.69 MiB record at verify widths); one grid of wide unrolled loads streams it at
+// the link's rate first (~65 us). Every block recomputes the miss list (at most a few hundred
+// groups), so the copy needs no second launch; block 0 writes the groups' stage indices.
+__global__ void __launch_bounds__(kMvThreads)
+    mv_stage_kernel(MvDesc d, MvGroup* __restrict__ groups, const int* __restrict__ count, int cap) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ int list[kMvStageMax];
+    __shared__ int nmiss;
+    const int lane = threadIdx.x % VELOX_WARP;
+    if (threadIdx.x < VELOX_WARP) {
+        const int n = *count;
+        int m = 0;
+        for (int g0 = 0; g0 < n; g0 += VELOX_WARP) {
+            const int g = g0 + lane;
+            const int e = g < n ? groups[g].expert : 0;
+            const bool miss = g < n && static_cast<int>(__float_as_uint(__ldg(d.map + e))) < 0;
+            const unsigned ballot = __ballot_sync(0xffffffffu, miss);
+            const int at = m + __popc(ballot & ((1u << lane) - 1));
+            int st = -1;
+            if (miss && at < cap) {
+                st = at;
+                list[at] = e;
+            }
+            if (blockIdx.x == 0 && g < n) groups[g].stage = st;
+            m += __popc(ballot);
+        }
+        if (lane == 0) nmiss = m < cap ? m : cap;
+    }
+    __syncthreads();
+    const long long words = d.record_bytes / 16;
+    const long long total = nmiss * words;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    const uint4* src = reinterpret_cast<const uint4*>(d.records);
+    uint4* dst = reinterpret_cast<uint4*>(const_cast<uint8_t*>(d.stage));
+    for (long long base = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; base < total;
+         base += stride * kMvStageUnroll) {
+        uint4 v[kMvStageUnroll];
+#pragma unroll
+        for (int u = 0; u < kMvStageUnroll; ++u) {
+            const long long i = base + u * stride;
+            if (i < total) v[u] = src[static_cast<long long>(list[i / words]) * words + i % words];
+        }
+#pragma unroll
+        for (int u = 0; u < kMvStageUnroll; ++u) {
+            const long long i = base + u * stride;
+            if (i < total) dst[i] = v[u];
+        }
     }
 }
 
@@ -419,7 +492,7 @@ __global__ void __launch_bounds__(kMvThreads, 2)
     for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
         const MvGroup grp = groups[tile / tpe];
         const int first = (tile % tpe) * 16;
-        const uint8_t* rec = mv_record(d, grp.expert);
+        const uint8_t* rec = mv_group_record(d, grp);
         const MvMat mg = mv_mat(rec + d.off[0], W, H), mu = mv_mat(rec + d.off[1], W, H);
         if constexpr (A4) {
             Fp4Pair<2 * CH> pr[2];
@@ -558,7 +631,7 @@ __global__ void __launch_bounds__(kMvThreads + (SH ? SW * VELOX_WARP : 0), 2)
     const int n = warp < kRouted ? *count : 0;
     for (int gi = warp; gi < n; gi += kRouted) {
         const MvGroup grp = groups[gi];
-        const MvMat m = mv_mat(mv_record(d, grp.expert) + d.off[2], H, W);
+        const MvMat m = mv_mat(mv_group_record(d, grp) + d.off[2], H, W);
         if constexpr (A4) {
             Fp4Pair<CD> pr[R / 2];
 #pragma unroll
@@ -689,6 +762,16 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     if (cudaError_t e = mv_launch_n(kr, 1 + qblocks, kMvThreads, route_smem, false, ids, pairs, k, E, groups, count, x,
                                     rows, H, gu, xc, xs, rt ? *rt : no_route))
         return static_cast<int>(e);
+    if (d.stage != nullptr) {
+        static const int stage_grid = [] {
+            const char* v = getenv("VELOX_MV_STAGE_BLOCKS");
+            const int n = v ? atoi(v) : 32;
+            return n > 0 && n <= 1024 ? n : 32;
+        }();
+        if (cudaError_t e = mv_launch_n(mv_stage_kernel, stage_grid, kMvThreads, 0, true, d, groups,
+                                        static_cast<const int*>(count), kMvStageMax))
+            return static_cast<int>(e);
+    }
     if (cudaError_t e = mv_launch_n(kg, max_tiles < gate_grid ? max_tiles : gate_grid, kMvThreads, 0, true, d,
                                     static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
                                     static_cast<const uint8_t*>(xc), static_cast<const uint8_t*>(xs), gu, dn, h, hc, hs))
@@ -747,6 +830,47 @@ VELOX_API long long velox_5090_moe_verify_scratch(int rows, int k, int width, in
 
 namespace {
 
+// The staging buffer for a bank whose records are mapped system RAM (kMvStageMax records of the
+// first such bank's size), or null: records on the device, staging off (VELOX_MV_STAGE=0), or a
+// wider bank than the buffer. Allocated on first use, never freed: captured graphs keep its
+// address (capture runs in relaxed mode, where cudaMalloc is allowed).
+const uint8_t* mv_stage_buffer(const uint8_t* records, long long record_bytes) {
+    static const bool enabled = [] {
+        const char* v = getenv("VELOX_MV_STAGE");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled) return nullptr;
+    static std::mutex mu;
+    static std::unordered_map<const void*, bool> mapped;
+    static uint8_t* buf = nullptr;
+    static long long buf_record = 0;
+    static bool failed = false;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = mapped.find(records);
+    if (it == mapped.end()) {
+        cudaPointerAttributes attr;
+        bool host = false;
+        if (cudaPointerGetAttributes(&attr, records) == cudaSuccess)
+            host = attr.type == cudaMemoryTypeHost;
+        else
+            cudaGetLastError();
+        it = mapped.emplace(records, host).first;
+    }
+    if (!it->second) return nullptr;
+    if (buf == nullptr && !failed) {
+        if (cudaMalloc(&buf, static_cast<size_t>(kMvStageMax) * record_bytes) == cudaSuccess) {
+            buf_record = record_bytes;
+            fprintf(stderr, "moe verify staging: %d records (%.1f MiB device) for experts in system RAM\n",
+                    kMvStageMax, kMvStageMax * record_bytes / 1048576.0);
+        } else {
+            cudaGetLastError();
+            buf = nullptr;
+            failed = true;
+        }
+    }
+    return buf != nullptr && record_bytes <= buf_record ? buf : nullptr;
+}
+
 int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* records, const uint8_t* slots,
              const float* map, long long record_bytes, long long slot_bytes, long long gate_off, long long up_off,
              long long down_off, int width, int hidden, int rows, int k, int experts, int a4, float gate_up_divisor,
@@ -756,7 +880,8 @@ int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* 
         reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(records) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(slots) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
-    const MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
+    MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
+    d.stage = mv_stage_buffer(records, record_bytes);
     auto* p = static_cast<uint8_t*>(scratch);
     if (rt && (experts > kMvRoutePer * VELOX_WARP || k > kMvRouteMaxK || rt->row_len < experts ||
                rt->logits == nullptr || rt->ids == nullptr || rt->wts == nullptr))
@@ -784,8 +909,8 @@ VELOX_API int velox_5090_moe_verify(const float* x, const float* ids, const floa
 // warps per block): y = routed + sigmoid(gate[goff + t * gstride]) * (bf16(mid_t) . W_r) * scale_r
 // for the FP8 E4M3 row-scaled shared down W (rows row_begin.. of [parent_rows, 512], one row per
 // hidden output), mid [rows, 512] f32. The product, then the sum, rounded as linear then
-// sigmoid_scale_rows_add round them. logits non-null: the op routes first (moe_route without counts
-// over [rows, row_len] logits, experts <= 512, k <= 32), writing ids and wts. VELOX_ERR_UNSUPPORTED
+// sigmoid_scale_rows_add round them. logits non-null: the op routes first (moe_route over [rows,
+// row_len] logits, experts <= 512, k <= 32), writing ids and wts, and counts when non-null. VELOX_ERR_UNSUPPORTED
 // for other shapes.
 VELOX_API int velox_5090_moe_verify_shared(const float* x, const float* ids, const float* wts,
                                            const uint8_t* records, const uint8_t* slots, const float* map,
@@ -795,14 +920,14 @@ VELOX_API int velox_5090_moe_verify_shared(const float* x, const float* ids, con
                                            const uint8_t* shared_w, long long shared_parent_rows,
                                            long long shared_row_begin, int shared_k, const float* mid,
                                            const float* gate, long long goff, long long gstride, float* y,
-                                           void* scratch, const float* logits, int row_len) {
+                                           void* scratch, const float* logits, int row_len, float* counts) {
     if (shared_k != kMvSharedK || shared_row_begin < 0 || shared_row_begin + hidden > shared_parent_rows ||
         reinterpret_cast<uintptr_t>(shared_w) % 16 != 0 || reinterpret_cast<uintptr_t>(mid) % 16 != 0 ||
         goff < 0 || gstride < 0)
         return VELOX_ERR_UNSUPPORTED;
     const MvShared sh{shared_w, shared_parent_rows, shared_row_begin, mid, gate, goff, gstride};
     // logits: route here (moe_route folded into the route kernel), writing ids and wts.
-    const MvRouteIn rt{logits, row_len, const_cast<float*>(ids), const_cast<float*>(wts)};
+    const MvRouteIn rt{logits, row_len, const_cast<float*>(ids), const_cast<float*>(wts), counts};
     return mv_entry(x, ids, wts, records, slots, map, record_bytes, slot_bytes, gate_off, up_off, down_off, width,
                     hidden, rows, k, experts, a4, gate_up_divisor, down_divisor, y, scratch, &sh,
                     logits ? &rt : nullptr);
