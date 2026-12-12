@@ -464,7 +464,13 @@ impl<B: Backend> Qwen35Text<B> {
                             }
                             _ => (&mut ws.qkv, &mut ws.ab, None),
                         };
-                    gdn_projections(
+                    // Prefill chunks (not a recorded verify window) on a backend serving it: qkv,
+                    // z and the recurrence's output as bf16 (in their f32 buffers, two per slot).
+                    let bf = state_out.is_none()
+                        && c.gdn_sigmoid_gate
+                        && !c.gdn_v_tiled
+                        && b.gdn_bf16(t);
+                    let bf = gdn_projections(
                         b,
                         |d| w.view(d),
                         &ws.h,
@@ -475,6 +481,7 @@ impl<B: Backend> Qwen35Text<B> {
                         (ab, &mut *ab_buf),
                         &mut ws.conv_out,
                         t,
+                        bf,
                     )?;
                     let mut row0 = 0;
                     for &end in &cuts {
@@ -494,6 +501,18 @@ impl<B: Backend> Qwen35Text<B> {
                         };
                         let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
                         match &mut state_out {
+                            None if bf => b.conv1d_silu_gated_delta_net_bf16(
+                                qkv_buf,
+                                cw,
+                                &mut s_conv[gi],
+                                ab_buf,
+                                al,
+                                dt,
+                                &mut s_ssm[gi],
+                                &mut ws.o,
+                                cs,
+                                gs,
+                            )?,
                             Some((sc, ss, so)) => {
                                 b.conv1d_silu_from(qkv_buf, cw, &s_conv[gi], sc, so, cs)?;
                                 b.gated_delta_net_out(so, ab_buf, al, dt, &s_ssm[gi], ss, &mut ws.o, gs)?;
@@ -517,15 +536,12 @@ impl<B: Backend> Qwen35Text<B> {
                         }
                         row0 = end;
                     }
-                    let tiled = tile_v_heads(b, c, ws, t)?;
                     let rows = t * c.gdn_v_heads;
-                    let o = if tiled { &ws.conv_out } else { &ws.o };
-                    if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
-                        b.rms_norm_sigmoid_gated_linear(
-                            o,
+                    if bf {
+                        b.rms_norm_sigmoid_gated_linear_bf16(
+                            &ws.o,
                             w.param(*norm),
-                            &mut ws.z,
+                            &ws.z,
                             rows,
                             c.gdn_v_dim,
                             c.eps,
@@ -535,16 +551,34 @@ impl<B: Backend> Qwen35Text<B> {
                             t,
                         )?;
                     } else {
-                        b.rms_norm_gated(
-                            o,
-                            w.param(*norm),
-                            &mut ws.z,
-                            rows,
-                            c.gdn_v_dim,
-                            c.eps,
-                            NormKind::Plain,
-                        )?;
-                        b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
+                        let tiled = tile_v_heads(b, c, ws, t)?;
+                        let o = if tiled { &ws.conv_out } else { &ws.o };
+                        if c.gdn_sigmoid_gate {
+                            // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
+                            b.rms_norm_sigmoid_gated_linear(
+                                o,
+                                w.param(*norm),
+                                &mut ws.z,
+                                rows,
+                                c.gdn_v_dim,
+                                c.eps,
+                                NormKind::Plain,
+                                &w.view(out),
+                                &mut ws.y,
+                                t,
+                            )?;
+                        } else {
+                            b.rms_norm_gated(
+                                o,
+                                w.param(*norm),
+                                &mut ws.z,
+                                rows,
+                                c.gdn_v_dim,
+                                c.eps,
+                                NormKind::Plain,
+                            )?;
+                            b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
+                        }
                     }
                     gi += 1;
                 }

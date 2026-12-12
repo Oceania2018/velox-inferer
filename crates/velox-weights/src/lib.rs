@@ -540,8 +540,75 @@ impl Artifact {
         self.index.get(id).map(|&i| &self.objects[i])
     }
 
+    /// End of the logical payload (an overlaid pack starts after a 256-byte aligned gap).
     pub fn payload_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.payload_bytes).sum()
+        self.files
+            .iter()
+            .map(|f| f.logical_start + f.payload_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Adds a binding pack's bindings (`velox extract`, e.g. Qwen4's n-gram table as its own
+    /// file) to this artifact, replacing same-named ones: its files and objects are appended to
+    /// the logical payload, its object ids prefixed with `pack<n>/`. The pack's id is mixed into
+    /// `artifact_id`, so state keyed by it (the disk context) follows the weights in use.
+    pub fn overlay(&mut self, pack: &Artifact) -> Result<()> {
+        // Unique per overlay: the file count only grows.
+        let prefix = format!("pack{}/", self.files.len());
+        let base = align_up(self.payload_bytes(), 256);
+        for f in &pack.files {
+            self.files.push(FileEntry {
+                path: f.path.clone(),
+                payload_start: f.payload_start,
+                payload_bytes: f.payload_bytes,
+                logical_start: base + f.logical_start,
+            });
+        }
+        for o in &pack.objects {
+            let id = format!("{prefix}{}", o.id);
+            if self.index.contains_key(&id) {
+                return bad(format!("overlay object id {id} already present"));
+            }
+            self.index.insert(id.clone(), self.objects.len());
+            self.objects.push(Object {
+                id,
+                kind: o.kind.clone(),
+                offset: base + o.offset,
+                bytes: o.bytes,
+            });
+        }
+        let rename = |b: &Value| -> Value {
+            let mut b = b.clone();
+            if let Some(id) = b.get("object").and_then(Value::as_str).map(str::to_owned) {
+                b["object"] = Value::String(format!("{prefix}{id}"));
+            }
+            if let Some(parts) = b.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts {
+                    if let Some(id) = p.get("object").and_then(Value::as_str).map(str::to_owned) {
+                        p["object"] = Value::String(format!("{prefix}{id}"));
+                    }
+                }
+            }
+            b
+        };
+        let theirs = pack
+            .directory
+            .get("bindings")
+            .and_then(Value::as_object)
+            .ok_or_else(|| Error::Format("pack bindings must be an object".into()))?;
+        let ours = self
+            .directory
+            .get_mut("bindings")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| Error::Format("bindings must be an object".into()))?;
+        for (name, b) in theirs {
+            ours.insert(name.clone(), rename(b));
+        }
+        for (a, b) in self.artifact_id.iter_mut().zip(pack.artifact_id) {
+            *a ^= b;
+        }
+        self.check_references()
     }
 
     pub fn components(&self) -> &Map<String, Value> {
