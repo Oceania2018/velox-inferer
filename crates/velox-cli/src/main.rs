@@ -6,6 +6,7 @@ mod bench;
 mod bench_verify;
 mod clip;
 mod vision_check;
+mod vision_requant;
 mod drafter;
 mod embed;
 mod generate;
@@ -93,13 +94,29 @@ COMMANDS:
       [--replace <glob,...>]  matched bindings that replace the base's (no alternate)
       [--drop <glob,...>] [--drop-components <id,...>]  leave out (e.g. mtp/* and mtp); the
                           payload keeps only referenced objects
+      [--take-components <id,...>]  add the alternate's components (e.g. dflash2 with
+                          --match 'dflash2/*' --replace 'dflash2/*')
+  extract                 Some bindings (and components) of a weight file, with their objects -> .vi
+      --artifact <path> --match <glob,...> --output <.vi> [--components <id,...>]
+                          (a vision tower: --match 'vision/*' --components vision; Qwen4's n-gram
+                          table: --match 'text/layers/*/ple/table', for import-qwen4-gguf --ple-artifact)
   import-gguf             Qwen3.5/3.8 GGUF text weights + a donor artifact's config, tokenizer,
                           vision tower and DFlash2 drafter -> .vi (GGML blocks kept as stored)
       --gguf <path> --donor <.ninfer|.vi> --output <.vi>
+  import-qwen4-gguf       Qwen4-35B-A3B llama.cpp GGUF (qwen4exp; the n-gram table as its second file)
+                          + the checkpoint's config, tokenizer and chat template -> .vi for serve
+                          (GGML blocks kept, Q5_K as bf16, the BF16 n-gram table as NF4)
+      --gguf <first file> --hf-dir <dir> --output <.vi> [--threads 16]
+      [--ple-artifact <.vi>]  the NF4 n-gram table from a pack (velox extract) instead of
+                          encoding it from the GGUF's second file, which may then be absent
   import-hf               Qwen3.5/3.6 Hugging Face checkpoint (safetensors; BF16, compressed-tensors
                           FP8 / NVFP4) text stack, MTP head, tokenizer and chat template -> .vi
       --hf-dir <dir> --output <.vi>
-  import-dspine           DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
+  import-dflash           DFlash2 drafter checkpoint alone (HF DFlash2DraftModel) -> a .vi with only the
+                          dflash2 component, sized for --target's text (compose --take-components
+                          dflash2 --match 'dflash2/*' --replace 'dflash2/*' puts it in)
+      --dir <dir> --target <.vi> --output <.vi> [--nvfp4 true] (MLP matrices as NVFP4)
+  import-dspine          DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
@@ -107,6 +124,8 @@ COMMANDS:
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
+  vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
+      --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98] [--vision-only true]
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
   import-qwen3-embedding  Qwen3-Embedding checkpoint (HF, BF16 safetensors) -> a standalone .vi with
                           the qwen3_embed component (serve --embed-artifact: /v1/embeddings, rank prefilter)
@@ -142,14 +161,23 @@ COMMANDS:
   generate                Greedy generation from token ids with a real artifact
       --artifact <path> (--prompt <text> | --ids <1,2,3>) [--chat-template <file>]
       [--max-tokens 64] [--chunk 256] [--capacity 4096] [--mtp N | --dflash N] (speculative)
-      [--kv-format f32|bf16|fp8|nvfp4] (attention KV cache storage, default f32)
+      [--kv-format f32|bf16|fp8|nvfp4] (attention KV cache storage, default nvfp4)
       [--host-weights <list>|none] (matrices kept in system RAM, default text/token_embedding)
       --gguf <first shard> --hf-dir <dir> (prompt | --prompts-file) instead of --artifact:
                             Qwen4-Exp (Qwen3.8-Flash-Next) GGUFs; routed experts stay in system
                             RAM with a device cache; tokenizer and chat template from <dir>
       [--vram-margin-mib 768] (device memory left free after the expert slots)
-      [--expert-slots <n>] [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
-                            (decode cache updates: tokens between, experts moved, score kept)
+      [--expert-slots <n>|auto] (auto: serve gives slots every byte the attention pool's
+                            --kv-contexts 2 full contexts leave after warm-up) [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
+                            (decode cache updates: tokens between, evictions, score kept)
+      [--cache-gain 1.25] (a candidate must beat the resident it evicts by this factor, + 1)
+      [--cache-prompt 64] (a step of this many pending tokens may move any number; 0: off)
+      [--cache-decode-only 0] (1: only decode/verify steps count; prefill reads experts
+                            without a slot through the backend's staging)
+      [--cache-async 0] (1: updates queue a counter snapshot and act on the previous one;
+                            the device never waits for an update)
+      [--expert-profile <file>] (routing profile: seeds the slots at start when it exists,
+                            rewritten every 5 minutes of updates; keep it on a writable volume)
       [--expert-stats <file>] (JSON selections per layer and expert, after the run)
       [--expert-trace <file>] (JSON selections per cache update, for replaying cache policies)
       [--mtp <sidecar GGUF>] [--mtp-drafts 2] (MTP speculative greedy, drafts per verify)
@@ -168,7 +196,7 @@ COMMANDS:
                             (a request with \"tool_preamble\": <tokens>|true writes up to that
                             much text first, and still always calls)
       --stream-content on|off (on)    streaming requests get their text as it is generated
-      --kv-format <fmt>     attention KV cache storage: f32 | bf16 | fp8 | nvfp4 (f32)
+      --kv-format <fmt>     attention KV cache storage: f32 | bf16 | fp8 | nvfp4 (nvfp4)
       --host-state-dtype <fmt>  context-store recurrent states: f32 | bf16 | nvfp4 (bf16)
       --device-state-dtype <fmt>  device checkpoints (lane heads, spares): f32 | bf16 | nvfp4 (f32)
       --mtp-drafts <n>      most MTP drafts per round, adapted to acceptance (7; 0 disables)
@@ -276,12 +304,16 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("inspect") => weights::inspect(a),
         Some("convert") => weights::convert(a),
         Some("compose") => weights::compose(a),
+        Some("extract") => weights::extract(a),
         Some("import-gguf") => weights::import_gguf(a),
+        Some("import-qwen4-gguf") => weights::import_qwen4_gguf(a),
         Some("import-hf") => weights::import_hf(a),
+        Some("import-dflash") => weights::import_dflash(a),
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("clip-check") => clip::run(a),
         Some("vision-check") => vision_check::run(a),
+        Some("vision-requant") => vision_requant::run(a),
         Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
         Some("embed-check") => embed::run(a),
         Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),

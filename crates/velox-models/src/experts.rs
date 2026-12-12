@@ -8,7 +8,13 @@
 //! so queued steps read a consistent placement, and a slot is an exact copy: residency changes
 //! speed, never results.
 
-use velox_core::{ActPolicy, Backend, ExpertBank, ExpertMatrix, Result};
+use velox_core::backend::{Fence, QueuePoint};
+use velox_core::{ActPolicy, Backend, CopySpec, ExpertBank, ExpertMatrix, Result};
+
+const PROFILE_MAGIC: &[u8; 8] = b"VXEXPRF1";
+/// The score [`ExpertCache::load_profile`] gives the most selected expert of a profile (the rest
+/// in proportion): an ordering for the first placement, not a weight live counts must outvote.
+pub const PROFILE_SEED: f32 = 4.0;
 
 /// One layer's routed experts as `[gate | up | down]` records of `record_bytes` (a multiple of
 /// 16) in system RAM the device reads directly.
@@ -27,6 +33,25 @@ pub struct ExpertRecords<B: Backend> {
 
 const UNMAPPED: i32 = -1;
 
+/// Pinned staging of [`ExpertCache::update_async`]: the counters' snapshot, two halves of map
+/// rows (unmap, map), zeros for the reset, and the fence of the snapshot in flight with the
+/// steps it covers.
+struct Snapshot<B: Backend> {
+    host: B::Buffer,
+    maps: B::Buffer,
+    zeros: B::Buffer,
+    pending: Option<(Fence, u64)>,
+}
+
+/// A queue point already reached (a backend without fences synchronized instead).
+struct Reached;
+
+impl QueuePoint for Reached {
+    fn wait(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Outcome of one [`ExpertCache::update`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheReport {
@@ -36,6 +61,8 @@ pub struct CacheReport {
     /// Experts copied into slots by this update.
     pub moves: usize,
     pub resident: usize,
+    /// Host time spent in updates (each waits for the device first), milliseconds.
+    pub update_ms: f64,
 }
 
 impl CacheReport {
@@ -60,9 +87,16 @@ pub struct ExpertCache<B: Backend> {
     totals: Vec<Vec<u64>>,
     /// Score kept per update: an expert's score is its decayed selection count.
     pub decay: f32,
+    /// A candidate replaces a resident only when its score beats `gain` times the resident's, plus 1
+    /// (hysteresis against churn; Strata uses 1.5).
+    pub gain: f32,
     /// When set, each update appends the selections it folded in as `(layer, expert, count)`
     /// (routing traces for studying cache policies offline).
     pub trace: Option<Vec<Vec<(u16, u16, u32)>>>,
+    snap: Option<Snapshot<B>>,
+    /// Physical chunks backing `slots` when it is virtual memory (see [`Self::shrink`]); empty
+    /// when `slots` is one plain allocation.
+    chunks: Vec<B::Chunk>,
 }
 
 impl<B: Backend> ExpertCache<B> {
@@ -75,8 +109,24 @@ impl<B: Backend> ExpertCache<B> {
         capacity: usize,
     ) -> Result<Self> {
         let unmapped = vec![f32::from_bits(UNMAPPED as u32); experts];
+        // Slots in virtual memory when the backend has it, so `shrink` can give the tail back
+        // without moving the slots (graphs recorded over them stay valid).
+        let len = (capacity.max(1) * slot_bytes).div_ceil(4);
+        let vm = b.vm_chunk_len();
+        let (slots, chunks) = if vm > 0 && capacity > 0 {
+            let mut slots = b.alloc_virtual(len)?;
+            let mut chunks = Vec::with_capacity(len.div_ceil(vm));
+            for i in 0..len.div_ceil(vm) {
+                let c = b.alloc_chunk()?;
+                b.map_chunk(&mut slots, i, &c)?;
+                chunks.push(c);
+            }
+            (slots, chunks)
+        } else {
+            (b.alloc(len)?, Vec::new())
+        };
         Ok(ExpertCache {
-            slots: b.alloc((capacity.max(1) * slot_bytes).div_ceil(4))?,
+            slots,
             slot_bytes,
             capacity,
             maps: (0..layers)
@@ -90,7 +140,10 @@ impl<B: Backend> ExpertCache<B> {
             score: vec![vec![0.0; experts]; layers],
             totals: vec![vec![0; experts]; layers],
             decay: 0.7,
+            gain: 1.25,
             trace: None,
+            snap: None,
+            chunks,
         })
     }
 
@@ -112,9 +165,150 @@ impl<B: Backend> ExpertCache<B> {
         }
     }
 
+    /// [`Self::bank`] and layer `l`'s selection counters together (for an op that routes and
+    /// counts as it runs the experts, `moe_route_experts_shared`).
+    pub fn bank_counting<'a>(
+        &'a mut self,
+        l: usize,
+        rec: &'a ExpertRecords<B>,
+    ) -> (ExpertBank<'a, B::Buffer>, &'a mut B::Buffer) {
+        let bank = ExpertBank {
+            records: &rec.records,
+            slots: &self.slots,
+            map: &self.maps[l],
+            experts: self.host_map[l].len(),
+            slot_count: self.capacity,
+            slot_bytes: self.slot_bytes,
+            record_bytes: rec.record_bytes,
+            gate: rec.gate,
+            up: rec.up,
+            down: rec.down,
+            act: rec.act,
+            down_act: rec.down_act,
+        };
+        (bank, &mut self.counts[l])
+    }
+
     /// Selections of every expert (`[layer][expert]`) counted by the updates so far.
     pub fn totals(&self) -> &[Vec<u64>] {
         &self.totals
+    }
+
+    /// For each share of all selections counted so far, the fraction of experts (every layer's)
+    /// that covers it when the most selected are taken first: how many slots a placement by
+    /// popularity needs for that hit rate.
+    pub fn coverage(&self, shares: &[f64]) -> Vec<f64> {
+        let mut all: Vec<u64> = self.totals.iter().flatten().copied().collect();
+        let n = all.len().max(1) as f64;
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let sum: u64 = all.iter().sum();
+        shares
+            .iter()
+            .map(|&s| {
+                let goal = s * sum as f64;
+                let mut acc = 0u64;
+                let k = all
+                    .iter()
+                    .position(|&c| {
+                        acc += c;
+                        acc as f64 >= goal
+                    })
+                    .map_or(all.len(), |i| i + 1);
+                k as f64 / n
+            })
+            .collect()
+    }
+
+    /// [`Self::totals`] as a routing profile (Strata's profile.bin): magic, layers and experts as
+    /// u32 LE, then every layer's totals as u64 LE.
+    pub fn profile_bytes(&self) -> Vec<u8> {
+        let experts = self.host_map.first().map_or(0, Vec::len);
+        let mut out = Vec::with_capacity(16 + 8 * self.totals.len() * experts);
+        out.extend_from_slice(PROFILE_MAGIC);
+        out.extend_from_slice(&(self.totals.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(experts as u32).to_le_bytes());
+        for t in self.totals.iter().flatten() {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out
+    }
+
+    /// Starts from a routing profile ([`Self::profile_bytes`]): its totals carry on in this
+    /// cache's, and the free slots fill with the most selected experts of every layer, so the
+    /// first requests after a start read hot experts from the device. Seeded scores are at most
+    /// [`PROFILE_SEED`] selections, so live traffic overrides the profile within a few updates.
+    /// Returns the experts placed.
+    pub fn load_profile(
+        &mut self,
+        b: &B,
+        layers: &[&ExpertRecords<B>],
+        bytes: &[u8],
+    ) -> Result<usize> {
+        let experts = self.host_map.first().map_or(0, Vec::len);
+        let n = self.totals.len();
+        let header = |i: usize| u32::from_le_bytes(bytes[8 + 4 * i..12 + 4 * i].try_into().expect("4 bytes"));
+        if bytes.len() < 16
+            || &bytes[..8] != PROFILE_MAGIC
+            || header(0) as usize != n
+            || header(1) as usize != experts
+            || bytes.len() != 16 + 8 * n * experts
+        {
+            return Err(velox_core::Error::Config(format!(
+                "expert profile does not match {n} layers of {experts} experts"
+            )));
+        }
+        let mut max = 0u64;
+        for (i, c) in bytes[16..].chunks_exact(8).enumerate() {
+            let t = u64::from_le_bytes(c.try_into().expect("8 bytes"));
+            self.totals[i / experts][i % experts] += t;
+            max = max.max(t);
+        }
+        if max == 0 {
+            return Ok(0);
+        }
+        for (l, scores) in self.score.iter_mut().enumerate() {
+            for (e, s) in scores.iter_mut().enumerate() {
+                // The update below decays once: undo that so the seeds land at their scale.
+                *s += PROFILE_SEED * self.totals[l][e] as f32 / max as f32 / self.decay.max(1e-3);
+            }
+        }
+        // No evictions: only free slots fill.
+        Ok(self.update(b, layers, 0)?.moves)
+    }
+
+    /// Keeps the first `keep` slots and gives the device memory of the rest back: their experts
+    /// go back to system RAM (the hottest fill the lowest slots, so the coldest leave) and the
+    /// whole chunks past slot `keep` are unmapped. The slots keep their address. Returns the
+    /// bytes released; 0 when the slots are not virtual memory or `keep` keeps them all.
+    pub fn shrink(&mut self, b: &B, keep: usize) -> Result<usize> {
+        if keep >= self.capacity || self.chunks.is_empty() {
+            return Ok(0);
+        }
+        let mut dirty = vec![false; self.maps.len()];
+        for i in keep..self.capacity {
+            if let Some((l, e)) = self.owner[i].take() {
+                self.host_map[l][e] = UNMAPPED;
+                dirty[l] = true;
+            }
+        }
+        for (l, d) in dirty.iter().enumerate() {
+            if *d {
+                self.write_map(b, l)?;
+            }
+        }
+        // Nothing queued may read a chunk once it is gone.
+        b.synchronize()?;
+        let chunk_bytes = b.vm_chunk_len() * 4;
+        let first = (keep * self.slot_bytes).div_ceil(chunk_bytes).max(1);
+        let mut freed = 0;
+        while self.chunks.len() > first {
+            b.unmap_chunk(&mut self.slots, self.chunks.len() - 1)?;
+            self.chunks.pop();
+            freed += chunk_bytes;
+        }
+        self.owner.truncate(keep);
+        self.capacity = keep;
+        Ok(freed)
     }
 
     /// Layer `l`'s selection counters, for `moe_route`.
@@ -154,21 +348,7 @@ impl<B: Backend> ExpertCache<B> {
         let mut seen = Vec::new();
         for l in 0..self.counts.len() {
             b.download(&self.counts[l], &mut host)?;
-            for (e, &c) in host.iter().enumerate() {
-                let selected = c as u64;
-                let c = selected.min(steps);
-                if c > 0 && self.trace.is_some() {
-                    seen.push((l as u16, e as u16, selected as u32));
-                }
-                if self.host_map[l][e] >= 0 {
-                    report.hits += c;
-                } else {
-                    report.misses += c;
-                }
-                let s = if score_reads { c } else { selected };
-                self.score[l][e] = self.score[l][e] * self.decay + s as f32;
-                self.totals[l][e] += selected;
-            }
+            self.fold_layer(l, &host, steps, score_reads, &mut report, &mut seen);
             if host.iter().any(|&c| c != 0.0) {
                 b.write_at(&mut self.counts[l], 0, &zeros)?;
             }
@@ -176,44 +356,7 @@ impl<B: Backend> ExpertCache<B> {
         if let Some(t) = &mut self.trace {
             t.push(seen);
         }
-        // Candidates best first; residents worst first; free slots before any eviction.
-        let mut wanted: Vec<(f32, usize, usize)> = Vec::new();
-        for (l, scores) in self.score.iter().enumerate() {
-            for (e, &s) in scores.iter().enumerate() {
-                if s > 0.0 && self.host_map[l][e] < 0 {
-                    wanted.push((s, l, e));
-                }
-            }
-        }
-        wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut free: Vec<usize> = (0..self.capacity)
-            .rev()
-            .filter(|&i| self.owner[i].is_none())
-            .collect();
-        let mut residents: Vec<(f32, usize)> = (0..self.capacity)
-            .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
-            .collect();
-        residents.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-        let mut dirty = vec![false; self.maps.len()];
-        for (s, l, e) in wanted.into_iter().take(max_moves) {
-            let slot = match free.pop() {
-                Some(i) => i,
-                None => match residents.last() {
-                    // Hysteresis: an incumbent keeps its slot against near-equal scores.
-                    Some(&(worst, i)) if s > worst * 1.25 + 1.0 => {
-                        residents.pop();
-                        let (ol, oe) = self.owner[i].take().expect("resident slot");
-                        self.host_map[ol][oe] = UNMAPPED;
-                        dirty[ol] = true;
-                        i
-                    }
-                    _ => break,
-                },
-            };
-            self.owner[slot] = Some((l, e));
-            moves.push((slot, l, e));
-        }
+        let (moves, dirty) = self.plan(max_moves);
         // Unmap the evicted, copy, then map the promoted: steps already queued keep reading the
         // old placement until the copies land.
         for (l, d) in dirty.iter().enumerate() {
@@ -242,6 +385,245 @@ impl<B: Backend> ExpertCache<B> {
         report.moves = moves.len();
         report.resident = self.owner.iter().filter(|o| o.is_some()).count();
         Ok(report)
+    }
+
+    /// [`Self::update_steps`] without waiting for the device: each call queues a snapshot of the
+    /// selection counters (one batched copy into pinned system RAM, one batched reset) behind a
+    /// fence, and acts on the previous call's snapshot, whose fence has long passed. Decisions
+    /// lag one interval; the device never drains for an update. Map rewrites and slot copies go
+    /// out as batches too (WSL2: ~6 ms per synchronous update of 40 layers, from 40 downloads, 40
+    /// resets and per-layer map writes). Falls back to [`Self::update_steps`] on a backend
+    /// without host-addressable memory.
+    pub fn update_async(
+        &mut self,
+        b: &B,
+        layers: &[&ExpertRecords<B>],
+        max_moves: usize,
+        steps: u64,
+        score_reads: bool,
+    ) -> Result<CacheReport> {
+        let (nl, ne) = (self.counts.len(), self.host_map.first().map_or(0, Vec::len));
+        if self.snap.is_none() {
+            let host = b.alloc_host(nl * ne)?;
+            let maps = b.alloc_host(2 * nl * ne)?;
+            if b.host_bytes(&host).is_none() || b.host_bytes(&maps).is_none() {
+                return self.update_steps(b, layers, max_moves, steps, score_reads);
+            }
+            self.snap = Some(Snapshot {
+                host,
+                maps,
+                zeros: b.alloc(ne.max(1))?,
+                pending: None,
+            });
+        }
+        let mut sn = self.snap.take().expect("snapshot state");
+        let r = self.update_async_in(b, layers, max_moves, steps, score_reads, &mut sn, nl, ne);
+        self.snap = Some(sn);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_async_in(
+        &mut self,
+        b: &B,
+        layers: &[&ExpertRecords<B>],
+        max_moves: usize,
+        steps: u64,
+        score_reads: bool,
+        sn: &mut Snapshot<B>,
+        nl: usize,
+        ne: usize,
+    ) -> Result<CacheReport> {
+        let mut report = CacheReport::default();
+        if let Some((fence, snap_steps)) = sn.pending.take() {
+            fence.wait()?;
+            let counts: Vec<f32> = b
+                .host_bytes(&sn.host)
+                .expect("host snapshot")
+                .chunks_exact(4)
+                .take(nl * ne)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut seen = Vec::new();
+            for l in 0..nl {
+                let row = &counts[l * ne..(l + 1) * ne];
+                self.fold_layer(l, row, snap_steps, score_reads, &mut report, &mut seen);
+            }
+            if let Some(t) = &mut self.trace {
+                t.push(seen);
+            }
+            let (moves, dirty) = self.plan(max_moves);
+            // Unmap the evicted (staging half 0), copy the records, map the promoted (half 1):
+            // stream order keeps queued steps on a consistent placement. The fence above also
+            // covers the previous update's copies out of both halves.
+            self.stage_maps(b, sn, 0, &dirty)?;
+            let ops: Vec<CopySpec<'_, B::Buffer>> = moves
+                .iter()
+                .map(|&(slot, l, e)| {
+                    let rec = layers[l];
+                    CopySpec {
+                        src: &rec.records,
+                        src_offset: e * rec.record_bytes / 4,
+                        dst: 0,
+                        dst_offset: slot * self.slot_bytes / 4,
+                        len: rec.record_bytes / 4,
+                    }
+                })
+                .collect();
+            if !ops.is_empty() {
+                b.copy_batch(&mut [&mut self.slots], &ops)?;
+            }
+            let mut promoted = vec![false; nl];
+            for &(slot, l, e) in &moves {
+                self.host_map[l][e] = slot as i32;
+                promoted[l] = true;
+            }
+            self.stage_maps(b, sn, nl * ne, &promoted)?;
+            report.moves = moves.len();
+        }
+        report.resident = self.owner.iter().filter(|o| o.is_some()).count();
+        // The next snapshot: every layer's counters into pinned RAM, then reset, behind a fence.
+        let ops: Vec<CopySpec<'_, B::Buffer>> = (0..nl)
+            .map(|l| CopySpec {
+                src: &self.counts[l],
+                src_offset: 0,
+                dst: 0,
+                dst_offset: l * ne,
+                len: ne,
+            })
+            .collect();
+        b.copy_batch(&mut [&mut sn.host], &ops)?;
+        let zops: Vec<CopySpec<'_, B::Buffer>> = (0..nl)
+            .map(|l| CopySpec {
+                src: &sn.zeros,
+                src_offset: 0,
+                dst: l,
+                dst_offset: 0,
+                len: ne,
+            })
+            .collect();
+        let mut dsts: Vec<&mut B::Buffer> = self.counts.iter_mut().collect();
+        b.copy_batch(&mut dsts, &zops)?;
+        let fence: Fence = match b.fence()? {
+            Some(f) => f,
+            None => {
+                b.synchronize()?;
+                std::sync::Arc::new(Reached)
+            }
+        };
+        sn.pending = Some((fence, steps));
+        Ok(report)
+    }
+
+    /// Writes the host maps of the `which` layers into the pinned staging at `base` and copies
+    /// them to the device maps in one batch.
+    fn stage_maps(&mut self, b: &B, sn: &mut Snapshot<B>, base: usize, which: &[bool]) -> Result<()> {
+        if !which.iter().any(|&w| w) {
+            return Ok(());
+        }
+        let ne = self.host_map.first().map_or(0, Vec::len);
+        {
+            let bytes = b.host_bytes_mut(&mut sn.maps).expect("host map staging");
+            for (l, &w) in which.iter().enumerate() {
+                if !w {
+                    continue;
+                }
+                for (e, &s) in self.host_map[l].iter().enumerate() {
+                    let at = (base + l * ne + e) * 4;
+                    bytes[at..at + 4].copy_from_slice(&(s as u32).to_le_bytes());
+                }
+            }
+        }
+        let ops: Vec<CopySpec<'_, B::Buffer>> = which
+            .iter()
+            .enumerate()
+            .filter(|(_, &w)| w)
+            .map(|(l, _)| CopySpec {
+                src: &sn.maps,
+                src_offset: base + l * ne,
+                dst: l,
+                dst_offset: 0,
+                len: ne,
+            })
+            .collect();
+        let mut dsts: Vec<&mut B::Buffer> = self.maps.iter_mut().collect();
+        b.copy_batch(&mut dsts, &ops)
+    }
+
+    /// Folds layer `l`'s selection counts into hits / misses, scores and totals.
+    fn fold_layer(
+        &mut self,
+        l: usize,
+        host: &[f32],
+        steps: u64,
+        score_reads: bool,
+        report: &mut CacheReport,
+        seen: &mut Vec<(u16, u16, u32)>,
+    ) {
+        for (e, &c) in host.iter().enumerate() {
+            let selected = c as u64;
+            let c = selected.min(steps);
+            if c > 0 && self.trace.is_some() {
+                seen.push((l as u16, e as u16, selected as u32));
+            }
+            if self.host_map[l][e] >= 0 {
+                report.hits += c;
+            } else {
+                report.misses += c;
+            }
+            let s = if score_reads { c } else { selected };
+            self.score[l][e] = self.score[l][e] * self.decay + s as f32;
+            self.totals[l][e] += selected;
+        }
+    }
+
+    /// Chooses the moves (slot, layer, expert) by score and applies the evictions to the host
+    /// maps (owners updated; the promoted experts' map entries are the caller's, after their
+    /// copies). Returns the moves and the layers whose maps lost an expert.
+    fn plan(&mut self, max_moves: usize) -> (Vec<(usize, usize, usize)>, Vec<bool>) {
+        // Candidates best first; residents worst first; free slots before any eviction.
+        let mut wanted: Vec<(f32, usize, usize)> = Vec::new();
+        for (l, scores) in self.score.iter().enumerate() {
+            for (e, &s) in scores.iter().enumerate() {
+                if s > 0.0 && self.host_map[l][e] < 0 {
+                    wanted.push((s, l, e));
+                }
+            }
+        }
+        wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut free: Vec<usize> = (0..self.capacity)
+            .rev()
+            .filter(|&i| self.owner[i].is_none())
+            .collect();
+        let mut residents: Vec<(f32, usize)> = (0..self.capacity)
+            .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
+            .collect();
+        residents.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+        let mut dirty = vec![false; self.maps.len()];
+        // Free slots fill without limit; max_moves bounds the evictions.
+        let mut evictions = 0;
+        for (s, l, e) in wanted {
+            let slot = match free.pop() {
+                Some(i) => i,
+                None => match residents.last() {
+                    _ if evictions >= max_moves => break,
+                    // Hysteresis: an incumbent keeps its slot against near-equal scores.
+                    Some(&(worst, i)) if s > worst * self.gain + 1.0 => {
+                        evictions += 1;
+                        residents.pop();
+                        let (ol, oe) = self.owner[i].take().expect("resident slot");
+                        self.host_map[ol][oe] = UNMAPPED;
+                        dirty[ol] = true;
+                        i
+                    }
+                    _ => break,
+                },
+            };
+            self.owner[slot] = Some((l, e));
+            moves.push((slot, l, e));
+        }
+        (moves, dirty)
     }
 
     fn write_map(&mut self, b: &B, l: usize) -> Result<()> {

@@ -20,6 +20,8 @@ use super::{Qwen35Text, Rope, Workspace};
 /// MTP attention cache, one row per target cache row.
 pub struct MtpSession<B: Backend> {
     kv: (B::Buffer, B::Buffer),
+    /// Qwen4: the MTP layer's own one-layer session (QSA K/V and index caches); `kv` is unused.
+    q4: Option<super::Session<B>>,
     pub capacity: usize,
 }
 
@@ -33,7 +35,8 @@ pub struct MtpWorkspace<B: Backend> {
     h_in: B::Buffer,
     h: B::Buffer,
     cat: B::Buffer,
-    /// Draft hidden rows of the latest `mtp_rows` (`[rows, hidden]`).
+    /// Draft hidden rows of the latest `mtp_rows` (`[rows, mtp_dim]`: Qwen4 keeps the residual
+    /// streams, which the next MTP step reads, and mixes them for the head in `mtp_draft`).
     pub out: B::Buffer,
     last: B::Buffer,
     logits: B::Buffer,
@@ -52,16 +55,44 @@ impl<B: Backend> Qwen35Text<B> {
         self.w.mtp.is_some()
     }
 
+    /// Width of the rows MTP conditions on and chains through (`mw.out`): the hidden size, or
+    /// Qwen4's residual width (`streams * hidden`).
+    pub fn mtp_dim(&self) -> usize {
+        match self.cfg.qwen4 {
+            Some(_) => self.cfg.wide(),
+            None => self.cfg.hidden,
+        }
+    }
+
+    /// The target rows MTP conditions on (`mtp_dim` wide): the latest verify window's
+    /// (`verify`) or the latest kept chunk's. Final-normed hidden rows, or Qwen4's residual.
+    pub fn mtp_source<'a>(&self, ws: &'a Workspace<B>, verify: bool) -> &'a B::Buffer {
+        match (&self.cfg.qwen4, verify) {
+            (Some(_), _) => &ws.resid,
+            (None, true) => &ws.hidden,
+            (None, false) => &ws.rows_hidden,
+        }
+    }
+
     pub fn mtp_session(&self, b: &B, capacity: usize) -> Result<MtpSession<B>> {
+        if self.cfg.qwen4.is_some() {
+            return Ok(MtpSession {
+                kv: (b.alloc(1)?, b.alloc(1)?),
+                q4: Some(self.q4_mtp_session(b, capacity)?),
+                capacity,
+            });
+        }
         let kv = self.cfg.kv_dim();
         Ok(MtpSession {
             kv: (b.alloc(capacity * kv)?, b.alloc(capacity * kv)?),
+            q4: None,
             capacity,
         })
     }
 
     pub fn mtp_workspace(&self, b: &B, rows: usize) -> Result<MtpWorkspace<B>> {
         let h = self.cfg.hidden;
+        let d = self.mtp_dim();
         let vocab = self
             .w
             .proposal
@@ -75,7 +106,7 @@ impl<B: Backend> Qwen35Text<B> {
             h_in: b.alloc(rows * h)?,
             h: b.alloc(rows * h)?,
             cat: b.alloc(rows * 2 * h)?,
-            out: b.alloc(rows * h)?,
+            out: b.alloc(rows * d)?,
             last: b.alloc(h)?,
             logits: b.alloc(vocab)?,
         })
@@ -120,6 +151,40 @@ impl<B: Backend> Qwen35Text<B> {
                 b.embed(ids, &w.view(&w.embed), &mut mw.e_in)?;
             }
             MtpNext::Rows { buf, row0 } => b.copy(buf, row0 * hd, &mut mw.e_in, 0, t * hd)?,
+        }
+        if let Some(s) = ms.q4.as_mut() {
+            // Qwen4: rotary positions as the target's (cache row + rope_delta, or explicit).
+            let (rope, positions) = match rope {
+                MtpRope::At(p) => {
+                    s.rope_delta = p as i64 - pos0 as i64;
+                    (Rope::At(p), None)
+                }
+                MtpRope::Positions(p) => (Rope::At(0), Some(p)),
+            };
+            let axes: Vec<u32>;
+            let rope = match positions {
+                Some(p) => {
+                    axes = (0..3)
+                        .flat_map(|a| p.iter().map(move |tri| tri[a]))
+                        .collect();
+                    Rope::Axes(&axes)
+                }
+                None => rope,
+            };
+            let MtpWorkspace { block, e_in, out, .. } = mw;
+            return self.q4_mtp_rows(
+                b,
+                m,
+                s,
+                block,
+                hidden,
+                hidden_row0,
+                e_in,
+                out,
+                (t, pos0),
+                rope,
+                positions,
+            );
         }
         b.copy(hidden, hidden_row0 * hd, &mut mw.h_in, 0, t * hd)?;
         b.rms_norm(
@@ -209,7 +274,14 @@ impl<B: Backend> Qwen35Text<B> {
     ) -> Result<Vec<(u32, f32)>> {
         let w = &self.w;
         let hd = self.cfg.hidden;
-        b.copy(&mw.out, row * hd, &mut mw.last, 0, hd)?;
+        match (&self.cfg.qwen4, &w.mtp) {
+            // Qwen4: the MTP head's final mixer collapses the row's residual streams.
+            (Some(_), Some(m)) => {
+                let MtpWorkspace { block, out, last, .. } = mw;
+                self.q4_mtp_head(b, m, block, out, row, last)?;
+            }
+            _ => b.copy(&mw.out, row * hd, &mut mw.last, 0, hd)?,
+        }
         let (head, map): (WeightView<'_, B::Buffer>, Option<&[u32]>) = match &w.proposal {
             Some(p) => (w.view(&p.head), Some(&p.token_ids)),
             None => (w.view(&w.head), None),
