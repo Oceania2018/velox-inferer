@@ -3311,7 +3311,7 @@ pub trait Backend {
     ) -> bool {
         false
     }
-    /// [`Self::moe_route`] (no counts) then [`Self::moe_experts_shared`]: `ids` and `weights`
+    /// [`Self::moe_route`] (with `counts` when given) then [`Self::moe_experts_shared`]: `ids` and `weights`
     /// receive the routes as `moe_route` writes them, bit for bit. Only for operands
     /// [`Self::serves_moe_experts_shared`] accepts at `route.rows`, `route.k`.
     #[allow(clippy::too_many_arguments)]
@@ -3326,8 +3326,9 @@ pub trait Backend {
         y: &mut Self::Buffer,
         scratch: &mut Self::Buffer,
         route: MoeRouteShape,
+        counts: Option<&mut Self::Buffer>,
     ) -> Result<()> {
-        self.moe_route(logits, ids, weights, None, route)?;
+        self.moe_route(logits, ids, weights, counts, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
     }
     /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of

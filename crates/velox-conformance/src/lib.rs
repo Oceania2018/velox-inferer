@@ -1043,7 +1043,7 @@ impl<B: Backend> Suite<'_, B> {
             self.b.alloc(rows * hidden)?,
         );
         self.b.moe_route_experts_shared(
-            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route,
+            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route, None,
         )?;
         let got = fetch(self.b, &got_d, rows * hidden)?;
         let (got_ids, got_wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);

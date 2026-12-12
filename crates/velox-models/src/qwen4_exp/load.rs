@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use velox_core::format::{bf16_to_f32, f16_to_f32, f32_to_bf16};
+use velox_core::format::{bf16_to_f32, f16_to_f32};
 use velox_core::ggml::GgmlType;
 use velox_core::{ActPolicy, Backend, Error, ExpertMatrix, Result, WeightFormat, WeightView};
 use velox_weights::gguf::{Gguf, GgufTensor};
@@ -183,6 +183,117 @@ impl Shards {
     }
 }
 
+use crate::ggml_extra::{
+    q5_k_to_bf16, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q5_K, Q5_K_BLOCK,
+};
+
+/// Bytes of one row of `k` values of GGUF type `ty`.
+fn row_bytes_of(name: &str, ty: u32, k: usize) -> Result<usize> {
+    match ty {
+        GGUF_F32 => Ok(4 * k),
+        GGUF_F16 | GGUF_BF16 => Ok(2 * k),
+        GGUF_Q5_K if k.is_multiple_of(256) => Ok(k / 256 * Q5_K_BLOCK),
+        id => {
+            let g = GgmlType::from_gguf_id(id).ok_or_else(|| {
+                Error::Unsupported(format!("{name}: ggml type {id} is not supported"))
+            })?;
+            WeightFormat::Ggml(g).check_shape(1, k)?;
+            Ok(g.row_bytes(k))
+        }
+    }
+}
+
+/// Values per block of GGUF type `ty` (1 for the plain float types).
+fn block_values_of(ty: u32) -> usize {
+    match ty {
+        GGUF_F32 | GGUF_F16 | GGUF_BF16 => 1,
+        GGUF_Q5_K => 256,
+        id => GgmlType::from_gguf_id(id).map_or(1, |g| g.block_values()),
+    }
+}
+
+/// A GGUF tensor's rows as stored: `n` rows of `k` values of type `ty`.
+struct Raw {
+    name: String,
+    ty: u32,
+    bytes: Vec<u8>,
+    n: usize,
+    k: usize,
+}
+
+impl Raw {
+    fn row_bytes(&self) -> usize {
+        self.bytes.len() / self.n.max(1)
+    }
+
+    /// Rows `start..start + count`.
+    fn rows(&self, start: usize, count: usize) -> Result<Raw> {
+        if start + count > self.n {
+            return Err(Error::Config(format!(
+                "{}: rows {start}+{count} of {}",
+                self.name, self.n
+            )));
+        }
+        let rb = self.row_bytes();
+        Ok(Raw {
+            name: format!("{}[{start}..{}]", self.name, start + count),
+            ty: self.ty,
+            bytes: self.bytes[start * rb..(start + count) * rb].to_vec(),
+            n: count,
+            k: self.k,
+        })
+    }
+
+    /// Columns `start..start + count` of every row (block-aligned: whole blocks move).
+    fn cols(&self, start: usize, count: usize) -> Result<Raw> {
+        let bv = block_values_of(self.ty);
+        if start + count > self.k || !start.is_multiple_of(bv) || !count.is_multiple_of(bv) {
+            return Err(Error::Config(format!(
+                "{}: columns {start}+{count} of {} are not whole blocks of {bv}",
+                self.name, self.k
+            )));
+        }
+        let rb = self.row_bytes();
+        let block_bytes = rb / (self.k / bv);
+        let (b0, bn) = (start / bv * block_bytes, count / bv * block_bytes);
+        let mut bytes = Vec::with_capacity(self.n * bn);
+        for r in 0..self.n {
+            bytes.extend_from_slice(&self.bytes[r * rb + b0..r * rb + b0 + bn]);
+        }
+        Ok(Raw {
+            name: format!("{}[:, {start}..{}]", self.name, start + count),
+            ty: self.ty,
+            bytes,
+            n: self.n,
+            k: count,
+        })
+    }
+
+    /// Q5_K rows as bf16 (ggml's `dequantize_row_q5_K` in f32, then rounded): velox has no Q5_K
+    /// kernels. Other types are returned unchanged.
+    fn decode_q5_k(self) -> Raw {
+        if self.ty != GGUF_Q5_K {
+            return self;
+        }
+        let out = q5_k_to_bf16(&self.bytes);
+        Raw {
+            ty: GGUF_BF16,
+            bytes: out,
+            ..self
+        }
+    }
+
+    /// Every value times `2^-shift`, exactly: bf16 values directly, block types through their
+    /// f16 scales (Q8_0's d, Q4_K's d and dmin, Q6_K's d).
+    fn scale_pow2(mut self, shift: u16) -> Result<Raw> {
+        if self.ty == GGUF_Q5_K {
+            return self.decode_q5_k().scale_pow2(shift);
+        }
+        crate::ggml_extra::scale_pow2_counted(&self.name, self.ty, &mut self.bytes, shift)?;
+        Ok(self)
+    }
+}
+
 /// Format and bytes per row of `k` values of a GGUF tensor type.
 fn format_of(t: &GgufTensor, k: usize) -> Result<(WeightFormat, usize)> {
     match t.ggml_type {
@@ -226,13 +337,25 @@ impl<B: Backend> Loader<'_, B> {
                 )))
             }
         };
-        let row = match t.ggml_type {
-            1 => 2 * k,
-            _ => format_of(t, k)?.1,
-        };
+        let row = row_bytes_of(name, t.ggml_type, k)?;
         let mut bytes = vec![0u8; n * row];
         g.read_at(t.offset, &mut bytes).map_err(werr)?;
         Ok((t, bytes, n, k))
+    }
+
+    fn raw(&self, name: &str) -> Result<Raw> {
+        let (t, bytes, n, k) = self.read(name)?;
+        Ok(Raw {
+            name: name.to_string(),
+            ty: t.ggml_type,
+            bytes,
+            n,
+            k,
+        })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.shards.tensor(name).is_ok()
     }
 
     fn upload(&mut self, bytes: &[u8]) -> Result<B::Buffer> {
@@ -242,8 +365,27 @@ impl<B: Backend> Loader<'_, B> {
 
     /// A GGUF matrix `[n, k]` with rows permuted by `perm` (identity when `None`).
     fn matrix(&mut self, name: &str, perm: Option<&[usize]>) -> Result<Mat<B>> {
-        let (t, bytes, n, k) = self.read(name)?;
-        let (format, row) = format_of(t, k)?;
+        let raw = self.raw(name)?;
+        self.mat(raw, perm)
+    }
+
+    /// `raw` on the device (Q5_K decoded to bf16), rows permuted by `perm`.
+    fn mat(&mut self, raw: Raw, perm: Option<&[usize]>) -> Result<Mat<B>> {
+        let Raw {
+            name,
+            ty,
+            bytes,
+            n,
+            k,
+        } = raw.decode_q5_k();
+        let format = match ty {
+            GGUF_F32 => WeightFormat::F32,
+            GGUF_BF16 => WeightFormat::Bf16,
+            id => WeightFormat::Ggml(GgmlType::from_gguf_id(id).ok_or_else(|| {
+                Error::Unsupported(format!("{name}: ggml type {id} is not supported"))
+            })?),
+        };
+        let row = bytes.len() / n.max(1);
         let bytes = match perm {
             None => bytes,
             Some(p) => {
@@ -265,27 +407,6 @@ impl<B: Backend> Loader<'_, B> {
             rows: n,
             k,
             act,
-        })
-    }
-
-    /// A bf16 matrix with every value times `scale` (a power of two: exact).
-    fn scaled_bf16(&mut self, name: &str, scale: f32) -> Result<Mat<B>> {
-        let (t, bytes, n, k) = self.read(name)?;
-        if t.ggml_type != 30 {
-            return Err(Error::Unsupported(format!("{name}: expected bf16")));
-        }
-        let bytes: Vec<u8> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|c| f32_to_bf16(bf16_to_f32(u16::from_le_bytes(*c)) * scale).to_le_bytes())
-            .collect();
-        Ok(Mat {
-            buf: self.upload(&bytes)?,
-            format: WeightFormat::Bf16,
-            rows: n,
-            k,
-            act: ActPolicy::A16Only,
         })
     }
 
@@ -345,16 +466,44 @@ impl<B: Backend> Loader<'_, B> {
     }
 
     fn hc(&mut self, prefix: &str, c: &Qwen4Config, inject: bool) -> Result<HcWeights<B>> {
-        let s = 1.0 / c.streams as f32;
+        if !c.streams.is_power_of_two() {
+            return Err(Error::Unsupported(format!(
+                "{} residual streams (the 1/streams fold needs a power of two)",
+                c.streams
+            )));
+        }
+        let shift = c.streams.trailing_zeros() as u16;
+        let fused = format!("{prefix}_down_inject.weight");
+        // Qwen4-35B-A3B GGUFs store down and inject as one `[rank + streams, wide]` matrix
+        // (llama.cpp's shared-input merge: down rows, then inject rows).
+        let (down, inj) = if self.has(&fused) {
+            let both = self.raw(&fused)?;
+            if both.n != c.hc_rank + c.streams {
+                return Err(Error::Config(format!(
+                    "{fused}: {} rows, expected rank {} + streams {}",
+                    both.n, c.hc_rank, c.streams
+                )));
+            }
+            let inj = inject
+                .then(|| both.rows(c.hc_rank, c.streams))
+                .transpose()?;
+            (both.rows(0, c.hc_rank)?, inj)
+        } else {
+            let inj = inject
+                .then(|| self.raw(&format!("{prefix}_inject.weight")))
+                .transpose()?;
+            (self.raw(&format!("{prefix}_down.weight"))?, inj)
+        };
+        let down = self.mat(down.scale_pow2(shift)?, None)?;
+        let inject = match inj {
+            Some(r) => Some(self.mat(r.scale_pow2(shift)?, None)?),
+            None => None,
+        };
         Ok(HcWeights {
             norm: self.vector(&format!("{prefix}_norm.weight"), c.wide())?,
-            down: self.scaled_bf16(&format!("{prefix}_down.weight"), s)?,
+            down,
             up: self.matrix(&format!("{prefix}_up.weight"), None)?,
-            inject: if inject {
-                Some(self.scaled_bf16(&format!("{prefix}_inject.weight"), s)?)
-            } else {
-                None
-            },
+            inject,
         })
     }
 
@@ -368,31 +517,63 @@ impl<B: Backend> Loader<'_, B> {
         for &h in &grouped {
             perm.extend((0..hd).map(|e| qk + h * hd + e));
         }
-        let qkv = self.matrix(&t("attn_qkv.weight"), Some(&perm))?;
-        let z = self.matrix(&t("attn_gate.weight"), None)?;
+        // Qwen4-35B-A3B GGUFs merge qkv | gate and beta | alpha by rows (llama.cpp's
+        // shared-input merge on linear-attention layers); Flash-Next's store them apart.
+        let (qkv_raw, z_raw) = if self.has(&t("attn_qkv_gate.weight")) {
+            let both = self.raw(&t("attn_qkv_gate.weight"))?;
+            if both.n != c.gdn_qkv() + c.gdn_v() {
+                return Err(Error::Config(format!(
+                    "layer {i}: attn_qkv_gate has {} rows, expected {}",
+                    both.n,
+                    c.gdn_qkv() + c.gdn_v()
+                )));
+            }
+            (both.rows(0, c.gdn_qkv())?, both.rows(c.gdn_qkv(), c.gdn_v())?)
+        } else {
+            (self.raw(&t("attn_qkv.weight"))?, self.raw(&t("attn_gate.weight"))?)
+        };
+        let qkv = self.mat(qkv_raw, Some(&perm))?;
+        let z = self.mat(z_raw, None)?;
+        let (alpha, beta) = if self.has(&t("ssm_beta_alpha.weight")) {
+            let both = self.raw(&t("ssm_beta_alpha.weight"))?;
+            if both.n != 2 * c.gdn_v_heads {
+                return Err(Error::Config(format!(
+                    "layer {i}: ssm_beta_alpha has {} rows, expected {}",
+                    both.n,
+                    2 * c.gdn_v_heads
+                )));
+            }
+            (both.rows(c.gdn_v_heads, c.gdn_v_heads)?, both.rows(0, c.gdn_v_heads)?)
+        } else {
+            (self.raw(&t("ssm_alpha.weight"))?, self.raw(&t("ssm_beta.weight"))?)
+        };
         // a and b in one [2 v_heads, hidden] parent, both grouped.
         let ab = {
-            let (ta, a, na, ka) = self.read(&t("ssm_alpha.weight"))?;
-            let (tb, bb, nb, kb) = self.read(&t("ssm_beta.weight"))?;
-            if (ta.ggml_type, na, ka) != (tb.ggml_type, nb, kb) || na != c.gdn_v_heads {
+            let (alpha, beta) = (alpha.decode_q5_k(), beta.decode_q5_k());
+            if (alpha.ty, alpha.n, alpha.k) != (beta.ty, beta.n, beta.k)
+                || alpha.n != c.gdn_v_heads
+            {
                 return Err(Error::Config(format!(
                     "layer {i}: ssm_alpha / ssm_beta differ"
                 )));
             }
-            let (format, row) = format_of(ta, ka)?;
-            let mut bytes = Vec::with_capacity(a.len() * 2);
-            for src in [&a, &bb] {
+            let row = alpha.row_bytes();
+            let mut bytes = Vec::with_capacity(alpha.bytes.len() * 2);
+            for src in [&alpha.bytes, &beta.bytes] {
                 for &h in &grouped {
                     bytes.extend_from_slice(&src[h * row..(h + 1) * row]);
                 }
             }
-            Mat {
-                buf: self.upload(&bytes)?,
-                format,
-                rows: 2 * na,
-                k: ka,
-                act: ActPolicy::A16Only,
-            }
+            let merged = Raw {
+                name: t("ssm_ab"),
+                ty: alpha.ty,
+                bytes,
+                n: 2 * alpha.n,
+                k: alpha.k,
+            };
+            let mut m = self.mat(merged, None)?;
+            m.act = ActPolicy::A16Only;
+            m
         };
         let a = self.values(&t("ssm_a"))?;
         let dt = self.values(&t("ssm_dt.bias"))?;
@@ -598,18 +779,34 @@ pub fn load_mtp<B: Backend>(
 ) -> Result<Option<MtpWeights<B>>> {
     let i = c.layers.len();
     let t = |s: &str| format!("blk.{i}.{s}");
-    if shards.tensor(&t("nextn.fc_e.weight")).is_err() {
-        return Ok(None);
-    }
     let mut l = Loader {
         b,
         shards,
         device_bytes: 0,
         host_bytes: 0,
     };
+    // Qwen4-35B-A3B GGUFs store eh_proj = [fc_e | fc_h] along the input (`[2 hidden]` columns).
+    let (fc_e, fc_h) = if l.has(&t("nextn.fc_e.weight")) {
+        (
+            l.matrix(&t("nextn.fc_e.weight"), None)?,
+            l.matrix(&t("nextn.fc_h.weight"), None)?,
+        )
+    } else if l.has(&t("nextn.eh_proj.weight")) {
+        let eh = l.raw(&t("nextn.eh_proj.weight"))?.decode_q5_k();
+        if eh.k != 2 * c.hidden {
+            return Err(Error::Config(format!(
+                "nextn.eh_proj: {} inputs, expected 2 x hidden {}",
+                eh.k, c.hidden
+            )));
+        }
+        let (e, h) = (eh.cols(0, c.hidden)?, eh.cols(c.hidden, c.hidden)?);
+        (l.mat(e, None)?, l.mat(h, None)?)
+    } else {
+        return Ok(None);
+    };
     Ok(Some(MtpWeights {
-        fc_e: l.matrix(&t("nextn.fc_e.weight"), None)?,
-        fc_h: l.matrix(&t("nextn.fc_h.weight"), None)?,
+        fc_e,
+        fc_h,
         enorm: l.vector(&t("nextn.enorm.weight"), c.hidden)?,
         hnorm: l.vector(&t("nextn.hnorm.weight"), c.wide())?,
         hc_attn: l.hc(&t("hc_attn"), c, true)?,
@@ -669,6 +866,13 @@ pub fn load<B: Backend>(
             moe,
             ple,
         });
+    }
+    let (rounded, scales) = crate::ggml_extra::take_rounding();
+    if rounded > 0 {
+        eprintln!(
+            "hyper-connection 1/{} fold: {rounded} of {scales} block scales rounded (subnormal f16)",
+            c.streams
+        );
     }
     let ple_table = match &c.ple {
         Some(p) => Some(PleTable::open(shards, p)?),
