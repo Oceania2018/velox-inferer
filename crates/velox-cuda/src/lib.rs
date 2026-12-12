@@ -1871,6 +1871,63 @@ pub trait CudaKernels: Send + Sync {
         Err(Error::Unsupported("moe_experts_add".into()))
     }
 
+    /// See [`Backend::gdn_bf16`].
+    fn gdn_bf16(&self, _tokens: usize) -> bool {
+        false
+    }
+
+    /// See [`Backend::linears_bf16`]; called only where `gdn_bf16` holds (CudaBackend checked
+    /// the extents, bf16 destinations at half the slots).
+    fn linears_bf16(
+        &self,
+        _x: &CudaBuffer,
+        _dsts: &mut [LinearDst<'_, '_, '_, CudaBuffer>],
+        _bf16: u32,
+        _m: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("linears_bf16".into()))
+    }
+
+    /// See [`Backend::conv1d_silu_gated_delta_net_bf16`].
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        _x16: &CudaBuffer,
+        _conv_weight: &CudaBuffer,
+        _conv_state: &mut CudaBuffer,
+        _ab: &CudaBuffer,
+        _a_log: &CudaBuffer,
+        _dt_bias: &CudaBuffer,
+        _state: &mut CudaBuffer,
+        _out16: &mut CudaBuffer,
+        _conv: ConvShape,
+        _gdn: GdnShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "conv1d_silu_gated_delta_net_bf16".into(),
+        ))
+    }
+
+    /// See [`Backend::rms_norm_sigmoid_gated_linear_bf16`].
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        _x16: &CudaBuffer,
+        _weight: &CudaBuffer,
+        _gate16: &CudaBuffer,
+        _rows: usize,
+        _dim: usize,
+        _eps: f32,
+        _kind: NormKind,
+        _w: &WeightView<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _tokens: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "rms_norm_sigmoid_gated_linear_bf16".into(),
+        ))
+    }
+
     /// See [`Backend::moe_route_experts_shared`]; called only for operands
     /// `serves_moe_route_experts_shared` accepted (CudaBackend validated the extents).
     #[allow(clippy::too_many_arguments)]
@@ -3666,6 +3723,113 @@ impl Backend for CudaBackend {
         }
         self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
         self.add(y, routed, rows * bank.hidden())
+    }
+
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        graph_mode() == GraphMode::None && self.kernels.gdn_bf16(tokens)
+    }
+
+    fn linears_bf16(
+        &self,
+        x: &CudaBuffer,
+        dsts: &mut [LinearDst<'_, '_, '_, CudaBuffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        for (i, d) in dsts.iter().enumerate() {
+            // A bf16 destination holds two values per slot.
+            let slots = if bf16 >> i & 1 == 1 {
+                d.y.len * 2
+            } else {
+                d.y.len
+            };
+            for p in d.parts {
+                check::linear(x.len, &p.w, p.w.buf.len, m * p.w.rows, m)?;
+                if p.col + p.w.rows > d.ld || slots < m * d.ld {
+                    return Err(Error::Shape(format!(
+                        "linears_bf16: columns {}..{} of {} x {} in {} values",
+                        p.col,
+                        p.col + p.w.rows,
+                        m,
+                        d.ld,
+                        slots
+                    )));
+                }
+            }
+        }
+        self.timed("linears_bf16", || {
+            self.kernels.linears_bf16(x, dsts, bf16, m)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out16: &mut CudaBuffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        // The f32 checks over the doubled extents of the bf16 operands.
+        check::conv1d(
+            x16.len * 2,
+            conv_weight.len,
+            conv_state.len,
+            x16.len * 2,
+            &conv,
+        )?;
+        check::gdn(
+            x16.len * 2,
+            ab.len,
+            a_log.len,
+            dt_bias.len,
+            state.len,
+            out16.len * 2,
+            &gdn,
+        )?;
+        self.timed("conv1d_silu + gated_delta_net bf16", || {
+            self.kernels.conv1d_silu_gated_delta_net_bf16(
+                x16,
+                conv_weight,
+                conv_state,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out16,
+                conv,
+                gdn,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate16: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        check::rms_norm(x16.len * 2, weight.len, gate16.len * 2, rows, dim)?;
+        check::linear(rows * dim, w, w.buf.len, y.len, tokens)?;
+        self.timed("rms_norm_sigmoid_gated_linear bf16", || {
+            self.kernels.rms_norm_sigmoid_gated_linear_bf16(
+                x16, weight, gate16, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
     }
 
     fn qsa_pool(
