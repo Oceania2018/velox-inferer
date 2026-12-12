@@ -109,6 +109,17 @@ impl<B: Backend> Default for ScoreBufs<B> {
     }
 }
 
+/// The most windows one scoring pass takes (`VELOX_Q4_SCORE_WINDOWS`; default: as many as fit).
+fn score_pass_windows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_Q4_SCORE_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
 /// `slot`, (re)allocated to at least `n` slots.
 fn sized<'a, B: Backend>(b: &B, slot: &'a mut Option<B::Buffer>, n: usize) -> Result<&'a mut B::Buffer> {
     if slot.as_ref().is_none_or(|x| b.len(x) < n) {
@@ -1357,7 +1368,7 @@ impl<B: Backend> Qwen35Text<B> {
         while let Some(&head) = rest.first() {
             let len = windows[head].len();
             // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
-            let k = (ws.max_tokens / (len + 2)).clamp(1, rest.len());
+            let k = (ws.max_tokens / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
             let (group, tail) = rest.split_at(k);
             self.score_pass_qwen4(b, s, ws, windows, group, len, targets, limit, &mut out)?;
             rest = tail;
