@@ -375,7 +375,15 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let path = a
         .get("artifact")
         .ok_or_else(|| Error::Config("--artifact <file.vi|file.ninfer> is required".into()))?;
-    let art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    let mut art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    // --ple-artifact: a binding pack (velox extract; e.g. Qwen4's NF4 n-gram table, published as
+    // its own file) overlaid on --artifact. "none" or empty: none.
+    if let Some(p) = a.get("ple-artifact").filter(|p| !p.is_empty() && *p != "none") {
+        let pack = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+        art.overlay(&pack)
+            .map_err(|e| Error::Config(format!("{p}: {e}")))?;
+    }
+    let art = art;
     let architecture = art.components()["text"]["config"]
         .get("architectures")
         .and_then(|v| v.get(0))
@@ -450,6 +458,12 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             ("container".into(), art.container.to_string()),
             ("artifact".into(), file_name(&art.path)),
             (
+                "ple_artifact".into(),
+                a.get("ple-artifact")
+                    .filter(|p| !p.is_empty() && *p != "none")
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
+            (
                 "vision_artifact".into(),
                 a.get("vision-artifact")
                     .filter(|p| !p.is_empty() && *p != "none")
@@ -461,6 +475,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
     let draft = [
+        "ple-artifact",
         "vision-artifact",
         "draft-artifact",
         "clip-artifact",
