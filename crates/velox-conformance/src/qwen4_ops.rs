@@ -4,8 +4,9 @@
 //! other caches; the fused hyper-connection pre-mix (`hc_lo`, `hc_mix_up`).
 
 use velox_core::backend::{
-    ple_hash_ctl, ActQuant, AttnShape, Backend, HcCombineIn, HcCombineShape, HcPreShape,
-    PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView, GRAPH_STATIC,
+    ple_hash_ctl, ActQuant, AttnShape, Backend, ConvShape, GdnShape, HcCombineIn, HcCombineShape,
+    HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView,
+    GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
 use velox_core::quant::quantize_activations;
@@ -213,6 +214,11 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         },
         2051,
     )?;
+    // The bf16 GDN prefill path (Qwen4's 16/32 heads; a smaller 2/4): a chunked call, ones shorter
+    // than a chunk and than the conv window at row offsets, a ragged tail.
+    let calls = [(40, 0), (2, 3), (1, 1), (13, 2), (77, 5)];
+    s.gdn_bf16_conv(16, 32, 128, &calls)?;
+    s.gdn_bf16_conv(2, 4, 64, &calls)?;
     Ok(())
 }
 
@@ -288,6 +294,87 @@ struct PleFixture {
 }
 
 impl<B: Backend> Suite<'_, B> {
+    /// `conv1d_silu_gated_delta_net_bf16` (bf16 projections in, bf16 output) against the f32 CPU
+    /// conv + recurrence on the same bf16-rounded inputs, over consecutive calls whose segments
+    /// start at row offsets and include ones shorter than a chunk and than the conv window (the
+    /// rolling conv state then shifts). Skipped where the backend has no bf16 GDN path.
+    fn gdn_bf16_conv(
+        &mut self,
+        k_heads: usize,
+        v_heads: usize,
+        v_dim: usize,
+        calls: &[(usize, usize)],
+    ) -> Result<()> {
+        let (k_dim, width) = (128, 4);
+        let shape = |tokens, row0| GdnShape {
+            tokens,
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            row0,
+        };
+        let ch = shape(1, 0).qkv_width();
+        let w = self.rng.vec(width * ch, 0.5);
+        let conv0 = self.rng.vec((width - 1) * ch, 1.0);
+        let a_log = self.rng.vec(v_heads, 1.0);
+        let dt_bias = self.rng.vec(v_heads, 1.0);
+        let state_len = v_heads * v_dim * k_dim;
+        let (wd, ad, dd) = (
+            self.b.upload(&w)?,
+            self.b.upload(&a_log)?,
+            self.b.upload(&dt_bias)?,
+        );
+        let (mut cd, mut sd) = (self.b.upload(&conv0)?, self.b.alloc(state_len)?);
+        let (mut cc, mut sc) = (conv0, vec![0.0; state_len]);
+        for (i, &(tokens, row0)) in calls.iter().enumerate() {
+            let rows = row0 + tokens;
+            let gs = shape(tokens, row0);
+            let cs = ConvShape {
+                tokens,
+                channels: ch,
+                width,
+                row0,
+            };
+            let x16 = bf16_slots(&mut self.rng, rows * ch, 1.0);
+            let x = unpack_bf16(&x16);
+            let ab = self.rng.vec(rows * 2 * v_heads, 2.0);
+            let out_len = rows * v_heads * v_dim;
+            let mut conv_out = vec![0.0; rows * ch];
+            let mut want = vec![0.0; out_len];
+            CpuBackend.conv1d_silu(&x, &w, &mut cc, &mut conv_out, cs)?;
+            CpuBackend.gated_delta_net(&conv_out, &ab, &a_log, &dt_bias, &mut sc, &mut want, gs)?;
+            let (xd, abd) = (self.b.upload(&x16)?, self.b.upload(&ab)?);
+            let mut od = self.b.alloc(out_len.div_ceil(2))?;
+            match self.b.conv1d_silu_gated_delta_net_bf16(
+                &xd, &wd, &mut cd, &abd, &ad, &dd, &mut sd, &mut od, cs, gs,
+            ) {
+                Err(velox_core::Error::Unsupported(_)) => return Ok(()),
+                r => r?,
+            }
+            let skip = row0 * v_heads * v_dim;
+            want.drain(..skip);
+            let mut got = unpack_bf16(&fetch(self.b, &od, out_len.div_ceil(2))?);
+            got.truncate(out_len);
+            got.drain(..skip);
+            got.extend(fetch(self.b, &sd, state_len)?);
+            got.extend(fetch(self.b, &cd, (width - 1) * ch)?);
+            want.extend_from_slice(&sc);
+            want.extend_from_slice(&cc);
+            let name = format!(
+                "conv1d_silu_gated_delta_net_bf16 heads {k_heads}/{v_heads} d {k_dim}/{v_dim} call {i} ({tokens} tokens at row {row0}) + states"
+            );
+            self.record(
+                name,
+                Some(Op::GatedDeltaNet),
+                &got,
+                &want,
+                crate::GDN_CHUNK_TOL,
+            );
+        }
+        Ok(())
+    }
+
     /// `hc_lo` and `hc_mix_up` against the oracle (the unfused ops in f64). Weights are
     /// `(format, extra parent rows before the view)`; inject also has its row count. `hc_mix_up`
     /// takes the same random `xn` / `lo` on both sides, so each op is measured on its own.

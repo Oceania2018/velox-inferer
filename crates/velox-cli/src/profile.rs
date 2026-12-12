@@ -1368,6 +1368,67 @@ impl<B: Backend> Backend for Profiled<B> {
                 .moe_experts_add(x, ids, weights, bank, y, routed, scratch, rows, k)
         })
     }
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        self.inner.gdn_bf16(tokens)
+    }
+    fn linears_bf16(
+        &self,
+        x: &B::Buffer,
+        dsts: &mut [LinearDst<'_, '_, '_, B::Buffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        self.time("linears_bf16", || self.inner.linears_bf16(x, dsts, bf16, m))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &B::Buffer,
+        conv_weight: &B::Buffer,
+        conv_state: &mut B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        state: &mut B::Buffer,
+        out16: &mut B::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_gated_delta_net_bf16", || {
+            self.inner.conv1d_silu_gated_delta_net_bf16(
+                x16,
+                conv_weight,
+                conv_state,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out16,
+                conv,
+                gdn,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &B::Buffer,
+        weight: &B::Buffer,
+        gate16: &B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear_bf16", || {
+            self.inner.rms_norm_sigmoid_gated_linear_bf16(
+                x16, weight, gate16, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
+    }
     fn qsa_pool(
         &self,
         raw: &B::Buffer,

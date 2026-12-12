@@ -787,6 +787,8 @@ struct Job {
     score: Option<Scoring>,
     /// A tool request that may write a sentence before its call (see [`Preamble`]).
     preamble: Option<Preamble>,
+    /// XML tool calls: each function's required parameters in schema order (see [`ParamOrder`]).
+    param_order: Option<std::sync::Arc<ParamOrder>>,
     /// The request's `slot_token`: while it holds a lane, the request runs there first.
     slot: Option<String>,
 }
@@ -888,6 +890,144 @@ impl Preamble {
             self.open
         } else {
             t
+        }
+    }
+}
+
+/// Parameter order inside Qwen XML tool calls (`<function=F>` `<parameter=P>` ...): once the model
+/// opens a parameter, its name is the first of F's required parameters (schema order) not yet
+/// written. Qwen4 otherwise picks its own order (`at` before `visible` / `type` in a click), so
+/// a schema that asks for a judgement before the coordinates got the coordinates first. JSON
+/// tool calls (Qwen3.x) never contain `<parameter=`; for them nothing changes.
+#[derive(Debug, Default)]
+struct ParamOrder {
+    /// (function name, [(parameter, its token ids after `<parameter=`)]).
+    fns: Vec<(String, Vec<(String, Vec<u32>)>)>,
+}
+
+impl ParamOrder {
+    /// From the request's tools: each function's required parameters in the order `properties`
+    /// declares them (every property when `required` is absent). Functions with one parameter
+    /// have no order to keep and are left out.
+    fn from_tools(fe: &Frontend, tools: Option<&Value>) -> Option<Self> {
+        let open = fe.encode(PARAM_OPEN).ok()?;
+        let mut fns = Vec::new();
+        for t in tools?.as_array()? {
+            let f = t.get("function").unwrap_or(t);
+            let Some(name) = f.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = f.get("parameters");
+            let props: Vec<&str> = params
+                .and_then(|p| p.get("properties"))
+                .and_then(Value::as_object)
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let required: Vec<&str> = match params
+                .and_then(|p| p.get("required"))
+                .and_then(Value::as_array)
+            {
+                // In declaration order: `required` may list them in any order.
+                Some(r) => props
+                    .iter()
+                    .copied()
+                    .filter(|p| r.iter().any(|x| x.as_str() == Some(p)))
+                    .collect(),
+                None => props.clone(),
+            };
+            let mut names = Vec::new();
+            for p in required {
+                // The name's ids as the tokenizer splits it after the tag.
+                let full = fe.encode(&format!("{PARAM_OPEN}{p}")).ok()?;
+                let ids = match full.strip_prefix(open.as_slice()) {
+                    Some(rest) if !rest.is_empty() => rest.to_vec(),
+                    _ => fe.encode(p).ok()?,
+                };
+                names.push((p.to_string(), ids));
+            }
+            if names.len() > 1 {
+                fns.push((name.to_string(), names));
+            }
+        }
+        (!fns.is_empty()).then_some(ParamOrder { fns })
+    }
+}
+
+const PARAM_OPEN: &str = "<parameter=";
+
+/// A request's progress through its XML tool calls (see [`ParamOrder`]).
+#[derive(Debug, Default)]
+struct ParamState {
+    /// Decoded output since the last tag that mattered (bounded).
+    tail: String,
+    /// The open call's function (index into `ParamOrder::fns`).
+    func: Option<usize>,
+    /// Parameters the open call has written.
+    written: Vec<String>,
+    /// Inside `<parameter=`...`>`: the name so far.
+    naming: Option<String>,
+    /// Name tokens still to commit.
+    queue: std::collections::VecDeque<u32>,
+}
+
+impl ParamState {
+    /// The token to commit in place of `t`.
+    fn steer(&self, t: u32) -> u32 {
+        self.queue.front().copied().unwrap_or(t)
+    }
+
+    /// Follows committed token `t` (decoded as `text`).
+    fn observe(&mut self, order: &ParamOrder, t: u32, text: &str) {
+        if self.queue.front() == Some(&t) {
+            self.queue.pop_front();
+        }
+        if let Some(n) = self.naming.as_mut() {
+            match text.find('>') {
+                Some(i) => {
+                    n.push_str(&text[..i]);
+                    let name = n.trim().to_string();
+                    self.written.push(name);
+                    self.naming = None;
+                    self.tail.clear();
+                    self.tail.push_str(&text[i + 1..]);
+                }
+                None => n.push_str(text),
+            }
+            return;
+        }
+        self.tail.push_str(text);
+        if let Some(i) = self.tail.rfind("<function=") {
+            if let Some(j) = self.tail[i..].find('>') {
+                let name = self.tail[i + "<function=".len()..i + j].trim().to_string();
+                self.func = order.fns.iter().position(|(f, _)| *f == name);
+                self.written.clear();
+                self.tail = self.tail[i + j + 1..].to_string();
+            }
+        }
+        if self.tail.contains("</function>") || self.tail.contains("</tool_call>") {
+            self.func = None;
+            self.written.clear();
+            self.tail.clear();
+            return;
+        }
+        if self.tail.ends_with(PARAM_OPEN) {
+            self.tail.clear();
+            self.naming = Some(String::new());
+            if let Some(f) = self.func {
+                let next = order.fns[f]
+                    .1
+                    .iter()
+                    .find(|(p, _)| !self.written.iter().any(|w| w == p));
+                if let Some((_, ids)) = next {
+                    self.queue = ids.iter().copied().collect();
+                }
+            }
+        } else if self.tail.len() > 256 {
+            let cut = self.tail.len() - 64;
+            let cut = (cut..self.tail.len())
+                .find(|&c| self.tail.is_char_boundary(c))
+                .unwrap_or(self.tail.len());
+            self.tail.drain(..cut);
         }
     }
 }
@@ -1114,6 +1254,8 @@ struct Active<B: Backend> {
     rode: Option<Vec<usize>>,
     /// A [`Preamble`] request has committed its `<tool_call>`.
     opened: bool,
+    /// XML tool-call parameter order (see [`ParamOrder`]).
+    params: ParamState,
     /// A thinking [`Preamble`] request has committed its `</think>`: the output tokens up to
     /// and including it.
     thought: Option<usize>,
@@ -1175,15 +1317,24 @@ impl<B: Backend> Active<B> {
 
     /// `t`, or what a [`Preamble`] request commits in its place.
     fn steer(&self, t: u32, eos: bool) -> u32 {
-        self.job.preamble.map_or(t, |p| {
+        let t = self.job.preamble.map_or(t, |p| {
             p.steer(t, eos, self.out.len(), self.opened, self.thought)
-        })
+        });
+        if self.job.param_order.is_some() {
+            self.params.steer(t)
+        } else {
+            t
+        }
     }
 
     /// Appends a committed output token.
-    fn push(&mut self, t: u32) {
+    fn push(&mut self, t: u32, fe: &Frontend) {
         self.out.push(t);
         self.job.sampler.observe(t);
+        if let Some(order) = self.job.param_order.clone() {
+            let text = fe.decode(&[t]).unwrap_or_default();
+            self.params.observe(&order, t, &text);
+        }
         if let Some(p) = self.job.preamble {
             if p.open == t {
                 self.opened = true;
@@ -2953,6 +3104,7 @@ impl<B: Backend> Core<B> {
                 scores: Vec::new(),
                 rode: None,
                 opened: false,
+                params: ParamState::default(),
                 thought: None,
                 held: false,
             }),
@@ -3323,7 +3475,7 @@ impl<B: Backend> Core<B> {
                 a.finish = Some("stop");
                 continue;
             }
-            a.push(c);
+            a.push(c, &self.fe);
             if a.out.len() >= a.job.max_tokens {
                 a.finish = Some("length");
             }
@@ -3443,7 +3595,7 @@ impl<B: Backend> Core<B> {
                         a.finish = Some("stop");
                         break;
                     }
-                    a.push(d);
+                    a.push(d, &self.fe);
                     if a.out.len() >= a.job.max_tokens {
                         a.finish = Some("length");
                         break;
@@ -4940,6 +5092,7 @@ fn score_job(
             media: Vec::new(),
         }),
         preamble: None,
+        param_order: None,
         slot: None,
     }
 }
@@ -5496,6 +5649,8 @@ where
                 queued: Instant::now(),
                 score: None,
                 preamble,
+                param_order: ParamOrder::from_tools(&core_.fe, tools.as_ref())
+                    .map(std::sync::Arc::new),
                 // An unknown or lapsed token is not an error: the request then runs normally.
                 slot: req
                     .get("slot_token")
@@ -5716,6 +5871,69 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Feeds `pieces` to a [`ParamState`] as one token each (id = index + 1000). A steered token
+    /// is committed instead, and observed as its parameter name, as the engine decodes it.
+    fn param_walk(order: &ParamOrder, pieces: &[&str]) -> Vec<u32> {
+        let mut st = ParamState::default();
+        let mut out = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let t = st.steer(1000 + i as u32);
+            let name = order
+                .fns
+                .iter()
+                .flat_map(|(_, ps)| ps)
+                .find(|(_, ids)| ids == &[t]);
+            st.observe(order, t, name.map_or(*p, |(n, _)| n.as_str()));
+            out.push(t);
+        }
+        out
+    }
+
+    #[test]
+    fn param_order_steers_next_required_name() {
+        let order = ParamOrder {
+            fns: vec![(
+                "click".into(),
+                vec![
+                    ("visible".into(), vec![7]),
+                    ("type".into(), vec![8]),
+                    ("at".into(), vec![9]),
+                ],
+            )],
+        };
+        // The model opens `at` first, then `type`, then `visible`: names are replaced in schema order.
+        let pieces = [
+            "<tool_call>",
+            "\n<function=click>",
+            "\n",
+            "<parameter=",
+            "at",
+            ">",
+            "[1,2]",
+            "</parameter>",
+            "\n",
+            "<parameter=",
+            "type",
+            ">",
+            "icon",
+            "</parameter>",
+            "\n",
+            "<parameter=",
+            "visible",
+            ">",
+            "yes",
+            "</parameter>",
+            "\n</function>",
+        ];
+        let out = param_walk(&order, &pieces);
+        assert_eq!((out[4], out[10], out[16]), (7, 8, 9));
+        // Everything else is the model's own token.
+        assert_eq!(out[5], 1005);
+        // A function outside the order is left alone.
+        let other = ["<function=type_text>", "<parameter=", "text", ">"];
+        assert_eq!(param_walk(&order, &other)[2], 1002);
+    }
 
     #[test]
     fn lookup_draft_copies_the_continuation_of_the_longest_recent_match() {
