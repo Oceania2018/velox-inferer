@@ -2021,6 +2021,19 @@ pub trait CudaKernels: Send + Sync {
         portable::qsa_select(q, pooled, sel, scratch, shape)
     }
 
+    fn qsa_select_windows(
+        &self,
+        q: &CudaBuffer,
+        pooled: &CudaBuffer,
+        sel: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        shape: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        portable::qsa_select_windows(q, pooled, sel, scratch, shape, wlen, wshift)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_sparse(
         &self,
@@ -3941,6 +3954,20 @@ impl Backend for CudaBackend {
         self.staged("qsa_select", || {
             self.kernels.qsa_select(q, pooled, sel, scratch, shape)
         })
+    }
+
+    fn qsa_select_windows(
+        &self,
+        q: &CudaBuffer,
+        pooled: &CudaBuffer,
+        sel: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        shape: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        // Scoring windows run eagerly on the portable kernels (no variant twin).
+        portable::qsa_select_windows(q, pooled, sel, scratch, shape, wlen, wshift)
     }
 
     #[allow(clippy::too_many_arguments)]
