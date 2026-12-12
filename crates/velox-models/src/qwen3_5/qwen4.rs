@@ -88,6 +88,13 @@ pub(super) struct ScoreBufs<B: Backend> {
     seg_in: Option<B::Buffer>,
     seg_out: Option<B::Buffer>,
     seg_state: Option<B::Buffer>,
+    /// Batched attention: copies of the prompt's open-block index keys, the pooled blocks'
+    /// rotary positions and `qsa_select_windows`' scratch; `no_batch` once the backend said no.
+    tail_a: Option<B::Buffer>,
+    tail_b: Option<B::Buffer>,
+    block_pos: Option<B::Buffer>,
+    sel_scratch: Option<B::Buffer>,
+    no_batch: bool,
 }
 
 impl<B: Backend> Default for ScoreBufs<B> {
@@ -105,6 +112,11 @@ impl<B: Backend> Default for ScoreBufs<B> {
             seg_in: None,
             seg_out: None,
             seg_state: None,
+            tail_a: None,
+            tail_b: None,
+            block_pos: None,
+            sel_scratch: None,
+            no_batch: false,
         }
     }
 }
@@ -1708,9 +1720,210 @@ impl<B: Backend> Qwen35Text<B> {
         len: usize,
     ) -> Result<()> {
         let mut sb = std::mem::take(&mut ws.q4.as_mut().expect("Qwen4 workspace").score);
-        let r = self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len);
+        let batched = if sb.no_batch || nwin == 1 {
+            Ok(false)
+        } else {
+            match self.qsa_attend_windows_batched(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len) {
+                Err(Error::Unsupported(_)) => {
+                    sb.no_batch = true;
+                    Ok(false)
+                }
+                r => r,
+            }
+        };
+        let r = match batched {
+            Ok(true) => Ok(()),
+            Ok(false) => self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len),
+            Err(e) => Err(e),
+        };
         ws.q4.as_mut().expect("Qwen4 workspace").score = sb;
         r
+    }
+
+    /// [`Self::qsa_attend_windows`] in one pass: window `w`'s rows go to cache rows
+    /// `pos0 + w * seg ..` (`seg` = the prompt's open-block rows plus the window, in whole blocks),
+    /// each window's first block starting with copies of the prompt's open-block index keys, so
+    /// window `w`'s blocks are the logical ones `w * seg / ratio` blocks on. One store, one pool
+    /// (each block rotated at its logical position), one [`Backend::qsa_select_windows`] and one
+    /// sparse attention then serve every window. `Ok(false)` when the cache cannot hold the
+    /// layout.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows_batched(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sb: &mut ScoreBufs<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+    ) -> Result<bool> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let ratio = q.qsa.ratio;
+        let pos0 = s.pos;
+        let (b0, rt) = (pos0 / ratio, pos0 % ratio);
+        let seg = (rt + len).div_ceil(ratio) * ratio;
+        let m = seg / ratio;
+        let end = b0 * ratio + nwin * seg;
+        let t = nwin * len;
+        let stored = (nwin - 1) * seg + len;
+        if end > s.capacity {
+            return Ok(false);
+        }
+        s.prepare_kv(b, pos0, end)?;
+        let (kd, id) = (c.kv_heads * c.head_dim, q.qsa.dim);
+        let kv_row = s.kv_row;
+        let kv_format = s.kv_format;
+        // The windows' rows `seg` apart (the gaps are rows nothing reads).
+        let stage = |src: &B::Buffer, dst: &mut Option<B::Buffer>, cols: usize| -> Result<()> {
+            let d = sized(b, dst, stored * cols)?;
+            b.copy2d(
+                src,
+                d,
+                Copy2dShape {
+                    rows: nwin,
+                    cols: len * cols,
+                    src_offset: 0,
+                    src_stride: len * cols,
+                    dst_offset: 0,
+                    dst_stride: seg * cols,
+                },
+            )
+        };
+        stage(&ws.kn, &mut sb.kn, kd)?;
+        stage(&ws.v, &mut sb.v, kd)?;
+        stage(&ws.q4.as_ref().expect("Qwen4 workspace").ik, &mut sb.ik, id)?;
+        fn got<X>(x: &Option<X>) -> &X {
+            x.as_ref().expect("allocated above")
+        }
+        {
+            let (kc, vc) = &mut s.kv[ai];
+            b.kv_store(
+                got(&sb.kn),
+                got(&sb.v),
+                kc,
+                vc,
+                KvStoreShape {
+                    tokens: stored,
+                    kv_heads: c.kv_heads,
+                    head_dim: c.head_dim,
+                    pos0,
+                    format: kv_format,
+                },
+            )?;
+        }
+        let raw_stride = 2 * kv_row;
+        let (pooled_off, pooled_stride) = ((ratio - 1) * raw_stride, ratio * raw_stride);
+        // Each block's rotary position: its logical first token's (the open block's own when the
+        // prompt gave it one).
+        let firsts: Vec<[u32; 3]> = (0..m)
+            .map(|k| {
+                let blk = b0 + k;
+                match s.q4.open_rope {
+                    Some((ob, r)) if ob == blk => r,
+                    _ => [((blk * ratio) as i64 + s.rope_delta).max(0) as u32; 3],
+                }
+            })
+            .collect();
+        let blocks = nwin * m;
+        let mut tri = Vec::with_capacity(3 * blocks);
+        for a in 0..3 {
+            for _ in 0..nwin {
+                tri.extend(firsts.iter().map(|f| f32::from_bits(f[a])));
+            }
+        }
+        {
+            let (raw, pooled) = &mut s.kv[n_attn + ai];
+            b.store_rows_bf16(
+                got(&sb.ik),
+                raw,
+                StoreRowsShape {
+                    rows: stored,
+                    dim: id,
+                    row0: pos0,
+                    stride: raw_stride,
+                    offset: 0,
+                },
+            )?;
+            if rt > 0 {
+                // Windows 1.. start their first block with the prompt's open-block index keys
+                // (window 0 has them in place): copies doubled in scratch, then one strided copy.
+                let n = rt * kv_row;
+                b.copy(raw, b0 * ratio * kv_row, sized(b, &mut sb.tail_a, (nwin - 1) * n)?, 0, n)?;
+                sized(b, &mut sb.tail_b, (nwin - 1) * n)?;
+                let mut have = 1;
+                while have < nwin - 1 {
+                    let k = have.min(nwin - 1 - have);
+                    let (a, z) = (got(&sb.tail_a), sb.tail_b.as_mut().expect("allocated above"));
+                    b.copy(a, 0, z, 0, have * n)?;
+                    b.copy(a, 0, z, have * n, k * n)?;
+                    have += k;
+                    std::mem::swap(&mut sb.tail_a, &mut sb.tail_b);
+                }
+                b.copy2d(
+                    got(&sb.tail_a),
+                    raw,
+                    Copy2dShape {
+                        rows: nwin - 1,
+                        cols: n,
+                        src_offset: 0,
+                        src_stride: n,
+                        dst_offset: (b0 * ratio + seg) * kv_row,
+                        dst_stride: seg * kv_row,
+                    },
+                )?;
+            }
+            let bp = sized(b, &mut sb.block_pos, tri.len())?;
+            b.write_at(bp, 0, &tri)?;
+            let shape = QsaPoolShape {
+                block0: b0,
+                blocks,
+                ratio,
+                dim: id,
+                rotary_dim: c.rotary_dim,
+                theta: c.rope_theta,
+                eps: c.eps,
+                raw_offset: 0,
+                raw_stride,
+                pooled_offset: pooled_off,
+                pooled_stride,
+                bf16: true,
+                pos_delta: 0,
+                axes: 3,
+            };
+            b.qsa_pool(raw, w.param(qw.index_key_norm), Some(got(&sb.block_pos)), pooled, shape)?;
+        }
+        let sel = QsaSelectShape {
+            tokens: t,
+            heads: q.qsa.heads,
+            dim: id,
+            pos0,
+            ratio,
+            budget: q.qsa.budget,
+            pooled_offset: pooled_off,
+            pooled_stride,
+            bf16: true,
+        };
+        let scratch = sized(b, &mut sb.sel_scratch, t * ((pos0 + len) / ratio).max(1))?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        let (_, pooled) = &s.kv[n_attn + ai];
+        b.qsa_select_windows(&q4.iqn, pooled, &mut q4.sel, scratch, sel, len, seg)?;
+        let (kc, vc) = &s.kv[ai];
+        // Window w's queries reach row pos0 + w * seg + j; a first position of end - t keeps
+        // every one of them inside what its row may see, and the rows read inside the cache.
+        let shape = AttnShape {
+            tokens: t,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            pos0: end - t,
+            kv: kv_format,
+        };
+        b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
