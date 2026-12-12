@@ -229,7 +229,7 @@ where
         draft_tau: a.parse("draft-tau", 0.0f32)?,
         kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
-        // System One rank candidates scored per forward pass, at most 256.
+        // System One rank candidates scored per forward pass, at most 512.
         score_rows: match a.parse("score-branch-rows", 100)? {
             n if n <= velox_serve::systemone::MAX_RANK_CANDIDATES => n,
             n => {
