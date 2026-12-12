@@ -1696,7 +1696,8 @@ template <bool FROM_R, bool BF>
 __global__ void __launch_bounds__(kMxThreads, 2)
 hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_scale, const uint8_t* __restrict__ up,
                     long long parent_rows, long long urow0, const float* __restrict__ xn, const float* __restrict__ inv,
-                    const float* __restrict__ gain, float* __restrict__ h, int m, int dim) {
+                    const float* __restrict__ gain, float* __restrict__ h, __nv_bfloat16* __restrict__ hb, int m,
+                    int dim) {
     extern __shared__ __align__(128) uint8_t mx_smem[];
     uint8_t* sa = mx_smem;                                             // [kMxBM][kMxRank]
     uint8_t* sb = sa + kMxBM * kMxRank;                                // [wn][s / 2][s % 2][8 cols][kMxRank]
@@ -1804,8 +1805,12 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
                 o[0] += x2.x * (1.0f / (1.0f + expf(-g0)));
                 o[1] += x2.y * (1.0f / (1.0f + expf(-g1)));
             }
-            *reinterpret_cast<float2*>(h + static_cast<long long>(t) * dim + d0 + dc) =
-                make_float2(o[0] / static_cast<float>(kMxStreams), o[1] / static_cast<float>(kMxStreams));
+            const float2 hv = make_float2(o[0] / static_cast<float>(kMxStreams), o[1] / static_cast<float>(kMxStreams));
+            *reinterpret_cast<float2*>(h + static_cast<long long>(t) * dim + d0 + dc) = hv;
+            // h's bf16 twin: the RNE rounding the bf16 linears apply to h.
+            if (hb != nullptr)
+                *reinterpret_cast<__nv_bfloat162*>(hb + static_cast<long long>(t) * dim + d0 + dc) =
+                    __floats2bfloat162_rn(hv.x, hv.y);
         }
 }
 
@@ -1817,11 +1822,13 @@ hc_mix_up_a8_kernel(const uint8_t* __restrict__ a, const float* __restrict__ a_s
 // inv non-null: xn is the residual r, inv the inverse norms velox_5090_hc_lo_a8 left (write_xn 0)
 // and gain the norm weights; the normalised rows are formed as that kernel forms them. silu_lo:
 // lo is before SiLU (as velox_5090_hc_lo_a8 leaves it), applied here as silu_kernel would.
-// xn_bf16 (with inv): the residual is bf16 (velox_5090_hc_lo_a8's rb).
+// xn_bf16 (with inv): the residual is bf16 (velox_5090_hc_lo_a8's rb). hb16 non-null: h's bf16 twin
+// (RNE, [m, dim]) is written there too.
 VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const uint8_t* up, long long parent_rows,
                                       long long urow0, int rank, float* h, int m, int streams, int dim,
-                                      const float* inv, const float* gain, int silu_lo, int xn_bf16) {
-    if (streams != kMxStreams || rank != kMxRank || dim % kMxCols != 0 || m <= kSmallMaxM ||
+                                      const float* inv, const float* gain, int silu_lo, int xn_bf16, uint16_t* hb16) {
+    auto* hb = reinterpret_cast<__nv_bfloat16*>(hb16);
+    if ((hb16 != nullptr && reinterpret_cast<uintptr_t>(hb16) % 4 != 0) || streams != kMxStreams || rank != kMxRank || dim % kMxCols != 0 || m <= kSmallMaxM ||
         reinterpret_cast<uintptr_t>(lo) % 16 != 0 || reinterpret_cast<uintptr_t>(xn) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(h) % 8 != 0)
         return VELOX_ERR_UNSUPPORTED;
@@ -1841,13 +1848,13 @@ VELOX_API int velox_5090_hc_mix_up_a8(const float* xn, const float* lo, const ui
     const dim3 grid(dim / kMxCols, (m + kMxBM - 1) / kMxBM);
     if (xn_bf16)
         hc_mix_up_a8_kernel<true, true><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv,
-                                                                       gain, h, m, dim);
+                                                                       gain, h, hb, m, dim);
     else if (inv != nullptr)
         hc_mix_up_a8_kernel<true, false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn, inv,
-                                                                        gain, h, m, dim);
+                                                                        gain, h, hb, m, dim);
     else
         hc_mix_up_a8_kernel<false, false><<<grid, kMxThreads, kMxSmem>>>(buf, row_scale, up, parent_rows, urow0, xn,
-                                                                         nullptr, nullptr, h, m, dim);
+                                                                         nullptr, nullptr, h, hb, m, dim);
     return velox_launch_status();
 }
 

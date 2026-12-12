@@ -7,6 +7,7 @@
 // steps of 32 double-buffered: weights by cp.async, activations converted through registers. A K
 // that is a multiple of 16 but not 32 (Qwen3-VL's ViT fc2, K = 4304) zero-fills the last step's
 // upper half, which adds exact zeros.
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -309,6 +310,152 @@ int launch_tall(const float* x, int m, const __nv_bfloat16* w, int k, int rows, 
 }
 
 }  // namespace
+
+namespace {
+
+// The tall kernel's twin form: the activations arrive as bf16 (the RNE roundings the f32 form
+// applies), staged by cp.async and fed to ldmatrix as the CVT form feeds its converted stage: the same
+// fragments, mma order and 1024-value folds, so the same results. Half the activation bytes, and
+// three stages fit (RTX 5090, 99 KB of shared memory per block).
+template <int BM, int NT, int S, int MI>
+struct TallBfCfg {
+    static constexpr int WM = BM / 16 / MI, WN = 8 / WM, N = WN * NT * 8;
+    static constexpr int A_BYTES = BM * (kBK + kPad) * 2, B_BYTES = N * (kBK + kPad) * 2;
+    static constexpr int STAGE = A_BYTES + B_BYTES, SMEM = S * STAGE;
+};
+
+template <int BM, int NT, int S, int KS, int MI>
+__global__ void __launch_bounds__(kThreads)
+    bf16a_tall_kernel(const __nv_bfloat16* __restrict__ x, int m, const __nv_bfloat16* __restrict__ w, int k,
+                      int rows, float* __restrict__ y, long long ldy) {
+    using C = TallBfCfg<BM, NT, S, MI>;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const int m0 = blockIdx.x * BM;
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int wm = (warp % C::WM) * 16 * MI, wn = (warp / C::WM) * (NT * 8);
+    auto a_at = [&](int st) { return reinterpret_cast<__nv_bfloat16(*)[kBK + kPad]>(smem + st * C::STAGE); };
+    auto b_at = [&](int st) {
+        return reinterpret_cast<__nv_bfloat16(*)[kBK + kPad]>(smem + st * C::STAGE + C::A_BYTES);
+    };
+    auto load = [&](int st, int k0) {
+        __nv_bfloat16(*as)[kBK + kPad] = a_at(st);
+        for (int idx = threadIdx.x; idx < BM * 4; idx += kThreads) {
+            const int r = idx / 4, c = (idx % 4) * 8;
+            const bool ok = m0 + r < m && k0 + c < k;
+            cp16_zfill(&as[r][c], x + static_cast<long long>(ok ? m0 + r : 0) * k + (ok ? k0 + c : 0), ok);
+        }
+        __nv_bfloat16(*bs)[kBK + kPad] = b_at(st);
+        for (int idx = threadIdx.x; idx < C::N * 4; idx += kThreads) {
+            const int r = idx / 4, c = (idx % 4) * 8;
+            const bool ok = k0 + c < k;
+            cp16_zfill(&bs[r][c], w + static_cast<long long>(min(r, rows - 1)) * k + (ok ? k0 + c : 0), ok);
+        }
+    };
+    float acc[MI][NT][4] = {}, tot[MI][NT][4] = {};
+    const int steps = (k / KS + kBK - 1) / kBK, kb = blockIdx.y * (k / KS);
+#pragma unroll
+    for (int st = 0; st < S - 1; ++st) {
+        if (st < steps) load(st, kb + st * kBK);
+        cp_commit();
+    }
+    for (int st = 0; st < steps; ++st) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2));
+        __syncthreads();
+        if (st + S - 1 < steps) load((st + S - 1) % S, kb + (st + S - 1) * kBK);
+        cp_commit();
+        __nv_bfloat16(*as)[kBK + kPad] = a_at(st % S);
+        __nv_bfloat16(*bs)[kBK + kPad] = b_at(st % S);
+#pragma unroll
+        for (int kk = 0; kk < kBK; kk += 16) {
+            uint32_t af[MI][4];
+#pragma unroll
+            for (int i = 0; i < MI; ++i) ldsm_x4(af[i], &as[wm + i * 16 + (lane % 16)][kk + (lane / 16) * 8]);
+#pragma unroll
+            for (int j = 0; j + 1 < NT; j += 2) {
+                if (wn + j * 8 >= rows) break;
+                uint32_t b[4];
+                ldsm_x4(b, &bs[wn + j * 8 + (lane % 8) + (lane / 16) * 8][kk + ((lane / 8) % 2) * 8]);
+#pragma unroll
+                for (int i = 0; i < MI; ++i) {
+                    mma_bf16(acc[i][j], af[i], b[0], b[1]);
+                    if (wn + j * 8 + 8 < rows) mma_bf16(acc[i][j + 1], af[i], b[2], b[3]);
+                }
+            }
+            if (NT % 2 == 1 && wn + (NT - 1) * 8 < rows) {
+                uint32_t b[2];
+                ldsm_x2(b, &bs[wn + (NT - 1) * 8 + (lane % 8)][kk + ((lane / 8) % 2) * 8]);
+#pragma unroll
+                for (int i = 0; i < MI; ++i) mma_bf16(acc[i][NT - 1], af[i], b[0], b[1]);
+            }
+        }
+        if ((st + 1) % (1024 / kBK) == 0 || st + 1 == steps) {
+#pragma unroll
+            for (int i = 0; i < MI; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        tot[i][j][q] += acc[i][j][q];
+                        acc[i][j][q] = 0.0f;
+                    }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    const int g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = m0 + wm + i * 16 + g + h * 8;
+                const int c = wn + j * 8 + 2 * t;
+                if (r >= m) continue;
+                float* o = y + static_cast<long long>(r) * ldy + c;
+                if (KS == 1) {
+                    if (c < rows) o[0] = tot[i][j][2 * h];
+                    if (c + 1 < rows) o[1] = tot[i][j][2 * h + 1];
+                } else {
+                    if (c < rows) atomicAdd(o, tot[i][j][2 * h]);
+                    if (c + 1 < rows) atomicAdd(o + 1, tot[i][j][2 * h + 1]);
+                }
+            }
+}
+
+template <int BM, int NT, int S, int MI>
+int launch_tall_bf(const __nv_bfloat16* x, int m, const __nv_bfloat16* w, int k, int rows, float* y) {
+    using C = TallBfCfg<BM, NT, S, MI>;
+    static const cudaError_t attr = cudaFuncSetAttribute(bf16a_tall_kernel<BM, NT, S, 2, MI>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+    if (attr != cudaSuccess) return static_cast<int>(attr);
+    if (const cudaError_t e = cudaMemsetAsync(y, 0, static_cast<size_t>(m) * rows * sizeof(float)))
+        return static_cast<int>(e);
+    bf16a_tall_kernel<BM, NT, S, 2, MI><<<dim3((m + BM - 1) / BM, 2), kThreads, C::SMEM>>>(x, m, w, k, rows, y, rows);
+    return velox_launch_status();
+}
+
+}  // namespace
+
+// velox_5060_linear_bf16_mma's tall form (m >= 3072, 65..288 rows, K = 2048, ldy == rows, such as the
+// 257-row Qwen4 router) with x given as its bf16 twin (RNE roundings, [m, k] bf16): the same results.
+// VELOX_ERR_UNSUPPORTED for any other shape.
+VELOX_API int velox_5060_linear_bf16_tall_bf16(const uint16_t* xb, int m, const uint16_t* w, long long k,
+                                               long long row_begin, int rows, float* y, long long ldy) {
+    if (m < 3072 || rows <= kBN || rows > TallBfCfg<64, 9, 3, 2>::N || k != 2048 || ldy != rows ||
+        reinterpret_cast<uintptr_t>(xb) % 16 != 0 || reinterpret_cast<uintptr_t>(w) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const auto* x = reinterpret_cast<const __nv_bfloat16*>(xb);
+    const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k;
+    static const int cfg = [] {
+        const char* e = getenv("VELOX_TALLBF_CFG");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    switch (cfg) {
+        case 1: return launch_tall_bf<64, 9, 3, 2>(x, m, wb, 2048, rows, y);
+        case 2: return launch_tall_bf<128, 9, 2, 4>(x, m, wb, 2048, rows, y);
+        default: return launch_tall_bf<128, 9, 3, 4>(x, m, wb, 2048, rows, y);
+    }
+}
 
 // y[t * ldy + r] = bf16(x[t]) . W[row_begin + r] for bf16 weights of K values per row (k % 16 == 0,
 // 16-byte aligned rows). VELOX_ERR_UNSUPPORTED otherwise.

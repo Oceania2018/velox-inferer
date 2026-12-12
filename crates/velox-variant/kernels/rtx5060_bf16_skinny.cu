@@ -44,8 +44,10 @@ __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
 
 // NT: n-tiles of 8 rows this block computes (rows of the last block may be fewer; they are
 // skipped warp-uniformly).
-template <int NT, int W>
-__global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+// X: float (rounded to bf16 here) or __nv_bfloat16 (a twin already holding those roundings: the same
+// fragments, so the same results).
+template <int NT, int W, typename X = float>
+__global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const X* __restrict__ x, const __nv_bfloat16* __restrict__ w,
                                                               int m, int k, int rows, float* __restrict__ y,
                                                               long long ldy) {
     constexpr int kRows = 8 * NT;  // weight rows per block
@@ -56,8 +58,9 @@ __global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __rest
     const int tiles = min(NT, (rows - n0 + 7) / 8);
     // This lane's token rows g and g + 8 (zero past m) and weight rows n0 + 8 nt + g.
     const bool ok0 = t0 + g < m, ok1 = t0 + g + 8 < m;
-    const float* x0 = x + static_cast<long long>(ok0 ? t0 + g : 0) * k + 8 * t;
-    const float* x1 = x + static_cast<long long>(ok1 ? t0 + g + 8 : 0) * k + 8 * t;
+    const X* x0 = x + static_cast<long long>(ok0 ? t0 + g : 0) * k + 8 * t;
+    const X* x1 = x + static_cast<long long>(ok1 ? t0 + g + 8 : 0) * k + 8 * t;
+    constexpr bool kBf = sizeof(X) == 2;
     const __nv_bfloat16* wr[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -73,20 +76,33 @@ __global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __rest
     for (int s = warp; s < steps; s += W) {
         const int k0 = s * 32;
         float4 a[2][2];
+        uint4 ab[2];
         const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        a[0][0] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0)) : z;
-        a[0][1] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0) + 1) : z;
-        a[1][0] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0)) : z;
-        a[1][1] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0) + 1) : z;
+        if constexpr (kBf) {
+            const uint4 zb = make_uint4(0u, 0u, 0u, 0u);
+            ab[0] = ok0 ? __ldg(reinterpret_cast<const uint4*>(x0 + k0)) : zb;
+            ab[1] = ok1 ? __ldg(reinterpret_cast<const uint4*>(x1 + k0)) : zb;
+        } else {
+            a[0][0] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0)) : z;
+            a[0][1] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0) + 1) : z;
+            a[1][0] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0)) : z;
+            a[1][1] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0) + 1) : z;
+        }
         uint4 b[NT];
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
             if (nt < tiles) b[nt] = __ldg(reinterpret_cast<const uint4*>(wr[nt] + k0));
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const float4 r0 = a[0][h], r1 = a[1][h];
-            const uint32_t a0 = bf16x2(r0.x, r0.y), a1 = bf16x2(r1.x, r1.y);
-            const uint32_t a2 = bf16x2(r0.z, r0.w), a3 = bf16x2(r1.z, r1.w);
+            uint32_t a0, a1, a2, a3;
+            if constexpr (kBf) {
+                a0 = h ? ab[0].z : ab[0].x, a2 = h ? ab[0].w : ab[0].y;
+                a1 = h ? ab[1].z : ab[1].x, a3 = h ? ab[1].w : ab[1].y;
+            } else {
+                const float4 r0 = a[0][h], r1 = a[1][h];
+                a0 = bf16x2(r0.x, r0.y), a1 = bf16x2(r1.x, r1.y);
+                a2 = bf16x2(r0.z, r0.w), a3 = bf16x2(r1.z, r1.w);
+            }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt)
                 if (nt < tiles)
@@ -156,5 +172,20 @@ VELOX_API int velox_5060_linear_bf16_skinny(const float* x, int m, const uint8_t
         const dim3 grid((rows + 127) / 128, (m + kTokens - 1) / kTokens);
         bf16_skinny_kernel<16, kW><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
     }
+    return velox_launch_status();
+}
+
+// velox_5060_linear_bf16_skinny with x given as its bf16 twin (RNE-rounded values, [m, k] bf16): the
+// same fragments and order, so the same results. Prefill widths only (m > kSmallTiles * kTokens);
+// VELOX_ERR_UNSUPPORTED otherwise.
+VELOX_API int velox_5060_linear_bf16_skinny_bf16(const uint16_t* xb, int m, const uint8_t* w, long long k,
+                                                 long long row_begin, int rows, float* y, long long ldy) {
+    if (m <= (small_one_tile_only() ? 1 : kSmallTiles) * kTokens || rows <= 0 || ldy < rows || k % 32 != 0 ||
+        k > (1ll << 30) || reinterpret_cast<uintptr_t>(xb) % 16 != 0 || reinterpret_cast<uintptr_t>(w) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const auto* wb = reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k;
+    const dim3 grid((rows + 127) / 128, (m + kTokens - 1) / kTokens);
+    bf16_skinny_kernel<16, kW, __nv_bfloat16><<<grid, kW * 32>>>(reinterpret_cast<const __nv_bfloat16*>(xb), wb, m,
+                                                                 static_cast<int>(k), rows, y, ldy);
     return velox_launch_status();
 }

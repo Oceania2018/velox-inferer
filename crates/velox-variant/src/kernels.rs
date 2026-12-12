@@ -103,6 +103,26 @@ extern "C" {
         format: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5060_linear_bf16_skinny_bf16(
+        xb: *const u16,
+        m: i32,
+        w: *const u8,
+        k: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+        ldy: i64,
+    ) -> i32;
+    fn velox_5060_linear_bf16_tall_bf16(
+        xb: *const u16,
+        m: i32,
+        w: *const u16,
+        k: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+        ldy: i64,
+    ) -> i32;
     fn velox_5060_linear_bf16_skinny(
         x: *const f32,
         m: i32,
@@ -817,6 +837,7 @@ extern "C" {
         gain: *const f32,
         silu_lo: i32,
         xn_bf16: i32,
+        hb: *mut u16,
     ) -> i32;
     fn velox_5090_gated_linear_a8(
         x: *const f32,
@@ -839,6 +860,9 @@ fn hc_prefill_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
 }
+
+/// Widest m velox_5090_hc_mix_up_a8 refuses (rtx5090_gemm.cu kSmallMaxM).
+const KSMALL_MAX_M_HC: usize = 64;
 
 /// Above this many rows the tiled SGEMM beats re-streaming weights per 8-row tile.
 const SMALL_M_MAX: usize = 8;
@@ -1270,11 +1294,27 @@ enum Bf16In {
     Rs(i32),
     Nvfp4,
     Nvfp4Mma,
+    /// bf16 weights in velox_5060_linear_bf16_mma's tall form (rtx5060_bf16.cu).
+    Tall,
+    /// bf16 weights of few rows at prefill widths (velox_5060_linear_bf16_skinny's prefill form).
+    Skinny,
+}
+
+/// velox_5060_linear_bf16_mma's tall form: 65..288 rows of K = 2048 from 3072 tokens (the Qwen4
+/// router), where the twin form computes the same values.
+fn bf16_tall(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    bf16_mma(w, m) && m >= 3072 && (65..=288).contains(&w.rows) && w.k == 2048
 }
 
 fn bf16_in(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<Bf16In> {
     if stream_format(w, m).is_some() {
         return None;
+    }
+    if bf16_tall(w, m) {
+        return Some(Bf16In::Tall);
+    }
+    if bf16_skinny(w, m) && m > 64 {
+        return Some(Bf16In::Skinny);
     }
     if nvfp4_mma(w, m) {
         return Some(Bf16In::Nvfp4Mma);
@@ -2196,6 +2236,85 @@ impl Rtx5090Kernels {
             Err(Error::Unsupported(_)) => Ok(false),
             Ok(()) => Ok(true),
             Err(e) => Err(e),
+        }
+    }
+
+    /// `hc_premix_bf16r`, also writing `h`'s bf16 twin into `hb` when given (from the mix kernel
+    /// at prefill widths, else one conversion after the composed path).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r_into(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        mut hb: Option<&mut CudaBuffer>,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let rmode = if r_live { 2 } else { 1 };
+        if self.serves_hc_bf16r(&shape)
+            && self.hc_mix_prefill_ok(up, shape)
+            && self.hc_lo_prefill(
+                r,
+                norm,
+                down,
+                &mut inject,
+                combine,
+                xn,
+                lo,
+                shape,
+                false,
+                Some((&mut *rb, rmode)),
+            )?
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up, rb's
+            // bf16 extent).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    rb.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    xn.as_ptr(),
+                    norm.as_ptr(),
+                    1,
+                    1,
+                    hb.as_mut().map_or(std::ptr::null_mut(), |b| b.as_mut_ptr().cast::<u16>()),
+                )
+            };
+            // A refusal here would leave rb written: an error, not a fallback.
+            return match status(code, "rtx5090 hc_mix_up a8 (from rb)") {
+                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
+                other => other,
+            };
+        }
+        let n = shape.rows * shape.streams * shape.dim;
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)?;
+        match hb {
+            Some(hb) => self.f32_to_bf16(h, hb, shape.rows * shape.dim),
+            None => Ok(()),
         }
     }
 
@@ -3167,6 +3286,7 @@ impl CudaKernels for Rtx5090Kernels {
                     norm.as_ptr(),
                     1,
                     0,
+                    std::ptr::null_mut(),
                 )
             };
             // A refusal here would leave r written back: an error, not a fallback.
@@ -3201,7 +3321,7 @@ impl CudaKernels for Rtx5090Kernels {
         norm: &CudaBuffer,
         down: &WeightView<'_, CudaBuffer>,
         up: &WeightView<'_, CudaBuffer>,
-        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
         combine: Option<HcCombineIn<'_, CudaBuffer>>,
         xn: &mut CudaBuffer,
         lo: &mut CudaBuffer,
@@ -3209,58 +3329,49 @@ impl CudaKernels for Rtx5090Kernels {
         h: &mut CudaBuffer,
         shape: HcPreShape,
     ) -> Result<()> {
-        let rmode = if r_live { 2 } else { 1 };
-        if self.serves_hc_bf16r(&shape)
-            && self.hc_mix_prefill_ok(up, shape)
-            && self.hc_lo_prefill(
-                r,
-                norm,
-                down,
-                &mut inject,
-                combine,
-                xn,
-                lo,
-                shape,
-                false,
-                Some((&mut *rb, rmode)),
-            )?
-        {
-            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up, rb's
-            // bf16 extent).
-            let code = unsafe {
-                velox_5090_hc_mix_up_a8(
-                    rb.as_ptr(),
-                    lo.as_ptr(),
-                    up.buf.as_ptr().cast(),
-                    up.parent_rows as i64,
-                    up.row_begin as i64,
-                    to_i32("rank", up.k)?,
-                    h.as_mut_ptr(),
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                    xn.as_ptr(),
-                    norm.as_ptr(),
-                    1,
-                    1,
-                )
-            };
-            // A refusal here would leave rb written: an error, not a fallback.
-            return match status(code, "rtx5090 hc_mix_up a8 (from rb)") {
-                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
-                other => other,
-            };
-        }
-        let n = shape.rows * shape.streams * shape.dim;
-        if !r_live {
-            self.bf16_to_f32(rb, r, n)?;
-        }
-        if let Some(c) = combine {
-            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
-        }
-        self.f32_to_bf16(r, rb, n)?;
-        self.bf16_to_f32(rb, r, n)?;
-        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+        self.hc_premix_bf16r_into(
+            rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, None, shape,
+        )
+    }
+
+    fn serves_hc_twin(&self, shape: &HcPreShape) -> bool {
+        self.serves_hc_bf16r(shape) && hc_prefill_on() && shape.rows > KSMALL_MAX_M_HC
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r_twin(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        hb: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_premix_bf16r_into(
+            rb,
+            r,
+            r_live,
+            norm,
+            down,
+            up,
+            inject,
+            combine,
+            xn,
+            lo,
+            gate,
+            h,
+            Some(hb),
+            shape,
+        )
     }
 
     /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
@@ -3318,6 +3429,7 @@ impl CudaKernels for Rtx5090Kernels {
                     std::ptr::null(),
                     0,
                     0,
+                    std::ptr::null_mut(),
                 )
             };
             match status(code, "rtx5090 hc_mix_up a8") {
@@ -4243,6 +4355,29 @@ impl CudaKernels for Rtx5090Kernels {
                 if bf16_skinny(w, m) {
                     // SAFETY: as above.
                     let y = unsafe { d.y.as_mut_ptr().add(p.col) };
+                    // The input's bf16 twin at prefill widths: the same fragments, half the bytes.
+                    if let Some(tw) = twin {
+                        // SAFETY: as above; the twin holds x's m * k values as bf16 (checked).
+                        let code = unsafe {
+                            velox_5060_linear_bf16_skinny_bf16(
+                                tw.as_ptr().cast::<u16>(),
+                                mi,
+                                w.buf.as_ptr().cast::<u8>(),
+                                w.k as i64,
+                                w.row_begin as i64,
+                                to_i32("rows", w.rows)?,
+                                y,
+                                ld as i64,
+                            )
+                        };
+                        match status(code, "rtx5060 linears bf16 skinny (twin)") {
+                            Err(Error::Unsupported(_)) => {}
+                            other => {
+                                other?;
+                                continue;
+                            }
+                        }
+                    }
                     status(
                         unsafe {
                             velox_5060_linear_bf16_skinny(
@@ -4440,6 +4575,12 @@ impl CudaKernels for Rtx5090Kernels {
             },
             Some(Bf16In::Nvfp4Mma) => unsafe {
                 velox_5060_linear_nvfp4_mma_bf16(xp, mi, wp, pr, k, rb, rows, yp)
+            },
+            Some(Bf16In::Tall) => unsafe {
+                velox_5060_linear_bf16_tall_bf16(xp.cast(), mi, wp.cast(), k, rb, rows, yp, rows as i64)
+            },
+            Some(Bf16In::Skinny) => unsafe {
+                velox_5060_linear_bf16_skinny_bf16(xp.cast(), mi, wp, k, rb, rows, yp, rows as i64)
             },
             None => return Err(Error::Unsupported("linear_bf16 view".into())),
         };
