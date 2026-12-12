@@ -444,3 +444,29 @@ fn extracts_binding_packs_and_a_lone_vision_tower() {
     assert!(extract(&src, &t.0.join("none.vi"), &|_| false, &[], DEFAULT_PART_LIMIT).is_err());
     assert!(extract(&src, &t.0.join("nope.vi"), &keep, &["nope"], DEFAULT_PART_LIMIT).is_err());
 }
+
+#[test]
+fn overlays_a_binding_pack() {
+    let t = TempDir::new("overlay");
+    let src = Artifact::open(write_ninfer(&t.0, |_| {})).unwrap();
+    let pack = t.0.join("pack.vi");
+    extract(&src, &pack, &|b: &str| b == "text/k", &[], DEFAULT_PART_LIMIT).unwrap();
+    let p = Artifact::open(&pack).unwrap();
+
+    // The pack's binding replaces the base's and reads the same bytes from the pack's file.
+    let mut a = Artifact::open(&src.path).unwrap();
+    let id = a.artifact_id;
+    a.overlay(&p).unwrap();
+    let b = &a.directory["bindings"]["text/k"];
+    let obj = b
+        .get("object")
+        .or_else(|| b["parts"].get(0).and_then(|p| p.get("object")))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert!(obj.starts_with("pack") && obj.ends_with("/w.qk"), "{obj}");
+    assert_eq!(a.read_object(&obj).unwrap(), src.read_object("w.qk").unwrap());
+    assert_eq!(a.read_object("w.norm").unwrap(), src.read_object("w.norm").unwrap());
+    assert_eq!(a.object(&obj).unwrap().offset % 256, 0);
+    assert_ne!(a.artifact_id, id);
+}

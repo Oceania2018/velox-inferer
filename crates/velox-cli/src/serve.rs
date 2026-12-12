@@ -49,7 +49,23 @@ where
         }
         None => None,
     };
+    // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
+    // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
+    let vision_art = match a.get("vision-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            if !va.components().contains_key("vision") {
+                return Err(Error::Config(format!("{p}: no vision component")));
+            }
+            Some(va)
+        }
+        None => None,
+    };
     let mut fe = Frontend::from_artifact(art, template)?;
+    // Its image size limits come with the tower (preprocessor_config.json).
+    if let Some(va) = &vision_art {
+        fe.vision_pixels = velox_frontend::vision_pixels(va)?;
+    }
     // --max-vision-tokens N (default DEFAULT_MAX_VISION_TOKENS): images with more merged tokens are
     // downscaled to fit (one token covers 32 x 32 pixels), which bounds the vision tower's device
     // workspace. This is the only pixel budget: llm-inference-daemon no longer resizes screenshots.
@@ -220,15 +236,16 @@ where
         // capped at the prefill chunk. Raise it for requests with many questions.
         score_pass_rows: a.parse("score-pass-rows", 0)?,
     };
-    let vision = if art.components().contains_key("vision")
+    let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
     {
         let t1 = Instant::now();
-        let v = Qwen35Vision::load(&b, art, cfg.hidden)?;
+        let v = Qwen35Vision::load(&b, vision_art.as_ref().unwrap_or(art), cfg.hidden)?;
         eprintln!(
-            "vision tower loaded ({:.2} GB) in {:.1}s{}",
+            "vision tower loaded ({:.2} GB) in {:.1}s{}{}",
             v.bytes as f64 / 1e9,
             t1.elapsed().as_secs_f64(),
+            if vision_art.is_some() { " from --vision-artifact" } else { "" },
             in_use(&b)
         );
         Some(v)
@@ -269,7 +286,7 @@ where
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
     // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One prefilter.
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
-    let clip = match a.get("clip-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let clip = match a.get("clip-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t3 = Instant::now();
             let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -287,7 +304,7 @@ where
     };
     // --embed-artifact: Qwen3-Embedding (velox import-qwen3-embedding) for /v1/embeddings and
     // System One rank prefilter. "none" or empty: no embedding model.
-    let embed = match a.get("embed-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let embed = match a.get("embed-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t4 = Instant::now();
             let ea = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -311,7 +328,7 @@ where
     };
     // --rerank-artifact: Qwen3-VL-Reranker (velox import-qwen3-vl-reranker) judging System One
     // rank and each_image noul questions. "none" or empty: no reranker.
-    let rerank = match a.get("rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let rerank = match a.get("rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t5 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -331,7 +348,7 @@ where
     };
     // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), System One's text
     // route for rank questions. "none" or empty: none.
-    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t6 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -358,11 +375,24 @@ where
     )?))
 }
 
+/// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
+fn is_none_path(p: &str) -> bool {
+    p.is_empty() || std::path::Path::new(p).file_name().is_some_and(|n| n == "none")
+}
+
 pub fn run(a: &Args) -> Result<ExitCode> {
     let path = a
         .get("artifact")
         .ok_or_else(|| Error::Config("--artifact <file.vi|file.ninfer> is required".into()))?;
-    let art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    let mut art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    // --ple-artifact: a binding pack (velox extract; e.g. Qwen4's NF4 n-gram table, published as
+    // its own file) overlaid on --artifact. "none" or empty: none.
+    if let Some(p) = a.get("ple-artifact").filter(|p| !is_none_path(p)) {
+        let pack = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+        art.overlay(&pack)
+            .map_err(|e| Error::Config(format!("{p}: {e}")))?;
+    }
+    let art = art;
     let architecture = art.components()["text"]["config"]
         .get("architectures")
         .and_then(|v| v.get(0))
@@ -436,17 +466,37 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             ("profile".into(), profile.into()),
             ("container".into(), art.container.to_string()),
             ("artifact".into(), file_name(&art.path)),
+            (
+                "ple_artifact".into(),
+                a.get("ple-artifact")
+                    .filter(|p| !is_none_path(p))
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
+            (
+                "vision_artifact".into(),
+                a.get("vision-artifact")
+                    .filter(|p| !is_none_path(p))
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
         ],
     };
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = ["draft-artifact", "clip-artifact", "embed-artifact", "rerank-artifact", "asr-gguf"]
-        .iter()
-        .filter_map(|k| a.get(k))
-        .filter(|p| !p.is_empty() && *p != "none")
-        .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
-        .collect::<String>();
+    let draft = [
+        "ple-artifact",
+        "vision-artifact",
+        "draft-artifact",
+        "clip-artifact",
+        "embed-artifact",
+        "rerank-artifact",
+        "asr-gguf",
+    ]
+    .iter()
+    .filter_map(|k| a.get(k))
+    .filter(|p| !is_none_path(p))
+    .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
+    .collect::<String>();
     eprintln!(
         "listening on http://{host}:{port} | model {model_id} ({architecture}, {}{draft}, {}) | variant {} | profile {profile} | {}",
         file_name(&art.path),
