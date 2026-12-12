@@ -5,6 +5,7 @@
 mod config;
 mod dflash;
 pub mod gguf;
+pub mod gguf_qwen4;
 pub mod hf;
 mod mtp;
 mod paging;
@@ -908,6 +909,10 @@ pub struct Workspace<B: Backend> {
     pub keep_rows: bool,
     pub emb: B::Buffer,
     pub rows_hidden: B::Buffer,
+    /// Qwen4: the residual streams (`[rows, wide]`) after the last layer of the latest verify
+    /// window, or of a chunk while `keep_rows` (and `rows`): what Qwen4's MTP stem reads in place
+    /// of `hidden` / `rows_hidden` (see [`Qwen35Text::mtp_source`]). A placeholder otherwise.
+    resid: B::Buffer,
     /// Row of the last token of the latest `advance`, inside the final chunk.
     last_row: usize,
     /// Target layers whose residual outputs (after the FFN) each chunk copies into `features`
@@ -1003,9 +1008,43 @@ pub struct Qwen35Text<B: Backend> {
 #[derive(Clone, Copy, Debug)]
 pub struct ExpertPolicy {
     pub interval: usize,
+    /// Evictions per update (filling a free slot is not counted).
     pub moves: usize,
+    /// After this many pending tokens (a prompt), one update may move any number of experts;
+    /// 0 turns that off.
     pub prompt: usize,
     pub reads: bool,
+    /// Score kept per update (an expert's score is its decayed selection count).
+    pub decay: f32,
+    /// [`ExpertCache::gain`]: how much a candidate must beat the resident it evicts.
+    pub gain: f32,
+    /// Only decode / verify steps (at most [`DECODE_ROWS`] rows) count selections and advance the
+    /// update clock once every slot is filled. Prefill reads experts without a slot through the
+    /// backend's own staging, and a chunk selects nearly every expert, which says nothing about
+    /// which ones decode keeps reading: counting it churns the slots.
+    pub decode_only: bool,
+    /// Updates without waiting for the device ([`ExpertCache::update_async`]): decisions lag one
+    /// interval, the device never drains for an update.
+    pub asynchronous: bool,
+}
+
+/// Rows of a step that counts as decode for [`ExpertPolicy::decode_only`] (DFlash verify blocks).
+pub const DECODE_ROWS: usize = 16;
+
+/// Seconds between writes of the routing profile ([`Qwen35Text::expert_profile`]).
+pub const PROFILE_SAVE_SECS: u64 = 300;
+
+/// Writes the cache's routing profile to its path through a temporary file, so a crash mid-write
+/// never leaves a truncated profile behind.
+fn save_profile<B: Backend>(e: &mut Experts<B>) -> Result<()> {
+    let Some((path, at)) = &mut e.profile else {
+        return Ok(());
+    };
+    *at = std::time::Instant::now();
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, e.cache.profile_bytes())
+        .and_then(|()| std::fs::rename(&tmp, &*path))
+        .map_err(|err| Error::Config(format!("expert profile {}: {err}", path.display())))
 }
 
 impl Default for ExpertPolicy {
@@ -1016,6 +1055,10 @@ impl Default for ExpertPolicy {
             moves: 512,
             prompt: 64,
             reads: true,
+            decay: 0.7,
+            gain: 1.25,
+            decode_only: false,
+            asynchronous: false,
         }
     }
 }
@@ -1034,6 +1077,8 @@ struct Experts<B: Backend> {
     steps: u64,
     /// Totals over every update.
     report: CacheReport,
+    /// Where [`Qwen35Text::expert_profile`] keeps the routing profile, and when it last wrote it.
+    profile: Option<(std::path::PathBuf, std::time::Instant)>,
 }
 
 impl<B: Backend> Qwen35Text<B> {
@@ -1095,7 +1140,9 @@ impl<B: Backend> Qwen35Text<B> {
         } else {
             self.main_expert_sets()
         };
-        let cache = ExpertCache::new(b, main, m.experts, self.expert_slot_bytes().max(16), slots)?;
+        let mut cache = ExpertCache::new(b, main, m.experts, self.expert_slot_bytes().max(16), slots)?;
+        cache.decay = policy.decay;
+        cache.gain = policy.gain;
         let rest = ExpertCache::new(
             b,
             self.w.experts.len() - main,
@@ -1111,6 +1158,7 @@ impl<B: Backend> Qwen35Text<B> {
             pending: 0,
             steps: 0,
             report: CacheReport::default(),
+            profile: None,
         }));
         Ok(())
     }
@@ -1121,6 +1169,71 @@ impl<B: Backend> Qwen35Text<B> {
         self.experts
             .as_ref()
             .map(|e| e.lock().expect("expert cache lock").report)
+    }
+
+    /// [`ExpertCache::coverage`] of the slotted sets: the fraction of experts that covers each
+    /// share of the selections counted so far.
+    pub fn expert_coverage(&self, shares: &[f64]) -> Option<Vec<f64>> {
+        self.experts
+            .as_ref()
+            .map(|e| e.lock().expect("expert cache lock").cache.coverage(shares))
+    }
+
+    /// Keeps a routing profile at `path` (Strata's profile.bin): when the file exists its
+    /// selection totals seed the slots now (see [`ExpertCache::load_profile`]), and the cache
+    /// writes its totals back there every [`PROFILE_SAVE_SECS`] while it updates, so a restart
+    /// starts with the hot experts on the device. Returns the experts the profile placed.
+    pub fn expert_profile(&self, b: &B, path: std::path::PathBuf) -> Result<usize> {
+        let Some(e) = &self.experts else {
+            return Ok(0);
+        };
+        let mut e = e.lock().expect("expert cache lock");
+        let e = &mut *e;
+        let placed = match std::fs::read(&path) {
+            Ok(bytes) if e.cache.capacity > 0 => {
+                let recs: Vec<_> = self.w.experts[..e.main].iter().collect();
+                e.cache.load_profile(b, &recs, &bytes)?
+            }
+            Ok(_) => 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => {
+                return Err(Error::Config(format!(
+                    "expert profile {}: {err}",
+                    path.display()
+                )))
+            }
+        };
+        e.profile = Some((path, std::time::Instant::now()));
+        Ok(placed)
+    }
+
+    /// Gives at least `bytes` of the expert slots' device memory back ([`ExpertCache::shrink`]),
+    /// the coldest slots first (`bytes` 0: nothing). Returns the bytes released, the slots left,
+    /// their bytes, and the experts the slots cache.
+    pub fn trim_expert_slots(&self, b: &B, bytes: usize) -> Result<(usize, usize, usize, usize)> {
+        let Some(e) = &self.experts else {
+            return Ok((0, 0, 0, 0));
+        };
+        let mut e = e.lock().expect("expert cache lock");
+        let c = &mut e.cache;
+        let freed = if bytes > 0 {
+            // Whole chunks go: one more chunk's worth of slots covers the rounding.
+            let drop = (bytes + b.vm_chunk_len() * 4).div_ceil(c.slot_bytes.max(1));
+            c.shrink(b, c.capacity.saturating_sub(drop))?
+        } else {
+            0
+        };
+        let experts = c.totals().iter().map(Vec::len).sum();
+        Ok((freed, c.capacity, c.capacity * c.slot_bytes, experts))
+    }
+
+    /// Writes the routing profile now (see [`Self::expert_profile`]).
+    pub fn save_expert_profile(&self) -> Result<()> {
+        let Some(e) = &self.experts else {
+            return Ok(());
+        };
+        let mut e = e.lock().expect("expert cache lock");
+        save_profile(&mut e)
     }
 
     /// Before a step of `tokens`: updates the expert cache when the policy says so. Runs outside
@@ -1135,22 +1248,45 @@ impl<B: Backend> Qwen35Text<B> {
             // Every expert is read in place (device-resident records): nothing to move.
             return Ok(());
         }
+        // decode_only: prefill steps neither count selections (see moe_ffn) nor advance the
+        // clock. Every expert starts in system RAM; the ones decode keeps reading move into
+        // the slots, the hottest first.
+        if e.policy.decode_only && tokens > DECODE_ROWS {
+            return Ok(());
+        }
         if e.pending >= e.policy.interval {
-            let moves = if e.pending >= e.policy.prompt {
+            let moves = if e.policy.prompt > 0 && e.pending >= e.policy.prompt {
                 usize::MAX
             } else {
                 e.policy.moves
             };
             let recs: Vec<_> = self.w.experts[..e.main].iter().collect();
-            let r = e
-                .cache
-                .update_steps(b, &recs, moves, e.steps, e.policy.reads)?;
+            let t0 = std::time::Instant::now();
+            let r = if e.policy.asynchronous {
+                e.cache
+                    .update_async(b, &recs, moves, e.steps, e.policy.reads)?
+            } else {
+                e.cache
+                    .update_steps(b, &recs, moves, e.steps, e.policy.reads)?
+            };
+            e.report.update_ms += t0.elapsed().as_secs_f64() * 1e3;
             e.report.hits += r.hits;
             e.report.misses += r.misses;
             e.report.moves += r.moves;
             e.report.resident = r.resident;
             e.pending = 0;
             e.steps = 0;
+            if e
+                .profile
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed().as_secs() >= PROFILE_SAVE_SECS)
+            {
+                // A profile that cannot be written costs the next start its warm slots, not
+                // this request: report and carry on.
+                if let Err(err) = save_profile(e) {
+                    eprintln!("expert profile: {err}");
+                }
+            }
         }
         e.pending += tokens;
         e.steps += 1;
@@ -1347,6 +1483,10 @@ impl<B: Backend> Qwen35Text<B> {
             keep_rows: false,
             emb: b.alloc(tr * c.hidden)?,
             rows_hidden: b.alloc(tr * c.hidden)?,
+            resid: match &c.qwen4 {
+                Some(_) => b.alloc(tr.max(VERIFY_MAX) * c.wide())?,
+                None => b.alloc(1)?,
+            },
             capture: Vec::new(),
             kv_f32: None,
             features: None,
@@ -2148,7 +2288,8 @@ impl<B: Backend> Qwen35Text<B> {
         let ex = &mut *ex;
         // Sets in the slotted cache count selections for it; the rest are not counted.
         let (cache, l, counts) = if m.experts < ex.main {
-            let slotted = ex.cache.capacity > 0;
+            // decode_only: prefill never counts; slots fill only with experts decode reads.
+            let slotted = ex.cache.capacity > 0 && (!ex.policy.decode_only || t <= DECODE_ROWS);
             (&mut ex.cache, m.experts, slotted)
         } else {
             (&mut ex.rest, m.experts - ex.main, false)
@@ -2258,8 +2399,9 @@ impl<B: Backend> Qwen35Text<B> {
             k,
         };
         // Without selection counts the fused op may route as well (moe_route_experts_shared).
-        if fuse_shared && !counts {
-            let bank = cache.bank(l, &self.w.experts[m.experts]);
+        // The fused op routes (and counts selections for the cache) inside the experts' op.
+        if fuse_shared {
+            let (bank, cnt) = cache.bank_counting(l, &self.w.experts[m.experts]);
             let sd = MoeSharedDown {
                 mid: &ws.mg,
                 down: shared_down,
@@ -2276,6 +2418,7 @@ impl<B: Backend> Qwen35Text<B> {
                 &mut ws.y,
                 &mut mb.scratch,
                 route,
+                if counts { Some(cnt) } else { None },
             );
         }
         b.moe_route(

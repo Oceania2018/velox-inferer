@@ -68,9 +68,25 @@ impl<B: Backend> Loader<'_, B> {
         })
     }
 
-    /// `name` times `factor` (a power of two): FP8 row scales or every bf16 word.
+    /// `name` times `factor` (a power of two): FP8 row scales, every bf16 word, or the f16 block
+    /// scales of GGML Q8_0 / Q4_K / Q6_K (GGUF imports; a scale that turns subnormal is rounded).
     fn matrix_scaled(&mut self, name: &str, factor: f32) -> Result<WDesc> {
         self.matrix_edited(name, &format!("x{factor}"), |bytes, fmt, n, k| {
+            if let WeightFormat::Ggml(t) = fmt {
+                let shift = (1.0 / factor).log2();
+                if shift.fract() != 0.0 || !(1.0..16.0).contains(&shift) {
+                    return Err(Error::Unsupported(format!(
+                        "{name}: scaling GGML blocks by {factor}"
+                    )));
+                }
+                let len = t.row_bytes(k) * n;
+                return crate::ggml_extra::scale_pow2_counted(
+                    name,
+                    t.gguf_id(),
+                    &mut bytes[..len],
+                    shift as u16,
+                );
+            }
             let words = match fmt {
                 WeightFormat::Fp8RowBf16 => align256(n * k)..align256(n * k) + 2 * n,
                 WeightFormat::Bf16 => 0..2 * n * k,
@@ -501,6 +517,13 @@ pub(super) fn load<B: Backend>(
     } else {
         None
     };
+    let (rounded, scales) = crate::ggml_extra::take_rounding();
+    if rounded > 0 {
+        eprintln!(
+            "hyper-connection 1/{} fold: {rounded} of {scales} GGML block scales rounded (subnormal f16)",
+            q.streams
+        );
+    }
     let proposal = load_proposal(&mut l, art, cfg)?;
     Ok(TextWeights {
         final_norm: final_hc.norm,
@@ -656,7 +679,13 @@ fn load_moe<B: Backend>(
     let shared_score = l.matrix(&p("moe/shared_score"))?;
     expect(&p("moe/router"), router.rows, m.experts)?;
     expect(&p("moe/shared_score"), shared_score.rows, 1)?;
-    let experts = l.batched_experts(p, m, cfg.hidden, experts_on_device)?;
+    // ninfer binds each role as one batched NVFP4 object; GGUF imports bind GGML experts one by
+    // one (`moe/experts/{e}/{role}`).
+    let experts = if has_binding(l.art, &p("moe/experts/0/gate")) {
+        l.expert_records(p, m, cfg.hidden, experts_on_device)?
+    } else {
+        l.batched_experts(p, m, cfg.hidden, experts_on_device)?
+    };
     let shared = |s: &str| p(&format!("moe/shared/{s}"));
     let (gate, up, down) = (
         l.matrix(&shared("gate"))?,
