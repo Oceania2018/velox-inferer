@@ -65,6 +65,56 @@ pub(super) struct Q4Bufs<B: Backend> {
     block_pos: B::Buffer,
     /// DFlash features of a batch being assembled (`verify_batch`, `mixed_step`).
     feat_tmp: Option<B::Buffer>,
+    /// Scratch of the batched scoring pass (`score_pass_qwen4`).
+    score: ScoreBufs<B>,
+}
+
+/// Rows of `[history, window]` segments one PLE convolution call of a scoring pass takes.
+const SCORE_SEG_ROWS: usize = 1024;
+
+/// Scratch of the batched scoring pass, each grown on first use: the projected attention rows
+/// of every window and their outputs, the PLE lookup (with context rows, then without) and
+/// its n-gram context out, and the PLE convolution's segments and state.
+pub(super) struct ScoreBufs<B: Backend> {
+    qn: Option<B::Buffer>,
+    kn: Option<B::Buffer>,
+    v: Option<B::Buffer>,
+    ik: Option<B::Buffer>,
+    iqn: Option<B::Buffer>,
+    attn: Option<B::Buffer>,
+    ple_seg: Option<B::Buffer>,
+    ple_rows: Option<B::Buffer>,
+    hist: Option<B::Buffer>,
+    seg_in: Option<B::Buffer>,
+    seg_out: Option<B::Buffer>,
+    seg_state: Option<B::Buffer>,
+}
+
+impl<B: Backend> Default for ScoreBufs<B> {
+    fn default() -> Self {
+        Self {
+            qn: None,
+            kn: None,
+            v: None,
+            ik: None,
+            iqn: None,
+            attn: None,
+            ple_seg: None,
+            ple_rows: None,
+            hist: None,
+            seg_in: None,
+            seg_out: None,
+            seg_state: None,
+        }
+    }
+}
+
+/// `slot`, (re)allocated to at least `n` slots.
+fn sized<'a, B: Backend>(b: &B, slot: &'a mut Option<B::Buffer>, n: usize) -> Result<&'a mut B::Buffer> {
+    if slot.as_ref().is_none_or(|x| b.len(x) < n) {
+        *slot = Some(b.alloc(n.max(1))?);
+    }
+    Ok(slot.as_mut().expect("allocated above"))
 }
 
 /// Host-side Qwen4 state of a session.
@@ -118,6 +168,7 @@ impl<B: Backend> Qwen35Text<B> {
             graph_step: false,
             block_pos: a(3 * t.div_ceil(q.qsa.ratio) + 3)?,
             feat_tmp: None,
+            score: ScoreBufs::default(),
         }))
     }
 
@@ -587,7 +638,7 @@ impl<B: Backend> Qwen35Text<B> {
                         Some(p) => Rope::Axes(p),
                         None => Rope::At(rope_pos0),
                     };
-                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, positions)?;
+                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, positions, None)?;
                     ai += 1;
                 }
             }
@@ -835,6 +886,7 @@ impl<B: Backend> Qwen35Text<B> {
         (t, pos0): (usize, usize),
         rope: Rope<'_>,
         positions: Option<&[[u32; 3]]>,
+        windows: Option<(usize, usize)>,
     ) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
         let q = *self.q4();
@@ -969,6 +1021,32 @@ impl<B: Backend> Qwen35Text<B> {
                 )?;
             }
         }
+        match windows {
+            None => self.qsa_attend(b, s, ws, qw, ai, n_attn, (t, pos0), positions)?,
+            Some((n, len)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len)?,
+        }
+        b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
+        b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
+    }
+
+    /// The part of [`Self::qsa_mixer`] after the projections: stores rows `0 .. t` of `ws.kn`,
+    /// `ws.v` and the index keys at cache rows `pos0 ..`, pools the blocks they complete, and
+    /// attends `ws.qn`'s rows (dense, or over the QSA selection of `q4.iqn`'s) into `ws.attn`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        (t, pos0): (usize, usize),
+        positions: Option<&[[u32; 3]]>,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         let kv_format = s.kv_format;
         let kv_row = s.kv_row;
         {
@@ -1115,8 +1193,7 @@ impl<B: Backend> Qwen35Text<B> {
             let (kc, vc) = &s.kv[ai];
             b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
         }
-        b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
-        b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
+        Ok(())
     }
 
     /// Dense attention of `t` queries in `ws.qn` over cache rows `0 .. pos0 + t` (already
@@ -1241,14 +1318,488 @@ impl<B: Backend> Qwen35Text<B> {
         r
     }
 
-    /// [`Self::score_windows`] of a Qwen4 model: every window runs the Qwen4 forward
+    /// [`Self::score_windows`] of a Qwen4 model. Text windows share forward passes: the windows
+    /// of a pass (longest first, each padded to the pass's longest) run from the session's state
+    /// in one Qwen4 forward over all their rows, so every weight is read once per pass rather than
+    /// once per window. Row-wise work (projections, hyper-connections, MoE, the head) takes all
+    /// rows at once; the GDN recurrences run every window from the session's state (the
+    /// `*_windows` ops); the PLE lookup and convolution see every window behind the session's
+    /// n-gram context and history; the attention layers store and attend one window at a time at
+    /// cache rows `s.pos ..`, as the serial path does, so QSA's selection is the same. Windows with
+    /// images, or too long for a pass, go one at a time ([`Self::score_windows_qwen4_serial`]),
+    /// as does everything under `VELOX_Q4_SERIAL_SCORE`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_windows_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sw: &mut BatchWorkspace<B>,
+        windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
+        targets: &[u32],
+        limit: usize,
+    ) -> Result<Vec<f32>> {
+        static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let longest = windows.iter().map(|w| w.len()).max().unwrap_or(0);
+        if *SERIAL.get_or_init(|| std::env::var_os("VELOX_Q4_SERIAL_SCORE").is_some())
+            || media.iter().any(Option::is_some)
+            || longest + 2 > ws.max_tokens
+            || s.pos + longest > s.capacity
+        {
+            return self.score_windows_qwen4_serial(b, s, ws, sw, windows, media, targets, limit);
+        }
+        let n = targets.len();
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
+        let mut out = vec![0f32; windows.len() * n];
+        let mut rest = &order[..];
+        while let Some(&head) = rest.first() {
+            let len = windows[head].len();
+            // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
+            let k = (ws.max_tokens / (len + 2)).clamp(1, rest.len());
+            let (group, tail) = rest.split_at(k);
+            self.score_pass_qwen4(b, s, ws, windows, group, len, targets, limit, &mut out)?;
+            rest = tail;
+        }
+        Ok(out)
+    }
+
+    /// One pass of [`Self::score_windows_qwen4`]: windows `group` padded to `len` tokens, their
+    /// scores into `out` (window-major). The session is left as it was (rows past `s.pos` hold
+    /// nothing afterwards, as after a rejected verify).
+    #[allow(clippy::too_many_arguments)]
+    fn score_pass_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        group: &[usize],
+        len: usize,
+        targets: &[u32],
+        limit: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let (hd, wide) = (c.hidden, c.wide());
+        let nwin = group.len();
+        let t = nwin * len;
+        let pos0 = s.pos;
+        // Padding repeats a window's last token: rows after it do not change it (all causal).
+        let mut ids = Vec::with_capacity(t);
+        let mut last = Vec::with_capacity(nwin);
+        for &wi in group {
+            let win = windows[wi];
+            last.push(ids.len() + win.len() - 1);
+            ids.extend_from_slice(win);
+            ids.resize(ids.len() + len - win.len(), win[win.len() - 1]);
+        }
+        s.prepare_kv(b, pos0, pos0 + len)?;
+        self.expert_tick(b, t)?;
+        b.ple_join()?;
+        b.embed(&ids, &w.view(&w.embed), &mut ws.x)?;
+        {
+            let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+            for k in 0..q.streams {
+                b.copy2d(
+                    &ws.x,
+                    &mut q4.r,
+                    Copy2dShape {
+                        rows: t,
+                        cols: hd,
+                        src_offset: 0,
+                        src_stride: hd,
+                        dst_offset: k * hd,
+                        dst_stride: wide,
+                    },
+                )?;
+            }
+            // The residual stays f32 (the bf16 copy is a prefill-chunk path).
+            q4.rb_mode = false;
+            q4.r_live = true;
+        }
+        let n_gdn = s.ssm.len();
+        let n_attn = c.attention_layers();
+        if let Some(pc) = &q.ple {
+            self.score_ple_lookup(b, s, ws, pc, &ids, nwin, len, n_gdn)?;
+        }
+        // Every window's rows rotate from the session's position (text: all three axes equal).
+        let base = pos0 as i64 + s.rope_delta;
+        let axis: Vec<u32> = (0..3 * nwin)
+            .flat_map(|_| (0..len).map(move |j| (base + j as i64).max(0) as u32))
+            .collect();
+        let (mut ai, mut gi) = (0, 0);
+        for (li, l) in w.layers.iter().enumerate() {
+            let hc = l.hc.as_ref().expect("Qwen4 layer has hyper-connections");
+            let mut pending = li > 0;
+            if let (Some(pw), Some(pc)) = (&hc.ple, &q.ple) {
+                if pending {
+                    let Workspace { q4, y, .. } = &mut *ws;
+                    self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
+                    pending = false;
+                }
+                self.score_ple_block(b, s, ws, pw, pc, nwin, len, n_gdn)?;
+            }
+            {
+                let Workspace { q4, h, y, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?;
+            }
+            match &l.mixer {
+                Mixer::Gdn {
+                    qkv,
+                    z,
+                    ab,
+                    out: o_w,
+                    conv,
+                    a_log,
+                    dt_bias,
+                    norm,
+                    ..
+                } => {
+                    let bf = gdn_projections(
+                        b,
+                        |d| w.view(d),
+                        &ws.h,
+                        None,
+                        None,
+                        (qkv, &mut ws.qkv),
+                        (z, &mut ws.z),
+                        (ab, &mut ws.ab),
+                        &mut ws.conv_out,
+                        t,
+                        false,
+                    )?;
+                    if bf {
+                        return Err(Error::Unsupported("Qwen4 scoring: bf16 GDN projections".into()));
+                    }
+                    let cs = ConvShape {
+                        tokens: len,
+                        channels: c.gdn_qkv(),
+                        width: c.conv_width,
+                        row0: 0,
+                    };
+                    let gs = GdnShape {
+                        tokens: len,
+                        k_heads: c.gdn_k_heads,
+                        v_heads: c.gdn_v_heads,
+                        k_dim: c.gdn_k_dim,
+                        v_dim: c.gdn_v_dim,
+                        row0: 0,
+                    };
+                    let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
+                    b.conv1d_silu_windows(&ws.qkv, cw, &s.conv[gi], &mut ws.conv_out, cs, nwin)?;
+                    b.gated_delta_net_windows(&ws.conv_out, &ws.ab, al, dt, &s.ssm[gi], &mut ws.o, gs, nwin)?;
+                    let rows = t * c.gdn_v_heads;
+                    let tiled = tile_v_heads(b, c, ws, t)?;
+                    let o = if tiled { &ws.conv_out } else { &ws.o };
+                    if c.gdn_sigmoid_gate {
+                        b.rms_norm_sigmoid_gated_linear(
+                            o,
+                            w.param(*norm),
+                            &mut ws.z,
+                            rows,
+                            c.gdn_v_dim,
+                            c.eps,
+                            NormKind::Plain,
+                            &w.view(o_w),
+                            &mut ws.y,
+                            t,
+                        )?;
+                    } else {
+                        b.rms_norm_gated(o, w.param(*norm), &mut ws.z, rows, c.gdn_v_dim, c.eps, NormKind::Plain)?;
+                        b.linear(&ws.z, &w.view(o_w), &mut ws.y, t)?;
+                    }
+                    gi += 1;
+                }
+                Mixer::Attention { .. } => {
+                    let rope = Rope::Axes(&axis);
+                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, None, Some((nwin, len)))?;
+                    ai += 1;
+                }
+            }
+            {
+                let Workspace { q4, h, y, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                self.hc_pre(b, &hc.ffn, q4, h, y, true, true, t)?;
+            }
+            self.mlp(b, ws, l, t, HTwin::NONE)?;
+        }
+        if !w.layers.is_empty() {
+            let Workspace { q4, y, .. } = &mut *ws;
+            self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
+        }
+        self.score_head_qwen4(b, ws, &last, group, targets, limit, out)
+    }
+
+    /// The PLE n-gram rows of a scoring pass's windows (`ids`, `nwin` windows of `len`) into the
+    /// score scratch: every window is looked up behind the session's n-gram context (two ids), as
+    /// if it were the only one, in one lookup over `[context, window]` segments.
+    #[allow(clippy::too_many_arguments)]
+    fn score_ple_lookup(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pc: &super::config::PleConfig,
+        ids: &[u32],
+        nwin: usize,
+        len: usize,
+        n_gdn: usize,
+    ) -> Result<()> {
+        let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        let seg = len + 2;
+        let hist_in = &s.conv[n_gdn + 1];
+        let mut ctx = vec![0f32; b.len(hist_in)];
+        b.download(hist_in, &mut ctx)?;
+        let mut seg_ids = Vec::with_capacity(nwin * seg);
+        for win in ids.chunks(len) {
+            seg_ids.extend_from_slice(&ctx[..2]);
+            seg_ids.extend(win.iter().map(|&i| f32::from_bits(i)));
+        }
+        let embed = pc.embed_dim();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        b.write_at(&mut q4.ids, 0, &seg_ids)?;
+        let Q4Bufs { ids: q_ids, score: sb, .. } = q4;
+        let shape = PleEmbedShape {
+            tokens: nwin * seg,
+            heads_per_ngram: pc.heads_per_ngram,
+            row_dim: pc.row_dim,
+            eos: pc.eos,
+            shards: pc.shards,
+            shard_rows: pc.shard_rows,
+            shard_stride: table.shard_stride,
+            rows_per_page: table.rows_per_page,
+            row_bytes: table.row_bytes,
+        };
+        let e = sized(b, &mut sb.ple_seg, nwin * seg * embed)?;
+        let hist = sized(b, &mut sb.hist, 2)?;
+        b.ple_embed(&table.table, &table.lut, &table.ctl, q_ids, 0, hist_in, hist, e, shape)?;
+        let rows = sized(b, &mut sb.ple_rows, nwin * len * embed)?;
+        b.copy2d(
+            sb.ple_seg.as_ref().expect("allocated above"),
+            rows,
+            Copy2dShape {
+                rows: nwin,
+                cols: len * embed,
+                src_offset: 2 * embed,
+                src_stride: seg * embed,
+                dst_offset: 0,
+                dst_stride: len * embed,
+            },
+        )
+    }
+
+    /// [`Self::ple_block`] of a scoring pass: the rows looked up by [`Self::score_ple_lookup`], and
+    /// the dilated convolution of every window behind the session's history (in groups of
+    /// `[history, window]` segments), which it leaves as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn score_ple_block(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pw: &PleWeights,
+        pc: &super::config::PleConfig,
+        nwin: usize,
+        len: usize,
+        n_gdn: usize,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = self.q4();
+        let (st, hd, wide) = (q.streams, c.hidden, c.wide());
+        let t = nwin * len;
+        let embed = pc.embed_dim();
+        let hist = pc.history();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        let Q4Bufs {
+            score: sb,
+            ple_e,
+            ple_gv,
+            ple_val,
+            xn,
+            r,
+            gate,
+            ..
+        } = q4;
+        b.copy(sb.ple_rows.as_ref().expect("score_ple_lookup ran"), 0, ple_e, 0, t * embed)?;
+        b.linear(ple_e, &w.view(&pw.key), ple_gv, t)?;
+        b.linear(ple_e, &w.view(&pw.value), ple_val, t)?;
+        b.rms_norm_groups(ple_gv, w.param(pw.norm_key), xn, t, st, hd, c.eps)?;
+        b.rms_norm_groups(r, w.param(pw.norm_query), gate, t, st, hd, c.eps)?;
+        b.ple_gate(xn, gate, ple_val, ple_gv, t, st, hd)?;
+        b.rms_norm_groups(ple_gv, w.param(pw.norm_conv), xn, t, st, hd, c.eps)?;
+        // A segment's first `hist` rows are the session's history, so each window's rows see
+        // exactly what they would after the prompt; the history rows' outputs are dropped.
+        let seg = hist + len;
+        let per = (SCORE_SEG_ROWS / seg).clamp(1, nwin);
+        let state = &s.conv[n_gdn];
+        let cin = sized(b, &mut sb.seg_in, per * seg * wide)?;
+        let cout = sized(b, &mut sb.seg_out, per * seg * wide)?;
+        let cst = sized(b, &mut sb.seg_state, hist * wide)?;
+        let dshape = |g: usize| DilatedConvShape {
+            tokens: g * seg,
+            channels: wide,
+            width: pc.conv_width,
+            dilation: pc.dilation,
+        };
+        for g0 in (0..nwin).step_by(per) {
+            let g = per.min(nwin - g0);
+            for i in 0..g {
+                b.copy(state, 0, cin, i * seg * wide, hist * wide)?;
+            }
+            b.copy2d(
+                xn,
+                cin,
+                Copy2dShape {
+                    rows: g,
+                    cols: len * wide,
+                    src_offset: g0 * len * wide,
+                    src_stride: len * wide,
+                    dst_offset: hist * wide,
+                    dst_stride: seg * wide,
+                },
+            )?;
+            b.copy(state, 0, cst, 0, hist * wide)?;
+            b.conv1d_dilated_silu(cin, w.param(pw.conv), cst, cout, dshape(g))?;
+            b.copy2d(
+                cout,
+                gate,
+                Copy2dShape {
+                    rows: g,
+                    cols: len * wide,
+                    src_offset: hist * wide,
+                    src_stride: seg * wide,
+                    dst_offset: g0 * len * wide,
+                    dst_stride: len * wide,
+                },
+            )?;
+        }
+        b.add(r, ple_gv, t * wide)?;
+        b.add(r, gate, t * wide)
+    }
+
+    /// The attention of a scoring pass after its projections (rows of `nwin` windows of `len` in
+    /// `ws`): one window at a time, each stored at cache rows `s.pos ..` and attended there
+    /// ([`Self::qsa_attend`]), outputs back in window order in `ws.attn`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+    ) -> Result<()> {
+        let mut sb = std::mem::take(&mut ws.q4.as_mut().expect("Qwen4 workspace").score);
+        let r = self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len);
+        ws.q4.as_mut().expect("Qwen4 workspace").score = sb;
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows_in(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sb: &mut ScoreBufs<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+    ) -> Result<()> {
+        let (c, q) = (&self.cfg, *self.q4());
+        let pos0 = s.pos;
+        let t = nwin * len;
+        let (qd, kd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (id, iqd) = (q.qsa.dim, q.qsa.heads * q.qsa.dim);
+        if nwin > 1 {
+            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+            b.copy(&ws.qn, 0, sized(b, &mut sb.qn, t * qd)?, 0, t * qd)?;
+            b.copy(&ws.kn, 0, sized(b, &mut sb.kn, t * kd)?, 0, t * kd)?;
+            b.copy(&ws.v, 0, sized(b, &mut sb.v, t * kd)?, 0, t * kd)?;
+            b.copy(&q4.ik, 0, sized(b, &mut sb.ik, t * id)?, 0, t * id)?;
+            b.copy(&q4.iqn, 0, sized(b, &mut sb.iqn, t * iqd)?, 0, t * iqd)?;
+            sized(b, &mut sb.attn, t * qd)?;
+        }
+        fn got<X>(x: &Option<X>) -> &X {
+            x.as_ref().expect("allocated above")
+        }
+        for i in 0..nwin {
+            // Window 0's rows are in place; the others come to rows 0 .. len.
+            if i > 0 {
+                b.copy(got(&sb.qn), i * len * qd, &mut ws.qn, 0, len * qd)?;
+                b.copy(got(&sb.kn), i * len * kd, &mut ws.kn, 0, len * kd)?;
+                b.copy(got(&sb.v), i * len * kd, &mut ws.v, 0, len * kd)?;
+                let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+                b.copy(got(&sb.ik), i * len * id, &mut q4.ik, 0, len * id)?;
+                b.copy(got(&sb.iqn), i * len * iqd, &mut q4.iqn, 0, len * iqd)?;
+            }
+            self.qsa_attend(b, s, ws, qw, ai, n_attn, (len, pos0), None)?;
+            if nwin > 1 {
+                b.copy(&ws.attn, 0, sb.attn.as_mut().expect("allocated above"), i * len * qd, len * qd)?;
+            }
+        }
+        if nwin > 1 {
+            b.copy(got(&sb.attn), 0, &mut ws.attn, 0, t * qd)?;
+        }
+        Ok(())
+    }
+
+    /// The scores of a scoring pass: the final mixer and head over each window's last row (`last`,
+    /// rows of the pass), into `out` at the windows of `group`.
+    #[allow(clippy::too_many_arguments)]
+    fn score_head_qwen4(
+        &self,
+        b: &B,
+        ws: &mut Workspace<B>,
+        last: &[usize],
+        group: &[usize],
+        targets: &[u32],
+        limit: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let wide = c.wide();
+        let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
+        let n = targets.len();
+        let head_rows = VERIFY_MAX.min(ws.max_tokens);
+        for (k, part) in last.chunks(head_rows).enumerate() {
+            let g = part.len();
+            {
+                let Workspace { q4, hidden, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                for (j, &row) in part.iter().enumerate() {
+                    b.copy(&q4.r, row * wide, &mut q4.ple_gv, j * wide, wide)?;
+                }
+                let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
+                self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, hidden, g)?;
+            }
+            b.linear(&ws.hidden, &w.view(&w.head), &mut ws.logits_rows, g)?;
+            let scores = b.log_softmax_gather(&ws.logits_rows, g, c.vocab, limit.min(c.vocab), targets)?;
+            for (j, row) in scores.chunks(n).enumerate() {
+                let wi = group[k * head_rows + j];
+                out[wi * n..(wi + 1) * n].copy_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::score_windows_qwen4`] one window at a time: every window runs the Qwen4 forward
     /// (hyper-connections, PLE, QSA) from the session's state, one window at a time, and the
     /// session is left as it was. A text window of up to [`VERIFY_MAX`] tokens is a verify
     /// window (its recurrences advance into scratch, the session keeps its state; a recorded step
     /// when it can be); a longer one or one carrying an image runs as a prompt chunk, the state
     /// put back from a checkpoint taken before it (kept in `sw` for the next request).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn score_windows_qwen4(
+    fn score_windows_qwen4_serial(
         &self,
         b: &B,
         s: &mut Session<B>,
@@ -1677,7 +2228,7 @@ impl<B: Backend> Qwen35Text<B> {
             b.add(&mut q4.r, &q4.gate, t * wide)?;
             self.hc_pre(b, &hc.attn, q4, h, y, false, false, t)?;
         }
-        self.qsa_mixer(b, s, ws, &l.mixer, 0, 1, (t, pos0), rope, positions)?;
+        self.qsa_mixer(b, s, ws, &l.mixer, 0, 1, (t, pos0), rope, positions, None)?;
         {
             let Workspace { q4, h, y, .. } = &mut *ws;
             self.hc_pre(b, &hc.ffn, q4.as_mut().expect("Qwen4 workspace"), h, y, true, true, t)?;
