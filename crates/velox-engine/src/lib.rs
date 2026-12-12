@@ -24,7 +24,7 @@ use store::{ContextStore, Pinner};
 
 use spec::{DFlashDrafter, Drafter, MtpDrafter};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -512,6 +512,8 @@ struct Core<B: Backend> {
     b: B,
     model: Qwen35Text<B>,
     vision: Option<Qwen35Vision<B>>,
+    /// Vision embeddings of recent scoring-window images (see [`WindowImageCache`]).
+    window_images: Mutex<WindowImageCache<B::Buffer>>,
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
     clip: Option<Clip<B>>,
@@ -1137,7 +1139,7 @@ struct Scoring {
 /// The [`WindowMedia`] of a scoring job's windows from `encode_window_images`' buffers.
 fn window_media<'a, Buf>(
     s: &'a Scoring,
-    bufs: &'a [Buf],
+    bufs: &'a [Arc<Buf>],
     at: &[Option<(usize, usize)>],
 ) -> Vec<Option<WindowMedia<'a, Buf>>> {
     s.media
@@ -1145,7 +1147,7 @@ fn window_media<'a, Buf>(
         .zip(at)
         .map(|(m, at)| match (m, at) {
             (Some(m), Some((bi, off))) => Some(WindowMedia {
-                embeds: &bufs[*bi],
+                embeds: &*bufs[*bi],
                 row_offset: *off,
                 start: m.start,
                 rows: m.len,
@@ -1154,6 +1156,91 @@ fn window_media<'a, Buf>(
             _ => None,
         })
         .collect()
+}
+
+/// Vision embeddings of recent scoring-window images (System One `each_image`), by content hash
+/// and patch grid: each question of a request judges FG-CLIP's top images of the same set, so
+/// most images come back within a request, and a client asking about the same images again
+/// encodes none. Each entry is its own device buffer (the image's rows copied out of its
+/// `encode_many` call), so the bytes counted are the bytes held. Least recently used out first
+/// past `VELOX_WINDOW_IMAGE_CACHE_MB` (default 128; 0 turns the cache off); entries unused for
+/// `VELOX_WINDOW_IMAGE_CACHE_TTL_S` (default 600) are dropped, by the idle worker too, so an
+/// idle server gives the memory back.
+struct WindowImageCache<Buf> {
+    /// (buffer, bytes, last use) by (hash, grid_h, grid_w).
+    entries: HashMap<(u64, usize, usize), (Arc<Buf>, usize, Instant)>,
+    bytes: usize,
+}
+
+impl<Buf> Default for WindowImageCache<Buf> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), bytes: 0 }
+    }
+}
+
+impl<Buf> WindowImageCache<Buf> {
+    fn budget() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| env_count_or("VELOX_WINDOW_IMAGE_CACHE_MB", 128) << 20)
+    }
+
+    fn ttl() -> Duration {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Duration::from_secs(*N.get_or_init(|| env_count_or("VELOX_WINDOW_IMAGE_CACHE_TTL_S", 600) as u64))
+    }
+
+    fn get(&mut self, key: (u64, usize, usize)) -> Option<Arc<Buf>> {
+        self.entries.get_mut(&key).map(|e| {
+            e.2 = Instant::now();
+            e.0.clone()
+        })
+    }
+
+    fn put(&mut self, key: (u64, usize, usize), buf: Arc<Buf>, bytes: usize) {
+        let budget = Self::budget();
+        if bytes > budget {
+            return;
+        }
+        if let Some(old) = self.entries.insert(key, (buf, bytes, Instant::now())) {
+            self.bytes -= old.1;
+        }
+        self.bytes += bytes;
+        while self.bytes > budget {
+            let Some((&k, _)) = self.entries.iter().min_by_key(|(_, e)| e.2) else { break };
+            let e = self.entries.remove(&k).expect("found above");
+            self.bytes -= e.1;
+        }
+    }
+
+    /// Drops the entries unused for the TTL; the next time one lapses, if any is left.
+    fn sweep(&mut self) -> Option<Instant> {
+        let ttl = Self::ttl();
+        let now = Instant::now();
+        let before = self.entries.len();
+        let mut freed = 0;
+        self.entries.retain(|_, e| {
+            let keep = now.duration_since(e.2) < ttl;
+            if !keep {
+                freed += e.1;
+            }
+            keep
+        });
+        self.bytes -= freed;
+        if self.entries.len() < before && std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            eprintln!(
+                "[score] window image cache: {} idle image(s) dropped ({:.1} MB), {} left",
+                before - self.entries.len(),
+                freed as f64 / 1048576.0,
+                self.entries.len()
+            );
+        }
+        self.entries.values().map(|e| e.2 + ttl).min()
+    }
+}
+
+/// `name` as a count, else `default`.
+fn env_count_or(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// The image of a scoring window: `images[image]` of the job, its placeholders at window tokens
@@ -1585,6 +1672,7 @@ where
             b,
             model,
             vision,
+            window_images: Mutex::new(WindowImageCache::default()),
             dflash,
             clip,
             embed,
@@ -2608,8 +2696,14 @@ impl<B: Backend> Core<B> {
                     send_slot_answers(&mut outbox);
                     let q = queue.jobs.lock().expect("queue lock");
                     // Woken for the next hold expiry too, so a lapsed hold is released (and
-                    // reported) on time while no request comes.
-                    match slots.next_deadline() {
+                    // reported) on time while no request comes, and for the window image cache's
+                    // next lapse, so an idle server frees it.
+                    let lapse = self.window_images.lock().expect("window image cache lock").sweep();
+                    let next = match (slots.next_deadline(), lapse) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    match next {
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
                             let _q = queue
@@ -4389,8 +4483,8 @@ impl<B: Backend> Core<B> {
         images: &[ImagePatches],
         lane: usize,
         t0: Instant,
-    ) -> Result<(Vec<B::Buffer>, Vec<Option<(usize, usize)>>), CoreError> {
-        let mut bufs: Vec<B::Buffer> = Vec::new();
+    ) -> Result<(Vec<Arc<B::Buffer>>, Vec<Option<(usize, usize)>>), CoreError> {
+        let mut bufs: Vec<Arc<B::Buffer>> = Vec::new();
         let mut at: Vec<Option<(usize, usize)>> = vec![None; s.media.len()];
         if !s.media.iter().any(Option::is_some) {
             return Ok((bufs, at));
@@ -4400,35 +4494,66 @@ impl<B: Backend> Core<B> {
             .as_ref()
             .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
         let limit = vision.capacity().min(window_vision_patches());
-        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+        let mut cache = self.window_images.lock().expect("window image cache lock");
+        cache.sweep();
+        let caching = WindowImageCache::<B::Buffer>::budget() > 0;
+        // Cached images first; the others once each (windows sharing an image share its rows),
+        // grouped by grid.
+        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<(u64, usize, usize)>> =
             std::collections::BTreeMap::new();
+        let mut waiting: HashMap<(u64, usize, usize), Vec<usize>> = HashMap::new();
+        let mut hits = 0usize;
         for (wi, m) in s.media.iter().enumerate() {
-            if let Some(m) = m {
-                let img = &images[m.image];
-                groups.entry((img.grid_h, img.grid_w)).or_default().push(wi);
+            let Some(m) = m else { continue };
+            let img = &images[m.image];
+            let key = (img.hash, img.grid_h, img.grid_w);
+            if let Some(buf) = cache.get(key) {
+                at[wi] = Some((bufs.len(), 0));
+                bufs.push(buf);
+                hits += 1;
+                continue;
             }
+            let ws = waiting.entry(key).or_default();
+            if ws.is_empty() {
+                groups.entry((img.grid_h, img.grid_w)).or_default().push(key);
+            }
+            ws.push(wi);
         }
         let mut calls = 0usize;
-        for ((gh, gw), wins) in groups {
+        let mut encoded = 0usize;
+        for ((gh, gw), keys) in groups {
             let per = (limit / (gh * gw)).max(1);
-            for chunk in wins.chunks(per) {
+            for chunk in keys.chunks(per) {
                 let mut patches = Vec::new();
-                for &wi in chunk {
+                for key in chunk {
+                    let wi = waiting[key][0];
                     let m = s.media[wi].as_ref().expect("grouped above");
                     patches.extend_from_slice(&images[m.image].data);
                 }
                 let rows_each = gh * gw / 4;
-                for (k, &wi) in chunk.iter().enumerate() {
-                    at[wi] = Some((bufs.len(), k * rows_each));
+                let buf = Arc::new(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                let each = self.b.len(&buf) / chunk.len();
+                for (k, key) in chunk.iter().enumerate() {
+                    for &wi in &waiting[key] {
+                        at[wi] = Some((bufs.len(), k * rows_each));
+                    }
+                    if caching {
+                        // Its own buffer: the cache holds exactly what it counts.
+                        let mut own = self.b.alloc(each)?;
+                        self.b.copy(&buf, k * each, &mut own, 0, each)?;
+                        cache.put(*key, Arc::new(own), each * 4);
+                    }
                 }
-                bufs.push(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                bufs.push(buf);
                 calls += 1;
+                encoded += chunk.len();
             }
         }
+        drop(cache);
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             let _ = self.b.synchronize();
             eprintln!(
-                "[score] lane {lane} encoded {} window image(s) in {calls} call(s), {:.1} ms",
+                "[score] lane {lane} {} window image(s): {hits} cached, {encoded} encoded in {calls} call(s), {:.1} ms",
                 at.iter().filter(|e| e.is_some()).count(),
                 t0.elapsed().as_secs_f64() * 1e3
             );
@@ -4859,68 +4984,109 @@ impl<B: Backend> Core<B> {
             // to fit in one pass: however many there are, they take far fewer weight reads than
             // prefilling every question whole.
             if fork > 0 && (text || imaged) && longest <= self.score_cap {
-                let mut candidates: Vec<u32> = Vec::new();
-                let mut answers = Vec::new();
-                for &i in &plain {
-                    let cols = qs[i]
-                        .candidates
-                        .iter()
-                        .map(|c| match candidates.iter().position(|x| x == c) {
-                            Some(j) => j,
-                            None => {
-                                candidates.push(*c);
-                                candidates.len() - 1
-                            }
-                        })
-                        .collect();
-                    answers.push((i, cols));
-                }
-                let windows = plain
-                    .iter()
-                    .map(|&i| qs[i].p.ids[fork..].to_vec())
-                    .collect();
-                let q = &qs[plain[0]];
-                if imaged {
-                    // The prefix is text (positions equal indices); the job's images are the
-                    // windows', one each, in window order.
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: None,
-                        rope_delta: 0,
-                        runs: Vec::new(),
-                    };
-                    let mut images = Vec::with_capacity(plain.len());
-                    let mut media = Vec::with_capacity(plain.len());
+                // each_image over several questions: one job per question (the prompts that share
+                // everything before their image), so a job's prefix holds its question and scale
+                // and its windows only the image and the answer format, instead of every window
+                // repeating its question after the request's shared state. The jobs run one after
+                // another from the state's checkpoint (`fork` below).
+                let groups: Vec<Vec<usize>> = if imaged {
+                    let mut gs: Vec<Vec<usize>> = Vec::new();
                     for &i in &plain {
-                        let run = one_image(i).expect("checked above");
-                        let all = qs[i]
-                            .p
-                            .positions
-                            .as_ref()
-                            .expect("a prompt with an image has MRoPE positions");
-                        media.push(Some(WindowImage {
-                            image: images.len(),
-                            start: run.start - fork,
-                            len: run.len,
-                            positions: all[fork..].to_vec(),
-                        }));
-                        images.push(qs[i].images[run.image].clone());
+                        let head = one_image(i).expect("checked above").start;
+                        let same = |g: &Vec<usize>| {
+                            let h = one_image(g[0]).expect("checked above").start;
+                            h == head && qs[g[0]].p.keys[..h] == qs[i].p.keys[..head]
+                        };
+                        match gs.iter_mut().find(|g| same(g)) {
+                            Some(g) => g.push(i),
+                            None => gs.push(vec![i]),
+                        }
                     }
-                    let mut job = score_job(p, images, candidates, windows);
-                    if let Some(s) = job.score.as_mut() {
-                        s.media = media;
+                    if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
+                        gs
+                    } else {
+                        vec![plain.clone()]
                     }
-                    plan.push((job, answers));
                 } else {
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
-                        rope_delta: q.p.rope_delta,
-                        runs: q.p.runs.clone(),
+                    vec![plain.clone()]
+                };
+                for group in &groups {
+                    let group = &group[..];
+                    let gfork = if groups.len() > 1 {
+                        group
+                            .iter()
+                            .map(|&i| {
+                                common_prefix(&qs[group[0]].p.keys, &qs[i].p.keys)
+                                    .min(one_image(i).expect("checked above").start)
+                            })
+                            .min()
+                            .unwrap_or(fork)
+                    } else {
+                        fork
                     };
-                    plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    let mut candidates: Vec<u32> = Vec::new();
+                    let mut answers = Vec::new();
+                    for &i in group {
+                        let cols = qs[i]
+                            .candidates
+                            .iter()
+                            .map(|c| match candidates.iter().position(|x| x == c) {
+                                Some(j) => j,
+                                None => {
+                                    candidates.push(*c);
+                                    candidates.len() - 1
+                                }
+                            })
+                            .collect();
+                        answers.push((i, cols));
+                    }
+                    let windows = group
+                        .iter()
+                        .map(|&i| qs[i].p.ids[gfork..].to_vec())
+                        .collect();
+                    let q = &qs[group[0]];
+                    if imaged {
+                        // The prefix is text (positions equal indices); the job's images are the
+                        // windows', one each, in window order.
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: None,
+                            rope_delta: 0,
+                            runs: Vec::new(),
+                        };
+                        let mut images = Vec::with_capacity(group.len());
+                        let mut media = Vec::with_capacity(group.len());
+                        for &i in group {
+                            let run = one_image(i).expect("checked above");
+                            let all = qs[i]
+                                .p
+                                .positions
+                                .as_ref()
+                                .expect("a prompt with an image has MRoPE positions");
+                            media.push(Some(WindowImage {
+                                image: images.len(),
+                                start: run.start - gfork,
+                                len: run.len,
+                                positions: all[gfork..].to_vec(),
+                            }));
+                            images.push(qs[i].images[run.image].clone());
+                        }
+                        let mut job = score_job(p, images, candidates, windows);
+                        if let Some(s) = job.score.as_mut() {
+                            s.media = media;
+                        }
+                        plan.push((job, answers));
+                    } else {
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: q.p.positions.as_ref().map(|v| v[..gfork].to_vec()),
+                            rope_delta: q.p.rope_delta,
+                            runs: q.p.runs.clone(),
+                        };
+                        plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    }
                 }
                 batched = true;
             }
@@ -6009,6 +6175,27 @@ mod tests {
         assert_eq!(min_systemone_layers(64, false), MIN_SYSTEMONE_LAYERS);
         // Qwen4-35B-A3B (40 layers): no early exit, only its full depth.
         assert_eq!(min_systemone_layers(40, true), 40);
+    }
+
+    #[test]
+    fn window_image_cache_keeps_its_budget_and_returns_hits() {
+        let mut c: WindowImageCache<u8> = WindowImageCache::default();
+        let mb = 1 << 20;
+        let budget = WindowImageCache::<u8>::budget();
+        for i in 0..(budget / mb + 4) as u64 {
+            c.put((i, 16, 16), Arc::new(0), mb);
+        }
+        assert!(c.bytes <= budget);
+        assert_eq!(c.bytes, c.entries.len() * mb);
+        // The oldest went first; the newest is a hit.
+        assert!(c.get((0, 16, 16)).is_none());
+        let last = (budget / mb + 3) as u64;
+        assert!(c.get((last, 16, 16)).is_some());
+        // Same hash, other grid: another entry.
+        assert!(c.get((last, 32, 32)).is_none());
+        // Nothing lapses within the TTL.
+        assert!(c.sweep().is_some());
+        assert_eq!(c.bytes, c.entries.len() * mb);
     }
 
     #[test]

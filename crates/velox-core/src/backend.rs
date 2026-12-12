@@ -3533,6 +3533,27 @@ pub trait Backend {
         scratch: &mut Self::Buffer,
         shape: QsaSelectShape,
     ) -> Result<()>;
+    /// [`Self::qsa_select`] of scoring windows: the `shape.tokens` queries are `tokens / wlen`
+    /// windows of `wlen`, each at logical positions `pos0 ..` after the same prefix, as if it were
+    /// the only one. Window `w`'s own rows sit `w * wshift` rows (a whole number of blocks, at
+    /// least `wlen`) past their logical positions, its pooled blocks `w * wshift / ratio` blocks
+    /// past theirs; positions before `pos0` are shared. The selected positions are physical.
+    /// `scratch` holds at least `tokens * ((pos0 + wlen) / ratio)` slots. Eager only; backends
+    /// without it say Unsupported and callers attend one window at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_windows(
+        &self,
+        q: &Self::Buffer,
+        pooled: &Self::Buffer,
+        sel: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        shape: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        let _ = (q, pooled, sel, scratch, shape, wlen, wshift);
+        Err(Error::Unsupported("qsa_select_windows".into()))
+    }
     /// [`Self::attention`] in which token `t` attends only to the cache positions listed in
     /// `sel[t·sel_len ..][.. sel_len]` (i32 bits; negative entries are skipped), each below
     /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_sparse_precision`] reports for
