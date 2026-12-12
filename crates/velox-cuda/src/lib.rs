@@ -1885,6 +1885,7 @@ pub trait CudaKernels: Send + Sync {
         _y: &mut CudaBuffer,
         _scratch: &mut CudaBuffer,
         _route: MoeRouteShape,
+        _counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
         Err(Error::Unsupported("moe_route_experts_shared".into()))
     }
@@ -3568,15 +3569,16 @@ impl Backend for CudaBackend {
         y: &mut CudaBuffer,
         scratch: &mut CudaBuffer,
         route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
         if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
-            self.moe_route(logits, ids, weights, None, route)?;
+            self.moe_route(logits, ids, weights, counts, route)?;
             return self.moe_experts_shared(
                 x, ids, weights, bank, shared, y, scratch, route.rows, route.k,
             );
         }
         let (rows, k) = (route.rows, route.k);
-        check::moe_route(logits.len, ids.len, weights.len, None, &route)?;
+        check::moe_route(logits.len, ids.len, weights.len, counts.as_ref().map(|c| c.len), &route)?;
         let bufs = (bank.records.len, bank.slots.len, bank.map.len);
         check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
         let s = &shared.shape;
@@ -3595,7 +3597,7 @@ impl Backend for CudaBackend {
         }
         self.timed("moe_route_experts_shared", || {
             self.kernels.moe_route_experts_shared(
-                x, logits, ids, weights, bank, shared, y, scratch, route,
+                x, logits, ids, weights, bank, shared, y, scratch, route, counts,
             )
         })
     }
@@ -3822,6 +3824,7 @@ impl Backend for CudaBackend {
     }
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer> {
+        alloc_trace(len);
         CudaBuffer::new(len)
     }
 
@@ -4121,6 +4124,69 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.timed("argmax_to", || {
             portable::argmax_to(x, limit, dst, dst_offset)
+        })
+    }
+
+    fn argmax_rows_to(
+        &self,
+        x: &CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.timed("argmax_rows_to", || {
+            portable::argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
+
+    fn sample_to(
+        &self,
+        x: &CudaBuffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        check::sample_to(x.len, limit, k, dst.len, dst_offset)?;
+        if temperature <= 0.0 || k == 1 {
+            return self.argmax_to(x, limit, dst, dst_offset);
+        }
+        // Seed and counter are staged per call: a replayed graph samples with the new ones.
+        let mut sc = [0u8; 16];
+        sc[..8].copy_from_slice(&seed.to_le_bytes());
+        sc[8..].copy_from_slice(&counter.to_le_bytes());
+        self.staged("sample_to", || {
+            let p = stage(&sc)?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::sample_to(x, limit, k, temperature, p, dst, dst_offset)
+        })
+    }
+
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut CudaBuffer,
+        len: usize,
+        ids: &CudaBuffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        // The id count is staged per call (it grows every frame under one recorded graph).
+        let n = i32::try_from(count)
+            .map_err(|_| Error::Shape(format!("repetition_penalty_ids: count {count}")))?;
+        self.staged("repetition_penalty_ids", || {
+            let p = stage(&n.to_le_bytes())?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::repetition_penalty_ids(x, len, ids, offset, count, p, penalty)
         })
     }
 
@@ -4936,4 +5002,24 @@ mod graph_key_tests {
         g.slot_for(bucket(2), bucket(2)).unwrap();
         assert_eq!((g.adoptions, g.next), (0, 2));
     }
+}
+
+/// `VELOX_ALLOC_TRACE`: device allocations of 8 MiB and more to stderr with the velox frames
+/// that asked for them (memory accounting; off by default).
+fn alloc_trace(len: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VELOX_ALLOC_TRACE").is_some()) || len * 4 < (8 << 20) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = bt
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            (l.contains("velox_models::") || l.contains("velox_engine::") || l.contains("velox_cli::"))
+                && !l.starts_with("at ")
+        })
+        .take(4)
+        .collect();
+    eprintln!("alloc {:8.1} MiB  {}", (len * 4) as f64 / (1 << 20) as f64, frames.join(" <- "));
 }

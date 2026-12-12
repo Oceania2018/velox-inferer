@@ -125,7 +125,10 @@ impl Qwen4Config {
                 .map(|a| a.iter().filter_map(Value::as_u64).collect())
                 .ok_or_else(|| Error::Config(format!("GGUF has no array {}", key(k))))
         };
-        let n = u("block_count")?;
+        // Qwen4-35B-A3B GGUFs count their MTP block (`blk.{n}.nextn.*`) in block_count.
+        let n = u("block_count")?
+            .checked_sub(u("nextn_predict_layers").unwrap_or(0))
+            .ok_or_else(|| Error::Config("nextn_predict_layers exceeds block_count".into()))?;
         let interval = u("full_attention_interval").unwrap_or(4);
         let layers: Vec<LayerKind> = (0..n)
             .map(|i| {

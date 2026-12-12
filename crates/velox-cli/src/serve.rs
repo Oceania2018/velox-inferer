@@ -88,13 +88,11 @@ where
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
         // replay, 1024 -> 2048: prefill p50 1.40 -> 1.19 s, decode 128 -> 122 tok/s (fewer expert
         // slots), end to end 2.34 -> 2.08 s; 3072 and 4096 lose more slots than they save.
-        // Qwen4-35B-A3B (experts on the device): 4096, as NInfer runs it. Twice the tokens per
-        // expert tile; a cold 32K prefill 1,363 -> 1,290 ms.
+        // Qwen4-35B-A3B: 2048 too. 4096 (as NInfer runs it) prefills 16K at 13.1K vs 12.5K tok/s
+        // on the laptop 24g, but its scratch leaves no room for a full 64K attention pool.
         chunk: a.parse(
             "prefill-chunk",
-            if cfg.qwen4.is_some() {
-                4096
-            } else if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
+            if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
                 2048
             } else {
                 512
@@ -146,6 +144,13 @@ where
         // --graph-mib N (default 256): device memory recorded CUDA graphs may hold (a 6-way
         // stress run of production sessions recorded 129 graphs in 0.15 GB).
         graph_budget: a.parse::<usize>("graph-mib", 256)? << 20,
+        // --kv-contexts N (default 2): with experts in system RAM and --expert-slots auto, the
+        // attention pool keeps room for N full-length contexts; every other byte holds experts.
+        expert_kv_contexts: if crate::generate::expert_slots_arg(a)?.is_none() {
+            a.parse("kv-contexts", 2)?
+        } else {
+            0
+        },
         // --ctx-lrfu-lambda F: LRFU decay per request of that store (0: LRU).
         lrfu_lambda: a.parse("ctx-lrfu-lambda", 0.1)?,
         // --ctx-pin-roots N (default 10; 0: off): the N most common roots (system prompts at
@@ -199,7 +204,7 @@ where
         // DFlash2 gains from 0.3; Qwen3.8-27B with DSpine (15 drafts) lost 37% decode on a CUA
         // session at 0.3, so it stays opt-in.
         draft_tau: a.parse("draft-tau", 0.0f32)?,
-        kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?,
+        kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
         // System One rank candidates scored per forward pass, at most 256.
         score_rows: match a.parse("score-branch-rows", 100)? {

@@ -39,6 +39,7 @@ pub enum Op {
     LinearSwiglu,
     EmbedFrom,
     ArgmaxTo,
+    ArgmaxRowsTo,
     RmsNormGroups,
     Silu,
     HcMix,
@@ -72,6 +73,8 @@ pub enum Op {
     RmsNormSigmoidGated,
     NormRope,
     SnakeBeta,
+    SampleTo,
+    RepetitionPenaltyIds,
 }
 
 impl Op {
@@ -108,6 +111,7 @@ impl Op {
         Op::LinearSwiglu,
         Op::EmbedFrom,
         Op::ArgmaxTo,
+        Op::ArgmaxRowsTo,
         Op::RmsNormGroups,
         Op::Silu,
         Op::HcMix,
@@ -141,6 +145,8 @@ impl Op {
         Op::RmsNormSigmoidGated,
         Op::NormRope,
         Op::SnakeBeta,
+        Op::SampleTo,
+        Op::RepetitionPenaltyIds,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -177,6 +183,7 @@ impl Op {
             Op::LinearSwiglu => "linear_swiglu",
             Op::EmbedFrom => "embed_from",
             Op::ArgmaxTo => "argmax_to",
+            Op::ArgmaxRowsTo => "argmax_rows_to",
             Op::RmsNormGroups => "rms_norm_groups",
             Op::Silu => "silu",
             Op::HcMix => "hc_mix",
@@ -210,6 +217,8 @@ impl Op {
             Op::RmsNormSigmoidGated => "rms_norm_sigmoid_gated",
             Op::NormRope => "norm_rope",
             Op::SnakeBeta => "snake_beta",
+            Op::SampleTo => "sample_to",
+            Op::RepetitionPenaltyIds => "repetition_penalty_ids",
         }
     }
 }
