@@ -10,8 +10,9 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, MoeSharedDown,
-    NormKind, QsaPoolShape, QsaSelectShape, RowGateShape, VitLayer, VitShape, WeightView,
+    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape,
+    MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, RowGateShape, VitLayer, VitShape,
+    WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -2047,6 +2048,21 @@ fn or_fallback(r: Result<()>, fallback: impl FnOnce() -> Result<()>) -> Result<(
 }
 
 impl Rtx5090Kernels {
+    /// A part `linears` quantizes through the one shared FP8 pass at prefill widths
+    /// (velox_5090_linears_a8): a whole destination of an FP8-row weight under FP8 row activations
+    /// that no other path in `linears` takes.
+    fn a8_shared_part(&self, p: &LinearPart<'_, CudaBuffer>, ld: usize, m: usize) -> bool {
+        let w = &p.w;
+        p.col == 0
+            && w.rows == ld
+            && w.format == WeightFormat::Fp8RowBf16
+            && q8_format(w, m).is_none()
+            && rs_shared(w, m).is_none()
+            && ggml_mmvq(w, m).is_none()
+            && !bf16_skinny(w, m)
+            && matches!(self.linear_act(w, m), ActQuant::Fp8Row)
+    }
+
     /// The prefill hyper-connection pre-mix's first half (velox_5090_hc_lo_a8): write-back, norm,
     /// E4M3 codes and bf16 inject logits in one pass, then down from those codes into `lo` (before
     /// SiLU). `write_xn` false: `xn` receives the per-stream inverse norms `[rows, streams]` in place
@@ -3736,7 +3752,15 @@ impl CudaKernels for Rtx5090Kernels {
             || parts()
                 .filter(|(p, _)| stream_group(self.linear_act(&p.w, m), &p.w, m))
                 .count()
-                > 1;
+                > 1
+            // Whole FP8-row projections of one K at prefill widths: one quantization of x for all
+            // of them (velox_5090_linears_a8). Without this a call made only of such parts (a
+            // Qwen4 attention layer's q, gate, k, v and index projections; a GDN layer's qkv and
+            // z) went through linears_composed, which quantized x once per part.
+            || (m > A8_SHARED_MIN_M && {
+                let mut a8 = parts().filter(|(p, ld)| self.a8_shared_part(p, *ld, m));
+                a8.next().is_some_and(|(first, _)| a8.any(|(p, _)| p.w.k == first.w.k))
+            });
         let ranges = parts().any(|(p, ld)| !linear_part_whole(p, ld));
         (shared || ranges)
             && parts().all(|(p, ld)| {
@@ -3935,14 +3959,7 @@ impl CudaKernels for Rtx5090Kernels {
                 for (pi, p) in d.parts.iter().enumerate() {
                     let w = &p.w;
                     if a4_done.contains(&(di, pi))
-                        || q8_format(w, m).is_some()
-                        || rs_shared(w, m).is_some()
-                        || ggml_mmvq(w, m).is_some()
-                        || bf16_skinny(w, m)
-                        || p.col != 0
-                        || w.rows != ld
-                        || w.format != WeightFormat::Fp8RowBf16
-                        || !matches!(self.linear_act(w, m), ActQuant::Fp8Row)
+                        || !self.a8_shared_part(p, ld, m)
                         || *a8_k.get_or_insert(w.k) != w.k
                         || a8.len() == 8
                     {
