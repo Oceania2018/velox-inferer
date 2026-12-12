@@ -188,6 +188,10 @@ using Wide = Cfg<4, 2, 4, 3, 2, 8>;
 using Big = Cfg<2, 4, 4, 3, 2>;
 // Narrow outputs at prefill widths (HC down: 256 rows): 64 x 64 tiles fill the SMs.
 using Mid64 = Cfg<2, 2, 2, 3, 2, 4>;
+// HC down at prefill widths: 64 x 128 tiles over 8 warps, so each activation tile feeds twice the
+// weight rows (k-steps of every output in order, as Mid64: bit-identical). bench-hc t = 6576,
+// hc_premix_bf16r 480 -> 462 us; 64 x 128 on 4 warps and 64 x 64 on 8 warps gained less.
+using Mid128 = Cfg<2, 4, 2, 3, 2, 4>;
 // Skinny m (decode, verify, drafts) is weight-streaming: 64 rows per block, 128 contiguous bytes
 // per row per stage and four stages measured best on the RTX 5090 (m = 8: lm_head 1.05 -> 1.53
 // TB/s, MLP gate|up 0.96 -> 1.29 TB/s).
@@ -915,6 +919,11 @@ int m_tile(int m, int rows) {
     return use_wide(m, rows) ? Wide::BM : Big::BM;
 }
 
+// Plain FP8 GEMMs with K <= 1024 at prefill widths (the Qwen4 shared expert's down, K = 512) take
+// Big tiles: Wide's 256-token tiles leave too few k-steps to fill its pipeline. Each output's
+// k-steps run in order either way (bit-identical); cold 32K Qwen4 prefill about -3 ms.
+bool short_k(long long k) { return k <= 1024; }
+
 template <class C, int KIND, bool SW = false>
 int launch_cfg(GemmArgs p) {
     static bool configured = false;
@@ -1378,7 +1387,7 @@ VELOX_API int velox_5090_linear_a8(const float* x, int m, const uint8_t* w, long
                static_cast<int>(k), 1.0f, 0, y};
     p.m_pad = m_pad;
     if (tma_enabled() && m > kSmallMaxM) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     return launch_gemm<kFp8>(p);
@@ -1406,7 +1415,7 @@ VELOX_API int velox_5090_linear_a8_gate(const float* x, int m, const uint8_t* w,
     p.rg_off = goff;
     p.rg_stride = gstride;
     if (tma_enabled()) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     return launch_gemm<kFp8>(p);
@@ -1652,14 +1661,14 @@ VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, c
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
     p.m_pad = m_pad;
-    // Down has 256 rows: 64 x 64 tiles fill the SMs (m = 4096: 256 blocks; Big's 128 x 128 gave
-    // 64), same accumulation order (bit-identical), 59 -> 48 us. VELOX_HC_DOWN_BIG=1: the old tiles.
+    // Down has 256 rows: 64-token tiles fill the SMs (m = 4096: 128 blocks of Mid128; Big's
+    // 128 x 128 gave 64), same accumulation order (bit-identical). VELOX_HC_DOWN_BIG=1: Big.
     static const bool big = [] {
         const char* e = getenv("VELOX_HC_DOWN_BIG");
         return e != nullptr && e[0] == '1';
     }();
     if (tma_enabled()) {
-        const int e = !big && drows <= 512 ? launch_tma<Mid64, kFp8, false>(p)
+        const int e = !big && drows <= 512 ? launch_tma<Mid128, kFp8, false>(p)
                       : mt == Wide::BM     ? launch_tma<Wide, kFp8, false>(p)
                                            : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
@@ -1939,7 +1948,7 @@ int gated_linear_a8(const T* x, const float* weight, const T* gate, int m, int h
     GemmArgs p{buf, nullptr, row_scale, w, parent_rows, row_begin, rows, m, k, k, 1.0f, 0, y};
     p.m_pad = m_pad;
     if (tma_enabled()) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     const int e = launch_gemm<kFp8>(p);
