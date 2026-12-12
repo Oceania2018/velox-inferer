@@ -146,37 +146,46 @@ fn gdn_projections<'w, B: Backend>(
     (ab, ab_y): (&Runs, &mut B::Buffer),
     scratch: &mut B::Buffer,
     t: usize,
-) -> Result<()>
+    bf16: bool,
+) -> Result<bool>
 where
     B::Buffer: 'w,
 {
     let (qkv_parts, ab_parts) = (run_parts(&view, qkv), run_parts(&view, ab));
     let z_parts = [LinearPart { w: view(z), col: 0 }];
     let (qkv_ld, ab_ld) = (qkv.rows(), ab.rows());
-    b.linears(
-        h,
-        hb,
-        hq,
-        &mut [
-            LinearDst {
-                y: qkv_y,
-                ld: qkv_ld,
-                parts: &qkv_parts,
-            },
-            LinearDst {
-                y: z_y,
-                ld: z.rows,
-                parts: &z_parts,
-            },
-            LinearDst {
-                y: ab_y,
-                ld: ab_ld,
-                parts: &ab_parts,
-            },
-        ],
-        scratch,
-        t,
-    )
+    let mut dsts = [
+        LinearDst {
+            y: qkv_y,
+            ld: qkv_ld,
+            parts: &qkv_parts,
+        },
+        LinearDst {
+            y: z_y,
+            ld: z.rows,
+            parts: &z_parts,
+        },
+        LinearDst {
+            y: ab_y,
+            ld: ab_ld,
+            parts: &ab_parts,
+        },
+    ];
+    if bf16 {
+        // qkv (bit 0) and z (bit 1) as bf16 for the bf16 GDN prefill path; ab stays f32. Widths
+        // whose projections are not FP8-row GEMMs are refused before any launch: f32 below.
+        let (bf, rest) = dsts.split_at_mut(2);
+        match b.linears_bf16(h, bf, 0b011, t) {
+            Ok(()) => {
+                b.linears(h, hb, hq, rest, scratch, t)?;
+                return Ok(true);
+            }
+            Err(Error::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    b.linears(h, hb, hq, &mut dsts, scratch, t)?;
+    Ok(false)
 }
 
 /// `x += y; h = norm(x)` (the residual add fused with the next norm), also into `h`'s int8 twin
@@ -1854,6 +1863,7 @@ impl<B: Backend> Qwen35Text<B> {
                                 (ab, &mut *ab_buf),
                                 &mut ws.conv_out,
                                 t,
+                                false,
                             )?;
                         }
                     }
@@ -3679,6 +3689,7 @@ impl<B: Backend> Qwen35Text<B> {
                                     (ab, &mut *ab_buf),
                                     &mut ws.conv_out,
                                     t,
+                                    false,
                                 )?;
                             }
                         }
