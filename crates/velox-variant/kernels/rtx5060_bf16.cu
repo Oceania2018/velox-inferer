@@ -148,11 +148,13 @@ __global__ void __launch_bounds__(kThreads)
 // mma sequence per output as bf16_gemm_kernel, so the results are bit-identical.
 constexpr int kTAPad = 8;
 
-template <int BM, int NT, int S = 2, int MI = 1>
+template <int BM, int NT, int S = 2, int MI = 1, bool CVT = false>
 struct TallCfg {
     static constexpr int WM = BM / 16 / MI, WN = 8 / WM, N = WN * NT * 8;
     static constexpr int A_BYTES = BM * (kBK + kTAPad) * 4, B_BYTES = N * (kBK + kPad) * 2;
-    static constexpr int STAGE = A_BYTES + B_BYTES, SMEM = S * STAGE;
+    // CVT: the stage's activations rounded to bf16 once per block (all warps then ldmatrix them).
+    static constexpr int ABF_BYTES = CVT ? BM * (kBK + kPad) * 2 : 0;
+    static constexpr int STAGE = A_BYTES + B_BYTES, SMEM = S * STAGE + ABF_BYTES;
 };
 
 __device__ __forceinline__ void cp16_zfill(void* smem, const void* gmem, bool ok) {
@@ -171,11 +173,11 @@ __device__ __forceinline__ uint32_t pack_bf16(float2 v) {
 // KS = 2: blockIdx.y takes one half of K = 2048 (one 1024-value fold each) and adds its total into
 // y, zeroed first: 0 + a + b is the same float whichever half lands first, and equals the one-block
 // fold (0 + a) + b.
-template <int BM, int NT, int S, int KS, int MI>
+template <int BM, int NT, int S, int KS, int MI, bool CVT = false>
 __global__ void __launch_bounds__(kThreads)
     bf16_tall_kernel(const float* __restrict__ x, int m, const __nv_bfloat16* __restrict__ w, int k, int rows,
                      float* __restrict__ y, long long ldy) {
-    using C = TallCfg<BM, NT, S, MI>;
+    using C = TallCfg<BM, NT, S, MI, CVT>;
     constexpr int kTS = S;
     extern __shared__ __align__(16) unsigned char smem[];
     const int m0 = blockIdx.x * BM;
@@ -214,11 +216,24 @@ __global__ void __launch_bounds__(kThreads)
         cp_commit();
         float(*as)[kBK + kTAPad] = a_at(st % kTS);
         __nv_bfloat16(*bs)[kBK + kPad] = b_at(st % kTS);
+        __nv_bfloat16(*abf)[kBK + kPad] = reinterpret_cast<__nv_bfloat16(*)[kBK + kPad]>(smem + kTS * C::STAGE);
+        if (CVT) {
+            // The same RNE rounding each fragment applied, once per value.
+            for (int idx = threadIdx.x; idx < BM * (kBK / 2); idx += kThreads) {
+                const int r = idx / (kBK / 2), c = (idx % (kBK / 2)) * 2;
+                *reinterpret_cast<uint32_t*>(&abf[r][c]) = pack_bf16(*reinterpret_cast<const float2*>(&as[r][c]));
+            }
+            __syncthreads();
+        }
 #pragma unroll
         for (int kk = 0; kk < kBK; kk += 16) {
             uint32_t af[MI][4];
 #pragma unroll
             for (int i = 0; i < MI; ++i) {
+                if (CVT) {
+                    ldsm_x4(af[i], &abf[wm + i * 16 + (lane % 16)][kk + (lane / 16) * 8]);
+                    continue;
+                }
                 const int r = wm + i * 16 + g;
                 af[i][0] = pack_bf16(*reinterpret_cast<const float2*>(&as[r][kk + 2 * t]));
                 af[i][1] = pack_bf16(*reinterpret_cast<const float2*>(&as[r + 8][kk + 2 * t]));
@@ -276,10 +291,10 @@ __global__ void __launch_bounds__(kThreads)
         }
 }
 
-template <int BM, int NT, int S, int KS, int MI = 1>
+template <int BM, int NT, int S, int KS, int MI = 1, bool CVT = false>
 int launch_tall(const float* x, int m, const __nv_bfloat16* w, int k, int rows, float* y, long long ldy) {
-    using C = TallCfg<BM, NT, S, MI>;
-    static const cudaError_t attr = cudaFuncSetAttribute(bf16_tall_kernel<BM, NT, S, KS, MI>,
+    using C = TallCfg<BM, NT, S, MI, CVT>;
+    static const cudaError_t attr = cudaFuncSetAttribute(bf16_tall_kernel<BM, NT, S, KS, MI, CVT>,
                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
     if (attr != cudaSuccess) return static_cast<int>(attr);
     if (KS > 1) {
@@ -289,7 +304,7 @@ int launch_tall(const float* x, int m, const __nv_bfloat16* w, int k, int rows, 
         if (const cudaError_t e = cudaMemsetAsync(y, 0, static_cast<size_t>(m) * rows * sizeof(float)))
             return static_cast<int>(e);
     }
-    bf16_tall_kernel<BM, NT, S, KS, MI><<<dim3((m + BM - 1) / BM, KS), kThreads, C::SMEM>>>(x, m, w, k, rows, y, ldy);
+    bf16_tall_kernel<BM, NT, S, KS, MI, CVT><<<dim3((m + BM - 1) / BM, KS), kThreads, C::SMEM>>>(x, m, w, k, rows, y, ldy);
     return velox_launch_status();
 }
 
@@ -307,6 +322,16 @@ VELOX_API int velox_5060_linear_bf16_mma(const float* x, int m, const uint16_t* 
     const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k;
     if (m >= 3072 && rows > kBN && rows <= TallCfg<64, 9, 3, 2>::N && k <= (1 << 24) && ldy == rows) {
         const int ki = static_cast<int>(k);
+        // Once the 64-token blocks (two K halves each) no longer fit one wave, 128-token blocks
+        // that round the activations to bf16 once per stage (not per warp) run in one wave: same
+        // values, same mma sequence (bit-identical). RTX 5090, 257 x 2048: m = 6576 123 -> 110 us,
+        // 8220 143 -> 117 us; below about 5400 tokens the 64-token blocks stay faster.
+        static const int sms = [] {
+            int n = 0;
+            return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess ? n : 0;
+        }();
+        if (k == 2048 && sms > 0 && 2 * ((m + 63) / 64) > sms)
+            return launch_tall<128, 9, 2, 2, 4, true>(x, m, wb, ki, rows, y, ldy);
         return k == 2048 ? launch_tall<64, 9, 3, 2, 2>(x, m, wb, ki, rows, y, ldy)
                          : launch_tall<64, 9, 3, 1, 2>(x, m, wb, ki, rows, y, ldy);
     }
