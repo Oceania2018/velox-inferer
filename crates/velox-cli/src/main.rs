@@ -190,7 +190,7 @@ COMMANDS:
       --artifact <path>     .vi or .ninfer weights
       --port <n>            default 8010   --host <addr> default 0.0.0.0
       --model-id <id>       default: artifact metadata name
-      --chat-template <file> --max-context <n> (32768) --prefill-chunk <n> (512)
+      --chat-template <file> --max-context <n> (32768) --prefill-chunk <n>|auto (512; MoE 2048; auto: largest that leaves --kv-contexts full contexts)
       --ctx-checkpoints <n> (8) --enable-thinking true|false (false)
       --force-tool-call on|off (off)  requests offering tools answer with a tool call only
                             (a request with \"tool_preamble\": <tokens>|true writes up to that
