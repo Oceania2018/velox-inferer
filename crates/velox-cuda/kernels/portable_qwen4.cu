@@ -454,12 +454,15 @@ __device__ __forceinline__ float qsa_cache_at(const void* p, long long i, bool b
 template <bool BF16>
 __global__ void qsa_score_kernel(const float* __restrict__ q, const void* __restrict__ pooled,
                                  float* __restrict__ scores, int tokens, int heads, int dim, int pos0, int ratio,
-                                 long long poff, long long pstride, const long long* __restrict__ pp) {
+                                 long long poff, long long pstride, const long long* __restrict__ pp, int cap,
+                                 int stride) {
     if (pp != nullptr) {
         pos0 = static_cast<int>(pp[0]);
         pooled = reinterpret_cast<const void*>(pp[1]);
     }
-    const int nblocks = (pos0 + tokens) / ratio;
+    // cap >= 0 (scoring windows): only blocks below cap, rows `stride` apart.
+    const int nblocks = cap >= 0 ? cap : (pos0 + tokens) / ratio;
+    if (cap < 0) stride = nblocks;
     const long long n = static_cast<long long>(tokens) * nblocks;
     for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
@@ -473,7 +476,7 @@ __global__ void qsa_score_kernel(const float* __restrict__ q, const void* __rest
             for (int c = 0; c < dim; ++c) d += qh[c] * qsa_cache_at(pooled, pb + c, BF16);
             sum += fmaxf(d, 0.0f);
         }
-        scores[i] = sum / sqrtf(static_cast<float>(dim));
+        scores[static_cast<long long>(t) * stride + b] = sum / sqrtf(static_cast<float>(dim));
     }
 }
 
@@ -486,7 +489,7 @@ template <int H, bool BF16>
 __global__ void __launch_bounds__(kScoreThreads)
 qsa_score_tiled_kernel(const float* __restrict__ q, const void* __restrict__ pooled, float* __restrict__ scores,
                        int tokens, int dim, int pos0, int ratio, long long poff, long long pstride,
-                       const long long* __restrict__ pp) {
+                       const long long* __restrict__ pp, int cap, int stride) {
     constexpr int R = kScoreTT * H;
     __shared__ float qs[kScoreKC * (R + 1)];
     __shared__ float ps[kScoreKC * (kScoreTB + 1)];
@@ -494,11 +497,13 @@ qsa_score_tiled_kernel(const float* __restrict__ q, const void* __restrict__ poo
         pos0 = static_cast<int>(pp[0]);
         pooled = reinterpret_cast<const void*>(pp[1]);
     }
-    const int nblocks = (pos0 + tokens) / ratio;
+    // cap >= 0 (scoring windows): only blocks below cap, rows `stride` apart.
+    const int nblocks = cap >= 0 ? cap : (pos0 + tokens) / ratio;
+    if (cap < 0) stride = nblocks;
     const int t0 = blockIdx.y * kScoreTT, b0 = blockIdx.x * kScoreTB;
     const int t_last = min(t0 + kScoreTT, tokens) - 1;
     // Every block of this tile is past what its last query sees: nothing to score.
-    if (b0 >= (pos0 + t_last + 1) / ratio) return;
+    if (b0 >= min((pos0 + t_last + 1) / ratio, nblocks)) return;
     const int tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
     float acc[2][H][4];
 #pragma unroll
@@ -540,7 +545,7 @@ qsa_score_tiled_kernel(const float* __restrict__ q, const void* __restrict__ poo
     for (int i = 0; i < 2; ++i) {
         const int t = t0 + 2 * ty + i;
         if (t >= tokens) continue;
-        const int nc = (pos0 + t + 1) / ratio;
+        const int nc = min((pos0 + t + 1) / ratio, nblocks);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int b = b0 + tx + 16 * j;
@@ -548,39 +553,64 @@ qsa_score_tiled_kernel(const float* __restrict__ q, const void* __restrict__ poo
             float sum = 0.0f;
 #pragma unroll
             for (int h = 0; h < H; ++h) sum += fmaxf(acc[i][h][j], 0.0f);
-            scores[static_cast<long long>(t) * nblocks + b] = sum / norm;
+            scores[static_cast<long long>(t) * stride + b] = sum / norm;
         }
     }
 }
 
 template <bool BF16>
 int qsa_score_launch(const float* q, const void* pooled, float* scores, int tokens, int heads, int dim, int pos0,
-                     int ratio, long long poff, long long pstride, int grid_blocks, const long long* pp) {
+                     int ratio, long long poff, long long pstride, int grid_blocks, const long long* pp,
+                     int cap = -1, int stride = 0) {
     if (dim % kScoreKC == 0 && (heads == 1 || heads == 2 || heads == 4 || heads == 8)) {
         const dim3 grid((grid_blocks + kScoreTB - 1) / kScoreTB, (tokens + kScoreTT - 1) / kScoreTT);
         switch (heads) {
             case 1:
                 qsa_score_tiled_kernel<1, BF16><<<grid, kScoreThreads>>>(q, pooled, scores, tokens, dim, pos0, ratio,
-                                                                        poff, pstride, pp);
+                                                                        poff, pstride, pp, cap, stride);
                 break;
             case 2:
                 qsa_score_tiled_kernel<2, BF16><<<grid, kScoreThreads>>>(q, pooled, scores, tokens, dim, pos0, ratio,
-                                                                        poff, pstride, pp);
+                                                                        poff, pstride, pp, cap, stride);
                 break;
             case 4:
                 qsa_score_tiled_kernel<4, BF16><<<grid, kScoreThreads>>>(q, pooled, scores, tokens, dim, pos0, ratio,
-                                                                        poff, pstride, pp);
+                                                                        poff, pstride, pp, cap, stride);
                 break;
             default:
                 qsa_score_tiled_kernel<8, BF16><<<grid, kScoreThreads>>>(q, pooled, scores, tokens, dim, pos0, ratio,
-                                                                        poff, pstride, pp);
+                                                                        poff, pstride, pp, cap, stride);
         }
         return velox_launch_status();
     }
     const long long n = static_cast<long long>(tokens) * (grid_blocks > 0 ? grid_blocks : 1);
     qsa_score_kernel<BF16><<<velox_grid_1d(n, 256), 256>>>(q, pooled, scores, tokens, heads, dim, pos0, ratio, poff,
-                                                           pstride, pp);
+                                                           pstride, pp, cap, stride);
     return velox_launch_status();
+}
+
+// Scoring windows: scores[r][b] for the blocks b >= b0 window r / wlen completes itself (logical
+// block b is physical block b + (r / wlen) * wblocks), up to what query r sees.
+template <bool BF16>
+__global__ void qsa_score_win_kernel(const float* __restrict__ q, const void* __restrict__ pooled,
+                                     float* __restrict__ scores, int tokens, int heads, int dim, int pos0, int ratio,
+                                     long long poff, long long pstride, int wlen, int wblocks, int stride) {
+    const int b0 = pos0 / ratio, kmax = stride - b0;
+    const long long n = static_cast<long long>(tokens) * kmax;
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int r = static_cast<int>(i / kmax), b = b0 + static_cast<int>(i % kmax);
+        if (b >= (pos0 + r % wlen + 1) / ratio) continue;
+        const long long pb = poff + static_cast<long long>(b + (r / wlen) * wblocks) * pstride;
+        float sum = 0.0f;
+        for (int h = 0; h < heads; ++h) {
+            const float* qh = q + (static_cast<size_t>(r) * heads + h) * dim;
+            float d = 0.0f;
+            for (int c = 0; c < dim; ++c) d += qh[c] * qsa_cache_at(pooled, pb + c, BF16);
+            sum += fmaxf(d, 0.0f);
+        }
+        scores[static_cast<long long>(r) * stride + b] = sum / sqrtf(static_cast<float>(dim));
+    }
 }
 
 constexpr int kSelThreads = 256;
@@ -606,17 +636,26 @@ __device__ __forceinline__ int block_scan(int v, int* sh, int* total) {
 // tail, then -1 padding.
 __global__ void __launch_bounds__(kSelThreads)
 qsa_pick_kernel(const float* __restrict__ scores, float* __restrict__ sel, int tokens, int pos0, int ratio, int top,
-                int sel_len, const long long* __restrict__ pp) {
+                int sel_len, const long long* __restrict__ pp, int wlen, int wshift) {
     __shared__ int hist[256];
     __shared__ int sh[kSelThreads];
     __shared__ unsigned s_prefix;
     __shared__ int s_need;
     if (pp != nullptr) pos0 = static_cast<int>(pp[0]);
-    const int nblocks = (pos0 + tokens) / ratio;
-    const int t = blockIdx.x;
+    int nblocks = (pos0 + tokens) / ratio;
+    const int row = blockIdx.x;
+    // Scoring windows (wlen > 0): query `row` is token j of window w, at logical position
+    // pos0 + j; positions from pos0 on are window w's, `wshift` rows further per window.
+    int t = row, shift = 0;
+    if (wlen > 0) {
+        t = row % wlen;
+        shift = (row / wlen) * wshift;
+        nblocks = (pos0 + wlen) / ratio;
+    }
     const int nc = (pos0 + t + 1) / ratio;
-    const float* sc = scores + static_cast<size_t>(t) * nblocks;
-    float* out = sel + static_cast<size_t>(t) * sel_len;
+    const float* sc = scores + static_cast<size_t>(row) * nblocks;
+    float* out = sel + static_cast<size_t>(row) * sel_len;
+    auto phys = [&](int p) { return static_cast<unsigned>(p >= pos0 ? p + shift : p); };
     const bool all = nc <= top;
     // Threshold bits and how many blocks equal to it still get in.
     unsigned prefix = 0;
@@ -662,14 +701,14 @@ qsa_pick_kernel(const float* __restrict__ scores, float* __restrict__ sel, int t
         const int at = block_scan(take ? 1 : 0, sh, &taken);
         if (take)
             for (int i = 0; i < ratio; ++i)
-                out[(written + at) * ratio + i] = __uint_as_float(static_cast<unsigned>(b * ratio + i));
+                out[(written + at) * ratio + i] = __uint_as_float(phys(b * ratio + i));
         written += taken;
         equal_seen += eq_total;
     }
     // Tail, then padding.
     int n = written * ratio;
     for (int p = nc * ratio + threadIdx.x; p <= pos0 + t; p += kSelThreads)
-        out[n + p - nc * ratio] = __uint_as_float(static_cast<unsigned>(p));
+        out[n + p - nc * ratio] = __uint_as_float(phys(p));
     n += pos0 + t + 1 - nc * ratio;
     for (int i = n + threadIdx.x; i < sel_len; i += kSelThreads) out[i] = __uint_as_float(0xffffffffu);
 }
@@ -1378,7 +1417,41 @@ VELOX_API int velox_portable_qsa_select(const float* q, const void* pooled, floa
                                                      pstride, gb, params);
         if (e) return e;
     }
-    qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, tokens, pos0, ratio, budget / ratio, sel_len, params);
+    qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, tokens, pos0, ratio, budget / ratio, sel_len, params, 0, 0);
+    return velox_launch_status();
+}
+
+// QSA selection of scoring windows: `tokens` queries, `wlen` per window, every window at logical
+// positions pos0 .. pos0 + wlen after the same prefix, window w's own rows (and pooled blocks) at
+// physical positions `wshift` (a whole number of blocks) times w past the logical ones. Selected
+// positions come out physical. Eager only.
+VELOX_API int velox_portable_qsa_select_windows(const float* q, const void* pooled, float* sel, float* scratch,
+                                                int tokens, int heads, int dim, int pos0, int ratio, int budget,
+                                                long long poff, long long pstride, int bf16, int wlen, int wshift) {
+    if (wlen < 1 || tokens % wlen != 0 || wshift % ratio != 0 || wshift < wlen) return VELOX_ERR_UNSUPPORTED;
+    const int sel_len = budget + ratio - 1;
+    const int b0 = pos0 / ratio, stride = (pos0 + wlen) / ratio;
+    if (b0 > 0) {
+        // The prefix's complete blocks, shared by every window.
+        const int e = bf16 ? qsa_score_launch<true>(q, pooled, scratch, tokens, heads, dim, pos0, ratio, poff, pstride,
+                                                    b0, nullptr, b0, stride)
+                           : qsa_score_launch<false>(q, pooled, scratch, tokens, heads, dim, pos0, ratio, poff,
+                                                     pstride, b0, nullptr, b0, stride);
+        if (e) return e;
+    }
+    if (stride > b0) {
+        const long long n = static_cast<long long>(tokens) * (stride - b0);
+        if (bf16)
+            qsa_score_win_kernel<true><<<velox_grid_1d(n, 256), 256>>>(q, pooled, scratch, tokens, heads, dim, pos0,
+                                                                     ratio, poff, pstride, wlen, wshift / ratio, stride);
+        else
+            qsa_score_win_kernel<false><<<velox_grid_1d(n, 256), 256>>>(q, pooled, scratch, tokens, heads, dim, pos0,
+                                                                      ratio, poff, pstride, wlen, wshift / ratio, stride);
+        const int e = velox_launch_status();
+        if (e) return e;
+    }
+    qsa_pick_kernel<<<tokens, kSelThreads>>>(scratch, sel, tokens, pos0, ratio, budget / ratio, sel_len, nullptr, wlen,
+                                             wshift);
     return velox_launch_status();
 }
 
