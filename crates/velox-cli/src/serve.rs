@@ -220,15 +220,28 @@ where
         // capped at the prefill chunk. Raise it for requests with many questions.
         score_pass_rows: a.parse("score-pass-rows", 0)?,
     };
-    let vision = if art.components().contains_key("vision")
+    // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
+    // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
+    let vision_art = match a.get("vision-artifact").filter(|p| !p.is_empty() && *p != "none") {
+        Some(p) => {
+            let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            if !va.components().contains_key("vision") {
+                return Err(Error::Config(format!("{p}: no vision component")));
+            }
+            Some(va)
+        }
+        None => None,
+    };
+    let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
     {
         let t1 = Instant::now();
-        let v = Qwen35Vision::load(&b, art, cfg.hidden)?;
+        let v = Qwen35Vision::load(&b, vision_art.as_ref().unwrap_or(art), cfg.hidden)?;
         eprintln!(
-            "vision tower loaded ({:.2} GB) in {:.1}s{}",
+            "vision tower loaded ({:.2} GB) in {:.1}s{}{}",
             v.bytes as f64 / 1e9,
             t1.elapsed().as_secs_f64(),
+            if vision_art.is_some() { " from --vision-artifact" } else { "" },
             in_use(&b)
         );
         Some(v)
@@ -436,17 +449,30 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             ("profile".into(), profile.into()),
             ("container".into(), art.container.to_string()),
             ("artifact".into(), file_name(&art.path)),
+            (
+                "vision_artifact".into(),
+                a.get("vision-artifact")
+                    .filter(|p| !p.is_empty() && *p != "none")
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
         ],
     };
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = ["draft-artifact", "clip-artifact", "embed-artifact", "rerank-artifact", "asr-gguf"]
-        .iter()
-        .filter_map(|k| a.get(k))
-        .filter(|p| !p.is_empty() && *p != "none")
-        .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
-        .collect::<String>();
+    let draft = [
+        "vision-artifact",
+        "draft-artifact",
+        "clip-artifact",
+        "embed-artifact",
+        "rerank-artifact",
+        "asr-gguf",
+    ]
+    .iter()
+    .filter_map(|k| a.get(k))
+    .filter(|p| !p.is_empty() && *p != "none")
+    .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
+    .collect::<String>();
     eprintln!(
         "listening on http://{host}:{port} | model {model_id} ({architecture}, {}{draft}, {}) | variant {} | profile {profile} | {}",
         file_name(&art.path),
