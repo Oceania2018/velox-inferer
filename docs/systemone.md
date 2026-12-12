@@ -21,7 +21,7 @@ its declared type, a bare string is typed from its first bytes. Remote URLs are 
 | `choice` | object, 2-26 options | `Answer:` | `" A"` .. `" Z"` | `choice`, `probabilities`, `confidence` (1 - H/ln N) |
 | `noul` | optional `{true, false}` descriptions | `Answer:` | `" true" " True" " false" " False"` | `noul` = P(first two) |
 | `score` | array, 2-10 levels | `Answer: (` | `"0"` .. `"9"` | expected `score`, `legend`, `probabilities`, `confidence` |
-| `rank` | object, 1-256 candidates; `threshold` (0.5), `limit`, `scale` (2-10 levels) | `[` | after each branch `"<id>] "` (two-letter ids AA, BA, CA, .., the first letter cycling fastest so neighbours never share it): the level digits | `similarities` (expected level / (L - 1), most similar first), `ranking`, `legend`, `threshold` |
+| `rank` | object, 1-512 candidates; `threshold` (0.5), `limit`, `scale` (2-10 levels) | `[` | after each branch `"<id>] "` (two-letter ids AA, BA, CA, .., the first letter cycling fastest so neighbours never share it): the level digits | `similarities` (expected level / (L - 1), most similar first), `ranking`, `legend`, `threshold` |
 
 Candidate probabilities are renormalized among the scored tokens. Every question is one scoring
 request: system, user (images first, then the state and question), and the assistant prefill,
@@ -70,10 +70,10 @@ worker between chat forward calls, before the request takes a lane.
 - `each_image` questions (`--clip-artifact`, FG-CLIP 2): `{query?, top_k, min_score?,
   max_num_patches?}`. Images below the cut answer `{"skipped": "prefilter"}`; every image's answer
   has `coarse: {score, rank}` (score: sigmoid of the image-text logit).
-- `rank` questions (`--embed-artifact`, Qwen3-Embedding): `{query?, top_k (1..256), min_score?,
-  instruction?}`. With a prefilter a rank question may have up to 4096 candidates (256 without);
+- `rank` questions (`--embed-artifact`, Qwen3-Embedding): `{query?, top_k (1..512), min_score?,
+  instruction?}`. With a prefilter a rank question may have up to 4096 candidates (512 without);
   the chat model still grades at most `top_k`. On a server without the embedding model more than
-  256 candidates is a 400. The query (default: the state) is embedded as `Instruct: {instruction}
+  512 candidates is a 400. The query (default: the state) is embedded as `Instruct: {instruction}
 Query:
   {query}`, every candidate text as it is, each cut to 512 tokens; candidates are ordered by cosine
   and the `top_k` best whose cosine is at least `min_score` (in [-1, 1]) are listed in the prompt
@@ -167,7 +167,7 @@ Answers keep the chat model's format with these additions:
 `usage` counts the reranker's prompt tokens and pairs and the chat model's verification as
 usual (stage 0 is not counted).
 
-The each_image limit (256 prompts per request) counts what the chat model can be asked: a
+The each_image limit (512 prompts per request) counts what the chat model can be asked: a
 chat-judged question one prompt per image its prefilter keeps (every image without one), a
 reranker-judged question its `reasoning_top_k`. The reranker's own pass is not capped (it runs in
 passes of `VELOX_RERANK_ROWS` rows), so 5 questions x 256 images with the sampled cutoff pass.
@@ -227,7 +227,7 @@ question (none with `reasoning_top_k` 0).
 
 Absent fields keep the server's defaults, so existing callers behave as before. The values used are
 echoed in the answer's `pipeline`. Out of range is a 400 that names the range, and the request's cap
-of 256 chat-model prompts still applies (a 400 naming it, never a silent clamp). choice and score
+of 512 chat-model prompts still applies (a 400 naming it, never a silent clamp). choice and score
 each_image questions keep using `prefilter.top_k`.
 
 | field | FG-CLIP route (each_image noul) | text route (rank, `"judge": "rerank"`) |

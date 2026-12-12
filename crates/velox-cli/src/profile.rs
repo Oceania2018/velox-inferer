@@ -1502,6 +1502,21 @@ impl<B: Backend> Backend for Profiled<B> {
         })
     }
     #[allow(clippy::too_many_arguments)]
+    fn qsa_select_windows(
+        &self,
+        q: &B::Buffer,
+        pooled: &B::Buffer,
+        sel: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        s: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        self.time("qsa_select_windows", || {
+            self.inner.qsa_select_windows(q, pooled, sel, scratch, s, wlen, wshift)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
     fn attention_sparse(
         &self,
         q: &B::Buffer,
