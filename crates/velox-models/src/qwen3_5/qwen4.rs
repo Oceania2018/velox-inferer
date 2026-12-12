@@ -30,6 +30,9 @@ pub(super) struct Q4Bufs<B: Backend> {
     rb: B::Buffer,
     rb_mode: bool,
     r_live: bool,
+    /// The chunk's PLE lookup was queued ahead ([`Backend::ple_embed_ahead`]): the PLE block
+    /// joins it instead of looking up.
+    ple_ahead: bool,
     /// Per-stream normalised residual and mixer gates `[t, wide]`.
     xn: B::Buffer,
     gate: B::Buffer,
@@ -94,6 +97,7 @@ impl<B: Backend> Qwen35Text<B> {
             rb: a((t * wide).div_ceil(2))?,
             rb_mode: false,
             r_live: true,
+            ple_ahead: false,
             xn: a(t * wide)?,
             gate: a(t * wide)?,
             lo: a(t * q.hc_rank)?,
@@ -342,6 +346,9 @@ impl<B: Backend> Qwen35Text<B> {
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
+        // A lookup an earlier chunk queued ahead and never joined (it failed in between) must not
+        // overlap this chunk's writes to its buffers.
+        b.ple_join()?;
         match ids {
             Ids::Host(ids) => b.embed(ids, &w.view(&w.embed), &mut ws.x)?,
             Ids::Slot(n) => b.embed_from(&ws.next_id, 0, n, &w.view(&w.embed), &mut ws.x)?,
@@ -396,6 +403,16 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let n_gdn = s.ssm.len();
         let n_attn = c.attention_layers();
+        // Prefill chunks queue the PLE lookup (host table reads over PCIe) ahead, to overlap the
+        // layers before the PLE block.
+        if let Some(pc) = &q.ple {
+            let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
+            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+            if t > FUSE_MAX_TOKENS && !q4.graph_step && !recording {
+                self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, true)?;
+                ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead = true;
+            }
+        }
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
             if GRAPH_SEGMENT_STARTS.contains(&li) {
@@ -602,6 +619,67 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
+    /// The PLE n-gram rows of the chunk's ids into `ple_e` (and the n-gram context after them into
+    /// `hist`), in order or queued `ahead` ([`Backend::ple_embed_ahead`]).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_lookup(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pc: &super::config::PleConfig,
+        ids: Ids<'_>,
+        t: usize,
+        n_gdn: usize,
+        ahead: bool,
+    ) -> Result<()> {
+        let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        let Workspace { q4, next_id, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        let ids_buf: &B::Buffer = match ids {
+            Ids::Host(_) => &q4.ids,
+            Ids::Slot(_) => &*next_id,
+        };
+        let shape = PleEmbedShape {
+            tokens: t,
+            heads_per_ngram: pc.heads_per_ngram,
+            row_dim: pc.row_dim,
+            eos: pc.eos,
+            shards: pc.shards,
+            shard_rows: pc.shard_rows,
+            shard_stride: table.shard_stride,
+            rows_per_page: table.rows_per_page,
+            row_bytes: table.row_bytes,
+        };
+        let hist_in = &s.conv[n_gdn + 1];
+        let (tb, lut, ctl) = (&table.table, &table.lut, &table.ctl);
+        if ahead {
+            b.ple_embed_ahead(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        } else {
+            b.ple_embed(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        }
+    }
+
     /// The PLE block: `R += gated values + their dilated convolution`, from the n-gram rows of
     /// the chunk's ids. Fills the PLE entries of `snaps` inside the chunk.
     #[allow(clippy::too_many_arguments)]
@@ -622,35 +700,16 @@ impl<B: Backend> Qwen35Text<B> {
         let (c, w) = (&self.cfg, &self.w);
         let q = self.q4();
         let (st, hd, wide) = (q.streams, c.hidden, c.wide());
-        let table = w.ple_table.as_ref().expect("Qwen4 PLE table");
-        let Workspace { q4, next_id, .. } = &mut *ws;
-        let q4 = q4.as_mut().expect("Qwen4 workspace");
-        let (ids_buf, ids_off): (&B::Buffer, usize) = match ids {
-            Ids::Host(_) => (&q4.ids, 0),
-            Ids::Slot(_) => (&*next_id, 0),
-        };
+        if std::mem::replace(
+            &mut ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead,
+            false,
+        ) {
+            b.ple_join()?;
+        } else {
+            self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, false)?;
+        }
         let (conv_i, hist_i) = (n_gdn, n_gdn + 1);
-        b.ple_embed(
-            &table.table,
-            &table.lut,
-            &table.ctl,
-            ids_buf,
-            ids_off,
-            &s.conv[hist_i],
-            &mut q4.hist,
-            &mut q4.ple_e,
-            PleEmbedShape {
-                tokens: t,
-                heads_per_ngram: pc.heads_per_ngram,
-                row_dim: pc.row_dim,
-                eos: pc.eos,
-                shards: pc.shards,
-                shard_rows: pc.shard_rows,
-                shard_stride: table.shard_stride,
-                rows_per_page: table.rows_per_page,
-                row_bytes: table.row_bytes,
-            },
-        )?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         // key -> ple_gv (scratch), value -> ple_val; kn -> xn, qn -> gate.
         b.linear(&q4.ple_e, &w.view(&pw.key), &mut q4.ple_gv, t)?;
         b.linear(&q4.ple_e, &w.view(&pw.value), &mut q4.ple_val, t)?;

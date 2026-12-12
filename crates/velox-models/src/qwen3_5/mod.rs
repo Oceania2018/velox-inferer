@@ -1684,8 +1684,8 @@ impl<B: Backend> Qwen35Text<B> {
         for cp in snaps.iter_mut().filter(|cp| cp.pos == s.pos) {
             s.snapshot_into(b, cp)?;
         }
-        for (i, chunk) in ids.chunks(ws.max_tokens).enumerate() {
-            let base = i * ws.max_tokens;
+        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+            let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
             self.chunk(b, s, ws, Ids::Host(chunk), base, pos, inserts, snaps)?;
             ws.last_row = chunk.len() - 1;
@@ -1882,14 +1882,20 @@ impl<B: Backend> Qwen35Text<B> {
                                 )?;
                             }
                             None => {
-                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
-                                b.gated_delta_net(
-                                    &ws.conv_out,
+                                // One op: backends fuse the q / k convolution into the
+                                // recurrence's prepare pass (bit-identical to the two ops;
+                                // conv_out is left as scratch: nothing reads it after).
+                                b.conv1d_silu_gated_delta_net(
+                                    qkv_buf,
+                                    cw,
+                                    &mut s_conv[gi],
+                                    &mut ws.conv_out,
                                     ab_buf,
                                     al,
                                     dt,
                                     &mut s_ssm[gi],
                                     &mut ws.o,
+                                    cs,
                                     gs,
                                 )?;
                             }
@@ -2306,6 +2312,66 @@ impl<B: Backend> Qwen35Text<B> {
             };
             b.serves_moe_experts_shared(&cache.bank(l, &self.w.experts[m.experts]), &sd, t, k)
         };
+        if !fuse_shared
+            && self.moe_add_path(
+                b,
+                ws,
+                m,
+                t,
+                k,
+                h_twin,
+                cache.bank(l, &self.w.experts[m.experts]),
+            )
+        {
+            // Prefill on a backend that serves it: the gate logits first, the shared expert's down
+            // projection written already gated into ws.y, then the routed sum added onto it: no
+            // routed buffer pass (the same roundings as the path below, in another order).
+            let mb = ws
+                .moe
+                .as_mut()
+                .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+            match &m.router_score {
+                Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+                None => {
+                    b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
+                    b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+                }
+            }
+            let (gate, up) = (self.w.view(&shared_ffn.gate), self.w.view(&shared_ffn.up));
+            // As swiglu_down composes it when its kernels do not fuse the pair.
+            b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.mu)?;
+            let g = if fused { &mb.logits } else { &mb.score };
+            b.linear_row_gate(&ws.mg, &shared_down, &mut ws.y, t, g, gate_shape)?;
+            let route = MoeRouteShape {
+                rows: t,
+                row_len,
+                experts: e,
+                k,
+            };
+            b.moe_route(
+                &mb.logits,
+                &mut mb.ids,
+                &mut mb.wts,
+                if counts {
+                    Some(cache.counts_mut(l))
+                } else {
+                    None
+                },
+                route,
+            )?;
+            let bank = cache.bank(l, &self.w.experts[m.experts]);
+            return b.moe_experts_add(
+                &ws.h,
+                &mb.ids,
+                &mb.wts,
+                &bank,
+                &mut ws.y,
+                &mut mb.routed,
+                &mut mb.scratch,
+                t,
+                k,
+            );
+        }
         // The shared expert first (it uses the dense FFN's scratch and writes ws.y, or only its
         // product ws.mg when fused); the routed experts' sum goes to mb.routed, and one pass forms
         // ws.y = routed + gate * shared.
@@ -2459,6 +2525,36 @@ impl<B: Backend> Qwen35Text<B> {
         !twin && !q8 && !(t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t))
     }
 
+    /// Whether [`Self::moe_ffn`] forms its output with `linear_row_gate` and `moe_experts_add`
+    /// ([`Backend::serves_moe_add`]): at prefill widths where [`Self::swiglu_ffn`] would take
+    /// `swiglu_down` (no twins), so the shared expert computes as it does there.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_add_path(
+        &self,
+        b: &B,
+        ws: &Workspace<B>,
+        m: &MoeFfn,
+        t: usize,
+        k: usize,
+        h_twin: HTwin,
+        bank: velox_core::ExpertBank<'_, B::Buffer>,
+    ) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VELOX_MOE_ADD").map_or(true, |v| v != "0")) {
+            return false;
+        }
+        let w = &self.w;
+        let d = ffn_at(&m.shared, t);
+        let (gate, up) = (w.view(&d.gate), w.view(&d.up));
+        let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
+        let q8 = h_twin.q8.is_some() && ws.twins.as_ref().is_some_and(|tw| tw.hq.is_some());
+        !twin
+            && !q8
+            && t > FUSE_MAX_TOKENS
+            && b.fuses_swiglu(&gate, &up, t)
+            && b.serves_moe_add(&bank, &gate, &up, &w.view(&d.down), t, k)
+    }
+
     /// `ws.mg = silu(gate(ws.h)) * up(ws.h)`: [`Self::swiglu_ffn`]'s plain path before its down
     /// projection (`d` already resolved for `t` tokens by `ffn_at`).
     fn swiglu_mid(&self, b: &B, ws: &mut Workspace<B>, d: &DenseFfn, t: usize, width: usize) -> Result<()> {
@@ -2494,8 +2590,8 @@ impl<B: Backend> Qwen35Text<B> {
         self.expert_tick(b, ids.len())?;
         ws.keep_rows = true;
         let mut r = Ok(());
-        for (i, chunk) in ids.chunks(ws.max_tokens).enumerate() {
-            let base = i * ws.max_tokens;
+        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+            let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
             r = self
                 .advance_snap(b, s, ws, chunk, pos, &shift_inserts(inserts, base), snaps)
@@ -4094,6 +4190,41 @@ impl<B: Backend> Qwen35Text<B> {
         )?;
         b.linear(&ws.last_n, &w.view(&w.head), &mut ws.logits, 1)
     }
+
+    /// Whether prompts split into equal prefill chunks ([`prefill_chunk_len`]): Qwen4 only. The 27B
+    /// measured slower with them (+4.6% at 4K, +2.7% at 16K) and its outputs moved; Qwen4 gains ~10 ms
+    /// at 4K.
+    pub fn balanced_chunks(&self) -> bool {
+        self.cfg.qwen4.is_some()
+    }
+}
+
+/// Tokens of the next prefill chunk when `remaining` are left and a chunk holds at most `max`. With
+/// `balanced` the rest is split into equal chunks (rounded up to 512 rows: few distinct chunk
+/// shapes), so a prompt just over a multiple of `max` does not end on a tiny chunk (which takes the
+/// small-batch kernels and still reads every expert's weights); otherwise whole chunks are filled.
+/// `VELOX_BALANCED_CHUNKS=0` turns balancing off.
+pub fn prefill_chunk_len(remaining: usize, max: usize, balanced: bool) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = balanced
+        && *ON.get_or_init(|| std::env::var("VELOX_BALANCED_CHUNKS").map_or(true, |v| v != "0"));
+    if !on || remaining <= max || max == 0 {
+        return remaining.min(max);
+    }
+    let chunks = remaining.div_ceil(max);
+    remaining.div_ceil(chunks).next_multiple_of(512).min(max)
+}
+
+/// `(offset, len)` of each prefill chunk of `n` tokens ([`prefill_chunk_len`]).
+fn prefill_chunks(n: usize, max: usize, balanced: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let len = prefill_chunk_len(n - at, max, balanced);
+        out.push((at, len));
+        at += len;
+    }
+    out
 }
 
 /// Index of the largest logit among the first `limit` (the tokenizer's id range).

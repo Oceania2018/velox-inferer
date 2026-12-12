@@ -744,7 +744,7 @@ impl<B: Backend> Qwen3Asr<B> {
             eps,
             NormKind::Plain,
         )?;
-        b.linear(&ws.normed, &self.dec.lm_head.view(), &mut ws.logits, 1)?;
+        b.linear(&ws.normed, &self.dec.lm_head().view(), &mut ws.logits, 1)?;
         b.argmax_to(&ws.logits, t.vocab, &mut ws.next_id, 0)
     }
 
@@ -1274,11 +1274,14 @@ impl<B: Backend> Qwen3Asr<B> {
                 m
             }
         };
-        b.linear(&bw.normed, &self.dec.lm_head.view(), &mut bw.logits, heads)?;
-        for i in 0..heads {
-            b.copy(&bw.logits, i * t.vocab, &mut bw.row, 0, t.vocab)?;
-            b.argmax_to(&bw.row, t.vocab, &mut bw.ids, i)?;
-        }
+        b.linear(
+            &bw.normed,
+            &self.dec.lm_head().view(),
+            &mut bw.logits,
+            heads,
+        )?;
+        // Every row's greedy id in one kernel.
+        b.argmax_rows_to(&bw.logits, heads, t.vocab, t.vocab, &mut bw.ids, 0)?;
         Ok(())
     }
 
@@ -1354,6 +1357,31 @@ impl<B: Backend> Qwen3Asr<B> {
         b.synchronize()?;
         b.download(&bw.ids, &mut host)?;
         Ok(host.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// The logits a prefill left for the next token: request `i`'s row after
+    /// [`Self::prefill_many`], or the only one after [`Self::start_pooled`] (`pooled`). Reads the
+    /// whole vocabulary row back (~0.6 MB), so it is for the few requests that pick their first
+    /// token themselves (`serve-asr`'s language allowlist), not for every step.
+    pub fn prefill_logits(
+        &self,
+        b: &B,
+        ws: &DecWorkspace<B>,
+        bw: &mut BatchWorkspace<B>,
+        pooled: bool,
+        i: usize,
+    ) -> Result<Vec<f32>> {
+        let v = self.cfg.dec.vocab;
+        let mut host = vec![0f32; v];
+        b.synchronize()?;
+        if pooled {
+            b.download(&ws.logits, &mut host)?;
+        } else {
+            b.copy(&bw.logits, i * v, &mut bw.row, 0, v)?;
+            b.synchronize()?;
+            b.download(&bw.row, &mut host)?;
+        }
+        Ok(host)
     }
 
     /// The model's decoder workspace (static graphs replay on its buffers).

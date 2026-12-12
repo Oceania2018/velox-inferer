@@ -142,6 +142,76 @@ pub fn add_bias(x: usize, bias: usize, rows: usize, dim: usize) -> Result<()> {
     need("add_bias bias", bias, dim)
 }
 
+pub fn snake_beta(x: usize, alpha: usize, inv_beta: usize, rows: usize, dim: usize) -> Result<()> {
+    if rows == 0 || dim == 0 {
+        return Err(Error::Shape(
+            "snake_beta rows and dim must be non-zero".into(),
+        ));
+    }
+    need("snake_beta x", x, product(&[rows, dim])?)?;
+    need("snake_beta alpha", alpha, dim)?;
+    need("snake_beta inv_beta", inv_beta, dim)
+}
+
+/// Largest `limit` [`crate::Backend::sample_to`] accepts (one 1024-thread block sorts 4096).
+pub const SAMPLE_MAX: usize = 4096;
+
+/// Arguments of `argmax_rows_to`: `[rows, row_len]` values, the first `limit` of each row ranked,
+/// one u32 per row into `dst[dst_offset..]`.
+pub fn argmax_rows_to(
+    x: usize,
+    rows: usize,
+    row_len: usize,
+    limit: usize,
+    dst: usize,
+    dst_offset: usize,
+) -> Result<()> {
+    if rows == 0 || rows > 65535 || limit == 0 || limit > row_len || limit > i32::MAX as usize {
+        return Err(Error::Shape(format!(
+            "argmax_rows_to: {rows} rows, limit {limit} of {row_len}"
+        )));
+    }
+    need("argmax_rows_to x", x, rows * row_len)?;
+    need("argmax_rows_to dst", dst, dst_offset + rows)
+}
+
+pub fn sample_to(x: usize, limit: usize, k: usize, dst: usize, dst_offset: usize) -> Result<()> {
+    if limit == 0 || limit > x || limit > SAMPLE_MAX {
+        return Err(Error::Shape(format!(
+            "sample_to: limit {limit} outside 1..={} (and the {x} values)",
+            SAMPLE_MAX
+        )));
+    }
+    if k == 0 || k > limit || k > TOP_K_MAX {
+        return Err(Error::Shape(format!(
+            "sample_to: k {k} outside 1..={}",
+            limit.min(TOP_K_MAX)
+        )));
+    }
+    if dst_offset >= dst {
+        return Err(Error::Shape(format!(
+            "sample_to: slot {dst_offset} past the {dst} slots"
+        )));
+    }
+    Ok(())
+}
+
+pub fn repetition_penalty_ids(
+    x: usize,
+    len: usize,
+    ids: usize,
+    offset: usize,
+    count: usize,
+) -> Result<()> {
+    if len == 0 || len > SAMPLE_MAX {
+        return Err(Error::Shape(format!(
+            "repetition_penalty_ids: len {len} outside 1..={SAMPLE_MAX}"
+        )));
+    }
+    need("repetition_penalty_ids x", x, len)?;
+    need("repetition_penalty_ids ids", ids, offset + count)
+}
+
 pub fn rope_positions(x: usize, positions: &[u32], s: &RopePosShape) -> Result<()> {
     let pairs = s.rotary_dim / 2;
     if s.rotary_dim == 0

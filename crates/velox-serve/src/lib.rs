@@ -65,6 +65,38 @@ impl ApiError {
     }
 }
 
+/// A response body produced over time (see [`SideService::speech_stream`]).
+pub struct ByteStream {
+    pub content_type: &'static str,
+    pub chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+/// A model this process serves next to the chat engine, on the same device and CUDA context
+/// (e.g. `serve --asr-gguf`: speech recognition beside the 27B, instead of a second process with
+/// its own context, workspaces and allocator slack). A `POST /v1/chat/completions` whose `model`
+/// is [`SideService::model_id`] goes to it, outside the chat lanes: it has its own scheduler.
+pub trait SideService: Send + Sync {
+    fn model_id(&self) -> &str;
+    /// Answers one chat completion request (non-streaming) addressed to this model.
+    fn chat(&self, request: &Value) -> Result<Value, ApiError>;
+    /// Answers one OpenAI `POST /v1/audio/speech` request: the audio bytes and their content
+    /// type. `None` when this model does not synthesize speech.
+    fn speech(&self, _request: &Value) -> Option<Result<(Vec<u8>, &'static str), ApiError>> {
+        None
+    }
+    /// [`SideService::speech`] streamed: the response's content type and its body in chunks as
+    /// they are produced (the channel closes at the end). Dropping the receiver (the client went
+    /// away) must stop the work. `None` when this model does not stream speech.
+    fn speech_stream(&self, _request: &Value) -> Option<Result<ByteStream, ApiError>> {
+        None
+    }
+    /// Why it can no longer serve, if it can't (as [`ChatEngine::lost`]: `GET /health` answers
+    /// 503 and the process exits after the current response, for the restart policy).
+    fn lost(&self) -> Option<String> {
+        None
+    }
+}
+
 /// Incremental output of a generation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delta {
@@ -618,6 +650,8 @@ pub struct Server {
     cached_tokens: AtomicU64,
     latency: Mutex<Latency>,
     started: u64,
+    /// Models served beside the engine (see [`SideService`]).
+    side: Vec<Arc<dyn SideService>>,
 }
 
 fn unix_now() -> u64 {
@@ -715,6 +749,28 @@ fn respond(w: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> s
     w.flush()
 }
 
+/// Writes a [`ByteStream`] as a chunked 200 response, flushing each chunk; stops (dropping the
+/// receiver, which stops the producer) when the client goes away.
+fn stream_body(w: &mut TcpStream, st: ByteStream) -> std::io::Result<()> {
+    write!(
+        w,
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        st.content_type
+    )?;
+    w.flush()?;
+    for chunk in st.chunks.iter() {
+        if chunk.is_empty() {
+            continue;
+        }
+        write!(w, "{:x}\r\n", chunk.len())?;
+        w.write_all(&chunk)?;
+        w.write_all(b"\r\n")?;
+        w.flush()?;
+    }
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()
+}
+
 fn respond_json(w: &mut TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
     respond(w, status, "application/json", v.to_string().as_bytes())
 }
@@ -728,6 +784,15 @@ fn sse(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
 
 impl Server {
     pub fn new(cfg: Config, engine: Box<dyn ChatEngine>) -> Arc<Self> {
+        Self::with_side(cfg, engine, Vec::new())
+    }
+
+    /// [`Server::new`] with models served beside the engine (see [`SideService`]).
+    pub fn with_side(
+        cfg: Config,
+        engine: Box<dyn ChatEngine>,
+        side: Vec<Arc<dyn SideService>>,
+    ) -> Arc<Self> {
         let lanes = Lanes {
             free: Mutex::new(cfg.max_concurrency.max(1)),
             cv: Condvar::new(),
@@ -744,6 +809,7 @@ impl Server {
             cached_tokens: AtomicU64::new(0),
             latency: Mutex::default(),
             started: unix_now(),
+            side,
         })
     }
 
@@ -767,7 +833,7 @@ impl Server {
             return Ok(());
         };
         let r = self.route(&mut w, &req);
-        if let Some(reason) = self.engine.lost() {
+        if let Some(reason) = self.lost() {
             // The response (a 500 for this request) is out; nothing more can be served, so let
             // the restart policy start a fresh process instead of failing every request.
             let _ = w.flush();
@@ -780,9 +846,76 @@ impl Server {
         r
     }
 
+    /// Why the process can no longer serve: the engine's reason, else a side model's.
+    fn lost(&self) -> Option<String> {
+        self.engine
+            .lost()
+            .or_else(|| self.side.iter().find_map(|s| s.lost().map(|r| format!("{}: {r}", s.model_id()))))
+    }
+
+    /// The side model a chat request names, with the parsed request. Only bodies that contain a
+    /// side model's id are parsed here: chat requests (images included) are not parsed twice.
+    fn side_request(&self, body: &[u8]) -> Option<(&Arc<dyn SideService>, Value)> {
+        let named = |id: &str| {
+            let quoted = format!("\"{id}\"");
+            body.windows(quoted.len()).any(|w| w == quoted.as_bytes())
+        };
+        let side = self.side.iter().find(|s| named(s.model_id()))?;
+        let request: Value = serde_json::from_slice(body).ok()?;
+        (request["model"].as_str() == Some(side.model_id())).then_some((side, request))
+    }
+
+    /// `POST /v1/audio/speech`: the side model the request's `model` names, else the first that
+    /// synthesizes speech.
+    fn speech(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+        let request: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return respond_json(w, 400, &ApiError::invalid(format!("invalid JSON: {e}")).body()),
+        };
+        let named = request["model"].as_str();
+        let mut order: Vec<&Arc<dyn SideService>> =
+            self.side.iter().filter(|s| Some(s.model_id()) == named).collect();
+        order.extend(self.side.iter().filter(|s| Some(s.model_id()) != named));
+        // OpenAI: `stream_format` "audio" (raw audio as it is produced) or "sse"
+        // (speech.audio.delta events); `stream: true` is accepted for "audio".
+        let streamed = request["stream"].as_bool() == Some(true)
+            || matches!(request["stream_format"].as_str(), Some("audio" | "sse"));
+        if streamed {
+            for s in &order {
+                if let Some(r) = s.speech_stream(&request) {
+                    return match r {
+                        Ok(st) => stream_body(w, st),
+                        Err(e) => respond_json(w, e.status, &e.body()),
+                    };
+                }
+            }
+        }
+        for s in order {
+            if let Some(r) = s.speech(&request) {
+                return match r {
+                    Ok((audio, content_type)) => respond(w, 200, content_type, &audio),
+                    Err(e) => respond_json(w, e.status, &e.body()),
+                };
+            }
+        }
+        respond_json(
+            w,
+            404,
+            &json!({"error": {"message": "no speech synthesis model is served here", "type": "invalid_request_error", "code": "model_not_found"}}),
+        )
+    }
+
     fn route(&self, w: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            if let Some((side, request)) = self.side_request(&req.body) {
+                return match side.chat(&request) {
+                    Ok(v) => respond_json(w, 200, &v),
+                    Err(e) => respond_json(w, e.status, &e.body()),
+                };
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => match self.engine.lost() {
+            ("GET", "/health") => match self.lost() {
                 None => respond_json(w, 200, &json!({"status": "ok"})),
                 Some(reason) => {
                     respond_json(w, 503, &json!({"status": "device_lost", "reason": reason}))
@@ -799,6 +932,9 @@ impl Server {
                 let mut data = vec![json!({"id": self.cfg.model_id, "object": "model", "created": self.started, "owned_by": "velox-inferer"})];
                 if let Some(id) = self.engine.embedder() {
                     data.push(json!({"id": id, "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
+                }
+                for s in &self.side {
+                    data.push(json!({"id": s.model_id(), "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
                 }
                 respond_json(w, 200, &json!({"object": "list", "data": data}))
             }
@@ -824,6 +960,7 @@ impl Server {
                 self.engine.idle();
                 r
             }
+            ("POST", "/v1/audio/speech") => self.speech(w, &req.body),
             ("POST", "/v1/slots/reserve") => self.slot_reserve(w, &req.body),
             ("POST", "/v1/slots/release") => self.slot_release(w, &req.body),
             ("GET", "/v1/slots") => match self.engine.slot_status() {

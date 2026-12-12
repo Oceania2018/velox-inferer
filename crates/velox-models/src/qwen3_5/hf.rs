@@ -226,6 +226,44 @@ impl SafeTensors {
         self.read_at(t.file, t.at, &mut v)?;
         Ok(v)
     }
+
+    /// A tensor's stored bytes, with its dtype and shape.
+    pub fn read_raw(&self, name: &str) -> Result<(Vec<u8>, String, Vec<u64>)> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| Error::Config(format!("no tensor {name}")))?;
+        Ok((self.read_all(t)?, t.dtype.clone(), t.shape.clone()))
+    }
+
+    /// A float tensor (F32, BF16 or F16) widened to f32, flat in row-major order, with its shape.
+    pub fn read_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| Error::Config(format!("no tensor {name}")))?;
+        let raw = self.read_all(t)?;
+        let v: Vec<f32> = match t.dtype.as_str() {
+            "F32" => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            "BF16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            "F16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| velox_core::format::f16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            d => return Err(Error::Unsupported(format!("{name}: dtype {d} as f32"))),
+        };
+        Ok((v, t.shape.clone()))
+    }
 }
 
 fn read_json(p: &Path) -> Result<Value> {

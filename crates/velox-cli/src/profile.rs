@@ -400,6 +400,50 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.argmax_to(x, limit, dst, dst_offset)
         })
     }
+    fn argmax_rows_to(
+        &self,
+        x: &B::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("argmax_rows_to", || {
+            self.inner
+                .argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
+    fn sample_to(
+        &self,
+        x: &B::Buffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("sample_to", || {
+            self.inner
+                .sample_to(x, limit, k, temperature, seed, counter, dst, dst_offset)
+        })
+    }
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut B::Buffer,
+        len: usize,
+        ids: &B::Buffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        self.time("repetition_penalty_ids", || {
+            self.inner
+                .repetition_penalty_ids(x, len, ids, offset, count, penalty)
+        })
+    }
     fn fetch_u32_begin(&self, src: &B::Buffer, offset: usize, slot: usize) -> Result<()> {
         self.inner.fetch_u32_begin(src, offset, slot)
     }
@@ -682,6 +726,19 @@ impl<B: Backend> Backend for Profiled<B> {
     }
     fn add_bias(&self, x: &mut B::Buffer, bias: &B::Buffer, rows: usize, dim: usize) -> Result<()> {
         self.time("add_bias", || self.inner.add_bias(x, bias, rows, dim))
+    }
+
+    fn snake_beta(
+        &self,
+        x: &mut B::Buffer,
+        alpha: &B::Buffer,
+        inv_beta: &B::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        self.time("snake_beta", || {
+            self.inner.snake_beta(x, alpha, inv_beta, rows, dim)
+        })
     }
     fn gelu(&self, x: &mut B::Buffer, len: usize, kind: GeluKind) -> Result<()> {
         self.time("gelu", || self.inner.gelu(x, len, kind))
@@ -1269,6 +1326,48 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_experts_act(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize) -> ActQuant {
         self.inner.moe_experts_act(bank, rows)
     }
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, B::Buffer>,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.inner.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+    fn linear_row_gate(
+        &self,
+        x: &B::Buffer,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        m: usize,
+        gate: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("linear_row_gate", || {
+            self.inner.linear_row_gate(x, w, y, m, gate, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &B::Buffer,
+        ids: &B::Buffer,
+        weights: &B::Buffer,
+        bank: &ExpertBank<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        routed: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.time("moe_experts_add", || {
+            self.inner
+                .moe_experts_add(x, ids, weights, bank, y, routed, scratch, rows, k)
+        })
+    }
     fn qsa_pool(
         &self,
         raw: &B::Buffer,
@@ -1308,6 +1407,26 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner
                 .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
         })
+    }
+    fn ple_embed_ahead(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed_ahead", || {
+            self.inner
+                .ple_embed_ahead(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
+    }
+    fn ple_join(&self) -> Result<()> {
+        self.inner.ple_join()
     }
     fn qsa_select(
         &self,

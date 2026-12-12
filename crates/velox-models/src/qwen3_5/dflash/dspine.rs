@@ -33,7 +33,7 @@ use velox_core::backend::{
     Backend, BlockAttnShape, Copy2dShape, NormKind, PrevGateShape, RmsResidualShape, RopeShape,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, WeightFormat};
-use velox_core::{Error, Result, GRAPH_STATIC};
+use velox_core::{Error, KvFormat, Result, GRAPH_STATIC};
 use velox_weights::{Artifact, ObjectKind};
 
 use super::{
@@ -330,6 +330,7 @@ pub(super) fn load<B: Backend>(
         succ: Vec::new(),
         bridge: Some(bridge),
         full_head: false,
+        ctx_format: KvFormat::F32,
         bytes,
     })
 }
@@ -528,10 +529,11 @@ impl<B: Backend> DFlashModel<B> {
                     };
                     b.rope(&mut dw.sq, rope(c.heads))?;
                     b.rope(&mut dw.sk, rope(c.kv_heads))?;
+                    let (k_ctx, v_ctx) = self.ring_f32(b, st, li, &mut dw.rk, &mut dw.rv)?;
                     b.attention_block(
                         &dw.sq,
-                        &st.k[li],
-                        &st.v[li],
+                        k_ctx,
+                        v_ctx,
                         &dw.sk,
                         &dw.sv,
                         &mut dw.sattn,

@@ -18,6 +18,8 @@ mod replay;
 mod select;
 mod serve;
 mod serve_asr;
+mod serve_tts;
+mod tts;
 mod weights;
 
 use std::process::ExitCode;
@@ -148,6 +150,11 @@ COMMANDS:
   asr                     Qwen3-ASR on golden clips: stage timings and reference checks
       --gguf <Qwen3-ASR text .gguf> --mmproj <its mmproj .gguf> --golden <dir>
       [--repeat 2] [--enc-tol 2e-2] [--logit-tol 2e-2] [--profile-ops] (docs/qwen3_asr.md)
+  tts                     Qwen3-TTS CustomVoice: text to a 24 kHz WAV
+      --model-dir <dir> --text <text> [--speaker vivian] [--language auto] [--out tts.wav]
+      [--precision q8|nvfp4|bf16|exact] [--kv-format f32|bf16|fp8|nvfp4] [--greedy 1] [--seed 1]
+      [--streaming 1] [--tokenizer <tokenizer.json>]
+      [--codes <u32 [frames,16]>] [--dump <dir>] [--repeat 1] (docs/qwen3_tts.md)
   serve-asr               Qwen3-ASR behind llama-server's /v1/chat/completions (input_audio)
       --gguf <text .gguf> --mmproj <mmproj .gguf> --tokenizer <tokenizer.json>
       [--host 0.0.0.0] [--port 8080] [--max-batch 32] [--max-tokens 512] [--kv-rows 8192] [--kv-format fp8|f32|bf16|nvfp4]
@@ -198,7 +205,11 @@ COMMANDS:
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
       --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
+      --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;
+                                --asr-kv-rows, --asr-max-batch, --asr-model-id as serve-asr's flags)
                                 (runs on the engine worker, between chat forward calls)
+      --tts-model-dir <dir>     Qwen3-TTS CustomVoice beside the chat model: POST /v1/audio/speech
+                                (--tts-precision q8, --tts-kv-format nvfp4, --tts-tokenizer, --tts-model-id)
       --embed-artifact <.vi>    Qwen3-Embedding (import-qwen3-embedding): POST /v1/embeddings and System
                                 One rank prefilter (embedding top-k before the chat model grades)
       --embed-model-id <id>     /v1/embeddings model name (default: the embedding artifact's name)
@@ -213,6 +224,8 @@ COMMANDS:
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
                                 its draft vocabulary head (draft: cheaper, fewer drafts accepted)
+      --draft-kv <fmt>          drafter context rings: auto (nvfp4 for dspine, f32 for dflash2) |
+                                f32 | bf16 | fp8 | nvfp4 (quantized: a fraction of the VRAM)
       --score-branch-rows <n>  System One rank candidates per forward pass (100; 0 rejects rank)
       --score-pass-rows <n>    System One tokens per scoring pass (0: score-branch-rows x 6; at
                                most the prefill chunk; more rows = fewer passes for many questions)
@@ -308,6 +321,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("rerank-check") => rerank::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
+        Some("tts") => tts::run(a),
         Some("serve-asr") => serve_asr::run(a),
         Some("serve") => serve::run(a),
         Some("prompt-debug") => prompt_debug::run(a),

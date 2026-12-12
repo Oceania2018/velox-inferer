@@ -1242,6 +1242,17 @@ pub trait CudaKernels: Send + Sync {
         portable::add_bias(x, bias, rows, dim)
     }
 
+    fn snake_beta(
+        &self,
+        x: &mut CudaBuffer,
+        alpha: &CudaBuffer,
+        inv_beta: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        portable::snake_beta(x, alpha, inv_beta, rows, dim)
+    }
+
     fn gelu(&self, x: &mut CudaBuffer, len: usize, kind: GeluKind) -> Result<()> {
         portable::gelu(x, len, kind)
     }
@@ -1813,6 +1824,53 @@ pub trait CudaKernels: Send + Sync {
         false
     }
 
+    /// See [`Backend::serves_moe_add`]: true only where this backend's `linear_row_gate` and
+    /// `moe_experts_add` serve the shapes natively.
+    #[allow(clippy::too_many_arguments)]
+    fn serves_moe_add(
+        &self,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _gate: &WeightView<'_, CudaBuffer>,
+        _up: &WeightView<'_, CudaBuffer>,
+        _down: &WeightView<'_, CudaBuffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+
+    /// See [`Backend::linear_row_gate`]. `Unsupported` (nothing written): CudaBackend composes
+    /// `linear` and `sigmoid_scale_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_gate(
+        &self,
+        _x: &CudaBuffer,
+        _w: &WeightView<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _m: usize,
+        _gate: &CudaBuffer,
+        _shape: RowGateShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("linear_row_gate".into()))
+    }
+
+    /// See [`Backend::moe_experts_add`]: `y += moe_experts(x)`. `Unsupported` (y untouched):
+    /// CudaBackend composes `moe_experts` and `add`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        _x: &CudaBuffer,
+        _ids: &CudaBuffer,
+        _weights: &CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_experts_add".into()))
+    }
+
     /// See [`Backend::moe_route_experts_shared`]; called only for operands
     /// `serves_moe_route_experts_shared` accepted (CudaBackend validated the extents).
     #[allow(clippy::too_many_arguments)]
@@ -1870,6 +1928,31 @@ pub trait CudaKernels: Send + Sync {
         )
     }
 
+    /// See [`Backend::ple_embed_ahead`]: the portable kernel on a side stream (outside graphs;
+    /// CudaBackend checks).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed_ahead(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        portable::ple_embed_ahead(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
+    }
+
+    /// See [`Backend::ple_join`].
+    fn ple_join(&self) -> Result<()> {
+        portable::ple_join()
+    }
+
     fn qsa_select(
         &self,
         q: &CudaBuffer,
@@ -1924,6 +2007,7 @@ struct GraphKeys {
     steps: HashMap<u64, GraphStep>,
     /// Released slots, reused before new ones.
     free: Vec<i32>,
+    /// Fresh slots this instance has taken (see [`fresh_slot`]).
     next: i32,
     clock: u64,
     /// Device bytes recorded graphs may hold (0: unbounded).
@@ -1973,15 +2057,17 @@ impl GraphKeys {
         }
         let s = match self.free.pop() {
             Some(s) => s,
-            None if self.next < GRAPH_SLOTS => {
-                self.next += 1;
-                self.next - 1
-            }
-            None => {
-                let victim = self.lru(step)?;
-                self.release(victim).ok()?;
-                self.free.pop()?
-            }
+            None => match fresh_slot() {
+                Some(s) => {
+                    self.next += 1;
+                    s
+                }
+                None => {
+                    let victim = self.lru(step)?;
+                    self.release(victim).ok()?;
+                    self.free.pop()?
+                }
+            },
         };
         self.slots.insert(seg_key, s);
         self.steps.entry(step).or_default().segs.push(s);
@@ -2084,6 +2170,20 @@ impl GraphKeys {
 
 /// Graph slots the shim keeps (`kGraphSlots`).
 const GRAPH_SLOTS: i32 = 4096;
+
+/// A slot no backend of this process has taken yet. The shim's slots are process-wide while each
+/// backend keeps its own [`GraphKeys`]: two engines in one process (`serve --asr-gguf`) each
+/// numbering from 0 overwrote each other's executable graphs and staging regions (CUDA error 700).
+/// Slots a backend frees go back to its own free list only.
+fn fresh_slot() -> Option<i32> {
+    static NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    NEXT.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |n| (n < GRAPH_SLOTS).then_some(n + 1),
+    )
+    .ok()
+}
 
 /// What this thread is doing inside [`Backend::graph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3502,6 +3602,72 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.kernels.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+
+    fn linear_row_gate(
+        &self,
+        x: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+        gate: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        check::linear(x.len, w, w.buf.len, y.len, m)?;
+        check::row_gate(y.len, gate.len, &shape)?;
+        if shape.rows != m || shape.dim != w.rows {
+            return Err(Error::Shape(format!(
+                "linear_row_gate: gate shape {shape:?} for [{m}, {}]",
+                w.rows
+            )));
+        }
+        let op = format!("linear_row_gate {} m={m}", w.format.name());
+        match self.timed(&op, || {
+            self.kernels.linear_row_gate(x, w, y, m, gate, shape)
+        }) {
+            Err(Error::Unsupported(_)) => {}
+            r => return r,
+        }
+        self.linear(x, w, y, m)?;
+        self.sigmoid_scale_rows(y, gate, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        routed: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+        match self.timed("moe_experts_add", || {
+            self.kernels
+                .moe_experts_add(x, ids, weights, bank, y, scratch, rows, k)
+        }) {
+            Err(Error::Unsupported(_)) => {}
+            r => return r,
+        }
+        self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
+        self.add(y, routed, rows * bank.hidden())
+    }
+
     fn qsa_pool(
         &self,
         raw: &CudaBuffer,
@@ -3565,6 +3731,37 @@ impl Backend for CudaBackend {
                 table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
             )
         })
+    }
+
+    fn ple_embed_ahead(
+        &self,
+        table: &CudaBuffer,
+        lut: &CudaBuffer,
+        ctl: &CudaBuffer,
+        ids: &CudaBuffer,
+        ids_offset: usize,
+        hist_in: &CudaBuffer,
+        hist_out: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        // VELOX_PLE_AHEAD=0: the lookup in order (A/B). Graph steps stage it in order.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("VELOX_PLE_AHEAD").map_or(true, |v| v != "0"));
+        if !on || graph_mode() != GraphMode::None {
+            return self.ple_embed(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            );
+        }
+        self.timed("ple_embed_ahead", || {
+            self.kernels.ple_embed_ahead(
+                table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+            )
+        })
+    }
+
+    fn ple_join(&self) -> Result<()> {
+        self.kernels.ple_join()
     }
 
     fn qsa_select(
@@ -3838,7 +4035,7 @@ impl Backend for CudaBackend {
         // SAFETY: no arguments.
         status(
             unsafe { ffi::velox_cuda_synchronize() },
-            "cudaDeviceSynchronize",
+            "cudaStreamSynchronize",
         )
     }
 
@@ -3927,6 +4124,69 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.timed("argmax_to", || {
             portable::argmax_to(x, limit, dst, dst_offset)
+        })
+    }
+
+    fn argmax_rows_to(
+        &self,
+        x: &CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.timed("argmax_rows_to", || {
+            portable::argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
+
+    fn sample_to(
+        &self,
+        x: &CudaBuffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut CudaBuffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        check::sample_to(x.len, limit, k, dst.len, dst_offset)?;
+        if temperature <= 0.0 || k == 1 {
+            return self.argmax_to(x, limit, dst, dst_offset);
+        }
+        // Seed and counter are staged per call: a replayed graph samples with the new ones.
+        let mut sc = [0u8; 16];
+        sc[..8].copy_from_slice(&seed.to_le_bytes());
+        sc[8..].copy_from_slice(&counter.to_le_bytes());
+        self.staged("sample_to", || {
+            let p = stage(&sc)?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::sample_to(x, limit, k, temperature, p, dst, dst_offset)
+        })
+    }
+
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut CudaBuffer,
+        len: usize,
+        ids: &CudaBuffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        // The id count is staged per call (it grows every frame under one recorded graph).
+        let n = i32::try_from(count)
+            .map_err(|_| Error::Shape(format!("repetition_penalty_ids: count {count}")))?;
+        self.staged("repetition_penalty_ids", || {
+            let p = stage(&n.to_le_bytes())?;
+            if graph_mode() == GraphMode::Replay {
+                return Ok(());
+            }
+            portable::repetition_penalty_ids(x, len, ids, offset, count, p, penalty)
         })
     }
 
@@ -4090,7 +4350,7 @@ impl Backend for CudaBackend {
         s: KvStoreShape,
     ) -> Result<()> {
         check::kv_load(k_cache.len, v_cache.len, k.len, v.len, &s)?;
-        self.timed("kv_load", || {
+        self.staged("kv_load", || {
             self.kernels.kv_load(k_cache, v_cache, k, v, s)
         })
     }
@@ -4495,6 +4755,20 @@ impl Backend for CudaBackend {
         self.timed("add_bias", || self.kernels.add_bias(x, bias, rows, dim))
     }
 
+    fn snake_beta(
+        &self,
+        x: &mut CudaBuffer,
+        alpha: &CudaBuffer,
+        inv_beta: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        check::snake_beta(x.len, alpha.len, inv_beta.len, rows, dim)?;
+        self.timed("snake_beta", || {
+            self.kernels.snake_beta(x, alpha, inv_beta, rows, dim)
+        })
+    }
+
     fn gelu(&self, x: &mut CudaBuffer, len: usize, kind: GeluKind) -> Result<()> {
         check::elementwise("gelu", &[x.len], len)?;
         self.timed("gelu", || self.kernels.gelu(x, len, kind))
@@ -4710,6 +4984,15 @@ mod graph_key_tests {
         }
         assert_eq!(g.adoptions, 0);
         assert_eq!(g.next, 5);
+    }
+
+    #[test]
+    fn two_backends_never_share_a_slot() {
+        // Two engines in one process (serve --asr-gguf): the shim's slots are process-wide.
+        let (mut g, mut h) = (keys(false), keys(false));
+        let mine: Vec<i32> = (1..6).map(|b| g.slot_for(bucket(b), bucket(b)).unwrap()).collect();
+        let theirs: Vec<i32> = (1..6).map(|b| h.slot_for(bucket(b), bucket(b)).unwrap()).collect();
+        assert!(mine.iter().all(|s| !theirs.contains(s)), "{mine:?} vs {theirs:?}");
     }
 
     #[test]

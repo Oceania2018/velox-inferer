@@ -43,9 +43,9 @@ use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2}
 use velox_models::qwen3_embed::Qwen3Embed;
 use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
-    shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
-    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
-    Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
+    prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
+    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
+    WindowMedia, Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
@@ -3110,7 +3110,7 @@ impl<B: Backend> Core<B> {
             let pre = a.pre.as_mut().expect("a prefilling request");
             let p = &a.job.p;
             let from = pre.start + pre.done;
-            let n = (p.ids.len() - from).min(ws.max_tokens());
+            let n = prefill_chunk_len(p.ids.len() - from, ws.max_tokens(), self.model.balanced_chunks());
             let inserts = shift_inserts(&prefill_inserts(&pre.embeds, pre.start, p), pre.done);
             let ids = &p.ids[from..from + n];
             let positions = p.positions.as_ref().map(|v| &v[from..from + n]);
