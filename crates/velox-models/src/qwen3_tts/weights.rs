@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use velox_core::format::{encode_nvfp4, encode_q8g32, f32_to_bf16};
+use velox_core::format::{encode_nvfp4, encode_row_split, f32_to_bf16};
 use velox_core::{ActPolicy, Backend, Error, Result, WeightFormat, WeightView};
 
 use super::config::{CodecConfig, LmConfig, TtsConfig};
@@ -41,23 +41,58 @@ impl Precision {
         }
     }
 
-    /// Q8 (int8, one FP16 scale per 32) transformer matrices, BF16 elsewhere.
+    /// Q8 (int8, one FP16 scale per 32) everywhere: transformer matrices, heads, embeddings,
+    /// text projection and the codec's matrices (codec 145 MB instead of 257, its waveform
+    /// 35.6 dB from the exact one vs 42.8 with a BF16 codec).
     pub fn q8() -> Self {
         Precision {
             lm: WeightFormat::Q8G32,
-            heads: WeightFormat::Bf16,
-            codec: WeightFormat::Bf16,
+            heads: WeightFormat::Q8G32,
+            codec: WeightFormat::Q8G32,
         }
     }
 
-    /// By name: `nvfp4`, `q8`, `bf16` or `exact`.
+    /// [`Self::q8`] with a BF16 codec.
+    pub fn q8_bf16_codec() -> Self {
+        Precision {
+            codec: WeightFormat::Bf16,
+            ..Self::q8()
+        }
+    }
+
+    /// By name: `nvfp4`, `q8`, `q8-bf16-codec`, `bf16`, `exact`, or `<lm>:<heads>:<codec>` with
+    /// each of `f32`, `bf16`, `nvfp4`, `q4`, `q5`, `q6`, `q8`.
     pub fn parse(name: &str) -> Result<Self> {
+        let err = || {
+            Error::Config(format!(
+                "precision {name}: nvfp4, q8, q8-bf16-codec, bf16, exact or <lm>:<heads>:<codec> \
+                 (f32, bf16, nvfp4, q4, q5, q6, q8)"
+            ))
+        };
+        let one = |s: &str| match s {
+            "f32" => Some(WeightFormat::F32),
+            "bf16" => Some(WeightFormat::Bf16),
+            "nvfp4" => Some(WeightFormat::Nvfp4),
+            "q4" => Some(WeightFormat::Q4G64),
+            "q5" => Some(WeightFormat::Q5G64),
+            "q6" => Some(WeightFormat::Q6G64),
+            "q8" => Some(WeightFormat::Q8G32),
+            _ => None,
+        };
         match name {
             "nvfp4" => Ok(Self::nvfp4()),
             "q8" => Ok(Self::q8()),
+            "q8-bf16-codec" => Ok(Self::q8_bf16_codec()),
             "bf16" => Ok(Self::bf16()),
             "exact" => Ok(Self::exact()),
-            o => Err(Error::Config(format!("precision {o}: nvfp4, q8, bf16 or exact"))),
+            spec => match spec.split(':').map(one).collect::<Option<Vec<_>>>() {
+                Some(v) if v.len() == 3 => Ok(Precision {
+                    lm: v[0],
+                    heads: v[1],
+                    codec: v[2],
+                }),
+                _ => Err(err()),
+            },
         }
     }
 
@@ -297,8 +332,8 @@ pub fn upload_mat<B: Backend>(
             *bytes += raw.len() as u64;
             b.upload_bytes(&raw)?
         }
-        WeightFormat::Q8G32 => {
-            let raw = encode_q8g32(v, rows, k);
+        WeightFormat::Q4G64 | WeightFormat::Q5G64 | WeightFormat::Q6G64 | WeightFormat::Q8G32 => {
+            let raw = encode_row_split(format, v, rows, k).expect("row-split format");
             *bytes += raw.len() as u64;
             b.upload_bytes(&raw)?
         }
@@ -641,7 +676,13 @@ pub fn load_codec<B: Backend>(
             let u = usage[r].max(1e-5);
             row.iter_mut().for_each(|x| *x /= u);
         }
-        codebooks.push(l.mat(&sum, cs, vq, WeightFormat::F32)?);
+        // Looked up, not multiplied: F32 only for the exact codec, else BF16 (half the bytes).
+        let cbf = if f == WeightFormat::F32 {
+            WeightFormat::F32
+        } else {
+            WeightFormat::Bf16
+        };
+        codebooks.push(l.mat(&sum, cs, vq, cbf)?);
     }
     // The 1x1 conv weights are [out, in, 1]: read them as matrices.
     let first_out = {

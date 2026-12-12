@@ -65,6 +65,12 @@ impl ApiError {
     }
 }
 
+/// A response body produced over time (see [`SideService::speech_stream`]).
+pub struct ByteStream {
+    pub content_type: &'static str,
+    pub chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
 /// A model this process serves next to the chat engine, on the same device and CUDA context
 /// (e.g. `serve --asr-gguf`: speech recognition beside the 27B, instead of a second process with
 /// its own context, workspaces and allocator slack). A `POST /v1/chat/completions` whose `model`
@@ -76,6 +82,12 @@ pub trait SideService: Send + Sync {
     /// Answers one OpenAI `POST /v1/audio/speech` request: the audio bytes and their content
     /// type. `None` when this model does not synthesize speech.
     fn speech(&self, _request: &Value) -> Option<Result<(Vec<u8>, &'static str), ApiError>> {
+        None
+    }
+    /// [`SideService::speech`] streamed: the response's content type and its body in chunks as
+    /// they are produced (the channel closes at the end). Dropping the receiver (the client went
+    /// away) must stop the work. `None` when this model does not stream speech.
+    fn speech_stream(&self, _request: &Value) -> Option<Result<ByteStream, ApiError>> {
         None
     }
     /// Why it can no longer serve, if it can't (as [`ChatEngine::lost`]: `GET /health` answers
@@ -737,6 +749,28 @@ fn respond(w: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> s
     w.flush()
 }
 
+/// Writes a [`ByteStream`] as a chunked 200 response, flushing each chunk; stops (dropping the
+/// receiver, which stops the producer) when the client goes away.
+fn stream_body(w: &mut TcpStream, st: ByteStream) -> std::io::Result<()> {
+    write!(
+        w,
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        st.content_type
+    )?;
+    w.flush()?;
+    for chunk in st.chunks.iter() {
+        if chunk.is_empty() {
+            continue;
+        }
+        write!(w, "{:x}\r\n", chunk.len())?;
+        w.write_all(&chunk)?;
+        w.write_all(b"\r\n")?;
+        w.flush()?;
+    }
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()
+}
+
 fn respond_json(w: &mut TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
     respond(w, status, "application/json", v.to_string().as_bytes())
 }
@@ -842,6 +876,20 @@ impl Server {
         let mut order: Vec<&Arc<dyn SideService>> =
             self.side.iter().filter(|s| Some(s.model_id()) == named).collect();
         order.extend(self.side.iter().filter(|s| Some(s.model_id()) != named));
+        // OpenAI: `stream_format` "audio" (raw audio as it is produced) or "sse"
+        // (speech.audio.delta events); `stream: true` is accepted for "audio".
+        let streamed = request["stream"].as_bool() == Some(true)
+            || matches!(request["stream_format"].as_str(), Some("audio" | "sse"));
+        if streamed {
+            for s in &order {
+                if let Some(r) = s.speech_stream(&request) {
+                    return match r {
+                        Ok(st) => stream_body(w, st),
+                        Err(e) => respond_json(w, e.status, &e.body()),
+                    };
+                }
+            }
+        }
         for s in order {
             if let Some(r) = s.speech(&request) {
                 return match r {

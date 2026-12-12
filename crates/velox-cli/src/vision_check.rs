@@ -103,7 +103,18 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
 
     // --order fused-first: the FP8 tower is loaded and timed first (the second one loaded in a
     // process can time differently: a check that the comparison is not an artifact of order).
+    // --against <artifact>: its tower (per op, as stored) instead of the fused FP8 one.
+    let other = match a.get("against") {
+        Some(p) => Some(Artifact::open(Path::new(p)).map_err(|e| Error::Config(e.to_string()))?),
+        None => None,
+    };
     let run = |fp8: bool| -> Result<(Vec<f32>, f64, usize)> {
+        if let Some(o) = other.as_ref().filter(|_| fp8) {
+            std::env::remove_var("VELOX_VISION_FP8");
+            let v = Qwen35Vision::load(b, o, text_hidden)?;
+            let (out, t) = encode(b, &v, &imgs, reps, gap_ms)?;
+            return Ok((out, t, v.cfg.out_hidden));
+        }
         if fp8 {
             std::env::set_var("VELOX_VISION_FP8", "1");
         } else {
@@ -136,9 +147,10 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     }
     let mean = per_image.iter().sum::<f64>() / per_image.len() as f64;
     let min = per_image.iter().copied().fold(1.0, f64::min);
-    println!("token cosine, fused FP8 vs per-op: mean {mean:.5}, worst image {min:.5}, worst token {worst_token:.5}");
+    let label = if other.is_some() { "--against" } else { "fused FP8" };
+    println!("token cosine, {label} vs per-op: mean {mean:.5}, worst image {min:.5}, worst token {worst_token:.5}");
     println!(
-        "encode {} images: per-op {t_base:.1} ms ({:.2} ms/image), fused FP8 {t_fused:.1} ms ({:.2} ms/image), {:.2}x",
+        "encode {} images: per-op {t_base:.1} ms ({:.2} ms/image), {label} {t_fused:.1} ms ({:.2} ms/image), {:.2}x",
         imgs.len(),
         t_base / imgs.len() as f64,
         t_fused / imgs.len() as f64,

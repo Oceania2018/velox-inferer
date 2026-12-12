@@ -1765,6 +1765,102 @@ pub trait Backend {
         let one = self.upload(&[f32::from_bits(best)])?;
         self.copy(&one, 0, dst, dst_offset, 1)
     }
+    /// [`Self::argmax_to`] of every row of `x` (`[rows, row_len]`, the first `limit` values of
+    /// each): row `r`'s index into `dst[dst_offset + r]`, in one call (a batched decode step's
+    /// greedy ids).
+    fn argmax_rows_to(
+        &self,
+        x: &Self::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut Self::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        crate::check::argmax_rows_to(self.len(x), rows, row_len, limit, self.len(dst), dst_offset)?;
+        let best: Vec<f32> = self
+            .top_k(x, rows, row_len, limit, 1)?
+            .iter()
+            .map(|row| f32::from_bits(row.first().map_or(0, |c| c.0)))
+            .collect();
+        let tmp = self.upload(&best)?;
+        self.copy(&tmp, 0, dst, dst_offset, rows)
+    }
+    /// Samples one of the top `k` of the first `limit` values of `x` (ranked as [`Self::top_k`])
+    /// at `temperature` and writes its index as a u32 (its bits) into `dst[dst_offset]` on the
+    /// device. Gumbel-max: candidate `i` scores [`crate::rng::gumbel_score`]`(x[i], 1 /
+    /// temperature, `[`crate::rng::counter_uniform`]`(seed, counter, i))`; the best score wins,
+    /// ties to the better-ranked candidate. Temperature ≤ 0 or `k` = 1 is [`Self::argmax_to`].
+    /// `limit` ≤ 4096 and `k` ≤ min(`limit`, 256) on every backend. Under a static
+    /// [`Self::graph`] key `seed` and `counter` are per-call values; `dst_offset` is not.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_to(
+        &self,
+        x: &Self::Buffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut Self::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        crate::check::sample_to(self.len(x), limit, k, self.len(dst), dst_offset)?;
+        if temperature <= 0.0 || k == 1 {
+            return self.argmax_to(x, limit, dst, dst_offset);
+        }
+        let cands = self
+            .top_k(x, 1, self.len(x), limit, k)?
+            .pop()
+            .unwrap_or_default();
+        let inv_t = 1.0 / temperature;
+        let mut best: Option<(u32, f32)> = None;
+        for &(i, v) in &cands {
+            let s =
+                crate::rng::gumbel_score(v, inv_t, crate::rng::counter_uniform(seed, counter, i));
+            if best.is_none_or(|(_, b)| s > b) {
+                best = Some((i, s));
+            }
+        }
+        let id = best.map_or(0, |b| b.0);
+        let one = self.upload(&[f32::from_bits(id)])?;
+        self.copy(&one, 0, dst, dst_offset, 1)
+    }
+    /// HF repetition penalty from ids on the device: for every distinct id among the `count` u32
+    /// ids at `ids[offset..]` (as [`Self::sample_to`] writes them) that is below `len`, `x[id]`
+    /// becomes `x[id] * penalty` when negative, else `x[id] / penalty`. Applied once per distinct
+    /// id; `count` may be 0. Under a static [`Self::graph`] key `count` is a per-call value;
+    /// `offset` is not.
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut Self::Buffer,
+        len: usize,
+        ids: &Self::Buffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        crate::check::repetition_penalty_ids(self.len(x), len, self.len(ids), offset, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut xh = vec![0f32; self.len(x)];
+        let mut ih = vec![0f32; self.len(ids)];
+        self.synchronize()?;
+        self.download(x, &mut xh)?;
+        self.download(ids, &mut ih)?;
+        let mut seen = vec![false; len];
+        for v in &ih[offset..offset + count] {
+            let id = v.to_bits() as usize;
+            if id < len && !seen[id] {
+                seen[id] = true;
+                let s = &mut xh[id];
+                *s = if *s < 0.0 { *s * penalty } else { *s / penalty };
+            }
+        }
+        let up = self.upload(&xh[..len])?;
+        self.copy(&up, 0, x, 0, len)
+    }
     /// Queues a read of the u32 at `src[offset]` into host slot `slot` (0..8) behind the work
     /// queued so far. [`Self::fetch_u32`] with the same slot then waits for that read alone, so
     /// work queued after it (the next step) keeps the device busy meanwhile.
@@ -3215,7 +3311,7 @@ pub trait Backend {
     ) -> bool {
         false
     }
-    /// [`Self::moe_route`] (no counts) then [`Self::moe_experts_shared`]: `ids` and `weights`
+    /// [`Self::moe_route`] (with `counts` when given) then [`Self::moe_experts_shared`]: `ids` and `weights`
     /// receive the routes as `moe_route` writes them, bit for bit. Only for operands
     /// [`Self::serves_moe_experts_shared`] accepts at `route.rows`, `route.k`.
     #[allow(clippy::too_many_arguments)]
@@ -3230,8 +3326,9 @@ pub trait Backend {
         y: &mut Self::Buffer,
         scratch: &mut Self::Buffer,
         route: MoeRouteShape,
+        counts: Option<&mut Self::Buffer>,
     ) -> Result<()> {
-        self.moe_route(logits, ids, weights, None, route)?;
+        self.moe_route(logits, ids, weights, counts, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
     }
     /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of
