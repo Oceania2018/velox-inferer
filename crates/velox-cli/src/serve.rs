@@ -49,7 +49,23 @@ where
         }
         None => None,
     };
+    // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
+    // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
+    let vision_art = match a.get("vision-artifact").filter(|p| !p.is_empty() && *p != "none") {
+        Some(p) => {
+            let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            if !va.components().contains_key("vision") {
+                return Err(Error::Config(format!("{p}: no vision component")));
+            }
+            Some(va)
+        }
+        None => None,
+    };
     let mut fe = Frontend::from_artifact(art, template)?;
+    // Its image size limits come with the tower (preprocessor_config.json).
+    if let Some(va) = &vision_art {
+        fe.vision_pixels = velox_frontend::vision_pixels(va)?;
+    }
     // --max-vision-tokens N (default DEFAULT_MAX_VISION_TOKENS): images with more merged tokens are
     // downscaled to fit (one token covers 32 x 32 pixels), which bounds the vision tower's device
     // workspace. This is the only pixel budget: llm-inference-daemon no longer resizes screenshots.
@@ -219,18 +235,6 @@ where
         // --score-pass-rows N (default 0 = --score-branch-rows x 6): tokens of one scoring pass,
         // capped at the prefill chunk. Raise it for requests with many questions.
         score_pass_rows: a.parse("score-pass-rows", 0)?,
-    };
-    // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
-    // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
-    let vision_art = match a.get("vision-artifact").filter(|p| !p.is_empty() && *p != "none") {
-        Some(p) => {
-            let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
-            if !va.components().contains_key("vision") {
-                return Err(Error::Config(format!("{p}: no vision component")));
-            }
-            Some(va)
-        }
-        None => None,
     };
     let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
