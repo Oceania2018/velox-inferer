@@ -1838,6 +1838,7 @@ extern "C" {
         scratch: *mut f32,
         logits: *const f32,
         row_len: i32,
+        counts: *mut f32,
     ) -> i32;
 }
 
@@ -1920,6 +1921,7 @@ extern "C" {
         experts: i32,
     ) -> i64;
     fn velox_5090_moe_prefill_device(p: *const u8) -> i32;
+    fn velox_5090_moe_stage_reserve(records: *const u8, record_bytes: i64, experts: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
@@ -1950,17 +1952,20 @@ extern "C" {
 /// Most route slots per row rtx5090_moe_prefill.cu takes.
 const MOE_PREFILL_MAX_K: usize = 64;
 
-/// (gate/up divisor, down divisor) when rtx5090_moe_prefill.cu's native FP4 x FP4 grouped GEMMs
-/// cover `bank` at `rows` rows: prefill widths (rows > 16) of NVFP4 banks [512, 2048] whose
-/// gate/up and down inputs both allow A4, matrices 16-byte aligned in their records, and the
-/// records in device memory (the kernels read every expert with TMA, so none may live in system
-/// RAM). The rounding (ActQuant::Nvfp4, each input with its own divisor) depends on the bank
-/// only, never on the placement of experts at run time.
 /// Whether velox_5090_linear_a8_gate serves `w` at `m` rows as `linear` runs it (FP8 row-scaled
 /// weights on the FP8 GEMM's prefill tiles: m above its skinny kernels, kSmallMaxM = 64).
 fn row_gate_a8(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     act == ActQuant::Fp8Row && w.format == WeightFormat::Fp8RowBf16 && m > 64 && w.k % 64 == 0
 }
+
+/// (gate/up divisor, down divisor) when rtx5090_moe_prefill.cu's native FP4 x FP4 grouped GEMMs
+/// cover `bank` at `rows` rows: prefill widths (rows > 16) of NVFP4 banks [512, 2048] whose
+/// gate/up and down inputs both allow A4, matrices 16-byte aligned in their records, and the
+/// records in device memory, or in system RAM served by the staging tier (the kernels read every
+/// expert with TMA, which streams mapped system RAM slowly, so experts without a slot are first
+/// copied to device buffers; rtx5090_moe_prefill.cu, "Staging tier"). The rounding
+/// (ActQuant::Nvfp4, each input with its own divisor) depends on the bank only, never on the
+/// placement of experts at run time.
 
 fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f32)> {
     let (ActPolicy::AllowA4 { divisor }, ActPolicy::AllowA4 { divisor: down }) =
@@ -1985,8 +1990,16 @@ fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f
         && bank.hidden() == 2048
         && bank.experts <= 1024
         && bank.slot_count <= i32::MAX as usize
-        // SAFETY: a pointer attribute query; the pointer is not dereferenced.
-        && unsafe { velox_5090_moe_prefill_device(bank.records.as_ptr().cast()) } != 0;
+        && {
+            let records: *const u8 = bank.records.as_ptr().cast();
+            // SAFETY: pointer attribute queries; the records are not dereferenced here. The
+            // reservation (system RAM records only, once per process, idempotent) happens the
+            // first time workspaces are sized, so the budget counts the staging buffers.
+            unsafe {
+                velox_5090_moe_stage_reserve(records, bank.record_bytes as i64, bank.experts as i32);
+                velox_5090_moe_prefill_device(records) != 0
+            }
+        };
     covered.then_some((divisor, down))
 }
 
@@ -2318,6 +2331,7 @@ impl CudaKernels for Rtx5090Kernels {
                     scratch.as_mut_ptr(),
                     std::ptr::null(),
                     0,
+                    std::ptr::null_mut(),
                 )
             },
             "rtx5090 moe_experts_shared (verify)",
@@ -2448,6 +2462,7 @@ impl CudaKernels for Rtx5090Kernels {
         y: &mut CudaBuffer,
         scratch: &mut CudaBuffer,
         route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
         let (rows, k) = (route.rows, route.k);
         let Some(act) = moe_verify(bank, rows) else {
@@ -2499,6 +2514,7 @@ impl CudaKernels for Rtx5090Kernels {
                     scratch.as_mut_ptr(),
                     logits.as_ptr(),
                     to_i32("row_len", route.row_len)?,
+                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
                 )
             },
             "rtx5090 moe_route_experts_shared (verify)",

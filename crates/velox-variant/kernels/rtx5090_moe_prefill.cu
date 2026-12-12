@@ -32,6 +32,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -944,7 +945,176 @@ int pf_run(const PfArgs& base, const PfBank& bank, const long long (&off)[3], co
                                                             s.jobs_ub);
 }
 
+// ---- Staging tier: experts in system RAM at prefill widths ----------------------------------
+//
+// TMA cannot stream pinned mapped system RAM fast (small boxes over PCIe: 20K-token prefill 1.0K
+// tok/s, vs 4.6K on the portable path), so experts without a device slot are first copied into a
+// device staging buffer indexed by expert: stage[e] is record e, and the kernels read it as their
+// "records" (source 0, coordinate = expert), unchanged. Two buffers alternate by layer: while
+// layer l's GEMMs run, a copy kernel on a side stream fills layer l + 1's buffer with every expert
+// of l + 1 without a slot (a prefill chunk of >= VELOX_MOE_STAGE_PREFETCH_ROWS rows selects nearly
+// all of them). A copy kernel, not the copy engine: under WSL2 a kernel's 16-byte loads of mapped
+// memory reach 26.7 GB/s with 16 blocks, cudaMemcpyAsync 13-17 GB/s.
+//
+// tags[e] names the layer whose record stage[e] holds (0: none). In stream, before each layer's
+// GEMMs, a fixup pass copies every expert the chunk selected that has no slot and is not tagged
+// for this layer: the first chunk, small chunks (no prefetch), and experts the cache evicted
+// after the prefetch. Records never change, so a tag match means stage[e] is exact; residency
+// never changes results. VELOX_MOE_STAGE=0 turns the tier off (system RAM experts then take the
+// portable path again).
+
+__global__ void pf_stage(const uint8_t* __restrict__ records, const float* __restrict__ map, const int* __restrict__ counts,
+                         int experts, long long record_bytes, uint8_t* __restrict__ stage, unsigned* tags, unsigned tag) {
+    for (int e = blockIdx.x; e < experts; e += gridDim.x) {
+        const int slot = static_cast<int>(__float_as_uint(map[e]));
+        if (slot >= 0 || tags[e] == tag || (counts != nullptr && counts[e] == 0)) continue;  // uniform per block
+        const int4* src = reinterpret_cast<const int4*>(records + e * record_bytes);
+        int4* dst = reinterpret_cast<int4*>(stage + e * record_bytes);
+        for (long long i = threadIdx.x; i < record_bytes / 16; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            tags[e] = tag;
+        }
+        __syncthreads();
+    }
+}
+
+struct PfStageLayer {
+    unsigned tag;           // 1 + first-seen order of the layer's map
+    const uint8_t* records;
+    const float* next_map;  // the layer the last chunk ran after this one
+};
+
+struct PfStage {
+    std::mutex mu;
+    bool reserved = false, failed = false;
+    int experts = 0;
+    long long record_bytes = 0;
+    uint8_t* buf[2] = {nullptr, nullptr};
+    unsigned* tags[2] = {nullptr, nullptr};
+    cudaStream_t side = nullptr;
+    cudaEvent_t go = nullptr, ready[2] = {nullptr, nullptr};
+    bool pending[2] = {false, false};
+    std::unordered_map<const float*, PfStageLayer> layers;
+    const float* last_map = nullptr;
+};
+
+PfStage& pf_stage_state() {
+    static PfStage s;
+    return s;
+}
+
+bool pf_stage_enabled() {
+    static const bool on = [] {
+        const char* v = getenv("VELOX_MOE_STAGE");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+int pf_prefetch_rows() {
+    static const int rows = [] {
+        const char* v = getenv("VELOX_MOE_STAGE_PREFETCH_ROWS");
+        return v != nullptr ? atoi(v) : 128;
+    }();
+    return rows;
+}
+
+bool pf_is_host_mapped(const void* p) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, p) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost && attr.devicePointer == p;
+}
+
+// Stages layer `map`'s experts for this chunk (counts: the chunk's selections per expert) and
+// starts the next layer's prefetch. Returns the buffer the kernels read as records, or nullptr
+// (caller declines). Called with the routing kernels already queued.
+const uint8_t* pf_stage_layer(const uint8_t* records, const float* map, const int* counts, int experts,
+                              long long record_bytes, int rows) {
+    PfStage& s = pf_stage_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.reserved || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
+    auto it = s.layers.find(map);
+    if (it == s.layers.end())
+        it = s.layers.emplace(map, PfStageLayer{static_cast<unsigned>(s.layers.size() + 1), records, nullptr}).first;
+    if (s.last_map != nullptr && s.last_map != map) s.layers[s.last_map].next_map = map;
+    s.last_map = map;
+    const PfStageLayer& L = it->second;
+    const int b = static_cast<int>(L.tag % 2);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(cudaStreamPerThread, &cap);
+    const bool capturing = cap != cudaStreamCaptureStatusNone;
+    if (s.pending[b] && !capturing) {
+        cudaStreamWaitEvent(cudaStreamPerThread, s.ready[b], 0);
+        s.pending[b] = false;
+    }
+    pf_stage<<<64, 512>>>(records, map, counts, experts, record_bytes, s.buf[b], s.tags[b], L.tag);
+    if (!capturing && rows >= pf_prefetch_rows() && L.next_map != nullptr) {
+        auto nx = s.layers.find(L.next_map);
+        const int nb = nx == s.layers.end() ? b : static_cast<int>(nx->second.tag % 2);
+        if (nb != b && !s.pending[nb]) {
+            // After everything queued so far (the previous layer, which read buffer nb, and any
+            // cache moves), before this layer's GEMMs: they overlap the copy.
+            cudaEventRecord(s.go, cudaStreamPerThread);
+            cudaStreamWaitEvent(s.side, s.go, 0);
+            pf_stage<<<16, 512, 0, s.side>>>(nx->second.records, L.next_map, nullptr, experts, record_bytes, s.buf[nb],
+                                              s.tags[nb], nx->second.tag);
+            cudaEventRecord(s.ready[nb], s.side);
+            s.pending[nb] = true;
+        }
+    }
+    return velox_launch_status() == 0 ? s.buf[b] : nullptr;
+}
+
 }  // namespace
+
+// Reserves the staging tier for experts in system RAM (pinned, mapped) at prefill widths:
+// two device buffers of `experts` records. 1 when the tier serves `records` (now or from an
+// earlier call with the same shape), 0 otherwise. Call before sizing workspaces: the buffers are
+// device memory the budget must see.
+VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record_bytes, int experts) {
+    if (!pf_stage_enabled() || !pf_is_host_mapped(records) || record_bytes % 16 != 0 || experts <= 0 ||
+        experts > kPfMaxExperts)
+        return 0;
+    PfStage& s = pf_stage_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.reserved) return experts <= s.experts && record_bytes == s.record_bytes ? 1 : 0;
+    if (s.failed) return 0;
+    const size_t bytes = static_cast<size_t>(experts) * record_bytes;
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    bool ok = true;
+    for (int b = 0; b < 2 && ok; ++b) {
+        ok = cudaMalloc(&s.buf[b], bytes) == cudaSuccess && cudaMalloc(&s.tags[b], experts * sizeof(unsigned)) == cudaSuccess &&
+             cudaMemset(s.tags[b], 0, experts * sizeof(unsigned)) == cudaSuccess &&
+             cudaEventCreateWithFlags(&s.ready[b], cudaEventDisableTiming) == cudaSuccess;
+    }
+    ok = ok && cudaStreamCreateWithPriority(&s.side, cudaStreamNonBlocking, hi) == cudaSuccess &&
+         cudaEventCreateWithFlags(&s.go, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        for (int b = 0; b < 2; ++b) {
+            if (s.buf[b]) cudaFree(s.buf[b]);
+            if (s.tags[b]) cudaFree(s.tags[b]);
+            s.buf[b] = nullptr;
+            s.tags[b] = nullptr;
+        }
+        s.failed = true;
+        fprintf(stderr, "moe prefill staging: could not reserve 2 x %.1f MiB; system RAM experts take the portable path\n",
+                bytes / 1048576.0);
+        return 0;
+    }
+    s.reserved = true;
+    s.experts = experts;
+    s.record_bytes = record_bytes;
+    fprintf(stderr, "moe prefill staging: 2 x %d records (%.1f MiB device) for experts in system RAM\n", experts,
+            2.0 * bytes / 1048576.0);
+    return 1;
+}
 
 // Bytes of scratch velox_5090_moe_prefill needs; 0 when it does not cover the shape.
 VELOX_API long long velox_5090_moe_prefill_scratch(int rows, int k, int width, int hidden, int experts) {
@@ -952,14 +1122,19 @@ VELOX_API long long velox_5090_moe_prefill_scratch(int rows, int k, int width, i
     return PfScratch(rows, k, experts).total;
 }
 
-// 1 when `p` is device memory (TMA reads the records directly), 0 otherwise.
+// 1 when the kernels can read records at `p`: device memory (TMA reads them directly), or
+// system RAM the staging tier serves (velox_5090_moe_stage_reserve succeeded for it); 0 otherwise.
 VELOX_API int velox_5090_moe_prefill_device(const void* p) {
     cudaPointerAttributes attr;
     if (cudaPointerGetAttributes(&attr, p) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
-    return attr.type == cudaMemoryTypeDevice ? 1 : 0;
+    if (attr.type == cudaMemoryTypeDevice) return 1;
+    if (attr.type != cudaMemoryTypeHost || attr.devicePointer != p) return 0;
+    PfStage& s = pf_stage_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.reserved ? 1 : 0;
 }
 
 // moe_experts at prefill widths for NVFP4 gate, up and down at the given record offsets (16-byte
@@ -996,6 +1171,11 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     pf_pack<<<(pairs + 255) / 256, 256>>>(ids, pairs, experts, cursors, assignments, packed_routes);
     pf_quant_x<<<rows, kPfHidden / 16>>>(x, k, gate_up_divisor, packed_routes, p + s.in_codes, p + s.in_scales);
     if (int e = velox_launch_status()) return e;
+    // Experts in system RAM: the kernels read the staged copies (counts: this chunk's selections).
+    if (pf_is_host_mapped(records)) {
+        records = pf_stage_layer(records, map, counts, experts, record_bytes, rows);
+        if (records == nullptr) return VELOX_ERR_UNSUPPORTED;
+    }
     const PfBank bank{records, slots, record_bytes, slot_bytes, slot_count, experts};
     PfArgs a{};
     a.map = map;
