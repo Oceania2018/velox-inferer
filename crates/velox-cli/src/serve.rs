@@ -51,7 +51,7 @@ where
     };
     // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
     // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
-    let vision_art = match a.get("vision-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let vision_art = match a.get("vision-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
             if !va.components().contains_key("vision") {
@@ -286,7 +286,7 @@ where
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
     // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One prefilter.
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
-    let clip = match a.get("clip-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let clip = match a.get("clip-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t3 = Instant::now();
             let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -304,7 +304,7 @@ where
     };
     // --embed-artifact: Qwen3-Embedding (velox import-qwen3-embedding) for /v1/embeddings and
     // System One rank prefilter. "none" or empty: no embedding model.
-    let embed = match a.get("embed-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let embed = match a.get("embed-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t4 = Instant::now();
             let ea = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -328,7 +328,7 @@ where
     };
     // --rerank-artifact: Qwen3-VL-Reranker (velox import-qwen3-vl-reranker) judging System One
     // rank and each_image noul questions. "none" or empty: no reranker.
-    let rerank = match a.get("rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let rerank = match a.get("rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t5 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -348,7 +348,7 @@ where
     };
     // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), System One's text
     // route for rank questions. "none" or empty: none.
-    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t6 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -375,6 +375,11 @@ where
     )?))
 }
 
+/// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
+fn is_none_path(p: &str) -> bool {
+    p.is_empty() || std::path::Path::new(p).file_name().is_some_and(|n| n == "none")
+}
+
 pub fn run(a: &Args) -> Result<ExitCode> {
     let path = a
         .get("artifact")
@@ -382,7 +387,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let mut art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
     // --ple-artifact: a binding pack (velox extract; e.g. Qwen4's NF4 n-gram table, published as
     // its own file) overlaid on --artifact. "none" or empty: none.
-    if let Some(p) = a.get("ple-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    if let Some(p) = a.get("ple-artifact").filter(|p| !is_none_path(p)) {
         let pack = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
         art.overlay(&pack)
             .map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -464,13 +469,13 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             (
                 "ple_artifact".into(),
                 a.get("ple-artifact")
-                    .filter(|p| !p.is_empty() && *p != "none")
+                    .filter(|p| !is_none_path(p))
                     .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
             ),
             (
                 "vision_artifact".into(),
                 a.get("vision-artifact")
-                    .filter(|p| !p.is_empty() && *p != "none")
+                    .filter(|p| !is_none_path(p))
                     .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
             ),
         ],
@@ -489,7 +494,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     ]
     .iter()
     .filter_map(|k| a.get(k))
-    .filter(|p| !p.is_empty() && *p != "none")
+    .filter(|p| !is_none_path(p))
     .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
     .collect::<String>();
     eprintln!(
