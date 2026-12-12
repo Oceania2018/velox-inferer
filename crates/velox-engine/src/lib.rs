@@ -458,9 +458,27 @@ pub struct Embedder<B: Backend> {
 /// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Embedder`], it runs on the engine worker
 /// between forward calls, in the chat model's workspace memory.
 pub struct Reranker<B: Backend> {
-    pub model: Qwen3VlRerank<B>,
+    /// Behind a lock so the worker can park it ([`Qwen3VlRerank::park`]) when idle.
+    pub model: Mutex<Qwen3VlRerank<B>>,
     pub tokenizer: RerankTokenizer,
     pub id: String,
+    /// When it last scored (see [`side_park_idle`]).
+    last_use: Mutex<Instant>,
+}
+
+impl<B: Backend> Reranker<B> {
+    pub fn new(model: Qwen3VlRerank<B>, tokenizer: RerankTokenizer, id: String) -> Self {
+        Self { model: Mutex::new(model), tokenizer, id, last_use: Mutex::new(Instant::now()) }
+    }
+}
+
+/// `VELOX_SIDE_PARK_IDLE_S` (default 0: off): side models that may wait in system RAM (the
+/// rerankers) start there and come to device memory on their first use; after this many seconds
+/// without use they go back, freeing their device memory.
+pub fn side_park_idle() -> Option<Duration> {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let s = *N.get_or_init(|| env_count_or("VELOX_SIDE_PARK_IDLE_S", 0) as u64);
+    (s > 0).then(|| Duration::from_secs(s))
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -2107,6 +2125,34 @@ impl<B: Backend> Core<B> {
         let _ = c.reply.send(r);
     }
 
+    /// Parks the rerankers unused for [`side_park_idle`]; the next time a resident one would be,
+    /// if any.
+    fn park_idle_side(&self) -> Option<Instant> {
+        let idle = side_park_idle()?;
+        let mut next: Option<Instant> = None;
+        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+            let due = *r.last_use.lock().expect("reranker lock") + idle;
+            let mut m = r.model.lock().expect("reranker lock");
+            if m.is_parked() {
+                continue;
+            }
+            if Instant::now() >= due {
+                match m.park(&self.b) {
+                    Ok(n) => eprintln!(
+                        "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                        r.id,
+                        idle.as_secs(),
+                        n as f64 / 1e9
+                    ),
+                    Err(e) => eprintln!("[side] {}: park failed: {e}", r.id),
+                }
+            } else {
+                next = Some(next.map_or(due, |n: Instant| n.min(due)));
+            }
+        }
+        next
+    }
+
     /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
     /// reranker's vision activations map over.
     fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
@@ -2114,6 +2160,23 @@ impl<B: Backend> Core<B> {
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
+                let mut m = rr.model.lock().expect("reranker lock");
+                if m.is_parked() {
+                    let t = Instant::now();
+                    match m.unpark(&self.b) {
+                        Ok(n) => eprintln!(
+                            "[side] {} back in device memory ({:.2} GB) in {:.1} ms",
+                            rr.id,
+                            n as f64 / 1e9,
+                            t.elapsed().as_secs_f64() * 1e3
+                        ),
+                        Err(e) => {
+                            let _ = c.reply.send(Err(e.into()));
+                            return;
+                        }
+                    }
+                }
+                *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
                     .pairs
                     .iter()
@@ -2128,7 +2191,7 @@ impl<B: Backend> Core<B> {
                             .collect(),
                     })
                     .collect();
-                rr.model.score(&self.b, &pairs, shared)
+                m.score(&self.b, &pairs, shared)
             }
         };
         let _ = c.reply.send(r);
@@ -2324,22 +2387,26 @@ impl<B: Backend> Core<B> {
             );
         }
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+            let mut m = r.model.lock().expect("reranker lock");
+            if m.is_parked() {
+                m.unpark(b)?;
+            }
             let t = Instant::now();
             b.synchronize()?;
             let before = b.device_in_use();
-            r.model.reserve(b, ws.scratch_chunks())?;
+            m.reserve(b, ws.scratch_chunks())?;
             // A full pass of text, and the largest image the pixel budget allows (the vision
             // buffers every later batch reuses, mapped over the workspace).
-            let rows = r.model.max_tokens();
+            let rows = m.max_tokens();
             let (one, _) = r
                 .tokenizer
                 .encode(&[("warm-up", "warm-up", RerankDoc::Text("warm-up"))], rows)?
                 .remove(0);
             let long: Vec<u32> = std::iter::repeat_n(one[0], rows - one.len()).chain(one.iter().copied()).collect();
-            r.model.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
-            if r.model.vision.is_some() {
-                let side = (r.model.cfg.max_pixels as f64).sqrt() as usize;
-                let (rh, rw) = smart_resize(side, side, r.model.cfg.min_pixels, r.model.cfg.max_pixels)
+            m.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
+            if m.vision.is_some() {
+                let side = (m.cfg.max_pixels as f64).sqrt() as usize;
+                let (rh, rw) = smart_resize(side, side, m.cfg.min_pixels, m.cfg.max_pixels)
                     .map_err(|e| CoreError::Config(e.to_string()))?;
                 let (gh, gw) = (rh / PATCH, rw / PATCH);
                 let data = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
@@ -2349,7 +2416,7 @@ impl<B: Backend> Core<B> {
                     .remove(0);
                 ids.truncate(rows);
                 let pair = RerankPair { ids, images: vec![RerankImage { data: &data, gh, gw }] };
-                r.model.score(b, &[pair], ws.scratch_chunks())?;
+                m.score(b, &[pair], ws.scratch_chunks())?;
             }
             b.synchronize()?;
             // Device memory its activations took beyond the chat workspace they map over.
@@ -2360,10 +2427,14 @@ impl<B: Backend> Core<B> {
             eprintln!(
                 "warm-up: {} ({:.0} MB of weights on the device, {:.0} MB in system RAM, {rows} rows per pass{grew}) in {:.1} ms",
                 r.id,
-                r.model.bytes as f64 / 1e6,
-                r.model.host_bytes as f64 / 1e6,
+                m.bytes as f64 / 1e6,
+                m.host_bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
+            if side_park_idle().is_some() {
+                let n = m.park(b)?;
+                eprintln!("[side] {} waits in system RAM until used ({:.2} GB of device memory free)", r.id, n as f64 / 1e9);
+            }
         }
         b.synchronize()?;
         for lane in lanes.iter_mut() {
@@ -2699,10 +2770,10 @@ impl<B: Backend> Core<B> {
                     // reported) on time while no request comes, and for the window image cache's
                     // next lapse, so an idle server frees it.
                     let lapse = self.window_images.lock().expect("window image cache lock").sweep();
-                    let next = match (slots.next_deadline(), lapse) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    let next = [slots.next_deadline(), lapse, self.park_idle_side()]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     match next {
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
@@ -5275,7 +5346,8 @@ where
             .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
 
         let t0 = Instant::now();
-        let cfg = &r.model.cfg;
+        let cfg = r.model.lock().expect("reranker lock").cfg.clone();
+        let cfg = &cfg;
         // Each distinct image (several questions may score the same one) decoded and
         // preprocessed once, on several threads (a 256x256 JPEG is ~1 ms).
         let mut images: Vec<&[u8]> = Vec::new();
@@ -5337,7 +5409,7 @@ where
             })
             .collect();
         let patches = Arc::new(patches);
-        let max = r.model.max_tokens();
+        let max = r.model.lock().expect("reranker lock").max_tokens();
         let encoded = r.tokenizer.encode(&pairs, max).map_err(core)?;
         let tokens: u64 = encoded.iter().map(|(ids, _)| ids.len() as u64).sum();
         let prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
