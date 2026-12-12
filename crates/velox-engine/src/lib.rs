@@ -472,12 +472,12 @@ impl<B: Backend> Reranker<B> {
     }
 }
 
-/// `VELOX_SIDE_PARK_IDLE_S` (default 0: off): side models that may wait in system RAM (the
-/// rerankers) start there and come to device memory on their first use; after this many seconds
-/// without use they go back, freeing their device memory.
+/// `VELOX_SIDE_PARK_IDLE_S` (default 900, 15 minutes; 0: off): side models that may wait in
+/// system RAM (the rerankers, the in-process ASR) start there and come to device memory on their
+/// first use; after this many seconds without use they go back, freeing their device memory.
 pub fn side_park_idle() -> Option<Duration> {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let s = *N.get_or_init(|| env_count_or("VELOX_SIDE_PARK_IDLE_S", 0) as u64);
+    let s = *N.get_or_init(|| env_count_or("VELOX_SIDE_PARK_IDLE_S", 900) as u64);
     (s > 0).then(|| Duration::from_secs(s))
 }
 
