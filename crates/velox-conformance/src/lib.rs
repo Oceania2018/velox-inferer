@@ -3472,6 +3472,35 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `qsa_select_windows`: `s.tokens / wlen` windows after one prefix, window `w`'s blocks
+    /// `w * wshift / ratio` blocks on.
+    fn qsa_select_windows(&mut self, s: QsaSelectShape, wlen: usize, wshift: usize) -> Result<()> {
+        let windows = s.tokens / wlen;
+        let stride = (s.pos0 + wlen) / s.ratio;
+        let blocks = stride + (windows - 1) * (wshift / s.ratio);
+        // Its own generator: the cases after it keep the inputs they had before it existed.
+        let mut rng = Rng::new(0x51e1 + s.pos0 as u64);
+        let q = rng.vec(s.tokens * s.heads * s.dim, 1.0);
+        let pooled = rng.vec(blocks.max(1) * s.dim, 1.0);
+        let len = s.tokens * s.sel_len();
+        let mut want = vec![0.0; len];
+        let mut scratch = vec![0.0; (s.tokens * stride).max(1)];
+        CpuBackend.qsa_select_windows(&q, &pooled, &mut want, &mut scratch, s, wlen, wshift)?;
+        let (qd, pd) = (self.b.upload(&q)?, self.b.upload(&pooled)?);
+        let mut sd = self.b.alloc(len)?;
+        let mut scd = self.b.alloc((s.tokens * stride).max(1))?;
+        self.b.qsa_select_windows(&qd, &pd, &mut sd, &mut scd, s, wlen, wshift)?;
+        let as_num =
+            |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| x.to_bits() as i32 as f32).collect() };
+        let got = as_num(fetch(self.b, &sd, len)?);
+        let name = format!(
+            "qsa_select_windows {windows}x{wlen} shift {wshift} h={} d={} pos0={} ratio={} budget={}",
+            s.heads, s.dim, s.pos0, s.ratio, s.budget
+        );
+        self.record(name, Some(Op::QsaSelect), &got, &as_num(want), 0.0);
+        Ok(())
+    }
+
     /// `attention_sparse` over a cache in `s.kv`, each token selecting a random subset of the
     /// positions it sees (in shuffled order, -1 entries mixed in).
     fn attention_sparse(&mut self, s: AttnShape, sel_len: usize) -> Result<()> {
@@ -5336,6 +5365,18 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         s.qsa_select(sh)?;
     }
     s.qsa_select(QsaSelectShape::dense_cache(7, 3, 40, 61, 3, 30))?;
+    // Scoring windows: rank-like (sparse, 5-token windows), long windows on a short (dense)
+    // prefix, a prefix shorter than a block, and a shift wider than needed.
+    for (windows, wlen, wshift, pos0, budget) in [
+        (7, 5, 8, 6283, 2048),
+        (3, 66, 68, 301, 2048),
+        (3, 5, 8, 2, 8),
+        (4, 9, 16, 230, 128),
+        (5, 6, 8, 900, 256),
+    ] {
+        let sh = QsaSelectShape::dense_cache(windows * wlen, 4, 128, pos0, 4, budget);
+        s.qsa_select_windows(sh, wlen, wshift)?;
+    }
     qwen4_ops::cases(&mut s)?;
     for kv in [
         KvFormat::F32,

@@ -2914,6 +2914,24 @@ extern "C" {
     ) -> i32;
     fn velox_portable_ple_join() -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn velox_portable_qsa_select_windows(
+        q: *const f32,
+        pooled: *const c_void,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        poff: i64,
+        pstride: i64,
+        bf16: i32,
+        wlen: i32,
+        wshift: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_select(
         q: *const f32,
         pooled: *const c_void,
@@ -3622,6 +3640,63 @@ pub fn qsa_select(
             )
         },
         "portable qsa_select",
+    )
+}
+
+/// See [`velox_core::Backend::qsa_select_windows`].
+pub fn qsa_select_windows(
+    q: &CudaBuffer,
+    pooled: &CudaBuffer,
+    sel: &mut CudaBuffer,
+    scratch: &mut CudaBuffer,
+    s: QsaSelectShape,
+    wlen: usize,
+    wshift: usize,
+) -> Result<()> {
+    if graph_mode() != GraphMode::None {
+        return Err(Error::Unsupported("qsa_select_windows in a graph step".into()));
+    }
+    if wlen == 0 || s.tokens == 0 || s.tokens % wlen != 0 || wshift < wlen || wshift % s.ratio != 0 {
+        return Err(Error::Shape(format!("qsa_select_windows: {} tokens, windows of {wlen}, shift {wshift}", s.tokens)));
+    }
+    let windows = s.tokens / wlen;
+    let stride = (s.pos0 + wlen) / s.ratio;
+    // The last window's last complete block, physical.
+    let blocks = stride + (windows - 1) * (wshift / s.ratio);
+    let per = if s.bf16 { 2 } else { 1 };
+    let need = |what: &str, have: usize, n: usize| -> Result<()> {
+        if have < n {
+            return Err(Error::Shape(format!("qsa_select_windows {what}: {have} < {n}")));
+        }
+        Ok(())
+    };
+    need("q", q.len(), s.tokens * s.heads * s.dim)?;
+    need("pooled", pooled.len() * per, s.pooled_offset + blocks * s.pooled_stride)?;
+    need("sel", sel.len(), s.tokens * s.sel_len())?;
+    need("scratch", scratch.len(), s.tokens * stride.max(1))?;
+    to_i32("positions", s.pos0 + windows * wshift)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_qsa_select_windows(
+                q.as_ptr(),
+                pooled.as_ptr().cast(),
+                sel.as_mut_ptr(),
+                scratch.as_mut_ptr(),
+                to_i32("tokens", s.tokens)?,
+                to_i32("heads", s.heads)?,
+                to_i32("dim", s.dim)?,
+                s.pos0 as i32,
+                to_i32("ratio", s.ratio)?,
+                to_i32("budget", s.budget)?,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                to_i32("wlen", wlen)?,
+                to_i32("wshift", wshift)?,
+            )
+        },
+        "portable qsa_select_windows",
     )
 }
 

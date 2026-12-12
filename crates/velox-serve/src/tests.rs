@@ -1032,7 +1032,7 @@ fn the_pipeline_routes_by_the_understood_description() {
     let q = ask(images("no cats", json!({"reasoning_top_k": 0})));
     assert!(q["pipeline"].get("stage0").is_none() && q["pipeline"]["verified"] == 0, "{q}");
     // Bad pipeline fields are 400s.
-    for bad in [json!({"verify": 0.5}), json!({"reasoning_top_k": 300}), json!({"understand": 1})] {
+    for bad in [json!({"verify": 0.5}), json!({"reasoning_top_k": 600}), json!({"understand": 1})] {
         assert_eq!(http(port, "POST", "/v1/systemone", &images("a dog", bad).to_string()).0, 400);
     }
 }
@@ -1112,14 +1112,18 @@ fn reranker_judged_images_count_what_the_chat_model_is_asked() {
     // Without any prefilter too (the server's automatic one).
     let (s, out) = http(port, "POST", "/v1/systemone", &body(5, "rerank", Value::Null).to_string());
     assert_eq!(s, 200, "{out}");
-    // The chat model keeps the cap: 256 prompts pass, more do not.
-    let chat = body(1, "chat", Value::Null);
+    // The chat model keeps the cap: 512 prompts pass, more do not.
+    let chat = body(2, "chat", Value::Null);
     assert_eq!(http(port, "POST", "/v1/systemone", &chat.to_string()).0, 200);
-    assert_eq!(http(port, "POST", "/v1/systemone", &body(2, "chat", Value::Null).to_string()).0, 400);
+    assert_eq!(http(port, "POST", "/v1/systemone", &body(3, "chat", Value::Null).to_string()).0, 400);
     let top16 = json!({"query": "a dog", "top_k": 16});
     assert_eq!(http(port, "POST", "/v1/systemone", &body(5, "chat", top16).to_string()).0, 200);
-    // Reranker-judged questions count their reasoning_top_k: 40 x 8 = 320 prompts are too many.
-    let (s, out) = http(port, "POST", "/v1/systemone", &body(40, "rerank", probe).to_string());
+    // Reranker-judged questions count their reasoning_top_k: 40 x 16 = 640 prompts are too many.
+    let mut many = body(40, "rerank", probe);
+    for q in many["questions"].as_object_mut().unwrap().values_mut() {
+        q["pipeline"] = json!({"reasoning_top_k": 16});
+    }
+    let (s, out) = http(port, "POST", "/v1/systemone", &many.to_string());
     assert_eq!(s, 400, "{out}");
 }
 
@@ -1431,8 +1435,8 @@ fn rank_questions_without_judge_stay_on_the_chat_model_with_the_text_reranker() 
     let (_, with) = http(port, "POST", "/v1/systemone", &body);
     let (_, without) = http(plain, "POST", "/v1/systemone", &body);
     assert_eq!(with, without);
-    // More than 256 candidates without "judge" or a prefilter stay a 400.
-    assert_eq!(http(port, "POST", "/v1/systemone", &text_rank("x", 300, json!({})).to_string()).0, 400);
+    // More than 512 candidates without "judge" or a prefilter stay a 400.
+    assert_eq!(http(port, "POST", "/v1/systemone", &text_rank("x", 600, json!({})).to_string()).0, 400);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -1550,14 +1554,14 @@ fn text_route_by_stage0_class() {
 
 #[test]
 fn many_rank_candidates_need_a_prefilter_off_the_text_route() {
-    // Asking for the reranker lifts the 256-candidate parse limit, but a server without the text
+    // Asking for the reranker lifts the 512-candidate parse limit, but a server without the text
     // reranker would hand them all to the chat model: a 400.
     let port = start(Box::new(Embedding));
-    let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("x", 300, json!({"judge": "rerank"})).to_string());
+    let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("x", 600, json!({"judge": "rerank"})).to_string());
     assert_eq!(s, 400, "{out}");
     assert!(out.contains("need a prefilter"), "{out}");
     let (s, out) = http(port, "POST", "/v1/systemone",
-                        &text_rank("pump", 300, json!({"judge": "rerank", "prefilter": {"top_k": 10}})).to_string());
+                        &text_rank("pump", 600, json!({"judge": "rerank", "prefilter": {"top_k": 10}})).to_string());
     assert_eq!(s, 200, "{out}");
 }
 
@@ -1607,9 +1611,9 @@ fn image_route_per_question_judged_counts() {
         assert_eq!(s, 400, "{out}");
         assert!(out.contains(msg), "{out}");
     }
-    // The request's chat-model prompt cap still holds: 5 questions x 64 judged images > 256.
+    // The request's chat-model prompt cap still holds: 9 questions x 64 judged images > 512.
     let mut qs = serde_json::Map::new();
-    for i in 0..5 {
+    for i in 0..9 {
         qs.insert(format!("q{i}"), json!({"type": "noul", "instructions": format!("two dogs {i}"), "each_image": true,
                                           "pipeline": {"reason_top": 64}}));
     }
@@ -1617,7 +1621,7 @@ fn image_route_per_question_judged_counts() {
     let (s, out) = http(port, "POST", "/v1/systemone",
                         &json!({"state": "photos", "images": images64, "questions": qs}).to_string());
     assert_eq!(s, 400, "{out}");
-    assert!(out.contains("at most 256"), "{out}");
+    assert!(out.contains("at most 512"), "{out}");
 }
 
 /// A side model that echoes what it was asked (see [`SideService`]).
