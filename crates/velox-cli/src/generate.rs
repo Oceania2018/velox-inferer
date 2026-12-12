@@ -768,6 +768,16 @@ fn dflash_generate<B: Backend>(
     Ok(())
 }
 
+/// `--expert-slots N|auto`: `None` for auto (absent, empty or "auto"): as many slots as the
+/// memory left after `--vram-margin-mib` holds, which `serve` trims after warm-up so the attention
+/// pool keeps `--kv-contexts` full contexts.
+pub(crate) fn expert_slots_arg(a: &Args) -> Result<Option<usize>> {
+    match a.get("expert-slots") {
+        None | Some("") | Some("auto") => Ok(None),
+        Some(_) => Ok(Some(a.parse("expert-slots", 0)?)),
+    }
+}
+
 /// Readies a MoE model's routed experts: device slots for the most selected ones in the memory
 /// left after `margin_mib` (`--vram-margin-mib`; room for what is still to be allocated), or
 /// `--expert-slots`. A dense model is left as is.
@@ -796,13 +806,17 @@ pub(crate) fn enable_experts<B: Backend>(
         _ => usize::MAX,
     };
     let slots = (free.saturating_sub(margin << 20) / slot)
-        .min(a.parse("expert-slots", usize::MAX)?)
+        .min(expert_slots_arg(a)?.unwrap_or(usize::MAX))
         .min(total);
     let policy = ExpertPolicy {
         interval: a.parse("cache-interval", ExpertPolicy::default().interval)?,
         moves: a.parse("cache-moves", ExpertPolicy::default().moves)?,
         reads: a.parse("cache-score-reads", u8::from(ExpertPolicy::default().reads))? != 0,
-        ..ExpertPolicy::default()
+        prompt: a.parse("cache-prompt", ExpertPolicy::default().prompt)?,
+        decay: a.parse("cache-decay", ExpertPolicy::default().decay)?,
+        gain: a.parse("cache-gain", ExpertPolicy::default().gain)?,
+        decode_only: a.parse("cache-decode-only", u8::from(ExpertPolicy::default().decode_only))? != 0,
+        asynchronous: a.parse("cache-async", u8::from(ExpertPolicy::default().asynchronous))? != 0,
     };
     model.enable_experts(b, slots, policy)?;
     let total = model.cfg.layers.len() * model.cfg_experts();
@@ -812,6 +826,10 @@ pub(crate) fn enable_experts<B: Backend>(
         (slots * slot) as f64 / 1e9,
         100.0 * slots as f64 / total.max(1) as f64,
     );
+    if let Some(path) = a.get("expert-profile").filter(|p| !p.is_empty()) {
+        let placed = model.expert_profile(b, path.into())?;
+        eprintln!("expert profile {path}: {placed} experts placed from it");
+    }
     Ok(())
 }
 

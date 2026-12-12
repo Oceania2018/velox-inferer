@@ -160,8 +160,17 @@ COMMANDS:
                             Qwen4-Exp (Qwen3.8-Flash-Next) GGUFs; routed experts stay in system
                             RAM with a device cache; tokenizer and chat template from <dir>
       [--vram-margin-mib 768] (device memory left free after the expert slots)
-      [--expert-slots <n>] [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
-                            (decode cache updates: tokens between, experts moved, score kept)
+      [--expert-slots <n>|auto] (auto: serve gives slots every byte the attention pool's
+                            --kv-contexts 2 full contexts leave after warm-up) [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
+                            (decode cache updates: tokens between, evictions, score kept)
+      [--cache-gain 1.25] (a candidate must beat the resident it evicts by this factor, + 1)
+      [--cache-prompt 64] (a step of this many pending tokens may move any number; 0: off)
+      [--cache-decode-only 0] (1: only decode/verify steps count; prefill reads experts
+                            without a slot through the backend's staging)
+      [--cache-async 0] (1: updates queue a counter snapshot and act on the previous one;
+                            the device never waits for an update)
+      [--expert-profile <file>] (routing profile: seeds the slots at start when it exists,
+                            rewritten every 5 minutes of updates; keep it on a writable volume)
       [--expert-stats <file>] (JSON selections per layer and expert, after the run)
       [--expert-trace <file>] (JSON selections per cache update, for replaying cache policies)
       [--mtp <sidecar GGUF>] [--mtp-drafts 2] (MTP speculative greedy, drafts per verify)

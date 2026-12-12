@@ -1827,6 +1827,7 @@ pub trait CudaKernels: Send + Sync {
         _y: &mut CudaBuffer,
         _scratch: &mut CudaBuffer,
         _route: MoeRouteShape,
+        _counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
         Err(Error::Unsupported("moe_route_experts_shared".into()))
     }
@@ -3468,15 +3469,16 @@ impl Backend for CudaBackend {
         y: &mut CudaBuffer,
         scratch: &mut CudaBuffer,
         route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
         if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
-            self.moe_route(logits, ids, weights, None, route)?;
+            self.moe_route(logits, ids, weights, counts, route)?;
             return self.moe_experts_shared(
                 x, ids, weights, bank, shared, y, scratch, route.rows, route.k,
             );
         }
         let (rows, k) = (route.rows, route.k);
-        check::moe_route(logits.len, ids.len, weights.len, None, &route)?;
+        check::moe_route(logits.len, ids.len, weights.len, counts.as_ref().map(|c| c.len), &route)?;
         let bufs = (bank.records.len, bank.slots.len, bank.map.len);
         check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
         let s = &shared.shape;
@@ -3495,7 +3497,7 @@ impl Backend for CudaBackend {
         }
         self.timed("moe_route_experts_shared", || {
             self.kernels.moe_route_experts_shared(
-                x, logits, ids, weights, bank, shared, y, scratch, route,
+                x, logits, ids, weights, bank, shared, y, scratch, route, counts,
             )
         })
     }
