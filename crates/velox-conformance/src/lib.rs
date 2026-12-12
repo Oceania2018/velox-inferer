@@ -1043,7 +1043,7 @@ impl<B: Backend> Suite<'_, B> {
             self.b.alloc(rows * hidden)?,
         );
         self.b.moe_route_experts_shared(
-            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route,
+            &xd, &gate_d, &mut gid, &mut gwt, &bank, &sd_op, &mut got_d, &mut scratch, route, None,
         )?;
         let got = fetch(self.b, &got_d, rows * hidden)?;
         let (got_ids, got_wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);
@@ -1478,6 +1478,119 @@ impl<B: Backend> Suite<'_, B> {
             Some(Op::ArgmaxTo),
             &[if same { 0.0 } else { f32::NAN }],
             &[0.0],
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `argmax_rows_to` must select, for every row, the id `top_k` (k = 1) does (ties and NaN
+    /// included) into its slot, leaving the slots around the range untouched.
+    fn argmax_rows_to(&mut self, rows: usize, row_len: usize, limit: usize) -> Result<()> {
+        let mut x = self.rng.vec(rows * row_len, 4.0);
+        for r in 0..rows {
+            let row = &mut x[r * row_len..(r + 1) * row_len];
+            // Coarse values: ties everywhere; a NaN and an exact duplicate of the max.
+            row.iter_mut().for_each(|v| *v = (*v * 2.0).round() / 2.0);
+            row[(r * 7) % limit] = f32::NAN;
+            if r % 2 == 0 {
+                row[limit - 1] = 9.0;
+                row[limit / 2] = 9.0;
+            }
+        }
+        let want = CpuBackend.top_k(&x, rows, row_len, limit, 1)?;
+        let xd = self.b.upload(&x)?;
+        let mut dst = self.b.upload(&vec![f32::from_bits(u32::MAX); rows + 3])?;
+        self.b.argmax_rows_to(&xd, rows, row_len, limit, &mut dst, 2)?;
+        let got = fetch(self.b, &dst, rows + 3)?;
+        let same = (0..rows).all(|r| got[2 + r].to_bits() == want[r][0].0)
+            && [0, 1, rows + 2].iter().all(|&i| got[i].to_bits() == u32::MAX);
+        self.record(
+            format!("argmax_rows_to rows={rows} len={row_len} limit={limit}"),
+            Some(Op::ArgmaxRowsTo),
+            &[if same { 0.0 } else { f32::NAN }],
+            &[0.0],
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `sample_to` must draw the candidate the CPU reference draws for each counter. Kernels may
+    /// round the Gumbel score differently in the last bit, so the error is how far the chosen
+    /// candidate's reference score falls below the best one's (0 when they agree); a choice outside
+    /// the top k is NaN.
+    fn sample_to(&mut self, limit: usize, k: usize, temperature: f32) -> Result<()> {
+        let mut x = self.rng.vec(limit + 3, 3.0);
+        x[2] = f32::NAN;
+        x[limit / 2] = f32::NEG_INFINITY;
+        let top = CpuBackend
+            .top_k(&x, 1, x.len(), limit, k)?
+            .pop()
+            .unwrap_or_default();
+        let inv_t = 1.0 / temperature;
+        let seed = 0x5eed_u64;
+        let xd = self.b.upload(&x)?;
+        let mut slot = self.b.upload(&[0.0f32; 4])?;
+        let mut worst = 0f32;
+        for counter in 0..16u64 {
+            self.b
+                .sample_to(&xd, limit, k, temperature, seed, counter, &mut slot, 2)?;
+            let got = fetch(self.b, &slot, 4)?[2].to_bits();
+            let score = |i: u32| {
+                let v = top.iter().find(|c| c.0 == i).map(|c| c.1);
+                v.map(|v| {
+                    velox_core::rng::gumbel_score(
+                        v,
+                        inv_t,
+                        velox_core::rng::counter_uniform(seed, counter, i),
+                    )
+                })
+            };
+            let best = top
+                .iter()
+                .filter_map(|c| score(c.0))
+                .fold(f32::NEG_INFINITY, f32::max);
+            worst = match score(got) {
+                Some(s) if best.is_finite() => worst.max(best - s),
+                Some(_) => worst,
+                None => f32::NAN,
+            };
+        }
+        self.record(
+            format!("sample_to limit={limit} k={k} t={temperature}"),
+            Some(Op::SampleTo),
+            &[worst],
+            &[0.0],
+            1e-4,
+        );
+        Ok(())
+    }
+
+    /// `repetition_penalty_ids` must match the reference exactly: duplicates penalized once,
+    /// ids at or past `len` ignored, values past `len` untouched.
+    fn repetition_penalty_ids(&mut self, len: usize, count: usize) -> Result<()> {
+        let x = self.rng.vec(len + 5, 2.0);
+        let ids: Vec<f32> = (0..count + 2)
+            .map(|i| {
+                let id = match i % 5 {
+                    0 => (i * 7) % len,
+                    1 => len + i,
+                    _ => (i * 13) % (len / 4).max(1),
+                };
+                f32::from_bits(id as u32)
+            })
+            .collect();
+        let mut want = x.clone();
+        CpuBackend.repetition_penalty_ids(&mut want, len, &ids, 2, count, 1.05)?;
+        let mut xd = self.b.upload(&x)?;
+        let idd = self.b.upload(&ids)?;
+        self.b
+            .repetition_penalty_ids(&mut xd, len, &idd, 2, count, 1.05)?;
+        let got = fetch(self.b, &xd, x.len())?;
+        self.record(
+            format!("repetition_penalty_ids len={len} count={count}"),
+            Some(Op::RepetitionPenaltyIds),
+            &got,
+            &want,
             0.0,
         );
         Ok(())
@@ -4513,6 +4626,13 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.argmax_to(248_320, 248_077, false)?;
     s.argmax_to(5000, 4097, true)?;
     s.argmax_to(50, 50, false)?;
+    s.sample_to(3072, 50, 0.9)?;
+    s.sample_to(2048, 50, 0.9)?;
+    s.sample_to(4096, 256, 1.3)?;
+    s.sample_to(37, 5, 0.5)?;
+    s.repetition_penalty_ids(3072, 300)?;
+    s.repetition_penalty_ids(4096, 0)?;
+    s.repetition_penalty_ids(17, 40)?;
     s.embed_from(WeightFormat::Q8G32, 64, 256, &[3, 0, 63, 17])?;
     s.embed_from(WeightFormat::Q4G64, 40, 128, &[39, 39, 2])?;
     s.top_k(3, 9000, 5, 8, false)?;
@@ -5574,6 +5694,10 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.hc_premix_bf16r_case(1600, false)?;
     s.hc_premix_bf16r_case(1600, true)?;
     s.hc_premix_bf16r_case(100, false)?;
+    // Last among the shared-seed cases: a case added before others shifts their random inputs.
+    s.argmax_rows_to(32, 151_936, 151_936)?;
+    s.argmax_rows_to(3, 5000, 4097)?;
+    s.argmax_rows_to(1, 50, 50)?;
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
