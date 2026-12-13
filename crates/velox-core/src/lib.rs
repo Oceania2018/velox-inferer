@@ -13,6 +13,7 @@ pub mod ggml;
 pub mod kv;
 pub mod model;
 pub mod op;
+pub mod parked;
 pub mod plan;
 pub mod profile;
 pub mod quant;
