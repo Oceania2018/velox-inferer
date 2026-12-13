@@ -21,7 +21,13 @@ namespace {
 
 constexpr int C = 16;       // tokens per chunk
 constexpr int kThreads = 128;  // the prepare pass; the recurrence runs VT / 16 warps per block
-constexpr int kPrep = 2 * C * C + 3 * C;  // per (head, chunk): T, P, gamma, decay_last, beta
+// Per (head, chunk), in floats: T and P as bf16 [C][C] each (the recurrences' mma operands, rounded
+// once here as they would round them), then gamma, decay_last, beta (f32).
+constexpr int kPrep = C * C + 3 * C;
+__device__ __forceinline__ __nv_bfloat16* prep_t(float* out) { return reinterpret_cast<__nv_bfloat16*>(out); }
+__device__ __forceinline__ const __nv_bfloat16* prep_t(const float* out) {
+    return reinterpret_cast<const __nv_bfloat16*>(out);
+}
 
 __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
@@ -164,9 +170,9 @@ __global__ void __launch_bounds__(kThreads)
         if (lane < C) {
             gs[lane] = g;
             betas[lane] = beta;
-            out[2 * C * C + lane] = expf(g);
-            out[2 * C * C + C + lane] = expf(last - g);
-            out[2 * C * C + 2 * C + lane] = beta;
+            out[C * C + lane] = expf(g);
+            out[C * C + C + lane] = expf(last - g);
+            out[C * C + 2 * C + lane] = beta;
         }
     }
     __syncthreads();
@@ -187,7 +193,7 @@ __global__ void __launch_bounds__(kThreads)
         }
         const float dec = c <= r ? expf(gs[r] - gs[c]) : 0.0f;
         at[c * AS + r] = c < r ? betas[r] * dec * kk : 0.0f;
-        out[C * C + r * C + c] = dec * qk;
+        prep_t(out)[C * C + r * C + c] = __float2bfloat16_rn(dec * qk);
     }
     __syncthreads();
 
@@ -209,7 +215,7 @@ __global__ void __launch_bounds__(kThreads)
         }
 #pragma unroll
         for (int r = 0; r < C; ++r)
-            if (lane < C) out[r * C + lane] = tc[r];
+            if (lane < C) prep_t(out)[r * C + lane] = __float2bfloat16_rn(tc[r]);
     }
 }
 
@@ -290,9 +296,9 @@ __global__ void __launch_bounds__(kThreads)
         if (lane < C) {
             gs[warp][lane] = g;
             betas[warp][lane] = beta;
-            out[2 * C * C + lane] = expf(g);
-            out[2 * C * C + C + lane] = expf(last - g);
-            out[2 * C * C + 2 * C + lane] = beta;
+            out[C * C + lane] = expf(g);
+            out[C * C + C + lane] = expf(last - g);
+            out[C * C + 2 * C + lane] = beta;
         }
     }
     __syncthreads();
@@ -320,7 +326,8 @@ __global__ void __launch_bounds__(kThreads)
         const float kk = kkm[r * DS + c], qk = qkm[r * DS + c];
         const float dec = c <= r ? expf(gs[j][r] - gs[j][c]) : 0.0f;
         at[j][c * AS + r] = c < r ? betas[j][r] * dec * kk : 0.0f;
-        prep[(static_cast<size_t>(kh * HV + j) * gridDim.y + ci) * kPrep + C * C + r * C + c] = dec * qk;
+        prep_t(prep + (static_cast<size_t>(kh * HV + j) * gridDim.y + ci) * kPrep)[C * C + r * C + c] =
+            __float2bfloat16_rn(dec * qk);
     }
     __syncthreads();
     // T = (I + A)^-1 per value head; lane i owns column i.
@@ -342,7 +349,7 @@ __global__ void __launch_bounds__(kThreads)
         }
 #pragma unroll
         for (int r = 0; r < C; ++r)
-            if (lane < C) out[r * C + lane] = tc[r];
+            if (lane < C) prep_t(out)[r * C + lane] = __float2bfloat16_rn(tc[r]);
     }
 }
 
@@ -397,7 +404,8 @@ __global__ void __launch_bounds__(VT * 2, 128 / VT)
 
     uint4 rqk[NQ];
     float4 rv[NVV];
-    float rt[NTP], rp[NTP], rg[NG] = {};
+    __nv_bfloat16 rt[NTP], rp[NTP];
+    float rg[NG] = {};
     auto stage = [&](int ci) {
         const int t0 = ci * C, n = tokens - t0 < C ? tokens - t0 : C;
         const uint4* src = reinterpret_cast<const uint4*>(qk16 + (static_cast<size_t>(kh) * chunks + ci) * 2 * C * DK);
@@ -414,12 +422,12 @@ __global__ void __launch_bounds__(VT * 2, 128 / VT)
         const float* pr = prep + (static_cast<size_t>(h) * chunks + ci) * kPrep;
 #pragma unroll
         for (int m = 0; m < NTP; ++m) {
-            rt[m] = pr[tid + kThreads * m];
-            rp[m] = pr[C * C + tid + kThreads * m];
+            rt[m] = prep_t(pr)[tid + kThreads * m];
+            rp[m] = prep_t(pr)[C * C + tid + kThreads * m];
         }
 #pragma unroll
         for (int m = 0; m < NG; ++m)
-            if (tid + kThreads * m < 3 * C) rg[m] = pr[2 * C * C + tid + kThreads * m];
+            if (tid + kThreads * m < 3 * C) rg[m] = pr[C * C + tid + kThreads * m];
     };
     auto publish = [&]() {
 #pragma unroll
@@ -437,8 +445,8 @@ __global__ void __launch_bounds__(VT * 2, 128 / VT)
 #pragma unroll
         for (int m = 0; m < NTP; ++m) {
             const int e = tid + kThreads * m, r = e / C, c = e % C;
-            ts[r * TS + c] = __float2bfloat16_rn(rt[m]);
-            ps[r * TS + c] = __float2bfloat16_rn(rp[m]);
+            ts[r * TS + c] = rt[m];
+            ps[r * TS + c] = rp[m];
         }
 #pragma unroll
         for (int m = 0; m < NG; ++m) {
@@ -550,15 +558,15 @@ __global__ void __launch_bounds__(VT * 2, 128 / VT)
 }
 
 // The transposed recurrence's chunk packets: one producer warp fills a kWsStages ring with cp.async
-// (q | k bf16, T / P / gates f32, the values) behind mbarriers; consumer warps walk the chunks as
+// (q | k, T / P bf16, gates f32, the values) behind mbarriers; consumer warps walk the chunks as
 // their packets land, with no block-wide barrier.
 constexpr int kWsStages = 4;
-constexpr int kTPS = C + 4;  // f32 row stride of T and P: 16-byte rows
+constexpr int kTPS = C + 8;  // bf16 row stride of T and P: 16-byte rows
 
 template <int DK, int VT>
 struct alignas(16) WsStage {
     __nv_bfloat16 q[C * (DK + 8)], k[C * (DK + 8)];
-    float t[C * kTPS], p[C * kTPS];
+    __nv_bfloat16 t[C * kTPS], p[C * kTPS];
     // The values ([C][VT + 4] f32), or (CONVV) the raw rows t0 - 3 .. t0 + 15 ([C + 3][VT + 4] f32
     // or [C + 3][VT + 8] bf16): rows 16-byte aligned.
     float v[(C + 3) * (VT + 4)];
@@ -603,6 +611,8 @@ __device__ __forceinline__ uint32_t tr_pair(float lo, float hi) {
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(v) : "r"(bf16x2(lo, hi)));
     return v;
 }
+// Two adjacent bf16 values (an even offset) as one mma operand register.
+__device__ __forceinline__ uint32_t ld_pair(const __nv_bfloat16* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ void ldmatrix_x4_nt(uint32_t (&r)[4], const __nv_bfloat16* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -650,11 +660,11 @@ __global__ void __launch_bounds__((VT / 8 + 1) * 32)
             }
             const float* pr = prep + (static_cast<size_t>(h) * chunks + ci) * kPrep;
 #pragma unroll
-            for (int e = lane; e < 2 * C * C / 4; e += 32) {
-                const int which = e / (C * C / 4), rem = e % (C * C / 4), r = rem / 4, c4 = rem % 4;
-                ws_cp16((which ? sg.p : sg.t) + r * kTPS + 4 * c4, pr + which * C * C + r * C + 4 * c4, true);
+            for (int e = lane; e < 2 * C * C / 8; e += 32) {
+                const int which = e / (C * C / 8), rem = e % (C * C / 8), r = rem / (C / 8), c8 = rem % (C / 8);
+                ws_cp16((which ? sg.p : sg.t) + r * kTPS + 8 * c8, prep_t(pr) + which * C * C + r * C + 8 * c8, true);
             }
-            if (lane < 3 * C / 4) ws_cp16(sg.g3 + 4 * lane, pr + 2 * C * C + 4 * lane, true);
+            if (lane < 3 * C / 4) ws_cp16(sg.g3 + 4 * lane, pr + C * C + 4 * lane, true);
             if (CONVV) {
                 // Raw rows t0 - 3 .. t0 + 15. Before the call's first: the rolling conv state (f32;
                 // with bf16 projections those rows are widened by the consumer's reads instead).
@@ -756,20 +766,20 @@ __global__ void __launch_bounds__((VT / 8 + 1) * 32)
         // D = T R: rows s, values.
         float dd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         {
-            const float* t0p = sg.t + g * kTPS + 2 * t;
-            const float* t8p = t0p + 8 * kTPS;
-            mma_bf16(dd, bf16x2(t0p[0], t0p[1]), bf16x2(t8p[0], t8p[1]), bf16x2(t0p[8], t0p[9]),
-                     bf16x2(t8p[8], t8p[9]), tr_pair(r[0], r[1]), tr_pair(r[2], r[3]));
+            const __nv_bfloat16* t0p = sg.t + g * kTPS + 2 * t;
+            const __nv_bfloat16* t8p = t0p + 8 * kTPS;
+            mma_bf16(dd, ld_pair(t0p), ld_pair(t8p), ld_pair(t0p + 8), ld_pair(t8p + 8), tr_pair(r[0], r[1]),
+                     tr_pair(r[2], r[3]));
         }
         // o = gamma_r y + P D, scaled by 1 / sqrt(DK).
         {
             float o[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) o[i] = gam[g + 8 * (i >> 1)] * ya[i];
-            const float* p0 = sg.p + g * kTPS + 2 * t;
-            const float* p8 = p0 + 8 * kTPS;
-            mma_bf16(o, bf16x2(p0[0], p0[1]), bf16x2(p8[0], p8[1]), bf16x2(p0[8], p0[9]), bf16x2(p8[8], p8[9]),
-                     tr_pair(dd[0], dd[1]), tr_pair(dd[2], dd[3]));
+            const __nv_bfloat16* p0 = sg.p + g * kTPS + 2 * t;
+            const __nv_bfloat16* p8 = p0 + 8 * kTPS;
+            mma_bf16(o, ld_pair(p0), ld_pair(p8), ld_pair(p0 + 8), ld_pair(p8 + 8), tr_pair(dd[0], dd[1]),
+                     tr_pair(dd[2], dd[3]));
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
                 const int rr = g + 8 * hh;

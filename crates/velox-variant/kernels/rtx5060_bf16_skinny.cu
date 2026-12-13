@@ -152,6 +152,12 @@ VELOX_API int velox_5060_linear_bf16_skinny(const float* x, int m, const uint8_t
     if (m <= (small_one_tile_only() ? 1 : kSmallTiles) * kTokens) {
         const dim3 grid((rows + 7) / 8, (m + kTokens - 1) / kTokens);
         bf16_skinny_kernel<1, kWSmall><<<grid, kWSmall * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
+    } else if (rows <= 64) {
+        // Up to 64 rows (Qwen4's GDN a|b): 8 n-tiles, half the registers of 16, so two blocks fit
+        // an SM and a 4096-token chunk's 256 blocks run in one wave instead of 1.5. Each output's
+        // sums are the same either way (its warp's K steps, then warp order): bit-identical.
+        const dim3 grid((rows + 63) / 64, (m + kTokens - 1) / kTokens);
+        bf16_skinny_kernel<8, kW><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
     } else {
         const dim3 grid((rows + 127) / 128, (m + kTokens - 1) / kTokens);
         bf16_skinny_kernel<16, kW><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
