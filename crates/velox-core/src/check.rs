@@ -1131,6 +1131,29 @@ pub fn ple_gate(
     need("ple_gate out", out, wide)
 }
 
+/// [`crate::Backend::ple_mix`]: `key_gv`, `r`, `xn`, `q_scratch` of `[rows, s, dim]`, `value` of
+/// `[rows, dim]`, the three norm weights of `[s, dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_mix(
+    key_gv: usize,
+    r: usize,
+    value: usize,
+    norms: [usize; 3],
+    xn: usize,
+    q_scratch: usize,
+    rows: usize,
+    s: usize,
+    dim: usize,
+) -> Result<()> {
+    ple_gate(key_gv, q_scratch, value, key_gv, rows, s, dim)?;
+    for (n, what) in norms.into_iter().zip(["norm_key", "norm_query", "norm_conv"]) {
+        need(&format!("ple_mix {what}"), n, product(&[s, dim])?)?;
+    }
+    let wide = product(&[rows, s, dim])?;
+    need("ple_mix r", r, wide)?;
+    need("ple_mix xn", xn, wide)
+}
+
 pub fn conv1d_dilated(
     x: usize,
     weight: usize,
