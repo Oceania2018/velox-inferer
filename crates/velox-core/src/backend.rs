@@ -1927,6 +1927,18 @@ pub trait Backend {
     fn alloc_host(&self, len: usize) -> Result<Self::Buffer> {
         self.alloc(len)
     }
+    /// Returns device memory that freed buffers left cached (a stream-ordered pool keeping freed
+    /// blocks for reuse) to the driver, after this thread's pending frees: for memory freed on
+    /// purpose, such as a parked model's. Backends without such a cache do nothing.
+    fn release_unused_memory(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Drops every recorded graph of this backend instance, so the next run of each step records
+    /// again: for buffers a recorded step reads that have moved (a parked model back in device
+    /// memory). Backends without graphs do nothing.
+    fn forget_graphs(&self) -> Result<()> {
+        Ok(())
+    }
     /// Prepares `bytes` of [`Self::alloc_host`] storage ahead of use, so later allocations up to
     /// that much do not pin memory (slow: see [`HostAlloc`]). Returns the bytes it prepared;
     /// backends without pinned memory prepare nothing.
