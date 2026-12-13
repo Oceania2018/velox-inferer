@@ -99,10 +99,7 @@ where
         b.describe(),
         in_use(&b)
     );
-    // --prefill-chunk auto: the largest chunk whose workspaces still leave the attention pool
-    // --kv-contexts full contexts (decided below, once every model is on the device).
-    let chunk_auto = a.get("prefill-chunk") == Some("auto");
-    let mut engine_cfg = EngineConfig {
+    let engine_cfg = EngineConfig {
         capacity: a.parse("max-context", 32768)?,
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
         // replay, 1024 -> 2048: prefill p50 1.40 -> 1.19 s, decode 128 -> 122 tok/s (fewer expert
@@ -115,11 +112,7 @@ where
             } else {
                 512
             };
-            if chunk_auto {
-                default
-            } else {
-                a.parse("prefill-chunk", default)?
-            }
+            a.parse("prefill-chunk", default)?
         },
         default_max_tokens: a.parse("default-max-tokens", 4096)?,
         enable_thinking: a.get("enable-thinking").is_some_and(|v| v == "true"),
@@ -373,7 +366,7 @@ where
                 in_use(&b)
             );
             // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
-            // below (prefill chunk, attention pool) does not count it.
+            // below (attention pool) leaves room for it to come back.
             if velox_engine::side_park_idle().is_some() {
                 model.park(&b)?;
             }
@@ -381,107 +374,11 @@ where
         }
         None => None,
     };
-    if chunk_auto {
-        engine_cfg.chunk = auto_chunk(&b, &model, dflash.as_ref(), &engine_cfg, a)?;
-    }
     let side = velox_engine::SideModels { clip, embed, rerank, text_rerank };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
 }
-
-/// Prefill chunks `--prefill-chunk auto` chooses from, largest first.
-const AUTO_CHUNKS: [usize; 4] = [8448, 6144, 4096, 2048];
-
-/// `--prefill-chunk auto`: the largest of [`AUTO_CHUNKS`] whose workspaces still leave room for an
-/// attention pool of `--kv-contexts` full contexts (`--max-context` each) plus `--vram-headroom-mib`
-/// and the graph budget. A chunk's cost is measured, not guessed: its workspace is allocated once
-/// and released, and what the engine adds on top grows with it (lane states, the drafter's
-/// workspace, warm-up scratch: about [`CHUNK_EXTRA_PCT`] percent of the workspace, plus [`CHUNK_FIXED`]).
-/// With experts in system RAM the chunk trades against expert slots instead: the MoE default.
-fn auto_chunk<B: Backend>(
-    b: &B,
-    model: &Qwen35Text<B>,
-    dflash: Option<&DFlashModel<B>>,
-    cfg: &EngineConfig,
-    a: &Args,
-) -> Result<usize> {
-    if !matches!(model.cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
-        // Dense models keep their default: their chunk has not been tuned against the pool.
-        eprintln!("prefill chunk (auto): {} (dense model: default)", cfg.chunk);
-        return Ok(cfg.chunk);
-    }
-    if !model.w.experts.iter().all(|r| r.on_device) {
-        eprintln!(
-            "prefill chunk (auto): {} (experts in system RAM)",
-            cfg.chunk
-        );
-        return Ok(cfg.chunk);
-    }
-    let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
-    b.synchronize()?;
-    let (Some((free, _)), Some(_)) = (b.mem_info(), b.device_allocs()) else {
-        eprintln!(
-            "prefill chunk (auto): {} (device memory not measurable)",
-            cfg.chunk
-        );
-        return Ok(cfg.chunk);
-    };
-    let live = || {
-        b.device_allocs()
-            .map_or(0, |(bytes, _, chunks)| bytes + chunks)
-    };
-    // The pool the engine will want: --kv-contexts full contexts.
-    let contexts: usize = a.parse("kv-contexts", 2)?;
-    let pool = {
-        let s = model.session_paged(b, cfg.capacity, cfg.kv_format)?;
-        s.kv_set_shape().map_or(0, |(per_set, _)| {
-            contexts.min(cfg.lanes.max(1))
-                * s.kv_sets_for(cfg.capacity)
-                * per_set
-                * b.vm_chunk_len()
-                * 4
-        })
-    };
-    let reserve = pool + cfg.vram_headroom + cfg.graph_budget + CHUNK_FIXED;
-    let rows = dflash.is_none();
-    for &chunk in &AUTO_CHUNKS {
-        let before = live();
-        let ws = {
-            let mut ws = model.workspace_with(b, chunk, rows)?;
-            if let Some(dm) = dflash {
-                model.enable_capture(b, &mut ws, &dm.cfg.target_layers)?;
-            }
-            ws
-        };
-        let bytes = live().saturating_sub(before);
-        drop(ws);
-        b.synchronize()?;
-        let cost = bytes + bytes * CHUNK_EXTRA_PCT / 100;
-        let fits = cost + reserve <= free;
-        eprintln!(
-            "prefill chunk (auto): {chunk}: workspace {:.2} GiB, ~{:.2} GiB with lanes and warm-up; \
-             {:.2} GiB free, pool for {contexts} full contexts {:.2} GiB -> {}",
-            gib(bytes),
-            gib(cost),
-            gib(free),
-            gib(pool),
-            if fits { "fits" } else { "too big" }
-        );
-        if fits {
-            return Ok(chunk);
-        }
-    }
-    Ok(*AUTO_CHUNKS.last().unwrap())
-}
-
-/// Device memory outside the chunk's workspace that the engine allocates in any case (lane
-/// checkpoints, verify buffers, the drafter's fixed part).
-const CHUNK_FIXED: usize = 1 << 30;
-/// What the engine adds per byte of chunk workspace, in percent. Qwen4-35B-A3B on an RTX 5090
-/// with ASR and FG-CLIP 2 in process: workspace 1.80 / 3.68 GiB at chunk 4096 / 8448, the engine
-/// in all 3.24 / 5.57 GiB more after warm-up -> 1.0 GiB + 1.24 x workspace.
-const CHUNK_EXTRA_PCT: usize = 25;
 
 /// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
 fn is_none_path(p: &str) -> bool {
