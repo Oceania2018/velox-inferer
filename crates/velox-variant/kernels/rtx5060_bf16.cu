@@ -9,6 +9,7 @@
 // upper half, which adds exact zeros.
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
@@ -38,26 +39,35 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+template <int BN>
 struct Smem {
     __nv_bfloat16 a[2][kBM][kBK + kPad];
-    __nv_bfloat16 b[2][kBN][kBK + kPad];
+    __nv_bfloat16 b[2][BN][kBK + kPad];
 };
 
+// BN weight rows per block (64, or 128 for wide weights such as the Qwen4 PLE key [8192, 2048]:
+// the f32 activations then cross L2 half as often). Every output's mma sequence and folds are the
+// same for either BN: bit-identical.
+template <int BN = kBN>
 __global__ void __launch_bounds__(kThreads)
     bf16_gemm_kernel(const float* __restrict__ x, int m, const __nv_bfloat16* __restrict__ w, int k, int rows,
                      float* __restrict__ y, long long ldy) {
-    __shared__ __align__(16) Smem s;
-    const int m0 = blockIdx.x * kBM, n0 = blockIdx.y * kBN;
+    constexpr int WN = BN / 2, NJ = WN / 8;  // rows per warp, n8 tiles per warp
+    __shared__ __align__(16) Smem<BN> s;
+    const int m0 = blockIdx.x * kBM, n0 = blockIdx.y * BN;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
-    const int wm = (warp % 4) * 32, wn = (warp / 4) * 32;
-    // Weights: 64 rows x 32 values = 256 chunks of 16 bytes, one per thread.
+    const int wm = (warp % 4) * 32, wn = (warp / 4) * WN;
+    // Weights: BN rows x 32 values = BN * 4 chunks of 16 bytes, BN / 64 per thread.
     const int br = threadIdx.x / 4, bc = (threadIdx.x % 4) * 8;
-    const __nv_bfloat16* wsrc = w + static_cast<long long>(min(n0 + br, rows - 1)) * k + bc;
     auto load_b = [&](int buf, int k0) {
-        if (k0 + bc < k)
-            cp16(&s.b[buf][br][bc], wsrc + k0);
-        else
-            *reinterpret_cast<int4*>(&s.b[buf][br][bc]) = make_int4(0, 0, 0, 0);
+#pragma unroll
+        for (int i = 0; i < BN / 64; ++i) {
+            const int r = br + 64 * i;
+            if (k0 + bc < k)
+                cp16(&s.b[buf][r][bc], w + static_cast<long long>(min(n0 + r, rows - 1)) * k + bc + k0);
+            else
+                *reinterpret_cast<int4*>(&s.b[buf][r][bc]) = make_int4(0, 0, 0, 0);
+        }
     };
     // Activations: 128 rows x 32 floats = 1024 float4, four per thread.
     float4 ra[4];
@@ -80,7 +90,7 @@ __global__ void __launch_bounds__(kThreads)
     };
     // Tensor-core accumulation is not IEEE-exact over long K: the mma accumulators restart every
     // 1024 values and fold into `tot` with ordinary f32 adds.
-    float acc[2][4][4] = {}, tot[2][4][4] = {};
+    float acc[2][NJ][4] = {}, tot[2][NJ][4] = {};
     const int steps = (k + kBK - 1) / kBK;
     load_a(0);
     load_b(0, 0);
@@ -97,18 +107,18 @@ __global__ void __launch_bounds__(kThreads)
         }
 #pragma unroll
         for (int kk = 0; kk < kBK; kk += 16) {
-            uint32_t af[2][4], bfr[2][4];
+            uint32_t af[2][4], bfr[NJ / 2][4];
 #pragma unroll
             for (int i = 0; i < 2; ++i)
                 ldsm_x4(af[i], &s.a[cur][wm + i * 16 + (lane % 16)][kk + (lane / 16) * 8]);
             // B (stored [n][k]): x4 covers two n8 tiles x k16.
 #pragma unroll
-            for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < NJ / 2; ++j)
                 ldsm_x4(bfr[j], &s.b[cur][wn + j * 16 + (lane % 8) + (lane / 16) * 8][kk + ((lane / 8) % 2) * 8]);
 #pragma unroll
             for (int i = 0; i < 2; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < NJ; ++j)
                     mma_bf16(acc[i][j], af[i], bfr[j / 2][(j % 2) * 2], bfr[j / 2][(j % 2) * 2 + 1]);
         }
         if (st + 1 < steps) store_a(cur ^ 1);
@@ -116,7 +126,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
             for (int i = 0; i < 2; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < NJ; ++j)
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         tot[i][j][q] += acc[i][j][q];
@@ -128,7 +138,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < NJ; ++j)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int r = m0 + wm + i * 16 + g + h * 8;
@@ -335,9 +345,19 @@ VELOX_API int velox_5060_linear_bf16_mma(const float* x, int m, const uint16_t* 
         return k == 2048 ? launch_tall<64, 9, 3, 2, 2>(x, m, wb, ki, rows, y, ldy)
                          : launch_tall<64, 9, 3, 1, 2>(x, m, wb, ki, rows, y, ldy);
     }
+    // Wide weights at prefill widths: 128-row blocks (VELOX_BF16_BN=64 keeps 64).
+    static const bool bn64 = [] {
+        const char* e = getenv("VELOX_BF16_BN");
+        return e != nullptr && atoi(e) == 64;
+    }();
+    if (!bn64 && rows >= 2048 && m >= 1024) {
+        const dim3 grid((m + kBM - 1) / kBM, (rows + 127) / 128);
+        if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
+        bf16_gemm_kernel<128><<<grid, kThreads>>>(x, m, wb, static_cast<int>(k), rows, y, ldy);
+        return velox_launch_status();
+    }
     const dim3 grid((m + kBM - 1) / kBM, (rows + kBN - 1) / kBN);
     if (grid.y > 65535) return VELOX_ERR_UNSUPPORTED;
-    bf16_gemm_kernel<<<grid, kThreads>>>(x, m, reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k,
-                                         static_cast<int>(k), rows, y, ldy);
+    bf16_gemm_kernel<<<grid, kThreads>>>(x, m, wb, static_cast<int>(k), rows, y, ldy);
     return velox_launch_status();
 }
