@@ -818,12 +818,9 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let (conv_i, hist_i) = (n_gdn, n_gdn + 1);
         let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
-        // key -> ple_gv (scratch), value -> ple_val; kn -> xn, qn -> gate.
+        // key -> ple_gv, value -> ple_val.
         b.linear(&q4.ple_e, &w.view(&pw.key), &mut q4.ple_gv, t)?;
         b.linear(&q4.ple_e, &w.view(&pw.value), &mut q4.ple_val, t)?;
-        b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_key), &mut q4.xn, t, st, hd, c.eps)?;
-        b.rms_norm_groups(&q4.r, w.param(pw.norm_query), &mut q4.gate, t, st, hd, c.eps)?;
-        b.ple_gate(&q4.xn, &q4.gate, &q4.ple_val, &mut q4.ple_gv, t, st, hd)?;
         let hist = pc.history();
         let dshape = DilatedConvShape {
             tokens: t,
@@ -831,25 +828,34 @@ impl<B: Backend> Qwen35Text<B> {
             width: pc.conv_width,
             dilation: pc.dilation,
         };
+        let (nk, nq, nc) = (w.param(pw.norm_key), w.param(pw.norm_query), w.param(pw.norm_conv));
+        let Q4Bufs { ple_gv, r, ple_val, xn, gate, .. } = &mut *q4;
         let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
         if recording {
             // A verify window: the convolution runs on a copy of the history and its input rows
             // (gn) go straight to the record for commit; the session keeps the history and
             // context before it.
             let rec = s.q4_spec.as_mut().expect("verify allocates the record");
-            b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut rec.ple_gn, t, st, hd, c.eps)?;
+            b.ple_mix(ple_gv, r, ple_val, nk, nq, nc, &mut rec.ple_gn, gate, t, st, hd, c.eps)?;
             b.copy(&s.conv[conv_i], 0, &mut rec.ple_state, 0, hist * wide)?;
-            b.conv1d_dilated_silu(&rec.ple_gn, w.param(pw.conv), &mut rec.ple_state, &mut q4.gate, dshape)?;
-            b.add(&mut q4.r, &q4.ple_gv, t * wide)?;
-            return b.add(&mut q4.r, &q4.gate, t * wide);
+            return b.conv1d_dilated_silu_add(
+                &rec.ple_gn,
+                w.param(pw.conv),
+                &mut rec.ple_state,
+                r,
+                ple_gv,
+                gate,
+                dshape,
+            );
         }
-        // gn -> xn, its convolution -> gate.
-        b.rms_norm_groups(&q4.ple_gv, w.param(pw.norm_conv), &mut q4.xn, t, st, hd, c.eps)?;
+        // Gated values -> ple_gv, their norm (gn, the convolution input) -> xn.
+        b.ple_mix(ple_gv, r, ple_val, nk, nq, nc, xn, gate, t, st, hd, c.eps)?;
         let snapping = cuts.len() > 1 || snaps.iter().any(|cp| cp.pos == pos0 + t);
         if snapping {
             b.copy(&s.conv[conv_i], 0, &mut q4.ple_prev, 0, hist * wide)?;
         }
-        b.conv1d_dilated_silu(&q4.xn, w.param(pw.conv), &mut s.conv[conv_i], &mut q4.gate, dshape)?;
+        // r += gated values + the convolution (the snapshots below read neither).
+        b.conv1d_dilated_silu_add(&q4.xn, w.param(pw.conv), &mut s.conv[conv_i], &mut q4.r, &q4.ple_gv, &mut q4.gate, dshape)?;
         if snapping {
             // The history at a cut `k`: the last `hist` rows of [previous history; gn rows].
             for &k in cuts {
@@ -888,9 +894,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         // The n-gram context moves past the chunk (after the snapshots read the old one).
-        b.copy(&q4.hist, 0, &mut s.conv[hist_i], 0, 2)?;
-        b.add(&mut q4.r, &q4.ple_gv, t * wide)?;
-        b.add(&mut q4.r, &q4.gate, t * wide)
+        b.copy(&q4.hist, 0, &mut s.conv[hist_i], 0, 2)
     }
 
     /// Gated QSA attention of attention layer `ai` (of `n_attn`): `ws.h` to `ws.y`. Projections,
