@@ -244,6 +244,7 @@ impl<B: Backend> Qwen3Asr<B> {
         }
         self.host_copies = copies;
         self.parked = true;
+        velox_core::parked::parked(freed);
         // Small matrices came from the allocator's pool, which would keep them: back to the driver.
         b.release_unused_memory()?;
         Ok(freed)
@@ -273,6 +274,7 @@ impl<B: Backend> Qwen3Asr<B> {
         b.synchronize()?;
         self.host_copies = copies;
         self.parked = false;
+        velox_core::parked::unparked(bytes);
         Ok(bytes)
     }
 
