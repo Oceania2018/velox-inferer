@@ -100,6 +100,92 @@ __global__ void conv1d_dilated_kernel(const float* __restrict__ x, const float* 
     }
 }
 
+// The PLE block's step after its key / value projections, one block (256 threads) per (row, stream):
+// rms_norm_groups of the key (norm_key) and of the residual (norm_query), ple_gate with the row's
+// value, then rms_norm_groups of the gated values (norm_conv): `key_gv` in, gated values out (in
+// place), the convolution input to `xn`. Thread t holds columns t + 256 i (dim <= 256 kPleMixPer)
+// and every sum runs in rms_norm_groups_kernel's / ple_gate_kernel's order (ascending i, then
+// velox_block_sum), each product rounded as those kernels round it: the results equal the four
+// kernels' with one read of the key and the residual.
+constexpr int kPleMixPer = 8;
+
+__global__ void __launch_bounds__(256)
+    ple_mix_kernel(float* __restrict__ key_gv, const float* __restrict__ r, const float* __restrict__ value,
+                   const float* __restrict__ norm_key, const float* __restrict__ norm_query,
+                   const float* __restrict__ norm_conv, float* __restrict__ xn, int streams, int dim, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const size_t at = static_cast<size_t>(blockIdx.x) * dim;
+    const size_t w = static_cast<size_t>(blockIdx.x % streams) * dim;
+    const float* v = value + static_cast<size_t>(blockIdx.x / streams) * dim;
+    float kv[kPleMixPer], qv[kPleMixPer];
+    float ssk = 0.0f, ssq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPleMixPer; ++i) {
+        const int c = threadIdx.x + i * 256;
+        kv[i] = c < dim ? key_gv[at + c] : 0.0f;
+        qv[i] = c < dim ? r[at + c] : 0.0f;
+        if (c < dim) {
+            ssk += kv[i] * kv[i];
+            ssq += qv[i] * qv[i];
+        }
+    }
+    const float invk = rsqrtf(velox_block_sum(ssk, scratch) / static_cast<float>(dim) + eps);
+    const float invq = rsqrtf(velox_block_sum(ssq, scratch) / static_cast<float>(dim) + eps);
+    float sg = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPleMixPer; ++i) {
+        const int c = threadIdx.x + i * 256;
+        if (c < dim) {
+            const float kn = kv[i] * invk * norm_key[w + c];
+            const float qn = qv[i] * invq * norm_query[w + c];
+            sg += kn * qn;
+        }
+    }
+    const float g = velox_block_sum(sg, scratch) / sqrtf(static_cast<float>(dim));
+    const float mag = sqrtf(fmaxf(fabsf(g), 1e-6f));
+    const float gate = sigmoidf_(g > 0.0f ? mag : g < 0.0f ? -mag : 0.0f);
+    float ssc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPleMixPer; ++i) {
+        const int c = threadIdx.x + i * 256;
+        kv[i] = c < dim ? v[c] * gate : 0.0f;
+        if (c < dim) ssc += kv[i] * kv[i];
+    }
+    const float invc = rsqrtf(velox_block_sum(ssc, scratch) / static_cast<float>(dim) + eps);
+#pragma unroll
+    for (int i = 0; i < kPleMixPer; ++i) {
+        const int c = threadIdx.x + i * 256;
+        if (c < dim) {
+            key_gv[at + c] = kv[i];
+            xn[at + c] = kv[i] * invc * norm_conv[w + c];
+        }
+    }
+}
+
+// conv1d_dilated_kernel, then r = (r + gv) + its output: the two add_kernel passes, rounded as they
+// round (the PLE block's residual update).
+__global__ void conv1d_dilated_add_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                          const float* __restrict__ state, float* __restrict__ r,
+                                          const float* __restrict__ gv, int tokens, int channels, int width, int dil,
+                                          const long long* __restrict__ pp) {
+    if (pp != nullptr) state = reinterpret_cast<const float*>(pp[0]);
+    const long long n = static_cast<long long>(tokens) * channels;
+    const int hist = (width - 1) * dil;
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int t = static_cast<int>(i / channels), c = static_cast<int>(i % channels);
+        float acc = 0.0f;
+        for (int j = 0; j < width; ++j) {
+            const int u = t + j * dil;
+            const float v = u < hist ? state[static_cast<size_t>(u) * channels + c]
+                                     : x[static_cast<size_t>(u - hist) * channels + c];
+            acc += w[static_cast<size_t>(j) * channels + c] * v;
+        }
+        // __fadd_rn: silu's product is rounded before the add (no fused multiply-add), as written.
+        r[i] = __fadd_rn(__fadd_rn(r[i], gv[i]), siluf_(acc));
+    }
+}
+
 // New state row i is row tokens + i of u = [state; x]; ascending i only reads rows not yet written.
 __global__ void conv1d_dilated_state_kernel(const float* __restrict__ x, float* __restrict__ state, int tokens,
                                             int channels, int hist, const long long* __restrict__ pp) {
@@ -1270,6 +1356,29 @@ VELOX_API int velox_portable_conv1d_dilated(const float* x, const float* w, floa
                                             int channels, int width, int dil, const long long* params) {
     const long long n = static_cast<long long>(tokens) * channels;
     conv1d_dilated_kernel<<<velox_grid_1d(n, 256), 256>>>(x, w, state, out, tokens, channels, width, dil, params);
+    if (const int e = velox_launch_status()) return e;
+    conv1d_dilated_state_kernel<<<(channels + 255) / 256, 256>>>(x, state, tokens, channels, (width - 1) * dil,
+                                                                  params);
+    return velox_launch_status();
+}
+
+// Returns VELOX_ERR_UNSUPPORTED for dim > 256 * kPleMixPer (callers compose the four ops instead).
+VELOX_API int velox_portable_ple_mix(float* key_gv, const float* r, const float* value, const float* norm_key,
+                                     const float* norm_query, const float* norm_conv, float* xn, int rows, int streams,
+                                     int dim, float eps) {
+    if (dim < 1 || dim > 256 * kPleMixPer || streams < 1) return VELOX_ERR_UNSUPPORTED;
+    ple_mix_kernel<<<static_cast<unsigned>(rows) * streams, 256>>>(key_gv, r, value, norm_key, norm_query, norm_conv,
+                                                                    xn, streams, dim, eps);
+    return velox_launch_status();
+}
+
+// velox_portable_conv1d_dilated with r = (r + gv) + the convolution instead of writing it out.
+VELOX_API int velox_portable_conv1d_dilated_add(const float* x, const float* w, float* state, float* r,
+                                                const float* gv, int tokens, int channels, int width, int dil,
+                                                const long long* params) {
+    const long long n = static_cast<long long>(tokens) * channels;
+    conv1d_dilated_add_kernel<<<velox_grid_1d(n, 256), 256>>>(x, w, state, r, gv, tokens, channels, width, dil,
+                                                              params);
     if (const int e = velox_launch_status()) return e;
     conv1d_dilated_state_kernel<<<(channels + 255) / 256, 256>>>(x, state, tokens, channels, (width - 1) * dil,
                                                                   params);

@@ -3169,6 +3169,52 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: DilatedConvShape,
     ) -> Result<()>;
+    /// The PLE block after its key / value projections: `key_gv` (`[rows, streams, dim]`) holds the
+    /// key projection on entry and the gated values on return, `xn` gets their convolution input.
+    /// [`Self::rms_norm_groups`] of the key (`norm_key`, into `xn`) and of `r` (`norm_query`, into
+    /// `q_scratch`), [`Self::ple_gate`] with `value` (`[rows, dim]`) into `key_gv`, then
+    /// [`Self::rms_norm_groups`] of the gated values (`norm_conv`) into `xn`. Fused kernels round as
+    /// those four ops round.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_mix(
+        &self,
+        key_gv: &mut Self::Buffer,
+        r: &Self::Buffer,
+        value: &Self::Buffer,
+        norm_key: &Self::Buffer,
+        norm_query: &Self::Buffer,
+        norm_conv: &Self::Buffer,
+        xn: &mut Self::Buffer,
+        q_scratch: &mut Self::Buffer,
+        rows: usize,
+        streams: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.rms_norm_groups(key_gv, norm_key, xn, rows, streams, dim, eps)?;
+        self.rms_norm_groups(r, norm_query, q_scratch, rows, streams, dim, eps)?;
+        self.ple_gate(xn, q_scratch, value, key_gv, rows, streams, dim)?;
+        self.rms_norm_groups(key_gv, norm_conv, xn, rows, streams, dim, eps)
+    }
+    /// [`Self::conv1d_dilated_silu`] of `x` into `conv` (scratch), then `r += gv` and `r += conv`
+    /// ([`Self::add`] twice over `shape.tokens * shape.channels`): the PLE block's residual update.
+    /// Fused kernels round as those ops round (and need not write `conv`).
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_dilated_silu_add(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        state: &mut Self::Buffer,
+        r: &mut Self::Buffer,
+        gv: &Self::Buffer,
+        conv: &mut Self::Buffer,
+        shape: DilatedConvShape,
+    ) -> Result<()> {
+        self.conv1d_dilated_silu(x, weight, state, conv, shape)?;
+        let n = shape.tokens * shape.channels;
+        self.add(r, gv, n)?;
+        self.add(r, conv, n)
+    }
     /// One sigmoid gate per row; see [`RowGateShape`].
     fn sigmoid_scale_rows(
         &self,
