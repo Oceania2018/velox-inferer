@@ -180,6 +180,21 @@ pub fn mrope_positions(ids: &[u32], image_token: u32, images: &[RerankImage<'_>]
 }
 
 impl<B: Backend> Qwen3VlRerank<B> {
+    /// [`Qwen3Embed::park`] of the decoder: its weight matrices to system RAM (the vision tower,
+    /// when there is one, stays).
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        self.text.park(b)
+    }
+
+    /// [`Qwen3Embed::unpark`] of the decoder.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        self.text.unpark(b)
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.text.is_parked()
+    }
+
     pub fn load(b: &B, art: &Artifact) -> Result<Self> {
         let comp = art
             .components()
