@@ -3206,6 +3206,74 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// The fused PLE block steps (`ple_mix`, `conv1d_dilated_silu_add`) against the CPU and,
+    /// exactly, against the device's own unfused ops (fused kernels round as those ops round).
+    fn ple_fused(&mut self, rows: usize, streams: usize, dim: usize) -> Result<()> {
+        let wide = rows * streams * dim;
+        let tag = format!("{rows}x{streams}x{dim}");
+        let (key, r0, value) = (
+            self.rng.vec(wide, 1.5),
+            self.rng.vec(wide, 1.0),
+            self.rng.vec(rows * dim, 1.0),
+        );
+        let norms: Vec<Vec<f32>> = (0..3).map(|_| self.rng.vec(streams * dim, 1.0)).collect();
+        let (width, dilation) = (4, 3);
+        let hist = (width - 1) * dilation;
+        let cw = self.rng.vec(width * streams * dim, 0.5);
+        let state0 = self.rng.vec(hist * streams * dim, 1.0);
+        let shape = DilatedConvShape {
+            tokens: rows,
+            channels: streams * dim,
+            width,
+            dilation,
+        };
+        // CPU: the trait's composition.
+        let (mut kc, mut xc, mut qc, mut rc, mut sc, mut cc) = (
+            key.clone(),
+            vec![0.0; wide],
+            vec![0.0; wide],
+            r0.clone(),
+            state0.clone(),
+            vec![0.0; wide],
+        );
+        let cpu = CpuBackend;
+        cpu.ple_mix(&mut kc, &r0, &value, &norms[0], &norms[1], &norms[2], &mut xc, &mut qc, rows, streams, dim, 1e-6)?;
+        cpu.conv1d_dilated_silu_add(&xc, &cw, &mut sc, &mut rc, &kc, &mut cc, shape)?;
+        // Device, fused and unfused.
+        let (vd, cwd) = (self.b.upload(&value)?, self.b.upload(&cw)?);
+        let nd: Vec<_> = norms.iter().map(|n| self.b.upload(n)).collect::<Result<_>>()?;
+        let run = |fused: bool| -> Result<Vec<f32>> {
+            let (mut kd, rd0) = (self.b.upload(&key)?, self.b.upload(&r0)?);
+            let (mut xd, mut qd, mut cd) = (self.b.alloc(wide)?, self.b.alloc(wide)?, self.b.alloc(wide)?);
+            let (mut rd, mut sd) = (self.b.upload(&r0)?, self.b.upload(&state0)?);
+            if fused {
+                self.b.ple_mix(&mut kd, &rd0, &vd, &nd[0], &nd[1], &nd[2], &mut xd, &mut qd, rows, streams, dim, 1e-6)?;
+                self.b.conv1d_dilated_silu_add(&xd, &cwd, &mut sd, &mut rd, &kd, &mut cd, shape)?;
+            } else {
+                self.b.rms_norm_groups(&kd, &nd[0], &mut xd, rows, streams, dim, 1e-6)?;
+                self.b.rms_norm_groups(&rd0, &nd[1], &mut qd, rows, streams, dim, 1e-6)?;
+                self.b.ple_gate(&xd, &qd, &vd, &mut kd, rows, streams, dim)?;
+                self.b.rms_norm_groups(&kd, &nd[2], &mut xd, rows, streams, dim, 1e-6)?;
+                self.b.conv1d_dilated_silu(&xd, &cwd, &mut sd, &mut cd, shape)?;
+                self.b.add(&mut rd, &kd, wide)?;
+                self.b.add(&mut rd, &cd, wide)?;
+            }
+            let mut out = fetch(self.b, &kd, wide)?;
+            out.extend(fetch(self.b, &xd, wide)?);
+            out.extend(fetch(self.b, &rd, wide)?);
+            out.extend(fetch(self.b, &sd, hist * streams * dim)?);
+            Ok(out)
+        };
+        let (fused, plain) = (run(true)?, run(false)?);
+        let mut want = kc;
+        want.extend(xc);
+        want.extend(rc);
+        want.extend(sc);
+        self.record(format!("ple_mix + conv1d_dilated_silu_add {tag}"), Some(Op::PleGate), &fused, &want, 1e-4);
+        self.record(format!("ple fused == unfused {tag}"), Some(Op::PleGate), &fused, &plain, 0.0);
+        Ok(())
+    }
+
     /// `moe_route` with counts: ids, weights and the counts compared (ids as numbers).
     fn moe_route(&mut self, rows: usize, row_len: usize, experts: usize, k: usize) -> Result<()> {
         let s = MoeRouteShape {
@@ -5289,6 +5357,9 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.hyper_connections(1, 4, 2560)?;
     s.hyper_connections(33, 4, 512)?;
     s.hyper_connections(3, 3, 70)?;
+    s.ple_fused(37, 4, 2048)?;
+    s.ple_fused(3, 3, 70)?;
+    s.ple_fused(2, 4, 2560)?;
     s.conv1d_dilated(10240, 4, 3, [1, 1])?;
     s.conv1d_dilated(96, 4, 3, [17, 2])?;
     s.conv1d_dilated(33, 3, 2, [1, 5])?;
