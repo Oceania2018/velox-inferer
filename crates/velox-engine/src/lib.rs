@@ -1820,6 +1820,10 @@ impl<B: Backend> Core<B> {
         };
         let set_bytes = per_set * self.b.vm_chunk_len() * 4;
         let full = st.lanes.len() * st.lanes[0].session.kv_sets_for(cfg.capacity);
+        // Side models parked in system RAM (ASR, rerankers) take this back on their next use: it
+        // stays free, like the headroom, so an unpark does not fill the card.
+        let parked = velox_core::parked::bytes() as usize;
+        let headroom = cfg.vram_headroom + parked;
         // Auto-sized expert slots: measured now, after warm-up, the pool's shortfall comes out of
         // the coldest slots (the slots' addresses stay, so recorded graphs stay valid).
         if cfg.expert_kv_contexts > 0 && cfg.kv_capacity.is_none() && cfg.vram_budget.is_none() {
@@ -1827,7 +1831,7 @@ impl<B: Backend> Core<B> {
                 let target =
                     (cfg.expert_kv_contexts * st.lanes[0].session.kv_sets_for(cfg.capacity)).min(full);
                 let to_come = cfg.graph_budget.saturating_sub(self.b.graph_stats().1);
-                let room = |free: usize| free.saturating_sub(cfg.vram_headroom + to_come) / set_bytes.max(1);
+                let room = |free: usize| free.saturating_sub(headroom + to_come) / set_bytes.max(1);
                 // Measure again after each release: under WDDM a card filled past its size
                 // during warm-up spills to system memory, and the first measure undercounts
                 // what must go.
@@ -1871,7 +1875,7 @@ impl<B: Backend> Core<B> {
         let sets = match (cfg.kv_capacity, cfg.vram_budget, used, self.b.mem_info()) {
             (Some(tokens), ..) => tokens.div_ceil(rows_per_set.max(1)),
             (None, Some(budget), Some(used), _) => {
-                let room = budget.saturating_sub(used + graphs_to_come + SCRATCH_RESERVE)
+                let room = budget.saturating_sub(used + graphs_to_come + SCRATCH_RESERVE + parked)
                     / set_bytes.max(1);
                 // One full-length request must always fit.
                 let floor = st.lanes[0].session.kv_sets_for(cfg.capacity);
@@ -1887,7 +1891,7 @@ impl<B: Backend> Core<B> {
                 room.max(floor)
             }
             (None, _, _, Some((free, _))) => {
-                free.saturating_sub(cfg.vram_headroom + graphs_to_come) / set_bytes.max(1)
+                free.saturating_sub(headroom + graphs_to_come) / set_bytes.max(1)
             }
             // No way to measure: every lane's full capacity.
             _ => full,
@@ -1901,11 +1905,12 @@ impl<B: Backend> Core<B> {
         eprintln!(
             "memory budget: attention pool {sets} sets of {rows_per_set} rows ({} tokens, {:.2} GiB; \
              all lanes full: {full}), graphs up to {:.2} GiB ({graphs} recorded, {:.2} GiB); \
-             in use now {}",
+             parked side models kept room for {:.2} GiB; in use now {}",
             sets * rows_per_set,
             gib(sets * set_bytes),
             gib(cfg.graph_budget),
             gib(graph_bytes),
+            gib(velox_core::parked::bytes() as usize),
             self.b
                 .device_in_use()
                 .map_or("unknown".into(), |u| format!("{:.2} GiB", gib(u)))

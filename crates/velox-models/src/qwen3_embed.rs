@@ -313,6 +313,7 @@ impl<B: Backend> Qwen3Embed<B> {
             parked.push(i);
         }
         self.parked = parked;
+        velox_core::parked::parked(freed);
         // Small matrices came from the allocator's pool, which would keep them: back to the driver.
         b.release_unused_memory()?;
         Ok(freed)
@@ -322,12 +323,15 @@ impl<B: Backend> Qwen3Embed<B> {
     /// next [`Self::park`]); returns the bytes allocated.
     pub fn unpark(&mut self, b: &B) -> Result<u64> {
         let mut bytes = 0u64;
-        for i in std::mem::take(&mut self.parked) {
+        // A matrix leaves the parked list only once it is back: on failure the rest stay parked.
+        while let Some(&i) = self.parked.last() {
             let len = b.len(&self.parents[i]);
             let mut dev = b.alloc(len)?;
             b.copy(&self.parents[i], 0, &mut dev, 0, len)?;
             self.host_copies[i] = Some(std::mem::replace(&mut self.parents[i], dev));
+            self.parked.pop();
             bytes += 4 * len as u64;
+            velox_core::parked::unparked(4 * len as u64);
         }
         b.synchronize()?;
         Ok(bytes)
