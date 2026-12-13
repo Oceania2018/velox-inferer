@@ -64,6 +64,7 @@ mod ffi {
         pub fn velox_cuda_free(ptr: *mut c_void) -> i32;
         pub fn velox_cuda_malloc_pooled(ptr: *mut *mut c_void, bytes: usize, from_pool: *mut i32) -> i32;
         pub fn velox_cuda_free_pooled(ptr: *mut c_void) -> i32;
+        pub fn velox_cuda_pool_release() -> i32;
         pub fn velox_cuda_htod(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn velox_cuda_dtoh(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn velox_cuda_htod_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -2817,6 +2818,27 @@ impl Backend for CudaBackend {
                 Some((both, _, _)) => self.linear_act(&both, m),
                 None => self.linear_act(gate, m),
             })
+    }
+
+    fn release_unused_memory(&self) -> Result<()> {
+        // SAFETY: no arguments; waits for this thread's work and trims the pool.
+        status(unsafe { ffi::velox_cuda_pool_release() }, "pool release")
+    }
+
+    fn forget_graphs(&self) -> Result<()> {
+        let Some(graphs) = &self.graphs else {
+            return Ok(());
+        };
+        let mut g = graphs
+            .lock()
+            .map_err(|_| Error::Backend("graph keys poisoned".into()))?;
+        let steps: Vec<u64> = g.steps.keys().copied().collect();
+        for s in steps {
+            g.release(s)?;
+        }
+        g.seen.clear();
+        g.recorded.clear();
+        Ok(())
     }
 
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
