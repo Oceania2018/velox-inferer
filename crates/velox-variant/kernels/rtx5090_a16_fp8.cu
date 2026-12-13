@@ -286,8 +286,12 @@ VELOX_API int velox_5090_linear_a16_fp8(const float* x, int m, const uint8_t* w,
     // Up to 8 tokens the f32 activations go straight into the stages (no bf16 pre-pass launch;
     // bit-identical). VELOX_A16_FP8_PREPASS keeps the pre-pass (A/B).
     static const bool prepass = getenv("VELOX_A16_FP8_PREPASS") != nullptr;
-    if (m <= 8) return prepass ? launch_tile<8, 2, 8, 3>(a) : launch_tile<8, 2, 8, 3, true>(a);
-    if (m <= 16) return launch_tile<16, 2, 8, 3>(a);
+    // The 8 / 16-token tiles take K in 512-wide stages; K = 256 x odd (allowed above) runs the
+    // 32-token tile (128-wide stages) instead. Callers block wider batches by 64 rows, so a 65-80
+    // token prefill reaches this with a 1-16 row tail and must not be refused.
+    const bool slices8 = k % TileGeo<16, 2, 8, 3>::BK == 0;
+    if (m <= 8 && slices8) return prepass ? launch_tile<8, 2, 8, 3>(a) : launch_tile<8, 2, 8, 3, true>(a);
+    if (m <= 16 && slices8) return launch_tile<16, 2, 8, 3>(a);
     if (m <= 32) return launch_tile<32, 8, 2, 3>(a);
     return launch_tile<64, 8, 2, 3>(a);
 }
