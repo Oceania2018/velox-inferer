@@ -279,8 +279,11 @@ VELOX_API int velox_5090_linear_a16_fp8(const float* x, int m, const uint8_t* w,
     // shared memory feeds two mma; and up to 96 tokens (12 sequences x 8-row verify windows) run in
     // one pass over the weights. RTX PRO 6000, m = 64: [5120,17408] 85.2 -> 81.0 us; m = 80 (was
     // 64 + 16 in two passes): [17408,5120] 159 -> 103, [5120,17408] 148 -> 91, [5120,6144] 66 -> 42.
-    if (m <= 8) return launch_tile<8, 2, 8, 3>(a);
-    if (m <= 16) return launch_tile<16, 2, 8, 3>(a);
+    // The 8 / 16-token tiles take K in 512-wide stages; K = 256 x odd (allowed above) runs the
+    // 32-token tile (128-wide stages) instead of being refused.
+    const bool slices8 = k % TileGeo<16, 2, 8, 3>::BK == 0;
+    if (m <= 8 && slices8) return launch_tile<8, 2, 8, 3>(a);
+    if (m <= 16 && slices8) return launch_tile<16, 2, 8, 3>(a);
     if (m <= 32) return launch_tile<32, 8, 2, 3>(a);
     if (m <= 64) return launch_tile<64, 4, 2, 3, 2>(a);
     if (m <= 80) return launch_tile<80, 4, 2, 2, 2>(a);

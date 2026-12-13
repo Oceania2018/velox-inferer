@@ -1765,6 +1765,102 @@ pub trait Backend {
         let one = self.upload(&[f32::from_bits(best)])?;
         self.copy(&one, 0, dst, dst_offset, 1)
     }
+    /// [`Self::argmax_to`] of every row of `x` (`[rows, row_len]`, the first `limit` values of
+    /// each): row `r`'s index into `dst[dst_offset + r]`, in one call (a batched decode step's
+    /// greedy ids).
+    fn argmax_rows_to(
+        &self,
+        x: &Self::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut Self::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        crate::check::argmax_rows_to(self.len(x), rows, row_len, limit, self.len(dst), dst_offset)?;
+        let best: Vec<f32> = self
+            .top_k(x, rows, row_len, limit, 1)?
+            .iter()
+            .map(|row| f32::from_bits(row.first().map_or(0, |c| c.0)))
+            .collect();
+        let tmp = self.upload(&best)?;
+        self.copy(&tmp, 0, dst, dst_offset, rows)
+    }
+    /// Samples one of the top `k` of the first `limit` values of `x` (ranked as [`Self::top_k`])
+    /// at `temperature` and writes its index as a u32 (its bits) into `dst[dst_offset]` on the
+    /// device. Gumbel-max: candidate `i` scores [`crate::rng::gumbel_score`]`(x[i], 1 /
+    /// temperature, `[`crate::rng::counter_uniform`]`(seed, counter, i))`; the best score wins,
+    /// ties to the better-ranked candidate. Temperature ≤ 0 or `k` = 1 is [`Self::argmax_to`].
+    /// `limit` ≤ 4096 and `k` ≤ min(`limit`, 256) on every backend. Under a static
+    /// [`Self::graph`] key `seed` and `counter` are per-call values; `dst_offset` is not.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_to(
+        &self,
+        x: &Self::Buffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut Self::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        crate::check::sample_to(self.len(x), limit, k, self.len(dst), dst_offset)?;
+        if temperature <= 0.0 || k == 1 {
+            return self.argmax_to(x, limit, dst, dst_offset);
+        }
+        let cands = self
+            .top_k(x, 1, self.len(x), limit, k)?
+            .pop()
+            .unwrap_or_default();
+        let inv_t = 1.0 / temperature;
+        let mut best: Option<(u32, f32)> = None;
+        for &(i, v) in &cands {
+            let s =
+                crate::rng::gumbel_score(v, inv_t, crate::rng::counter_uniform(seed, counter, i));
+            if best.is_none_or(|(_, b)| s > b) {
+                best = Some((i, s));
+            }
+        }
+        let id = best.map_or(0, |b| b.0);
+        let one = self.upload(&[f32::from_bits(id)])?;
+        self.copy(&one, 0, dst, dst_offset, 1)
+    }
+    /// HF repetition penalty from ids on the device: for every distinct id among the `count` u32
+    /// ids at `ids[offset..]` (as [`Self::sample_to`] writes them) that is below `len`, `x[id]`
+    /// becomes `x[id] * penalty` when negative, else `x[id] / penalty`. Applied once per distinct
+    /// id; `count` may be 0. Under a static [`Self::graph`] key `count` is a per-call value;
+    /// `offset` is not.
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut Self::Buffer,
+        len: usize,
+        ids: &Self::Buffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        crate::check::repetition_penalty_ids(self.len(x), len, self.len(ids), offset, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut xh = vec![0f32; self.len(x)];
+        let mut ih = vec![0f32; self.len(ids)];
+        self.synchronize()?;
+        self.download(x, &mut xh)?;
+        self.download(ids, &mut ih)?;
+        let mut seen = vec![false; len];
+        for v in &ih[offset..offset + count] {
+            let id = v.to_bits() as usize;
+            if id < len && !seen[id] {
+                seen[id] = true;
+                let s = &mut xh[id];
+                *s = if *s < 0.0 { *s * penalty } else { *s / penalty };
+            }
+        }
+        let up = self.upload(&xh[..len])?;
+        self.copy(&up, 0, x, 0, len)
+    }
     /// Queues a read of the u32 at `src[offset]` into host slot `slot` (0..8) behind the work
     /// queued so far. [`Self::fetch_u32`] with the same slot then waits for that read alone, so
     /// work queued after it (the next step) keeps the device busy meanwhile.
@@ -1830,6 +1926,18 @@ pub trait Backend {
     /// no device memory, slower access. Backends without such memory return device storage.
     fn alloc_host(&self, len: usize) -> Result<Self::Buffer> {
         self.alloc(len)
+    }
+    /// Returns device memory that freed buffers left cached (a stream-ordered pool keeping freed
+    /// blocks for reuse) to the driver, after this thread's pending frees: for memory freed on
+    /// purpose, such as a parked model's. Backends without such a cache do nothing.
+    fn release_unused_memory(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Drops every recorded graph of this backend instance, so the next run of each step records
+    /// again: for buffers a recorded step reads that have moved (a parked model back in device
+    /// memory). Backends without graphs do nothing.
+    fn forget_graphs(&self) -> Result<()> {
+        Ok(())
     }
     /// Prepares `bytes` of [`Self::alloc_host`] storage ahead of use, so later allocations up to
     /// that much do not pin memory (slow: see [`HostAlloc`]). Returns the bytes it prepared;
@@ -2118,6 +2226,28 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: GdnShape,
     ) -> Result<()>;
+    /// [`Self::conv1d_silu`] of `x` into `conv_out`, then [`Self::gated_delta_net`] over it (both
+    /// states advanced as those two leave them; `conv` and `gdn` cover the same rows). `conv_out`
+    /// is scratch here: a fused implementation may convolve the rows as the recurrence reads them
+    /// and leave it holding anything. The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &Self::Buffer,
+        conv_weight: &Self::Buffer,
+        conv_state: &mut Self::Buffer,
+        conv_out: &mut Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        state: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.conv1d_silu(x, conv_weight, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, state, out, gdn)
+    }
 
     /// `y[m, n] = x[m, k] · w[n, k]ᵀ` (weights stored as output rows, like PyTorch Linear).
     fn matmul(
@@ -2404,6 +2534,17 @@ pub trait Backend {
     ) -> Result<()>;
     /// `x[i] = gelu(x[i])` for the first `len` elements.
     fn gelu(&self, x: &mut Self::Buffer, len: usize, kind: GeluKind) -> Result<()>;
+    /// SnakeBeta activation (BigVGAN) per column of `rows` rows of width `dim`:
+    /// `x[r, c] += inv_beta[c] * sin(x[r, c] * alpha[c])²`. The checkpoint's log-scale parameters
+    /// are passed already mapped: `alpha = exp(a)`, `inv_beta = 1 / (exp(b) + 1e-9)`.
+    fn snake_beta(
+        &self,
+        x: &mut Self::Buffer,
+        alpha: &Self::Buffer,
+        inv_beta: &Self::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()>;
     /// Column blocks of `src` (`[rows, src_cols]`) into separate buffers: `out.0[r] =
     /// src[r][out.1 .. out.1 + out.2]` for each `(buffer, column offset, columns)`.
     fn split_cols(
@@ -2536,7 +2677,7 @@ pub trait Backend {
     /// per-call values ops take from the host (token ids, positions, copy offsets). A backend
     /// may then skip recording and launch the recorded work with those values refreshed.
     ///
-    /// Per-call values under a static key also include the KV caches of `kv_store` and
+    /// Per-call values under a static key also include the KV caches of `kv_store`, `kv_load` and
     /// `attention` and the recurrent states of `conv1d_silu*` and `gated_delta_net*`: one
     /// recording serves any sequence (a batch of sequences is one step whatever sequences it holds).
     /// A static key carries a KV bucket in bits 24..40 (keys = bucket x [`GRAPH_KV_BUCKET`]); every
@@ -2926,6 +3067,84 @@ pub trait Backend {
         self.linear(lo, up, gate, shape.rows)?;
         self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
+    /// One whole hyper-connection pre-mix: [`Self::hc_lo`] then [`Self::hc_mix_up`] (`r` and, with
+    /// `inject`, `inj` as hc_lo leaves them; `h` as hc_mix_up writes it). `xn`, `lo` and `gate` are
+    /// scratch here: a fused implementation may leave them holding anything (prefill kernels skip
+    /// the `[rows, wide]` normalised copy and recompute it from `r`). The default runs the two.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut Self::Buffer,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+    /// Whether [`Self::hc_premix_bf16r`] runs natively for `shape` (its default is the f32 ops
+    /// plus conversions: correct but slower than [`Self::hc_premix`]). Models keep the residual in
+    /// bf16 only where this holds.
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        let _ = shape;
+        false
+    }
+    /// `dst[i]` = `src[i]` rounded to bf16 (RNE) for `i < n`, packed two per slot: value `2j` in
+    /// the low 16 bits of slot `j`, `2j + 1` in the high bits.
+    fn f32_to_bf16(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("f32_to_bf16".into()))
+    }
+    /// The `n` bf16 values packed in `src` ([`Self::f32_to_bf16`]'s layout) widened into `dst`.
+    fn bf16_to_f32(&self, src: &Self::Buffer, dst: &mut Self::Buffer, n: usize) -> Result<()> {
+        let _ = (src, dst, n);
+        Err(Error::Unsupported("bf16_to_f32".into()))
+    }
+    /// [`Self::hc_premix`] with the residual kept in bf16: `rb` holds `[rows, wide]` bf16 values
+    /// ([`Self::f32_to_bf16`]'s layout). The residual is read from the f32 `r` when `r_live`
+    /// (`combine` must then be None), else from `rb` (`r` is then `[rows, wide]` f32 scratch).
+    /// After the write-back (with `combine`) it is rounded to bf16 and stored to `rb`; the norm,
+    /// projections and mix read those rounded values. `r` holds anything afterwards.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut Self::Buffer,
+        r: &mut Self::Buffer,
+        r_live: bool,
+        norm: &Self::Buffer,
+        down: &WeightView<'_, Self::Buffer>,
+        up: &WeightView<'_, Self::Buffer>,
+        inject: Option<(&WeightView<'_, Self::Buffer>, &mut Self::Buffer)>,
+        combine: Option<HcCombineIn<'_, Self::Buffer>>,
+        xn: &mut Self::Buffer,
+        lo: &mut Self::Buffer,
+        gate: &mut Self::Buffer,
+        h: &mut Self::Buffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let n = shape.rows * shape.streams * shape.dim;
+        if r_live && combine.is_some() {
+            return Err(Error::Shape(
+                "hc_premix_bf16r: a write-back needs the residual in rb".into(),
+            ));
+        }
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
     /// PLE gate: with `g = (key_n[r][s] · q_n[r][s]) / sqrt(dim)`,
     /// `out[r][s] = value[r] · sigmoid(sign(g) sqrt(max(|g|, 1e-6)))` for `key_n`, `q_n`, `out` of
     /// `[rows, streams, dim]` and `value` of `[rows, dim]`.
@@ -2991,6 +3210,27 @@ pub trait Backend {
         self.rms_norm(x, weight, &mut y, rows, dim, eps, kind)?;
         self.sigmoid_mul(&mut y, gate, n)?;
         self.copy(&y, 0, gate, 0, n)
+    }
+    /// [`Self::rms_norm_sigmoid_gated`] over `rows * dim` (`tokens` rows of `rows / tokens * dim`
+    /// gated values each), then `y = linear(gate, w, tokens)`. `gate` is scratch after it: a fused
+    /// implementation may feed the projection without storing the gated rows. The default runs the
+    /// two.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
     }
     /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
     /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
@@ -3083,7 +3323,7 @@ pub trait Backend {
     ) -> bool {
         false
     }
-    /// [`Self::moe_route`] (no counts) then [`Self::moe_experts_shared`]: `ids` and `weights`
+    /// [`Self::moe_route`] (with `counts` when given) then [`Self::moe_experts_shared`]: `ids` and `weights`
     /// receive the routes as `moe_route` writes them, bit for bit. Only for operands
     /// [`Self::serves_moe_experts_shared`] accepts at `route.rows`, `route.k`.
     #[allow(clippy::too_many_arguments)]
@@ -3098,9 +3338,139 @@ pub trait Backend {
         y: &mut Self::Buffer,
         scratch: &mut Self::Buffer,
         route: MoeRouteShape,
+        counts: Option<&mut Self::Buffer>,
     ) -> Result<()> {
-        self.moe_route(logits, ids, weights, None, route)?;
+        self.moe_route(logits, ids, weights, counts, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
+    }
+    /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of
+    /// the shared expert's down projection into `y`, then [`Self::moe_experts_add`] onto it, instead
+    /// of `moe_experts` and [`Self::sigmoid_scale_rows_add`]: true only where both are served
+    /// natively (the defaults compose them in more passes). `gate` / `up` / `down` are the shared
+    /// expert's views.
+    #[allow(clippy::too_many_arguments)]
+    fn serves_moe_add(
+        &self,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _gate: &WeightView<'_, Self::Buffer>,
+        _up: &WeightView<'_, Self::Buffer>,
+        _down: &WeightView<'_, Self::Buffer>,
+        _rows: usize,
+        _k: usize,
+    ) -> bool {
+        false
+    }
+    /// [`Self::linear`] then [`Self::sigmoid_scale_rows`] of `y`: `y = sigmoid(gate row) · (x ·
+    /// w^T)`, the product rounded once more as the two ops round it.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_gate(
+        &self,
+        x: &Self::Buffer,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        m: usize,
+        gate: &Self::Buffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        self.linear(x, w, y, m)?;
+        self.sigmoid_scale_rows(y, gate, shape)
+    }
+    /// `y += moe_experts(x)` (`[rows, hidden]`): [`Self::moe_experts`] into `routed`, then
+    /// [`Self::add`]. A fused implementation adds the routed sum into `y` directly; with a fixed
+    /// summation order it must equal the default bit for bit (`routed` is then left unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &Self::Buffer,
+        ids: &Self::Buffer,
+        weights: &Self::Buffer,
+        bank: &ExpertBank<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        routed: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.moe_experts(x, ids, weights, bank, routed, scratch, rows, k)?;
+        self.add(y, routed, rows * bank.hidden())
+    }
+    /// Whether the bf16 GDN prefill path serves a chunk of `tokens` rows: the qkv and z
+    /// projections stored as bf16 ([`Self::linears_bf16`]), the conv + recurrence reading that qkv
+    /// and writing its output as bf16 ([`Self::conv1d_silu_gated_delta_net_bf16`]), and the gated
+    /// norm + out projection reading both ([`Self::rms_norm_sigmoid_gated_linear_bf16`]). Every
+    /// state and accumulation stays f32; only these activations round to bf16 (two per slot of
+    /// their buffers), so the outputs differ from the f32 path. Default false.
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        let _ = tokens;
+        false
+    }
+    /// [`Self::linears`] with the destinations whose bit is set in `bf16` (bit i: `dsts[i]`)
+    /// written as bf16 (RNE of the f32 result, two per slot, `[m, ld]` packed). Only where
+    /// [`Self::gdn_bf16`] holds; the default writes nothing.
+    fn linears_bf16(
+        &self,
+        x: &Self::Buffer,
+        dsts: &mut [LinearDst<'_, '_, '_, Self::Buffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        let _ = (x, dsts, bf16, m);
+        Err(Error::Unsupported("linears_bf16".into()))
+    }
+    /// [`Self::conv1d_silu_gated_delta_net`] over bf16 projections `x16` (`[rows, channels]`, two
+    /// per slot) into bf16 outputs `out16` (`[rows, v_heads * v_dim]`, two per slot); the conv and
+    /// recurrence states stay f32 (the conv state keeps the last raw rows, widened). Only where
+    /// [`Self::gdn_bf16`] holds; the default writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &Self::Buffer,
+        conv_weight: &Self::Buffer,
+        conv_state: &mut Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        state: &mut Self::Buffer,
+        out16: &mut Self::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        let _ = (
+            x16,
+            conv_weight,
+            conv_state,
+            ab,
+            a_log,
+            dt_bias,
+            state,
+            out16,
+            conv,
+            gdn,
+        );
+        Err(Error::Unsupported(
+            "conv1d_silu_gated_delta_net_bf16".into(),
+        ))
+    }
+    /// [`Self::rms_norm_sigmoid_gated_linear`] with `x16` and `gate16` bf16 (two per slot);
+    /// `gate16` is left as it was. Only where [`Self::gdn_bf16`] holds; the default writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &Self::Buffer,
+        weight: &Self::Buffer,
+        gate16: &Self::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        let _ = (x16, weight, gate16, rows, dim, eps, kind, w, y, tokens);
+        Err(Error::Unsupported(
+            "rms_norm_sigmoid_gated_linear_bf16".into(),
+        ))
     }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
     /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
@@ -3139,6 +3509,31 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: PleEmbedShape,
     ) -> Result<()>;
+    /// [`Self::ple_embed`] that may run concurrently with the work queued after it, until
+    /// [`Self::ple_join`]: until then the caller neither reads `out` / `hist_out` nor changes the
+    /// inputs, and no other op touches them. The default runs it in order.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_embed_ahead(
+        &self,
+        table: &Self::Buffer,
+        lut: &Self::Buffer,
+        ctl: &Self::Buffer,
+        ids: &Self::Buffer,
+        ids_offset: usize,
+        hist_in: &Self::Buffer,
+        hist_out: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: PleEmbedShape,
+    ) -> Result<()> {
+        self.ple_embed(
+            table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
+        )
+    }
+    /// Orders the work queued after this call after a pending [`Self::ple_embed_ahead`] (nothing
+    /// when none is pending).
+    fn ple_join(&self) -> Result<()> {
+        Ok(())
+    }
     /// QSA selection; see [`QsaSelectShape`]. `q` is `[tokens, heads, dim]`, `pooled` holds at
     /// least the complete blocks of the last query, `sel` is `[tokens, sel_len]` and `scratch`
     /// at least `tokens * complete_blocks(tokens - 1)` slots.
@@ -3150,6 +3545,27 @@ pub trait Backend {
         scratch: &mut Self::Buffer,
         shape: QsaSelectShape,
     ) -> Result<()>;
+    /// [`Self::qsa_select`] of scoring windows: the `shape.tokens` queries are `tokens / wlen`
+    /// windows of `wlen`, each at logical positions `pos0 ..` after the same prefix, as if it were
+    /// the only one. Window `w`'s own rows sit `w * wshift` rows (a whole number of blocks, at
+    /// least `wlen`) past their logical positions, its pooled blocks `w * wshift / ratio` blocks
+    /// past theirs; positions before `pos0` are shared. The selected positions are physical.
+    /// `scratch` holds at least `tokens * ((pos0 + wlen) / ratio)` slots. Eager only; backends
+    /// without it say Unsupported and callers attend one window at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_windows(
+        &self,
+        q: &Self::Buffer,
+        pooled: &Self::Buffer,
+        sel: &mut Self::Buffer,
+        scratch: &mut Self::Buffer,
+        shape: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        let _ = (q, pooled, sel, scratch, shape, wlen, wshift);
+        Err(Error::Unsupported("qsa_select_windows".into()))
+    }
     /// [`Self::attention`] in which token `t` attends only to the cache positions listed in
     /// `sel[t·sel_len ..][.. sel_len]` (i32 bits; negative entries are skipped), each below
     /// `pos0 + t + 1`. Rounds its operands as [`Self::attention_sparse_precision`] reports for

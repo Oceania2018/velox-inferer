@@ -49,7 +49,23 @@ where
         }
         None => None,
     };
+    // --vision-artifact: a vision tower shipped as its own file (e.g. an NVFP4 requant, velox
+    // vision-requant), loaded in place of the main artifact's. "none" or empty: use the main one.
+    let vision_art = match a.get("vision-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let va = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            if !va.components().contains_key("vision") {
+                return Err(Error::Config(format!("{p}: no vision component")));
+            }
+            Some(va)
+        }
+        None => None,
+    };
     let mut fe = Frontend::from_artifact(art, template)?;
+    // Its image size limits come with the tower (preprocessor_config.json).
+    if let Some(va) = &vision_art {
+        fe.vision_pixels = velox_frontend::vision_pixels(va)?;
+    }
     // --max-vision-tokens N (default DEFAULT_MAX_VISION_TOKENS): images with more merged tokens are
     // downscaled to fit (one token covers 32 x 32 pixels), which bounds the vision tower's device
     // workspace. This is the only pixel budget: llm-inference-daemon no longer resizes screenshots.
@@ -83,19 +99,28 @@ where
         b.describe(),
         in_use(&b)
     );
-    let engine_cfg = EngineConfig {
+    // --prefill-chunk auto: the largest chunk whose workspaces still leave the attention pool
+    // --kv-contexts full contexts (decided below, once every model is on the device).
+    let chunk_auto = a.get("prefill-chunk") == Some("auto");
+    let mut engine_cfg = EngineConfig {
         capacity: a.parse("max-context", 32768)?,
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
         // replay, 1024 -> 2048: prefill p50 1.40 -> 1.19 s, decode 128 -> 122 tok/s (fewer expert
         // slots), end to end 2.34 -> 2.08 s; 3072 and 4096 lose more slots than they save.
-        chunk: a.parse(
-            "prefill-chunk",
-            if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
+        // Qwen4-35B-A3B: 2048 too. 4096 (as NInfer runs it) prefills 16K at 13.1K vs 12.5K tok/s
+        // on the laptop 24g, but its scratch leaves no room for a full 64K attention pool.
+        chunk: {
+            let default = if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
                 2048
             } else {
                 512
-            },
-        )?,
+            };
+            if chunk_auto {
+                default
+            } else {
+                a.parse("prefill-chunk", default)?
+            }
+        },
         default_max_tokens: a.parse("default-max-tokens", 4096)?,
         enable_thinking: a.get("enable-thinking").is_some_and(|v| v == "true"),
         // --force-tool-call on|off (default off): requests that offer tools answer with a tool
@@ -142,6 +167,13 @@ where
         // --graph-mib N (default 256): device memory recorded CUDA graphs may hold (a 6-way
         // stress run of production sessions recorded 129 graphs in 0.15 GB).
         graph_budget: a.parse::<usize>("graph-mib", 256)? << 20,
+        // --kv-contexts N (default 2): with experts in system RAM and --expert-slots auto, the
+        // attention pool keeps room for N full-length contexts; every other byte holds experts.
+        expert_kv_contexts: if crate::generate::expert_slots_arg(a)?.is_none() {
+            a.parse("kv-contexts", 2)?
+        } else {
+            0
+        },
         // --ctx-lrfu-lambda F: LRFU decay per request of that store (0: LRU).
         lrfu_lambda: a.parse("ctx-lrfu-lambda", 0.1)?,
         // --ctx-pin-roots N (default 10; 0: off): the N most common roots (system prompts at
@@ -195,9 +227,9 @@ where
         // DFlash2 gains from 0.3; Qwen3.8-27B with DSpine (15 drafts) lost 37% decode on a CUA
         // session at 0.3, so it stays opt-in.
         draft_tau: a.parse("draft-tau", 0.0f32)?,
-        kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?,
+        kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
-        // System One rank candidates scored per forward pass, at most 256.
+        // System One rank candidates scored per forward pass, at most 512.
         score_rows: match a.parse("score-branch-rows", 100)? {
             n if n <= velox_serve::systemone::MAX_RANK_CANDIDATES => n,
             n => {
@@ -211,15 +243,16 @@ where
         // capped at the prefill chunk. Raise it for requests with many questions.
         score_pass_rows: a.parse("score-pass-rows", 0)?,
     };
-    let vision = if art.components().contains_key("vision")
+    let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
     {
         let t1 = Instant::now();
-        let v = Qwen35Vision::load(&b, art, cfg.hidden)?;
+        let v = Qwen35Vision::load(&b, vision_art.as_ref().unwrap_or(art), cfg.hidden)?;
         eprintln!(
-            "vision tower loaded ({:.2} GB) in {:.1}s{}",
+            "vision tower loaded ({:.2} GB) in {:.1}s{}{}",
             v.bytes as f64 / 1e9,
             t1.elapsed().as_secs_f64(),
+            if vision_art.is_some() { " from --vision-artifact" } else { "" },
             in_use(&b)
         );
         Some(v)
@@ -260,7 +293,7 @@ where
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
     // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One prefilter.
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
-    let clip = match a.get("clip-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let clip = match a.get("clip-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t3 = Instant::now();
             let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -278,7 +311,7 @@ where
     };
     // --embed-artifact: Qwen3-Embedding (velox import-qwen3-embedding) for /v1/embeddings and
     // System One rank prefilter. "none" or empty: no embedding model.
-    let embed = match a.get("embed-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let embed = match a.get("embed-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t4 = Instant::now();
             let ea = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -302,7 +335,7 @@ where
     };
     // --rerank-artifact: Qwen3-VL-Reranker (velox import-qwen3-vl-reranker) judging System One
     // rank and each_image noul questions. "none" or empty: no reranker.
-    let rerank = match a.get("rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let rerank = match a.get("rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t5 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
@@ -316,17 +349,17 @@ where
                 t5.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            Some(velox_engine::Reranker { model, tokenizer, id })
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
     };
     // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), System One's text
     // route for rank questions. "none" or empty: none.
-    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !p.is_empty() && *p != "none") {
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
             let t6 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
-            let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            let mut model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
             if model.vision.is_some() {
                 return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
             }
@@ -339,21 +372,135 @@ where
                 t6.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            Some(velox_engine::Reranker { model, tokenizer, id })
+            // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
+            // below (prefill chunk, attention pool) does not count it.
+            if velox_engine::side_park_idle().is_some() {
+                model.park(&b)?;
+            }
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
     };
+    if chunk_auto {
+        engine_cfg.chunk = auto_chunk(&b, &model, dflash.as_ref(), &engine_cfg, a)?;
+    }
     let side = velox_engine::SideModels { clip, embed, rerank, text_rerank };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
 }
 
+/// Prefill chunks `--prefill-chunk auto` chooses from, largest first.
+const AUTO_CHUNKS: [usize; 4] = [8448, 6144, 4096, 2048];
+
+/// `--prefill-chunk auto`: the largest of [`AUTO_CHUNKS`] whose workspaces still leave room for an
+/// attention pool of `--kv-contexts` full contexts (`--max-context` each) plus `--vram-headroom-mib`
+/// and the graph budget. A chunk's cost is measured, not guessed: its workspace is allocated once
+/// and released, and what the engine adds on top grows with it (lane states, the drafter's
+/// workspace, warm-up scratch: about [`CHUNK_EXTRA_PCT`] percent of the workspace, plus [`CHUNK_FIXED`]).
+/// With experts in system RAM the chunk trades against expert slots instead: the MoE default.
+fn auto_chunk<B: Backend>(
+    b: &B,
+    model: &Qwen35Text<B>,
+    dflash: Option<&DFlashModel<B>>,
+    cfg: &EngineConfig,
+    a: &Args,
+) -> Result<usize> {
+    if !matches!(model.cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
+        // Dense models keep their default: their chunk has not been tuned against the pool.
+        eprintln!("prefill chunk (auto): {} (dense model: default)", cfg.chunk);
+        return Ok(cfg.chunk);
+    }
+    if !model.w.experts.iter().all(|r| r.on_device) {
+        eprintln!(
+            "prefill chunk (auto): {} (experts in system RAM)",
+            cfg.chunk
+        );
+        return Ok(cfg.chunk);
+    }
+    let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
+    b.synchronize()?;
+    let (Some((free, _)), Some(_)) = (b.mem_info(), b.device_allocs()) else {
+        eprintln!(
+            "prefill chunk (auto): {} (device memory not measurable)",
+            cfg.chunk
+        );
+        return Ok(cfg.chunk);
+    };
+    let live = || {
+        b.device_allocs()
+            .map_or(0, |(bytes, _, chunks)| bytes + chunks)
+    };
+    // The pool the engine will want: --kv-contexts full contexts.
+    let contexts: usize = a.parse("kv-contexts", 2)?;
+    let pool = {
+        let s = model.session_paged(b, cfg.capacity, cfg.kv_format)?;
+        s.kv_set_shape().map_or(0, |(per_set, _)| {
+            contexts.min(cfg.lanes.max(1))
+                * s.kv_sets_for(cfg.capacity)
+                * per_set
+                * b.vm_chunk_len()
+                * 4
+        })
+    };
+    let reserve = pool + cfg.vram_headroom + cfg.graph_budget + CHUNK_FIXED;
+    let rows = dflash.is_none();
+    for &chunk in &AUTO_CHUNKS {
+        let before = live();
+        let ws = {
+            let mut ws = model.workspace_with(b, chunk, rows)?;
+            if let Some(dm) = dflash {
+                model.enable_capture(b, &mut ws, &dm.cfg.target_layers)?;
+            }
+            ws
+        };
+        let bytes = live().saturating_sub(before);
+        drop(ws);
+        b.synchronize()?;
+        let cost = bytes + bytes * CHUNK_EXTRA_PCT / 100;
+        let fits = cost + reserve <= free;
+        eprintln!(
+            "prefill chunk (auto): {chunk}: workspace {:.2} GiB, ~{:.2} GiB with lanes and warm-up; \
+             {:.2} GiB free, pool for {contexts} full contexts {:.2} GiB -> {}",
+            gib(bytes),
+            gib(cost),
+            gib(free),
+            gib(pool),
+            if fits { "fits" } else { "too big" }
+        );
+        if fits {
+            return Ok(chunk);
+        }
+    }
+    Ok(*AUTO_CHUNKS.last().unwrap())
+}
+
+/// Device memory outside the chunk's workspace that the engine allocates in any case (lane
+/// checkpoints, verify buffers, the drafter's fixed part).
+const CHUNK_FIXED: usize = 1 << 30;
+/// What the engine adds per byte of chunk workspace, in percent. Qwen4-35B-A3B on an RTX 5090
+/// with ASR and FG-CLIP 2 in process: workspace 1.80 / 3.68 GiB at chunk 4096 / 8448, the engine
+/// in all 3.24 / 5.57 GiB more after warm-up -> 1.0 GiB + 1.24 x workspace.
+const CHUNK_EXTRA_PCT: usize = 25;
+
+/// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
+fn is_none_path(p: &str) -> bool {
+    p.is_empty() || std::path::Path::new(p).file_name().is_some_and(|n| n == "none")
+}
+
 pub fn run(a: &Args) -> Result<ExitCode> {
     let path = a
         .get("artifact")
         .ok_or_else(|| Error::Config("--artifact <file.vi|file.ninfer> is required".into()))?;
-    let art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    let mut art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    // --ple-artifact: a binding pack (velox extract; e.g. Qwen4's NF4 n-gram table, published as
+    // its own file) overlaid on --artifact. "none" or empty: none.
+    if let Some(p) = a.get("ple-artifact").filter(|p| !is_none_path(p)) {
+        let pack = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+        art.overlay(&pack)
+            .map_err(|e| Error::Config(format!("{p}: {e}")))?;
+    }
+    let art = art;
     let architecture = art.components()["text"]["config"]
         .get("architectures")
         .and_then(|v| v.get(0))
@@ -368,6 +515,36 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     let host = a.get("host").unwrap_or("0.0.0.0");
     let port: u16 = a.parse("port", 8010)?;
     let profile = crate::select::profile(a)?.map_or("unknown", |p| p.id);
+
+    // --asr-gguf / --asr-mmproj / --asr-tokenizer (and --asr-kv-rows, --asr-max-batch, ...: the
+    // serve-asr flags with an asr- prefix): Qwen3-ASR on its own engine thread in this process,
+    // answering /v1/chat/completions for --asr-model-id (default qwen3-asr-1.7b). One CUDA context
+    // for both models instead of a second process. Loaded first, so the chat engine's
+    // --vram-budget-mib (device memory in use, every process) already counts it.
+    let mut side: Vec<std::sync::Arc<dyn velox_serve::SideService>> = Vec::new();
+    if let Some(o) = crate::serve_asr::AsrOpts::from_args(a, "asr-")? {
+        let t = Instant::now();
+        let asr = crate::serve_asr::AsrService::start(crate::select::backend(a)?, o)?;
+        eprintln!(
+            "{} ready in {:.1}s (beside the chat model)",
+            velox_serve::SideService::model_id(&asr),
+            t.elapsed().as_secs_f64()
+        );
+        side.push(std::sync::Arc::new(asr));
+    }
+    // --tts-model-dir (and --tts-precision q8|nvfp4|bf16|exact, --tts-kv-format, --tts-tokenizer,
+    // --tts-model-id): Qwen3-TTS beside the chat model, answering POST /v1/audio/speech. Also
+    // loaded before the chat engine, for the same --vram-budget-mib accounting.
+    if let Some(o) = crate::serve_tts::TtsOpts::from_args(a)? {
+        let t = Instant::now();
+        let tts = crate::serve_tts::TtsService::start(crate::select::backend(a)?, o)?;
+        eprintln!(
+            "{} ready in {:.1}s (beside the chat model)",
+            velox_serve::SideService::model_id(&tts),
+            t.elapsed().as_secs_f64()
+        );
+        side.push(std::sync::Arc::new(tts));
+    }
 
     let engine: Box<dyn ChatEngine> =
         if architecture == DENSE_ARCHITECTURE
@@ -397,17 +574,37 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             ("profile".into(), profile.into()),
             ("container".into(), art.container.to_string()),
             ("artifact".into(), file_name(&art.path)),
+            (
+                "ple_artifact".into(),
+                a.get("ple-artifact")
+                    .filter(|p| !is_none_path(p))
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
+            (
+                "vision_artifact".into(),
+                a.get("vision-artifact")
+                    .filter(|p| !is_none_path(p))
+                    .map_or_else(String::new, |p| file_name(std::path::Path::new(p))),
+            ),
         ],
     };
     let listener = TcpListener::bind((host, port))
         .map_err(|e| Error::Config(format!("bind {host}:{port}: {e}")))?;
     // The weights in use by file name (the container version alone says nothing about them).
-    let draft = ["draft-artifact", "clip-artifact", "embed-artifact", "rerank-artifact"]
-        .iter()
-        .filter_map(|k| a.get(k))
-        .filter(|p| !p.is_empty() && *p != "none")
-        .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
-        .collect::<String>();
+    let draft = [
+        "ple-artifact",
+        "vision-artifact",
+        "draft-artifact",
+        "clip-artifact",
+        "embed-artifact",
+        "rerank-artifact",
+        "asr-gguf",
+    ]
+    .iter()
+    .filter_map(|k| a.get(k))
+    .filter(|p| !is_none_path(p))
+    .map(|p| format!(" + {}", file_name(std::path::Path::new(p))))
+    .collect::<String>();
     eprintln!(
         "listening on http://{host}:{port} | model {model_id} ({architecture}, {}{draft}, {}) | variant {} | profile {profile} | {}",
         file_name(&art.path),
@@ -415,7 +612,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         velox_variant::INFO.id,
         velox_serve::build_info::describe()
     );
-    Server::new(cfg, engine)
+    Server::with_side(cfg, engine, side)
         .serve(listener)
         .map_err(|e| Error::Backend(e.to_string()))?;
     Ok(ExitCode::SUCCESS)

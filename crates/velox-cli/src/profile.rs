@@ -400,6 +400,50 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.argmax_to(x, limit, dst, dst_offset)
         })
     }
+    fn argmax_rows_to(
+        &self,
+        x: &B::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("argmax_rows_to", || {
+            self.inner
+                .argmax_rows_to(x, rows, row_len, limit, dst, dst_offset)
+        })
+    }
+    fn sample_to(
+        &self,
+        x: &B::Buffer,
+        limit: usize,
+        k: usize,
+        temperature: f32,
+        seed: u64,
+        counter: u64,
+        dst: &mut B::Buffer,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.time("sample_to", || {
+            self.inner
+                .sample_to(x, limit, k, temperature, seed, counter, dst, dst_offset)
+        })
+    }
+    fn repetition_penalty_ids(
+        &self,
+        x: &mut B::Buffer,
+        len: usize,
+        ids: &B::Buffer,
+        offset: usize,
+        count: usize,
+        penalty: f32,
+    ) -> Result<()> {
+        self.time("repetition_penalty_ids", || {
+            self.inner
+                .repetition_penalty_ids(x, len, ids, offset, count, penalty)
+        })
+    }
     fn fetch_u32_begin(&self, src: &B::Buffer, offset: usize, slot: usize) -> Result<()> {
         self.inner.fetch_u32_begin(src, offset, slot)
     }
@@ -682,6 +726,19 @@ impl<B: Backend> Backend for Profiled<B> {
     }
     fn add_bias(&self, x: &mut B::Buffer, bias: &B::Buffer, rows: usize, dim: usize) -> Result<()> {
         self.time("add_bias", || self.inner.add_bias(x, bias, rows, dim))
+    }
+
+    fn snake_beta(
+        &self,
+        x: &mut B::Buffer,
+        alpha: &B::Buffer,
+        inv_beta: &B::Buffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        self.time("snake_beta", || {
+            self.inner.snake_beta(x, alpha, inv_beta, rows, dim)
+        })
     }
     fn gelu(&self, x: &mut B::Buffer, len: usize, kind: GeluKind) -> Result<()> {
         self.time("gelu", || self.inner.gelu(x, len, kind))
@@ -1028,6 +1085,89 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("hc_mix_up", || self.inner.hc_mix_up(xn, lo, up, gate, h, s))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &B::Buffer,
+        conv_weight: &B::Buffer,
+        conv_state: &mut B::Buffer,
+        conv_out: &mut B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        state: &mut B::Buffer,
+        out: &mut B::Buffer,
+        conv: velox_core::ConvShape,
+        gdn: velox_core::GdnShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_gated_delta_net", || {
+            self.inner.conv1d_silu_gated_delta_net(
+                x,
+                conv_weight,
+                conv_state,
+                conv_out,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out,
+                conv,
+                gdn,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut B::Buffer,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner
+                .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, s)
+        })
+    }
+    fn serves_hc_bf16r(&self, s: &HcPreShape) -> bool {
+        self.inner.serves_hc_bf16r(s)
+    }
+    fn f32_to_bf16(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("f32_to_bf16", || self.inner.f32_to_bf16(src, dst, n))
+    }
+    fn bf16_to_f32(&self, src: &B::Buffer, dst: &mut B::Buffer, n: usize) -> Result<()> {
+        self.time("bf16_to_f32", || self.inner.bf16_to_f32(src, dst, n))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut B::Buffer,
+        r: &mut B::Buffer,
+        r_live: bool,
+        norm: &B::Buffer,
+        down: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        inject: Option<(&WeightView<'_, B::Buffer>, &mut B::Buffer)>,
+        combine: Option<velox_core::HcCombineIn<'_, B::Buffer>>,
+        xn: &mut B::Buffer,
+        lo: &mut B::Buffer,
+        gate: &mut B::Buffer,
+        h: &mut B::Buffer,
+        s: HcPreShape,
+    ) -> Result<()> {
+        self.time("hc_premix", || {
+            self.inner.hc_premix_bf16r(
+                rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, s,
+            )
+        })
+    }
     fn hc_combine(
         &self,
         res: &mut B::Buffer,
@@ -1124,6 +1264,26 @@ impl<B: Backend> Backend for Profiled<B> {
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        gate: &mut B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear", || {
+            self.inner.rms_norm_sigmoid_gated_linear(
+                x, weight, gate, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
+    }
     fn norm_rope(
         &self,
         parts: &mut [NormRopePart<'_, '_, B::Buffer>],
@@ -1166,6 +1326,109 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_experts_act(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize) -> ActQuant {
         self.inner.moe_experts_act(bank, rows)
     }
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, B::Buffer>,
+        gate: &WeightView<'_, B::Buffer>,
+        up: &WeightView<'_, B::Buffer>,
+        down: &WeightView<'_, B::Buffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        self.inner.serves_moe_add(bank, gate, up, down, rows, k)
+    }
+    fn linear_row_gate(
+        &self,
+        x: &B::Buffer,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        m: usize,
+        gate: &B::Buffer,
+        s: RowGateShape,
+    ) -> Result<()> {
+        self.time("linear_row_gate", || {
+            self.inner.linear_row_gate(x, w, y, m, gate, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &B::Buffer,
+        ids: &B::Buffer,
+        weights: &B::Buffer,
+        bank: &ExpertBank<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        routed: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.time("moe_experts_add", || {
+            self.inner
+                .moe_experts_add(x, ids, weights, bank, y, routed, scratch, rows, k)
+        })
+    }
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        self.inner.gdn_bf16(tokens)
+    }
+    fn linears_bf16(
+        &self,
+        x: &B::Buffer,
+        dsts: &mut [LinearDst<'_, '_, '_, B::Buffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        self.time("linears_bf16", || self.inner.linears_bf16(x, dsts, bf16, m))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &B::Buffer,
+        conv_weight: &B::Buffer,
+        conv_state: &mut B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        state: &mut B::Buffer,
+        out16: &mut B::Buffer,
+        conv: ConvShape,
+        gdn: GdnShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_gated_delta_net_bf16", || {
+            self.inner.conv1d_silu_gated_delta_net_bf16(
+                x16,
+                conv_weight,
+                conv_state,
+                ab,
+                a_log,
+                dt_bias,
+                state,
+                out16,
+                conv,
+                gdn,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &B::Buffer,
+        weight: &B::Buffer,
+        gate16: &B::Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("rms_norm_sigmoid_gated_linear_bf16", || {
+            self.inner.rms_norm_sigmoid_gated_linear_bf16(
+                x16, weight, gate16, rows, dim, eps, kind, w, y, tokens,
+            )
+        })
+    }
     fn qsa_pool(
         &self,
         raw: &B::Buffer,
@@ -1206,6 +1469,26 @@ impl<B: Backend> Backend for Profiled<B> {
                 .ple_embed(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
         })
     }
+    fn ple_embed_ahead(
+        &self,
+        table: &B::Buffer,
+        lut: &B::Buffer,
+        ctl: &B::Buffer,
+        ids: &B::Buffer,
+        ids_offset: usize,
+        hist_in: &B::Buffer,
+        hist_out: &mut B::Buffer,
+        out: &mut B::Buffer,
+        s: PleEmbedShape,
+    ) -> Result<()> {
+        self.time("ple_embed_ahead", || {
+            self.inner
+                .ple_embed_ahead(table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, s)
+        })
+    }
+    fn ple_join(&self) -> Result<()> {
+        self.inner.ple_join()
+    }
     fn qsa_select(
         &self,
         q: &B::Buffer,
@@ -1216,6 +1499,21 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("qsa_select", || {
             self.inner.qsa_select(q, pooled, sel, scratch, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select_windows(
+        &self,
+        q: &B::Buffer,
+        pooled: &B::Buffer,
+        sel: &mut B::Buffer,
+        scratch: &mut B::Buffer,
+        s: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        self.time("qsa_select_windows", || {
+            self.inner.qsa_select_windows(q, pooled, sel, scratch, s, wlen, wshift)
         })
     }
     #[allow(clippy::too_many_arguments)]

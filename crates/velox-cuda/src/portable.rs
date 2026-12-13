@@ -356,6 +356,86 @@ pub fn argmax_to(
     )
 }
 
+/// See [`velox_core::backend::Backend::argmax_rows_to`].
+pub fn argmax_rows_to(
+    x: &CudaBuffer,
+    rows: usize,
+    row_len: usize,
+    limit: usize,
+    dst: &mut CudaBuffer,
+    dst_offset: usize,
+) -> Result<()> {
+    velox_core::check::argmax_rows_to(x.len(), rows, row_len, limit, dst.len(), dst_offset)?;
+    // SAFETY: extents checked above.
+    status(
+        unsafe {
+            velox_portable_argmax_rows_to(
+                x.as_ptr(),
+                to_i32("rows", rows)?,
+                row_len as i64,
+                to_i32("limit", limit)?,
+                dst.as_mut_ptr().add(dst_offset).cast(),
+            )
+        },
+        "portable argmax_rows_to",
+    )
+}
+
+/// See [`velox_core::backend::Backend::sample_to`] (temperature > 0, k > 1: the caller routes the
+/// rest to `argmax_to`).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_to(
+    x: &CudaBuffer,
+    limit: usize,
+    k: usize,
+    temperature: f32,
+    seed_counter: *const std::ffi::c_void,
+    dst: &mut CudaBuffer,
+    dst_offset: usize,
+) -> Result<()> {
+    velox_core::check::sample_to(x.len(), limit, k, dst.len(), dst_offset)?;
+    // SAFETY: extents checked above; `seed_counter` is a staged device {u64 seed, u64 counter}.
+    status(
+        unsafe {
+            velox_portable_sample_to(
+                x.as_ptr(),
+                to_i32("limit", limit)?,
+                to_i32("k", k)?,
+                1.0 / temperature,
+                seed_counter,
+                dst.as_mut_ptr().add(dst_offset).cast(),
+            )
+        },
+        "portable sample_to",
+    )
+}
+
+/// See [`velox_core::backend::Backend::repetition_penalty_ids`].
+pub fn repetition_penalty_ids(
+    x: &mut CudaBuffer,
+    len: usize,
+    ids: &CudaBuffer,
+    offset: usize,
+    count: usize,
+    count_dev: *const std::ffi::c_void,
+    penalty: f32,
+) -> Result<()> {
+    velox_core::check::repetition_penalty_ids(x.len(), len, ids.len(), offset, count)?;
+    // SAFETY: extents checked above; `count_dev` is a staged device i32 equal to `count`.
+    status(
+        unsafe {
+            velox_portable_repetition_penalty_ids(
+                x.as_mut_ptr(),
+                to_i32("len", len)?,
+                ids.as_ptr().add(offset).cast(),
+                count_dev,
+                penalty,
+            )
+        },
+        "portable repetition_penalty_ids",
+    )
+}
+
 /// See [`velox_core::backend::Backend::fetch_u32_begin`].
 pub fn fetch_u32_begin(src: &CudaBuffer, offset: usize, slot: usize) -> Result<()> {
     if offset >= src.len() {
@@ -745,6 +825,7 @@ extern "C" {
         pos0: i64,
         format: i32,
         norm: f32,
+        params: *const i64,
     ) -> i32;
     fn velox_portable_qk_norm_rope_kvq(
         qkv: *const f32,
@@ -1210,6 +1291,13 @@ extern "C" {
     ) -> i32;
     fn velox_portable_add_bias(x: *mut f32, bias: *const f32, len: i64, dim: i32) -> i32;
     fn velox_portable_gelu(x: *mut f32, len: i64, erf_kind: i32) -> i32;
+    fn velox_portable_snake_beta(
+        x: *mut f32,
+        alpha: *const f32,
+        inv_beta: *const f32,
+        len: i64,
+        dim: i32,
+    ) -> i32;
     fn velox_portable_rope_positions(
         x: *mut f32,
         pos: *const u32,
@@ -1432,6 +1520,29 @@ pub fn add_bias(x: &mut CudaBuffer, bias: &CudaBuffer, rows: usize, dim: usize) 
             )
         },
         "portable add_bias",
+    )
+}
+
+pub fn snake_beta(
+    x: &mut CudaBuffer,
+    alpha: &CudaBuffer,
+    inv_beta: &CudaBuffer,
+    rows: usize,
+    dim: usize,
+) -> Result<()> {
+    check::snake_beta(x.len(), alpha.len(), inv_beta.len(), rows, dim)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_snake_beta(
+                x.as_mut_ptr(),
+                alpha.as_ptr(),
+                inv_beta.as_ptr(),
+                (rows * dim) as i64,
+                to_i32("dim", dim)?,
+            )
+        },
+        "portable snake_beta",
     )
 }
 
@@ -1925,6 +2036,28 @@ extern "C" {
         params: *const i64,
     ) -> i32;
     fn velox_portable_argmax_to(x: *const f32, row_len: i64, limit: i32, dst: *mut u32) -> i32;
+    fn velox_portable_argmax_rows_to(
+        x: *const f32,
+        rows: i32,
+        row_len: i64,
+        limit: i32,
+        dst: *mut u32,
+    ) -> i32;
+    fn velox_portable_sample_to(
+        x: *const f32,
+        limit: i32,
+        k: i32,
+        inv_t: f32,
+        seed_counter: *const std::ffi::c_void,
+        dst: *mut u32,
+    ) -> i32;
+    fn velox_portable_repetition_penalty_ids(
+        x: *mut f32,
+        len: i32,
+        ids: *const u32,
+        count: *const std::ffi::c_void,
+        penalty: f32,
+    ) -> i32;
     fn velox_portable_fetch_u32_begin(src: *const u32, slot: i32) -> i32;
     fn velox_portable_fetch_u32_wait(slot: i32, out: *mut u32) -> i32;
     fn velox_portable_copy_param(
@@ -2541,6 +2674,16 @@ pub fn kv_load(
     s: KvStoreShape,
 ) -> Result<()> {
     check::kv_load(k_cache.len(), v_cache.len(), k.len(), v.len(), &s)?;
+    // Inside a graph step the source rows are per-call values, as kv_store's destination: one
+    // recording decodes whichever cache a replay names (DSpine's context rings of any sequence).
+    let Some(params) = graph_params(&[
+        s.pos0 as i64,
+        k_cache.as_ptr() as i64,
+        v_cache.as_ptr() as i64,
+    ])?
+    else {
+        return Ok(());
+    };
     // SAFETY: buffer extents validated above.
     status(
         unsafe {
@@ -2555,6 +2698,7 @@ pub fn kv_load(
                 s.pos0 as i64,
                 kv_format_code(s.format),
                 hadamard_norm(s.head_dim),
+                params,
             )
         },
         "portable kv_load",
@@ -2616,6 +2760,8 @@ extern "C" {
         streams: i32,
         dim: i32,
     ) -> i32;
+    fn velox_portable_f32_to_bf16(src: *const f32, dst: *mut f32, n: i64) -> i32;
+    fn velox_portable_bf16_to_f32(src: *const f32, dst: *mut f32, n: i64) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_hc_combine(
         res: *mut f32,
@@ -2745,6 +2891,45 @@ extern "C" {
         rows_per_page: i32,
         row_bytes: i32,
         params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_ple_embed_ahead(
+        table: *const c_void,
+        lut: *const f32,
+        ctl: *const f32,
+        ids: *const f32,
+        ids_offset: i64,
+        hist_in: *const f32,
+        hist_out: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        hpn: i32,
+        row_dim: i32,
+        eos: u32,
+        rows: i64,
+        shard_rows: i64,
+        shard_stride: i64,
+        rows_per_page: i32,
+        row_bytes: i32,
+    ) -> i32;
+    fn velox_portable_ple_join() -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_qsa_select_windows(
+        q: *const f32,
+        pooled: *const c_void,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        poff: i64,
+        pstride: i64,
+        bf16: i32,
+        wlen: i32,
+        wshift: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_portable_qsa_select(
@@ -2963,6 +3148,32 @@ pub fn hc_mix_up(
         return Ok(false);
     }
     status(code, "portable hc_mix_up").map(|()| true)
+}
+
+/// [`velox_core::Backend::f32_to_bf16`].
+pub fn f32_to_bf16(src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+    check::bf16_packed("f32_to_bf16", src.len(), dst.len(), n)?;
+    if n == 0 {
+        return Ok(());
+    }
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe { velox_portable_f32_to_bf16(src.as_ptr(), dst.as_mut_ptr(), n as i64) },
+        "portable f32_to_bf16",
+    )
+}
+
+/// [`velox_core::Backend::bf16_to_f32`].
+pub fn bf16_to_f32(src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
+    check::bf16_packed("bf16_to_f32", dst.len(), src.len(), n)?;
+    if n == 0 {
+        return Ok(());
+    }
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe { velox_portable_bf16_to_f32(src.as_ptr(), dst.as_mut_ptr(), n as i64) },
+        "portable bf16_to_f32",
+    )
 }
 
 pub fn hc_combine(
@@ -3329,6 +3540,66 @@ pub fn ple_embed(
     )
 }
 
+/// [`ple_embed`] on a side stream after the work queued so far: the lookup overlaps the work
+/// queued after it until [`ple_join`]. Not inside graph capture (callers check graph mode).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_embed_ahead(
+    table: &CudaBuffer,
+    lut: &CudaBuffer,
+    ctl: &CudaBuffer,
+    ids: &CudaBuffer,
+    ids_offset: usize,
+    hist_in: &CudaBuffer,
+    hist_out: &mut CudaBuffer,
+    out: &mut CudaBuffer,
+    s: PleEmbedShape,
+) -> Result<()> {
+    check::ple_embed(
+        table.len(),
+        lut.len(),
+        ctl.len(),
+        ids.len(),
+        ids_offset,
+        hist_in.len(),
+        hist_out.len(),
+        out.len(),
+        &s,
+    )?;
+    to_i32("tokens * heads", s.tokens * s.heads())?;
+    // SAFETY: extents validated above; the buffers outlive the lookup: the model joins it
+    // (ple_join) before the next chunk reuses them.
+    status(
+        unsafe {
+            velox_portable_ple_embed_ahead(
+                table.as_ptr().cast(),
+                lut.as_ptr(),
+                ctl.as_ptr(),
+                ids.as_ptr(),
+                ids_offset as i64,
+                hist_in.as_ptr(),
+                hist_out.as_mut_ptr(),
+                out.as_mut_ptr(),
+                s.tokens as i32,
+                to_i32("heads_per_ngram", s.heads_per_ngram)?,
+                to_i32("row_dim", s.row_dim)?,
+                s.eos,
+                (s.shards * s.shard_rows) as i64,
+                s.shard_rows as i64,
+                s.shard_stride as i64,
+                to_i32("rows_per_page", s.rows_per_page)?,
+                to_i32("row_bytes", s.row_bytes)?,
+            )
+        },
+        "portable ple_embed_ahead",
+    )
+}
+
+/// Makes the default stream wait for a pending [`ple_embed_ahead`] (nothing when none is).
+pub fn ple_join() -> Result<()> {
+    // SAFETY: no arguments; only stream / event state of this library.
+    status(unsafe { velox_portable_ple_join() }, "portable ple_join")
+}
+
 pub fn qsa_select(
     q: &CudaBuffer,
     pooled: &CudaBuffer,
@@ -3369,6 +3640,63 @@ pub fn qsa_select(
             )
         },
         "portable qsa_select",
+    )
+}
+
+/// See [`velox_core::Backend::qsa_select_windows`].
+pub fn qsa_select_windows(
+    q: &CudaBuffer,
+    pooled: &CudaBuffer,
+    sel: &mut CudaBuffer,
+    scratch: &mut CudaBuffer,
+    s: QsaSelectShape,
+    wlen: usize,
+    wshift: usize,
+) -> Result<()> {
+    if graph_mode() != GraphMode::None {
+        return Err(Error::Unsupported("qsa_select_windows in a graph step".into()));
+    }
+    if wlen == 0 || s.tokens == 0 || s.tokens % wlen != 0 || wshift < wlen || wshift % s.ratio != 0 {
+        return Err(Error::Shape(format!("qsa_select_windows: {} tokens, windows of {wlen}, shift {wshift}", s.tokens)));
+    }
+    let windows = s.tokens / wlen;
+    let stride = (s.pos0 + wlen) / s.ratio;
+    // The last window's last complete block, physical.
+    let blocks = stride + (windows - 1) * (wshift / s.ratio);
+    let per = if s.bf16 { 2 } else { 1 };
+    let need = |what: &str, have: usize, n: usize| -> Result<()> {
+        if have < n {
+            return Err(Error::Shape(format!("qsa_select_windows {what}: {have} < {n}")));
+        }
+        Ok(())
+    };
+    need("q", q.len(), s.tokens * s.heads * s.dim)?;
+    need("pooled", pooled.len() * per, s.pooled_offset + blocks * s.pooled_stride)?;
+    need("sel", sel.len(), s.tokens * s.sel_len())?;
+    need("scratch", scratch.len(), s.tokens * stride.max(1))?;
+    to_i32("positions", s.pos0 + windows * wshift)?;
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_qsa_select_windows(
+                q.as_ptr(),
+                pooled.as_ptr().cast(),
+                sel.as_mut_ptr(),
+                scratch.as_mut_ptr(),
+                to_i32("tokens", s.tokens)?,
+                to_i32("heads", s.heads)?,
+                to_i32("dim", s.dim)?,
+                s.pos0 as i32,
+                to_i32("ratio", s.ratio)?,
+                to_i32("budget", s.budget)?,
+                s.pooled_offset as i64,
+                s.pooled_stride as i64,
+                i32::from(s.bf16),
+                to_i32("wlen", wlen)?,
+                to_i32("wshift", wshift)?,
+            )
+        },
+        "portable qsa_select_windows",
     )
 }
 

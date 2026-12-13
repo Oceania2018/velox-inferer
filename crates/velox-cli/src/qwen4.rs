@@ -25,7 +25,7 @@ pub fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> 
     let max_tokens: usize = a.parse("max-tokens", 64)?;
     let chunk: usize = a.parse("chunk", 256)?;
     let capacity: usize = a.parse("capacity", 4096)?;
-    let kv_format = KvFormat::parse(a.get("kv-format").unwrap_or("f32"))?;
+    let kv_format = KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?;
     // Device memory left free after the expert slots (WDDM pages weights out near the limit).
     let margin_mib: usize = a.parse("vram-margin-mib", 768)?;
     let max_slots: usize = a.parse("expert-slots", usize::MAX)?;
@@ -108,7 +108,11 @@ pub fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> 
     };
     b.synchronize()?;
     let free = b.mem_info().map_or(0, |(free, _)| free);
-    let slots = (free.saturating_sub(margin_mib << 20) / slot_bytes).min(max_slots);
+    // No more slots than experts: a model that fits whole (Qwen4-35B-A3B IQ3_XXS on 24 GB) keeps
+    // the rest of the device for KV.
+    let slots = (free.saturating_sub(margin_mib << 20) / slot_bytes)
+        .min(max_slots)
+        .min(layers * experts);
     let mut cache = ExpertCache::new(b, layers, experts, slot_bytes, slots)?;
     cache.decay = a.parse("cache-decay", cache.decay)?;
     // Per prompt, the trace index of its prefill update and its end.

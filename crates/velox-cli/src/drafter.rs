@@ -2,9 +2,11 @@
 //! `--draft-artifact <.vi>` (where its component lives; default the model artifact) and
 //! `--draft-window <n>` (context rows it attends to, at most the trained window; fewer rows shrink
 //! every lane's drafter rings; 0: the trained window) and `--draft-vocab full|draft` (DSpine:
-//! propose over the target's full output head, the default, or its draft vocabulary head).
+//! propose over the target's full output head, the default, or its draft vocabulary head) and
+//! `--draft-kv auto|f32|bf16|fp8|nvfp4` (storage of the drafter's context rings; auto: NVFP4 for
+//! DSpine, f32 for DFlash2).
 
-use velox_core::{Backend, Error, Result};
+use velox_core::{Backend, Error, KvFormat, Result};
 use velox_models::qwen3_5::{DFlashModel, DraftKind};
 use velox_weights::Artifact;
 
@@ -17,6 +19,8 @@ pub struct DraftSource {
     art: Option<Artifact>,
     window: Option<usize>,
     full_head: bool,
+    /// Context ring format; None: the drafter kind's default.
+    ctx_format: Option<KvFormat>,
 }
 
 impl DraftSource {
@@ -39,8 +43,15 @@ impl DraftSource {
                 )))
             }
         };
+        // DSpine's acceptance with NVFP4 rings matched f32 (2026-12-11, RTX 5090, Qwen3.8-27B:
+        // 3.77 vs 3.75 tokens per round over 7 greedy prompts), at 1/6 of the ring memory.
+        let ctx_format = match a.get("draft-kv").unwrap_or("auto") {
+            "auto" => None,
+            f => Some(KvFormat::parse(f)?),
+        };
         Ok(DraftSource {
             kind,
+            ctx_format,
             explicit: kind == DraftKind::DSpine,
             art,
             window,
@@ -79,6 +90,11 @@ impl DraftSource {
             DFlashModel::load_kind(b, self.artifact(main), hidden, self.kind, self.window)?;
         if let Some(d) = dm.as_mut() {
             d.set_full_head(self.full_head);
+            let format = self.ctx_format.unwrap_or(match self.kind {
+                DraftKind::DSpine => KvFormat::Nvfp4,
+                _ => KvFormat::F32,
+            });
+            d.set_context_format(format)?;
         }
         Ok(dm)
     }

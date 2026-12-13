@@ -746,6 +746,25 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn snake_beta(
+        &self,
+        x: &mut Vec<f32>,
+        alpha: &Vec<f32>,
+        inv_beta: &Vec<f32>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        check::snake_beta(x.len(), alpha.len(), inv_beta.len(), rows, dim)?;
+        for r in 0..rows {
+            for c in 0..dim {
+                let v = f64::from(x[r * dim + c]);
+                let s = (v * f64::from(alpha[c])).sin();
+                x[r * dim + c] = (v + f64::from(inv_beta[c]) * s * s) as f32;
+            }
+        }
+        Ok(())
+    }
+
     fn gelu(&self, x: &mut Vec<f32>, len: usize, kind: GeluKind) -> Result<()> {
         check::elementwise("gelu", &[x.len()], len)?;
         for v in &mut x[..len] {
@@ -1376,6 +1395,58 @@ impl Backend for CpuBackend {
             let row = &mut sel[t * len..(t + 1) * len];
             for (i, slot) in row.iter_mut().enumerate() {
                 *slot = f32::from_bits(positions.get(i).map_or(-1i32, |&p| p as i32) as u32);
+            }
+        }
+        Ok(())
+    }
+
+    fn qsa_select_windows(
+        &self,
+        q: &Vec<f32>,
+        pooled: &Vec<f32>,
+        sel: &mut Vec<f32>,
+        _scratch: &mut Vec<f32>,
+        s: QsaSelectShape,
+        wlen: usize,
+        wshift: usize,
+    ) -> Result<()> {
+        if wlen == 0 || s.tokens % wlen != 0 || wshift < wlen || wshift % s.ratio != 0 {
+            return Err(velox_core::Error::Shape("qsa_select_windows: bad windows".into()));
+        }
+        // Each query as `qsa_select` would select it alone after the prefix (token j of its window
+        // at logical position pos0 + j), its window's blocks and rows read and written physical.
+        let (d, len) = (s.dim, s.sel_len());
+        let top_blocks = s.budget / s.ratio;
+        let (b0, wb) = (s.pos0 / s.ratio, wshift / s.ratio);
+        let row = |b: usize| -> Vec<f32> {
+            let at = s.pooled_offset + b * s.pooled_stride;
+            (0..d).map(|c| cache_at(pooled, at + c, s.bf16)).collect()
+        };
+        for r in 0..s.tokens {
+            let (w, j) = (r / wlen, r % wlen);
+            let phys_b = |b: usize| if b < b0 { b } else { b + w * wb };
+            let phys = |p: usize| if p < s.pos0 { p } else { p + w * wshift };
+            let nc = (s.pos0 + j + 1) / s.ratio;
+            let mut scored: Vec<(f64, usize)> = (0..nc)
+                .map(|b| {
+                    let pr = row(phys_b(b));
+                    let sum: f64 = (0..s.heads)
+                        .map(|h| dot(&q[(r * s.heads + h) * d..][..d], &pr).max(0.0))
+                        .sum();
+                    (sum / (d as f64).sqrt(), b)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut blocks: Vec<usize> = scored.iter().take(top_blocks).map(|&(_, b)| b).collect();
+            blocks.sort_unstable();
+            let mut positions: Vec<usize> = blocks
+                .iter()
+                .flat_map(|&b| b * s.ratio..(b + 1) * s.ratio)
+                .collect();
+            positions.extend(nc * s.ratio..=s.pos0 + j);
+            let out = &mut sel[r * len..(r + 1) * len];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = f32::from_bits(positions.get(i).map_or(-1i32, |&p| phys(p) as i32) as u32);
             }
         }
         Ok(())

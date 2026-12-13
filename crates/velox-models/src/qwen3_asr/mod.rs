@@ -35,6 +35,9 @@ pub struct Qwen3Asr<B: Backend> {
     /// The encoder's scratch, reused by every encode (see [`EncWorkspace`]).
     enc_ws: std::sync::Mutex<EncWorkspace<B>>,
     pub bytes: u64,
+    /// Pinned copies of the weight matrices ([`Self::park`]), kept across [`Self::unpark`].
+    host_copies: Vec<Option<B::Buffer>>,
+    parked: bool,
 }
 
 /// A device buffer that grows on demand and is otherwise kept: `cudaFree` synchronizes the
@@ -172,6 +175,107 @@ fn chunk_positions(chunks: usize, per_chunk: usize, d: usize) -> Vec<f32> {
 }
 
 impl<B: Backend> Qwen3Asr<B> {
+    /// The weight matrices (encoder and decoder), in a fixed order.
+    fn mats_mut(&mut self) -> Vec<&mut B::Buffer> {
+        let mut v: Vec<&mut B::Buffer> = Vec::new();
+        let (enc, dec) = (&mut self.enc, &mut self.dec);
+        for (m, _) in enc.conv.iter_mut() {
+            v.push(&mut m.buf);
+        }
+        v.push(&mut enc.conv_out.buf);
+        for l in enc.layers.iter_mut() {
+            for lin in [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.fc1, &mut l.fc2] {
+                v.push(&mut lin.w.buf);
+            }
+        }
+        v.push(&mut enc.proj1.w.buf);
+        v.push(&mut enc.proj2.w.buf);
+        v.push(&mut dec.embed.buf);
+        for l in dec.layers.iter_mut() {
+            for m in [&mut l.qkv, &mut l.o, &mut l.gate_up, &mut l.down] {
+                v.push(&mut m.buf);
+            }
+        }
+        if let Some(o) = dec.output.as_mut() {
+            v.push(&mut o.buf);
+        }
+        v
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    /// Moves the weight matrices to pinned system RAM the device can read and frees their device
+    /// memory; returns the bytes freed. The first call copies them out, later ones reuse the
+    /// copies [`Self::unpark`] kept. Recorded graphs read the old addresses: callers
+    /// [`Backend::forget_graphs`] after this and after [`Self::unpark`].
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        if self.parked {
+            return Ok(0);
+        }
+        b.synchronize()?;
+        let mut copies = std::mem::take(&mut self.host_copies);
+        let mut freed = 0u64;
+        {
+            let mats = self.mats_mut();
+            copies.resize_with(mats.len(), || None);
+            for (buf, copy) in mats.into_iter().zip(copies.iter_mut()) {
+                if b.host_bytes(buf).is_some() {
+                    continue;
+                }
+                let len = b.len(buf);
+                let host = match copy.take() {
+                    Some(h) => h,
+                    None => {
+                        let mut h = b.alloc_host(len)?;
+                        if b.host_bytes(&h).is_none() {
+                            return Err(velox_core::Error::Unsupported("park: no pinned system memory".into()));
+                        }
+                        b.copy(buf, 0, &mut h, 0, len)?;
+                        h
+                    }
+                };
+                let dev = std::mem::replace(buf, host);
+                b.synchronize()?;
+                drop(dev);
+                freed += 4 * len as u64;
+            }
+        }
+        self.host_copies = copies;
+        self.parked = true;
+        // Small matrices came from the allocator's pool, which would keep them: back to the driver.
+        b.release_unused_memory()?;
+        Ok(freed)
+    }
+
+    /// Brings the parked weight matrices back to device memory; returns the bytes allocated. On
+    /// failure (no device memory) the model stays parked, still usable.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        if !self.parked {
+            return Ok(0);
+        }
+        // All or nothing: allocate first, so a failure leaves every matrix where it was.
+        let lens: Vec<usize> = self.mats_mut().into_iter().map(|m| b.len(m)).collect();
+        let mut devs = Vec::with_capacity(lens.len());
+        for &len in &lens {
+            devs.push(b.alloc(len)?);
+        }
+        let mut copies = std::mem::take(&mut self.host_copies);
+        copies.resize_with(lens.len(), || None);
+        let mut bytes = 0u64;
+        for ((buf, mut dev), copy) in self.mats_mut().into_iter().zip(devs).zip(copies.iter_mut()) {
+            let len = b.len(buf);
+            b.copy(buf, 0, &mut dev, 0, len)?;
+            *copy = Some(std::mem::replace(buf, dev));
+            bytes += 4 * len as u64;
+        }
+        b.synchronize()?;
+        self.host_copies = copies;
+        self.parked = false;
+        Ok(bytes)
+    }
+
     pub fn load(b: &B, text: &Path, mmproj: &Path) -> Result<Self> {
         let files = Files::open(text, mmproj)?;
         let cfg = AsrConfig::from_gguf(&files.text, &files.mmproj)?;
@@ -190,6 +294,8 @@ impl<B: Backend> Qwen3Asr<B> {
             dec,
             mel: MelFrontend::new(),
             bytes: eb + db,
+            host_copies: Vec::new(),
+            parked: false,
         })
     }
 
@@ -744,7 +850,7 @@ impl<B: Backend> Qwen3Asr<B> {
             eps,
             NormKind::Plain,
         )?;
-        b.linear(&ws.normed, &self.dec.lm_head.view(), &mut ws.logits, 1)?;
+        b.linear(&ws.normed, &self.dec.lm_head().view(), &mut ws.logits, 1)?;
         b.argmax_to(&ws.logits, t.vocab, &mut ws.next_id, 0)
     }
 
@@ -1274,11 +1380,14 @@ impl<B: Backend> Qwen3Asr<B> {
                 m
             }
         };
-        b.linear(&bw.normed, &self.dec.lm_head.view(), &mut bw.logits, heads)?;
-        for i in 0..heads {
-            b.copy(&bw.logits, i * t.vocab, &mut bw.row, 0, t.vocab)?;
-            b.argmax_to(&bw.row, t.vocab, &mut bw.ids, i)?;
-        }
+        b.linear(
+            &bw.normed,
+            &self.dec.lm_head().view(),
+            &mut bw.logits,
+            heads,
+        )?;
+        // Every row's greedy id in one kernel.
+        b.argmax_rows_to(&bw.logits, heads, t.vocab, t.vocab, &mut bw.ids, 0)?;
         Ok(())
     }
 

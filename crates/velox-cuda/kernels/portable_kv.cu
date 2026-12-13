@@ -666,7 +666,13 @@ namespace {
 template <int FMT, int PER>
 __global__ void __launch_bounds__(kStoreWarps* VELOX_WARP)
     kv_load_kernel(const unsigned char* __restrict__ kc, const unsigned char* __restrict__ vc, float* __restrict__ k,
-                   float* __restrict__ v, int units, int kv_heads, int head_dim, long long pos0, float norm) {
+                   float* __restrict__ v, int units, int kv_heads, int head_dim, long long pos0, float norm,
+                   const long long* __restrict__ pp) {
+    if (pp != nullptr) {  // staged by a graph step: [pos0, k_cache, v_cache]
+        pos0 = pp[0];
+        kc = reinterpret_cast<const unsigned char*>(pp[1]);
+        vc = reinterpret_cast<const unsigned char*>(pp[2]);
+    }
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int unit = blockIdx.x * kStoreWarps + warp;  // token * kv_heads + kv_head
     if (unit >= units) return;                         // warp-uniform
@@ -688,35 +694,37 @@ __global__ void __launch_bounds__(kStoreWarps* VELOX_WARP)
 
 template <int FMT>
 int kv_load_launch(const unsigned char* kc, const unsigned char* vc, float* k, float* v, int tokens, int kv_heads,
-                   int head_dim, long long pos0, float norm) {
+                   int head_dim, long long pos0, float norm, const long long* pp) {
     const int units = tokens * kv_heads;
     const unsigned grid = static_cast<unsigned>((units + kStoreWarps - 1) / kStoreWarps);
     const dim3 block(kStoreWarps * VELOX_WARP);
     if (head_dim <= 32)
-        kv_load_kernel<FMT, 1><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm);
+        kv_load_kernel<FMT, 1><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm, pp);
     else if (head_dim <= 64)
-        kv_load_kernel<FMT, 2><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm);
+        kv_load_kernel<FMT, 2><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm, pp);
     else if (head_dim <= 128)
-        kv_load_kernel<FMT, 4><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm);
+        kv_load_kernel<FMT, 4><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm, pp);
     else
-        kv_load_kernel<FMT, 8><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm);
+        kv_load_kernel<FMT, 8><<<grid, block>>>(kc, vc, k, v, units, kv_heads, head_dim, pos0, norm, pp);
     return velox_launch_status();
 }
 }  // namespace
 
+// params: null, or device [pos0, k_cache, v_cache] staged by a graph step (as kv_store's).
 VELOX_API int velox_portable_kv_load(const unsigned char* k_cache, const unsigned char* v_cache, float* k, float* v,
-                                     int tokens, int kv_heads, int head_dim, long long pos0, int format, float norm) {
+                                     int tokens, int kv_heads, int head_dim, long long pos0, int format, float norm,
+                                     const long long* params) {
     if (tokens <= 0) return 0;
     if (head_dim > 256) return VELOX_ERR_UNSUPPORTED;
     switch (format) {
         case VELOX_KV_F32:
-            return kv_load_launch<VELOX_KV_F32>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm);
+            return kv_load_launch<VELOX_KV_F32>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm, params);
         case VELOX_KV_BF16:
-            return kv_load_launch<VELOX_KV_BF16>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm);
+            return kv_load_launch<VELOX_KV_BF16>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm, params);
         case VELOX_KV_FP8:
-            return kv_load_launch<VELOX_KV_FP8>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm);
+            return kv_load_launch<VELOX_KV_FP8>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm, params);
         case VELOX_KV_NVFP4:
-            return kv_load_launch<VELOX_KV_NVFP4>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm);
+            return kv_load_launch<VELOX_KV_NVFP4>(k_cache, v_cache, k, v, tokens, kv_heads, head_dim, pos0, norm, params);
         default: return VELOX_ERR_UNSUPPORTED;
     }
 }

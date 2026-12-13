@@ -24,7 +24,7 @@ use store::{ContextStore, Pinner};
 
 use spec::{DFlashDrafter, Drafter, MtpDrafter};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -43,9 +43,9 @@ use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2}
 use velox_models::qwen3_embed::Qwen3Embed;
 use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
-    shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState, DFlashWorkspace,
-    EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session, WindowMedia,
-    Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
+    prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
+    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
+    WindowMedia, Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
 };
 use velox_serve::{
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
@@ -143,6 +143,10 @@ pub struct EngineConfig {
     pub vram_headroom: usize,
     /// Device memory recorded graphs may hold; past it the least recently run are released.
     pub graph_budget: usize,
+    /// Experts in system RAM with automatically sized device slots: the attention pool must hold
+    /// this many full-length contexts, and the expert slots give back device memory after
+    /// warm-up until it does (0: slots stay as allocated).
+    pub expert_kv_contexts: usize,
     /// Device memory in use once started (every process, graph budget included): the attention
     /// pool gets what is left. Takes precedence over `vram_headroom`.
     pub vram_budget: Option<usize>,
@@ -224,6 +228,8 @@ struct Lane<B: Backend> {
     drafter: Option<Drafter<B>>,
     /// Speculative rounds of the current request: (rounds, drafted, accepted).
     spec_stats: (usize, usize, usize),
+    /// The subset of `spec_stats` whose window was a prompt-lookup draft (see `lookup_draft`).
+    lookup_stats: (usize, usize, usize),
     /// Admission clock value of the lane's latest request (least recently used lanes go first).
     last_used: u64,
     /// The lane's latest request was a scoring request: its state is not worth keeping for
@@ -329,6 +335,65 @@ fn solo_draft() -> bool {
     *B.get_or_init(|| std::env::var("VELOX_SOLO_DRAFT").is_ok_and(|v| v == "1"))
 }
 
+/// Shortest suffix match (in tokens, the pending one included) for which a DFlash request's round
+/// verifies a continuation copied from its own context instead of DFlash drafts
+/// (`VELOX_LOOKUP_MIN`; 0 turns lookup drafting off). Agent loops re-emit tool-call JSON, URLs and
+/// element names that are already in the prompt; on recorded CUA sessions a match of 12+ tokens
+/// accepted ~7.7 tokens per round, where DFlash averaged ~2.
+fn lookup_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_LOOKUP_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12)
+    })
+}
+
+/// Longest suffix match `lookup_draft` measures (a full match ends the scan).
+const LOOKUP_MAX_MATCH: usize = 16;
+
+/// Prompt-lookup draft: the continuation, after the most recent earlier occurrence, of the longest
+/// suffix of `keys ++ [pending]` (at most `LOOKUP_MAX_MATCH` tokens) that also occurs earlier, if
+/// that suffix has at least `min_match` tokens. Up to `max` tokens, stopping at the first that is
+/// no text token (image keys carry bit 31; ids past `vocab`). The continuation may run into the
+/// suffix itself (repeating text).
+fn lookup_draft(
+    keys: &[u32],
+    pending: u32,
+    min_match: usize,
+    max: usize,
+    vocab: usize,
+) -> Option<Vec<u32>> {
+    let len = keys.len() + 1;
+    let at = |i: usize| if i == keys.len() { pending } else { keys[i] };
+    let (mut best, mut from) = (0usize, 0usize);
+    for j in (0..keys.len()).rev() {
+        if keys[j] != pending {
+            continue;
+        }
+        let mut n = 1;
+        while n < LOOKUP_MAX_MATCH && n <= j && keys[j - n] == at(len - 1 - n) {
+            n += 1;
+        }
+        if n > best {
+            (best, from) = (n, j + 1);
+            if n == LOOKUP_MAX_MATCH {
+                break;
+            }
+        }
+    }
+    if min_match == 0 || best < min_match {
+        return None;
+    }
+    let out: Vec<u32> = (from..len)
+        .map(at)
+        .take_while(|&t| (t as usize) < vocab)
+        .take(max)
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 /// Below this much shared prefix a request counts as unrelated to a lane.
 const MIN_REUSE: usize = 64;
 
@@ -393,9 +458,27 @@ pub struct Embedder<B: Backend> {
 /// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Embedder`], it runs on the engine worker
 /// between forward calls, in the chat model's workspace memory.
 pub struct Reranker<B: Backend> {
-    pub model: Qwen3VlRerank<B>,
+    /// Behind a lock so the worker can park it ([`Qwen3VlRerank::park`]) when idle.
+    pub model: Mutex<Qwen3VlRerank<B>>,
     pub tokenizer: RerankTokenizer,
     pub id: String,
+    /// When it last scored (see [`side_park_idle`]).
+    last_use: Mutex<Instant>,
+}
+
+impl<B: Backend> Reranker<B> {
+    pub fn new(model: Qwen3VlRerank<B>, tokenizer: RerankTokenizer, id: String) -> Self {
+        Self { model: Mutex::new(model), tokenizer, id, last_use: Mutex::new(Instant::now()) }
+    }
+}
+
+/// `VELOX_SIDE_PARK_IDLE_S` (default 900, 15 minutes; 0: off): side models that may wait in
+/// system RAM (the rerankers, the in-process ASR) start there and come to device memory on their
+/// first use; after this many seconds without use they go back, freeing their device memory.
+pub fn side_park_idle() -> Option<Duration> {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let s = *N.get_or_init(|| env_count_or("VELOX_SIDE_PARK_IDLE_S", 900) as u64);
+    (s > 0).then(|| Duration::from_secs(s))
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -447,6 +530,8 @@ struct Core<B: Backend> {
     b: B,
     model: Qwen35Text<B>,
     vision: Option<Qwen35Vision<B>>,
+    /// Vision embeddings of recent scoring-window images (see [`WindowImageCache`]).
+    window_images: Mutex<WindowImageCache<B::Buffer>>,
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
     clip: Option<Clip<B>>,
@@ -722,6 +807,8 @@ struct Job {
     score: Option<Scoring>,
     /// A tool request that may write a sentence before its call (see [`Preamble`]).
     preamble: Option<Preamble>,
+    /// XML tool calls: each function's required parameters in schema order (see [`ParamOrder`]).
+    param_order: Option<std::sync::Arc<ParamOrder>>,
     /// The request's `slot_token`: while it holds a lane, the request runs there first.
     slot: Option<String>,
 }
@@ -823,6 +910,144 @@ impl Preamble {
             self.open
         } else {
             t
+        }
+    }
+}
+
+/// Parameter order inside Qwen XML tool calls (`<function=F>` `<parameter=P>` ...): once the model
+/// opens a parameter, its name is the first of F's required parameters (schema order) not yet
+/// written. Qwen4 otherwise picks its own order (`at` before `visible` / `type` in a click), so
+/// a schema that asks for a judgement before the coordinates got the coordinates first. JSON
+/// tool calls (Qwen3.x) never contain `<parameter=`; for them nothing changes.
+#[derive(Debug, Default)]
+struct ParamOrder {
+    /// (function name, [(parameter, its token ids after `<parameter=`)]).
+    fns: Vec<(String, Vec<(String, Vec<u32>)>)>,
+}
+
+impl ParamOrder {
+    /// From the request's tools: each function's required parameters in the order `properties`
+    /// declares them (every property when `required` is absent). Functions with one parameter
+    /// have no order to keep and are left out.
+    fn from_tools(fe: &Frontend, tools: Option<&Value>) -> Option<Self> {
+        let open = fe.encode(PARAM_OPEN).ok()?;
+        let mut fns = Vec::new();
+        for t in tools?.as_array()? {
+            let f = t.get("function").unwrap_or(t);
+            let Some(name) = f.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = f.get("parameters");
+            let props: Vec<&str> = params
+                .and_then(|p| p.get("properties"))
+                .and_then(Value::as_object)
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let required: Vec<&str> = match params
+                .and_then(|p| p.get("required"))
+                .and_then(Value::as_array)
+            {
+                // In declaration order: `required` may list them in any order.
+                Some(r) => props
+                    .iter()
+                    .copied()
+                    .filter(|p| r.iter().any(|x| x.as_str() == Some(p)))
+                    .collect(),
+                None => props.clone(),
+            };
+            let mut names = Vec::new();
+            for p in required {
+                // The name's ids as the tokenizer splits it after the tag.
+                let full = fe.encode(&format!("{PARAM_OPEN}{p}")).ok()?;
+                let ids = match full.strip_prefix(open.as_slice()) {
+                    Some(rest) if !rest.is_empty() => rest.to_vec(),
+                    _ => fe.encode(p).ok()?,
+                };
+                names.push((p.to_string(), ids));
+            }
+            if names.len() > 1 {
+                fns.push((name.to_string(), names));
+            }
+        }
+        (!fns.is_empty()).then_some(ParamOrder { fns })
+    }
+}
+
+const PARAM_OPEN: &str = "<parameter=";
+
+/// A request's progress through its XML tool calls (see [`ParamOrder`]).
+#[derive(Debug, Default)]
+struct ParamState {
+    /// Decoded output since the last tag that mattered (bounded).
+    tail: String,
+    /// The open call's function (index into `ParamOrder::fns`).
+    func: Option<usize>,
+    /// Parameters the open call has written.
+    written: Vec<String>,
+    /// Inside `<parameter=`...`>`: the name so far.
+    naming: Option<String>,
+    /// Name tokens still to commit.
+    queue: std::collections::VecDeque<u32>,
+}
+
+impl ParamState {
+    /// The token to commit in place of `t`.
+    fn steer(&self, t: u32) -> u32 {
+        self.queue.front().copied().unwrap_or(t)
+    }
+
+    /// Follows committed token `t` (decoded as `text`).
+    fn observe(&mut self, order: &ParamOrder, t: u32, text: &str) {
+        if self.queue.front() == Some(&t) {
+            self.queue.pop_front();
+        }
+        if let Some(n) = self.naming.as_mut() {
+            match text.find('>') {
+                Some(i) => {
+                    n.push_str(&text[..i]);
+                    let name = n.trim().to_string();
+                    self.written.push(name);
+                    self.naming = None;
+                    self.tail.clear();
+                    self.tail.push_str(&text[i + 1..]);
+                }
+                None => n.push_str(text),
+            }
+            return;
+        }
+        self.tail.push_str(text);
+        if let Some(i) = self.tail.rfind("<function=") {
+            if let Some(j) = self.tail[i..].find('>') {
+                let name = self.tail[i + "<function=".len()..i + j].trim().to_string();
+                self.func = order.fns.iter().position(|(f, _)| *f == name);
+                self.written.clear();
+                self.tail = self.tail[i + j + 1..].to_string();
+            }
+        }
+        if self.tail.contains("</function>") || self.tail.contains("</tool_call>") {
+            self.func = None;
+            self.written.clear();
+            self.tail.clear();
+            return;
+        }
+        if self.tail.ends_with(PARAM_OPEN) {
+            self.tail.clear();
+            self.naming = Some(String::new());
+            if let Some(f) = self.func {
+                let next = order.fns[f]
+                    .1
+                    .iter()
+                    .find(|(p, _)| !self.written.iter().any(|w| w == p));
+                if let Some((_, ids)) = next {
+                    self.queue = ids.iter().copied().collect();
+                }
+            }
+        } else if self.tail.len() > 256 {
+            let cut = self.tail.len() - 64;
+            let cut = (cut..self.tail.len())
+                .find(|&c| self.tail.is_char_boundary(c))
+                .unwrap_or(self.tail.len());
+            self.tail.drain(..cut);
         }
     }
 }
@@ -932,7 +1157,7 @@ struct Scoring {
 /// The [`WindowMedia`] of a scoring job's windows from `encode_window_images`' buffers.
 fn window_media<'a, Buf>(
     s: &'a Scoring,
-    bufs: &'a [Buf],
+    bufs: &'a [Arc<Buf>],
     at: &[Option<(usize, usize)>],
 ) -> Vec<Option<WindowMedia<'a, Buf>>> {
     s.media
@@ -940,7 +1165,7 @@ fn window_media<'a, Buf>(
         .zip(at)
         .map(|(m, at)| match (m, at) {
             (Some(m), Some((bi, off))) => Some(WindowMedia {
-                embeds: &bufs[*bi],
+                embeds: &*bufs[*bi],
                 row_offset: *off,
                 start: m.start,
                 rows: m.len,
@@ -949,6 +1174,91 @@ fn window_media<'a, Buf>(
             _ => None,
         })
         .collect()
+}
+
+/// Vision embeddings of recent scoring-window images (System One `each_image`), by content hash
+/// and patch grid: each question of a request judges FG-CLIP's top images of the same set, so
+/// most images come back within a request, and a client asking about the same images again
+/// encodes none. Each entry is its own device buffer (the image's rows copied out of its
+/// `encode_many` call), so the bytes counted are the bytes held. Least recently used out first
+/// past `VELOX_WINDOW_IMAGE_CACHE_MB` (default 128; 0 turns the cache off); entries unused for
+/// `VELOX_WINDOW_IMAGE_CACHE_TTL_S` (default 600) are dropped, by the idle worker too, so an
+/// idle server gives the memory back.
+struct WindowImageCache<Buf> {
+    /// (buffer, bytes, last use) by (hash, grid_h, grid_w).
+    entries: HashMap<(u64, usize, usize), (Arc<Buf>, usize, Instant)>,
+    bytes: usize,
+}
+
+impl<Buf> Default for WindowImageCache<Buf> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), bytes: 0 }
+    }
+}
+
+impl<Buf> WindowImageCache<Buf> {
+    fn budget() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| env_count_or("VELOX_WINDOW_IMAGE_CACHE_MB", 128) << 20)
+    }
+
+    fn ttl() -> Duration {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Duration::from_secs(*N.get_or_init(|| env_count_or("VELOX_WINDOW_IMAGE_CACHE_TTL_S", 600) as u64))
+    }
+
+    fn get(&mut self, key: (u64, usize, usize)) -> Option<Arc<Buf>> {
+        self.entries.get_mut(&key).map(|e| {
+            e.2 = Instant::now();
+            e.0.clone()
+        })
+    }
+
+    fn put(&mut self, key: (u64, usize, usize), buf: Arc<Buf>, bytes: usize) {
+        let budget = Self::budget();
+        if bytes > budget {
+            return;
+        }
+        if let Some(old) = self.entries.insert(key, (buf, bytes, Instant::now())) {
+            self.bytes -= old.1;
+        }
+        self.bytes += bytes;
+        while self.bytes > budget {
+            let Some((&k, _)) = self.entries.iter().min_by_key(|(_, e)| e.2) else { break };
+            let e = self.entries.remove(&k).expect("found above");
+            self.bytes -= e.1;
+        }
+    }
+
+    /// Drops the entries unused for the TTL; the next time one lapses, if any is left.
+    fn sweep(&mut self) -> Option<Instant> {
+        let ttl = Self::ttl();
+        let now = Instant::now();
+        let before = self.entries.len();
+        let mut freed = 0;
+        self.entries.retain(|_, e| {
+            let keep = now.duration_since(e.2) < ttl;
+            if !keep {
+                freed += e.1;
+            }
+            keep
+        });
+        self.bytes -= freed;
+        if self.entries.len() < before && std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+            eprintln!(
+                "[score] window image cache: {} idle image(s) dropped ({:.1} MB), {} left",
+                before - self.entries.len(),
+                freed as f64 / 1048576.0,
+                self.entries.len()
+            );
+        }
+        self.entries.values().map(|e| e.2 + ttl).min()
+    }
+}
+
+/// `name` as a count, else `default`.
+fn env_count_or(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// The image of a scoring window: `images[image]` of the job, its placeholders at window tokens
@@ -1049,6 +1359,8 @@ struct Active<B: Backend> {
     rode: Option<Vec<usize>>,
     /// A [`Preamble`] request has committed its `<tool_call>`.
     opened: bool,
+    /// XML tool-call parameter order (see [`ParamOrder`]).
+    params: ParamState,
     /// A thinking [`Preamble`] request has committed its `</think>`: the output tokens up to
     /// and including it.
     thought: Option<usize>,
@@ -1110,15 +1422,24 @@ impl<B: Backend> Active<B> {
 
     /// `t`, or what a [`Preamble`] request commits in its place.
     fn steer(&self, t: u32, eos: bool) -> u32 {
-        self.job.preamble.map_or(t, |p| {
+        let t = self.job.preamble.map_or(t, |p| {
             p.steer(t, eos, self.out.len(), self.opened, self.thought)
-        })
+        });
+        if self.job.param_order.is_some() {
+            self.params.steer(t)
+        } else {
+            t
+        }
     }
 
     /// Appends a committed output token.
-    fn push(&mut self, t: u32) {
+    fn push(&mut self, t: u32, fe: &Frontend) {
         self.out.push(t);
         self.job.sampler.observe(t);
+        if let Some(order) = self.job.param_order.clone() {
+            let text = fe.decode(&[t]).unwrap_or_default();
+            self.params.observe(&order, t, &text);
+        }
         if let Some(p) = self.job.preamble {
             if p.open == t {
                 self.opened = true;
@@ -1229,6 +1550,7 @@ where
                 spare: Vec::new(),
                 chain: None,
                 spec_stats: (0, 0, 0),
+                lookup_stats: (0, 0, 0),
                 zero,
                 drafter,
                 last_used: 0,
@@ -1368,6 +1690,7 @@ where
             b,
             model,
             vision,
+            window_images: Mutex::new(WindowImageCache::default()),
             dflash,
             clip,
             embed,
@@ -1497,6 +1820,42 @@ impl<B: Backend> Core<B> {
         };
         let set_bytes = per_set * self.b.vm_chunk_len() * 4;
         let full = st.lanes.len() * st.lanes[0].session.kv_sets_for(cfg.capacity);
+        // Auto-sized expert slots: measured now, after warm-up, the pool's shortfall comes out of
+        // the coldest slots (the slots' addresses stay, so recorded graphs stay valid).
+        if cfg.expert_kv_contexts > 0 && cfg.kv_capacity.is_none() && cfg.vram_budget.is_none() {
+            if let Some((free, _)) = self.b.mem_info() {
+                let target =
+                    (cfg.expert_kv_contexts * st.lanes[0].session.kv_sets_for(cfg.capacity)).min(full);
+                let to_come = cfg.graph_budget.saturating_sub(self.b.graph_stats().1);
+                let room = |free: usize| free.saturating_sub(cfg.vram_headroom + to_come) / set_bytes.max(1);
+                // Measure again after each release: under WDDM a card filled past its size
+                // during warm-up spills to system memory, and the first measure undercounts
+                // what must go.
+                let mut free = free;
+                let mut freed = 0;
+                let (mut slots, mut slot_bytes, mut experts) = (0, 0, 0);
+                for _ in 0..16 {
+                    let need = target.saturating_sub(room(free)) * set_bytes;
+                    let (f, s, sb, e) = self.model.trim_expert_slots(&self.b, need)?;
+                    (slots, slot_bytes, experts) = (s, sb, e);
+                    freed += f;
+                    if need == 0 || f == 0 {
+                        break;
+                    }
+                    free = self.b.mem_info().map_or(0, |(free, _)| free);
+                }
+                let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
+                eprintln!(
+                    "expert slots (auto): {slots} of {experts} experts on the device ({:.1}%, \
+                     {:.2} GiB); {:.2} GiB given back so the attention pool holds {} full \
+                     contexts ({target} sets)",
+                    100.0 * slots as f64 / experts.max(1) as f64,
+                    gib(slot_bytes),
+                    gib(freed),
+                    cfg.expert_kv_contexts
+                );
+            }
+        }
         let (graphs, graph_bytes, _) = self.b.graph_stats();
         let gib = |x: usize| x as f64 / (1u64 << 30) as f64;
         let used = self.b.device_in_use();
@@ -1766,6 +2125,34 @@ impl<B: Backend> Core<B> {
         let _ = c.reply.send(r);
     }
 
+    /// Parks the rerankers unused for [`side_park_idle`]; the next time a resident one would be,
+    /// if any.
+    fn park_idle_side(&self) -> Option<Instant> {
+        let idle = side_park_idle()?;
+        let mut next: Option<Instant> = None;
+        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+            let due = *r.last_use.lock().expect("reranker lock") + idle;
+            let mut m = r.model.lock().expect("reranker lock");
+            if m.is_parked() {
+                continue;
+            }
+            if Instant::now() >= due {
+                match m.park(&self.b) {
+                    Ok(n) => eprintln!(
+                        "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                        r.id,
+                        idle.as_secs(),
+                        n as f64 / 1e9
+                    ),
+                    Err(e) => eprintln!("[side] {}: park failed: {e}", r.id),
+                }
+            } else {
+                next = Some(next.map_or(due, |n: Instant| n.min(due)));
+            }
+        }
+        next
+    }
+
     /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
     /// reranker's vision activations map over.
     fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
@@ -1773,6 +2160,21 @@ impl<B: Backend> Core<B> {
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
+                let mut m = rr.model.lock().expect("reranker lock");
+                if m.is_parked() {
+                    let t = Instant::now();
+                    match m.unpark(&self.b) {
+                        Ok(n) => eprintln!(
+                            "[side] {} back in device memory ({:.2} GB) in {:.1} ms",
+                            rr.id,
+                            n as f64 / 1e9,
+                            t.elapsed().as_secs_f64() * 1e3
+                        ),
+                        // Still runs, reading its weights from system RAM.
+                        Err(e) => eprintln!("[side] {} stays in system RAM: {e}", rr.id),
+                    }
+                }
+                *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
                     .pairs
                     .iter()
@@ -1787,7 +2189,7 @@ impl<B: Backend> Core<B> {
                             .collect(),
                     })
                     .collect();
-                rr.model.score(&self.b, &pairs, shared)
+                m.score(&self.b, &pairs, shared)
             }
         };
         let _ = c.reply.send(r);
@@ -1983,22 +2385,26 @@ impl<B: Backend> Core<B> {
             );
         }
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+            let mut m = r.model.lock().expect("reranker lock");
+            if m.is_parked() {
+                m.unpark(b)?;
+            }
             let t = Instant::now();
             b.synchronize()?;
             let before = b.device_in_use();
-            r.model.reserve(b, ws.scratch_chunks())?;
+            m.reserve(b, ws.scratch_chunks())?;
             // A full pass of text, and the largest image the pixel budget allows (the vision
             // buffers every later batch reuses, mapped over the workspace).
-            let rows = r.model.max_tokens();
+            let rows = m.max_tokens();
             let (one, _) = r
                 .tokenizer
                 .encode(&[("warm-up", "warm-up", RerankDoc::Text("warm-up"))], rows)?
                 .remove(0);
             let long: Vec<u32> = std::iter::repeat_n(one[0], rows - one.len()).chain(one.iter().copied()).collect();
-            r.model.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
-            if r.model.vision.is_some() {
-                let side = (r.model.cfg.max_pixels as f64).sqrt() as usize;
-                let (rh, rw) = smart_resize(side, side, r.model.cfg.min_pixels, r.model.cfg.max_pixels)
+            m.score(b, &[RerankPair { ids: long, images: Vec::new() }], ws.scratch_chunks())?;
+            if m.vision.is_some() {
+                let side = (m.cfg.max_pixels as f64).sqrt() as usize;
+                let (rh, rw) = smart_resize(side, side, m.cfg.min_pixels, m.cfg.max_pixels)
                     .map_err(|e| CoreError::Config(e.to_string()))?;
                 let (gh, gw) = (rh / PATCH, rw / PATCH);
                 let data = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
@@ -2008,7 +2414,7 @@ impl<B: Backend> Core<B> {
                     .remove(0);
                 ids.truncate(rows);
                 let pair = RerankPair { ids, images: vec![RerankImage { data: &data, gh, gw }] };
-                r.model.score(b, &[pair], ws.scratch_chunks())?;
+                m.score(b, &[pair], ws.scratch_chunks())?;
             }
             b.synchronize()?;
             // Device memory its activations took beyond the chat workspace they map over.
@@ -2019,10 +2425,14 @@ impl<B: Backend> Core<B> {
             eprintln!(
                 "warm-up: {} ({:.0} MB of weights on the device, {:.0} MB in system RAM, {rows} rows per pass{grew}) in {:.1} ms",
                 r.id,
-                r.model.bytes as f64 / 1e6,
-                r.model.host_bytes as f64 / 1e6,
+                m.bytes as f64 / 1e6,
+                m.host_bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
+            if side_park_idle().is_some() {
+                let n = m.park(b)?;
+                eprintln!("[side] {} waits in system RAM until used ({:.2} GB of device memory free)", r.id, n as f64 / 1e9);
+            }
         }
         b.synchronize()?;
         for lane in lanes.iter_mut() {
@@ -2355,8 +2765,14 @@ impl<B: Backend> Core<B> {
                     send_slot_answers(&mut outbox);
                     let q = queue.jobs.lock().expect("queue lock");
                     // Woken for the next hold expiry too, so a lapsed hold is released (and
-                    // reported) on time while no request comes.
-                    match slots.next_deadline() {
+                    // reported) on time while no request comes, and for the window image cache's
+                    // next lapse, so an idle server frees it.
+                    let lapse = self.window_images.lock().expect("window image cache lock").sweep();
+                    let next = [slots.next_deadline(), lapse, self.park_idle_side()]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    match next {
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
                             let _q = queue
@@ -2851,6 +3267,7 @@ impl<B: Backend> Core<B> {
                 scores: Vec::new(),
                 rode: None,
                 opened: false,
+                params: ParamState::default(),
                 thought: None,
                 held: false,
             }),
@@ -2989,6 +3406,7 @@ impl<B: Backend> Core<B> {
             return Ok(());
         }
         lane.spec_stats = (0, 0, 0);
+        lane.lookup_stats = (0, 0, 0);
         a.c = a.job.sampler.sample(&cands);
         a.cands = cands;
         a.t1 = Instant::now();
@@ -3007,7 +3425,7 @@ impl<B: Backend> Core<B> {
             let pre = a.pre.as_mut().expect("a prefilling request");
             let p = &a.job.p;
             let from = pre.start + pre.done;
-            let n = (p.ids.len() - from).min(ws.max_tokens());
+            let n = prefill_chunk_len(p.ids.len() - from, ws.max_tokens(), self.model.balanced_chunks());
             let inserts = shift_inserts(&prefill_inserts(&pre.embeds, pre.start, p), pre.done);
             let ids = &p.ids[from..from + n];
             let positions = p.positions.as_ref().map(|v| &v[from..from + n]);
@@ -3161,17 +3579,28 @@ impl<B: Backend> Core<B> {
         let lane = &st.lanes[a.lane];
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() && lane.drafter.is_some() {
             let (rounds, drafted, accepted) = lane.spec_stats;
+            let (lr, ld, la) = lane.lookup_stats;
             eprintln!(
-                "[decode] lane {} {} tokens in {predicted_ms:.0} ms, {rounds} rounds, accepted {accepted}/{drafted} drafts, {:.2} tokens/round",
+                "[decode] lane {} {} tokens in {predicted_ms:.0} ms, {rounds} rounds, accepted {accepted}/{drafted} drafts, {:.2} tokens/round; lookup {lr} rounds, accepted {la}/{ld}",
                 a.lane,
                 a.out.len(),
                 a.out.len() as f64 / rounds.max(1) as f64
             );
             // Cumulative since load: diff consecutive lines for a request's own hit rate.
             if let Some(r) = self.model.expert_report() {
+                // Hot set: the share of experts that serves 50 / 80 / 90 / 95 / 99% of the
+                // selections counted so far (decode only under --cache-decode-only).
+                let cov = self
+                    .model
+                    .expert_coverage(&[0.5, 0.8, 0.9, 0.95, 0.99])
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|f| format!("{:.1}%", 100.0 * f))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
                 eprintln!(
-                    "[experts] hits {} misses {} moves {}",
-                    r.hits, r.misses, r.moves
+                    "[experts] hits {} misses {} moves {} resident {} update {:.0} ms; experts for 50/80/90/95/99% of selections: {cov}",
+                    r.hits, r.misses, r.moves, r.resident, r.update_ms
                 );
             }
         }
@@ -3209,7 +3638,7 @@ impl<B: Backend> Core<B> {
                 a.finish = Some("stop");
                 continue;
             }
-            a.push(c);
+            a.push(c, &self.fe);
             if a.out.len() >= a.job.max_tokens {
                 a.finish = Some("length");
             }
@@ -3329,7 +3758,7 @@ impl<B: Backend> Core<B> {
                         a.finish = Some("stop");
                         break;
                     }
-                    a.push(d);
+                    a.push(d, &self.fe);
                     if a.out.len() >= a.job.max_tokens {
                         a.finish = Some("length");
                         break;
@@ -3409,6 +3838,7 @@ impl<B: Backend> Core<B> {
         keep: usize,
         feat_row: usize,
         next: Option<u32>,
+        lookup: bool,
     ) -> Result<(), ApiError> {
         let dm = self
             .dflash
@@ -3422,7 +3852,14 @@ impl<B: Backend> Core<B> {
         lane.spec_stats.2 += keep - 1;
         d.commit_rows(&self.b, dm, dw, ws, feat_row, p, keep)
             .map_err(core)?;
-        d.observe(keep - 1);
+        if lookup {
+            // A copied window says nothing about how well DFlash predicts: no adaptation.
+            lane.lookup_stats.0 += 1;
+            lane.lookup_stats.1 += window.len() - 1;
+            lane.lookup_stats.2 += keep - 1;
+        } else {
+            d.observe(keep - 1);
+        }
         lane.keys.extend_from_slice(&window[..keep]);
         if a.finish.is_none() {
             a.c = next.expect("a window ends with a sampled token");
@@ -3435,8 +3872,25 @@ impl<B: Backend> Core<B> {
         let Lanes { ws, lanes, dw, .. } = st;
         let dw = dw.as_mut().expect("DFlash lanes have a workspace");
         let lane = &mut lanes[a.lane];
-        let (window, qs) = self.dflash_window(lane, dw, ws, a, false)?;
+        // A long enough suffix match verifies the context's own continuation (one-hot proposals:
+        // exact speculative sampling), else DFlash drafts.
         let p = lane.session.pos;
+        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
+            .min(a.job.max_tokens.saturating_sub(a.out.len()))
+            .min(lane.session.capacity.saturating_sub(p + 1));
+        let copied = (room > 0)
+            .then(|| lookup_draft(&lane.keys, a.c, lookup_min(), room, self.fe.public_vocab))
+            .flatten();
+        let lookup = copied.is_some();
+        let (window, qs) = match copied {
+            Some(drafts) => {
+                let qs = drafts.iter().map(|&t| vec![(t, 1.0)]).collect();
+                let mut window = vec![a.c];
+                window.extend(drafts);
+                (window, qs)
+            }
+            None => self.dflash_window(lane, dw, ws, a, false)?,
+        };
         let rows = self
             .model
             .verify(
@@ -3452,7 +3906,7 @@ impl<B: Backend> Core<B> {
         self.model
             .commit(&self.b, &mut lane.session, ws, keep)
             .map_err(core)?;
-        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next)
+        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup)
     }
 
     /// Several DFlash requests' round: every window verified in one forward pass, with the next
@@ -3661,7 +4115,9 @@ impl<B: Backend> Core<B> {
                 self.model
                     .commit_batched(&self.b, &mut lane.session, bw, keep)
                     .map_err(core)?;
-                self.after_commit(lane, dw, ws, a, window, starts[j], keep, feat_row, next)?;
+                self.after_commit(
+                    lane, dw, ws, a, window, starts[j], keep, feat_row, next, false,
+                )?;
                 feat_row += window.len();
             }
             if timing {
@@ -4096,8 +4552,8 @@ impl<B: Backend> Core<B> {
         images: &[ImagePatches],
         lane: usize,
         t0: Instant,
-    ) -> Result<(Vec<B::Buffer>, Vec<Option<(usize, usize)>>), CoreError> {
-        let mut bufs: Vec<B::Buffer> = Vec::new();
+    ) -> Result<(Vec<Arc<B::Buffer>>, Vec<Option<(usize, usize)>>), CoreError> {
+        let mut bufs: Vec<Arc<B::Buffer>> = Vec::new();
         let mut at: Vec<Option<(usize, usize)>> = vec![None; s.media.len()];
         if !s.media.iter().any(Option::is_some) {
             return Ok((bufs, at));
@@ -4107,35 +4563,66 @@ impl<B: Backend> Core<B> {
             .as_ref()
             .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
         let limit = vision.capacity().min(window_vision_patches());
-        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+        let mut cache = self.window_images.lock().expect("window image cache lock");
+        cache.sweep();
+        let caching = WindowImageCache::<B::Buffer>::budget() > 0;
+        // Cached images first; the others once each (windows sharing an image share its rows),
+        // grouped by grid.
+        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<(u64, usize, usize)>> =
             std::collections::BTreeMap::new();
+        let mut waiting: HashMap<(u64, usize, usize), Vec<usize>> = HashMap::new();
+        let mut hits = 0usize;
         for (wi, m) in s.media.iter().enumerate() {
-            if let Some(m) = m {
-                let img = &images[m.image];
-                groups.entry((img.grid_h, img.grid_w)).or_default().push(wi);
+            let Some(m) = m else { continue };
+            let img = &images[m.image];
+            let key = (img.hash, img.grid_h, img.grid_w);
+            if let Some(buf) = cache.get(key) {
+                at[wi] = Some((bufs.len(), 0));
+                bufs.push(buf);
+                hits += 1;
+                continue;
             }
+            let ws = waiting.entry(key).or_default();
+            if ws.is_empty() {
+                groups.entry((img.grid_h, img.grid_w)).or_default().push(key);
+            }
+            ws.push(wi);
         }
         let mut calls = 0usize;
-        for ((gh, gw), wins) in groups {
+        let mut encoded = 0usize;
+        for ((gh, gw), keys) in groups {
             let per = (limit / (gh * gw)).max(1);
-            for chunk in wins.chunks(per) {
+            for chunk in keys.chunks(per) {
                 let mut patches = Vec::new();
-                for &wi in chunk {
+                for key in chunk {
+                    let wi = waiting[key][0];
                     let m = s.media[wi].as_ref().expect("grouped above");
                     patches.extend_from_slice(&images[m.image].data);
                 }
                 let rows_each = gh * gw / 4;
-                for (k, &wi) in chunk.iter().enumerate() {
-                    at[wi] = Some((bufs.len(), k * rows_each));
+                let buf = Arc::new(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                let each = self.b.len(&buf) / chunk.len();
+                for (k, key) in chunk.iter().enumerate() {
+                    for &wi in &waiting[key] {
+                        at[wi] = Some((bufs.len(), k * rows_each));
+                    }
+                    if caching {
+                        // Its own buffer: the cache holds exactly what it counts.
+                        let mut own = self.b.alloc(each)?;
+                        self.b.copy(&buf, k * each, &mut own, 0, each)?;
+                        cache.put(*key, Arc::new(own), each * 4);
+                    }
                 }
-                bufs.push(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                bufs.push(buf);
                 calls += 1;
+                encoded += chunk.len();
             }
         }
+        drop(cache);
         if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
             let _ = self.b.synchronize();
             eprintln!(
-                "[score] lane {lane} encoded {} window image(s) in {calls} call(s), {:.1} ms",
+                "[score] lane {lane} {} window image(s): {hits} cached, {encoded} encoded in {calls} call(s), {:.1} ms",
                 at.iter().filter(|e| e.is_some()).count(),
                 t0.elapsed().as_secs_f64() * 1e3
             );
@@ -4566,68 +5053,109 @@ impl<B: Backend> Core<B> {
             // to fit in one pass: however many there are, they take far fewer weight reads than
             // prefilling every question whole.
             if fork > 0 && (text || imaged) && longest <= self.score_cap {
-                let mut candidates: Vec<u32> = Vec::new();
-                let mut answers = Vec::new();
-                for &i in &plain {
-                    let cols = qs[i]
-                        .candidates
-                        .iter()
-                        .map(|c| match candidates.iter().position(|x| x == c) {
-                            Some(j) => j,
-                            None => {
-                                candidates.push(*c);
-                                candidates.len() - 1
-                            }
-                        })
-                        .collect();
-                    answers.push((i, cols));
-                }
-                let windows = plain
-                    .iter()
-                    .map(|&i| qs[i].p.ids[fork..].to_vec())
-                    .collect();
-                let q = &qs[plain[0]];
-                if imaged {
-                    // The prefix is text (positions equal indices); the job's images are the
-                    // windows', one each, in window order.
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: None,
-                        rope_delta: 0,
-                        runs: Vec::new(),
-                    };
-                    let mut images = Vec::with_capacity(plain.len());
-                    let mut media = Vec::with_capacity(plain.len());
+                // each_image over several questions: one job per question (the prompts that share
+                // everything before their image), so a job's prefix holds its question and scale
+                // and its windows only the image and the answer format, instead of every window
+                // repeating its question after the request's shared state. The jobs run one after
+                // another from the state's checkpoint (`fork` below).
+                let groups: Vec<Vec<usize>> = if imaged {
+                    let mut gs: Vec<Vec<usize>> = Vec::new();
                     for &i in &plain {
-                        let run = one_image(i).expect("checked above");
-                        let all = qs[i]
-                            .p
-                            .positions
-                            .as_ref()
-                            .expect("a prompt with an image has MRoPE positions");
-                        media.push(Some(WindowImage {
-                            image: images.len(),
-                            start: run.start - fork,
-                            len: run.len,
-                            positions: all[fork..].to_vec(),
-                        }));
-                        images.push(qs[i].images[run.image].clone());
+                        let head = one_image(i).expect("checked above").start;
+                        let same = |g: &Vec<usize>| {
+                            let h = one_image(g[0]).expect("checked above").start;
+                            h == head && qs[g[0]].p.keys[..h] == qs[i].p.keys[..head]
+                        };
+                        match gs.iter_mut().find(|g| same(g)) {
+                            Some(g) => g.push(i),
+                            None => gs.push(vec![i]),
+                        }
                     }
-                    let mut job = score_job(p, images, candidates, windows);
-                    if let Some(s) = job.score.as_mut() {
-                        s.media = media;
+                    if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
+                        gs
+                    } else {
+                        vec![plain.clone()]
                     }
-                    plan.push((job, answers));
                 } else {
-                    let p = Prompt {
-                        ids: q.p.ids[..fork].to_vec(),
-                        keys: q.p.keys[..fork].to_vec(),
-                        positions: q.p.positions.as_ref().map(|v| v[..fork].to_vec()),
-                        rope_delta: q.p.rope_delta,
-                        runs: q.p.runs.clone(),
+                    vec![plain.clone()]
+                };
+                for group in &groups {
+                    let group = &group[..];
+                    let gfork = if groups.len() > 1 {
+                        group
+                            .iter()
+                            .map(|&i| {
+                                common_prefix(&qs[group[0]].p.keys, &qs[i].p.keys)
+                                    .min(one_image(i).expect("checked above").start)
+                            })
+                            .min()
+                            .unwrap_or(fork)
+                    } else {
+                        fork
                     };
-                    plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    let mut candidates: Vec<u32> = Vec::new();
+                    let mut answers = Vec::new();
+                    for &i in group {
+                        let cols = qs[i]
+                            .candidates
+                            .iter()
+                            .map(|c| match candidates.iter().position(|x| x == c) {
+                                Some(j) => j,
+                                None => {
+                                    candidates.push(*c);
+                                    candidates.len() - 1
+                                }
+                            })
+                            .collect();
+                        answers.push((i, cols));
+                    }
+                    let windows = group
+                        .iter()
+                        .map(|&i| qs[i].p.ids[gfork..].to_vec())
+                        .collect();
+                    let q = &qs[group[0]];
+                    if imaged {
+                        // The prefix is text (positions equal indices); the job's images are the
+                        // windows', one each, in window order.
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: None,
+                            rope_delta: 0,
+                            runs: Vec::new(),
+                        };
+                        let mut images = Vec::with_capacity(group.len());
+                        let mut media = Vec::with_capacity(group.len());
+                        for &i in group {
+                            let run = one_image(i).expect("checked above");
+                            let all = qs[i]
+                                .p
+                                .positions
+                                .as_ref()
+                                .expect("a prompt with an image has MRoPE positions");
+                            media.push(Some(WindowImage {
+                                image: images.len(),
+                                start: run.start - gfork,
+                                len: run.len,
+                                positions: all[gfork..].to_vec(),
+                            }));
+                            images.push(qs[i].images[run.image].clone());
+                        }
+                        let mut job = score_job(p, images, candidates, windows);
+                        if let Some(s) = job.score.as_mut() {
+                            s.media = media;
+                        }
+                        plan.push((job, answers));
+                    } else {
+                        let p = Prompt {
+                            ids: q.p.ids[..gfork].to_vec(),
+                            keys: q.p.keys[..gfork].to_vec(),
+                            positions: q.p.positions.as_ref().map(|v| v[..gfork].to_vec()),
+                            rope_delta: q.p.rope_delta,
+                            runs: q.p.runs.clone(),
+                        };
+                        plan.push((score_job(p, q.images.clone(), candidates, windows), answers));
+                    }
                 }
                 batched = true;
             }
@@ -4799,6 +5327,7 @@ fn score_job(
             media: Vec::new(),
         }),
         preamble: None,
+        param_order: None,
         slot: None,
     }
 }
@@ -4815,7 +5344,8 @@ where
             .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
 
         let t0 = Instant::now();
-        let cfg = &r.model.cfg;
+        let cfg = r.model.lock().expect("reranker lock").cfg.clone();
+        let cfg = &cfg;
         // Each distinct image (several questions may score the same one) decoded and
         // preprocessed once, on several threads (a 256x256 JPEG is ~1 ms).
         let mut images: Vec<&[u8]> = Vec::new();
@@ -4877,7 +5407,7 @@ where
             })
             .collect();
         let patches = Arc::new(patches);
-        let max = r.model.max_tokens();
+        let max = r.model.lock().expect("reranker lock").max_tokens();
         let encoded = r.tokenizer.encode(&pairs, max).map_err(core)?;
         let tokens: u64 = encoded.iter().map(|(ids, _)| ids.len() as u64).sum();
         let prepare_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -5355,6 +5885,8 @@ where
                 queued: Instant::now(),
                 score: None,
                 preamble,
+                param_order: ParamOrder::from_tools(&core_.fe, tools.as_ref())
+                    .map(std::sync::Arc::new),
                 // An unknown or lapsed token is not an error: the request then runs normally.
                 slot: req
                     .get("slot_token")
@@ -5576,6 +6108,88 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Feeds `pieces` to a [`ParamState`] as one token each (id = index + 1000). A steered token
+    /// is committed instead, and observed as its parameter name, as the engine decodes it.
+    fn param_walk(order: &ParamOrder, pieces: &[&str]) -> Vec<u32> {
+        let mut st = ParamState::default();
+        let mut out = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let t = st.steer(1000 + i as u32);
+            let name = order
+                .fns
+                .iter()
+                .flat_map(|(_, ps)| ps)
+                .find(|(_, ids)| ids == &[t]);
+            st.observe(order, t, name.map_or(*p, |(n, _)| n.as_str()));
+            out.push(t);
+        }
+        out
+    }
+
+    #[test]
+    fn param_order_steers_next_required_name() {
+        let order = ParamOrder {
+            fns: vec![(
+                "click".into(),
+                vec![
+                    ("visible".into(), vec![7]),
+                    ("type".into(), vec![8]),
+                    ("at".into(), vec![9]),
+                ],
+            )],
+        };
+        // The model opens `at` first, then `type`, then `visible`: names are replaced in schema order.
+        let pieces = [
+            "<tool_call>",
+            "\n<function=click>",
+            "\n",
+            "<parameter=",
+            "at",
+            ">",
+            "[1,2]",
+            "</parameter>",
+            "\n",
+            "<parameter=",
+            "type",
+            ">",
+            "icon",
+            "</parameter>",
+            "\n",
+            "<parameter=",
+            "visible",
+            ">",
+            "yes",
+            "</parameter>",
+            "\n</function>",
+        ];
+        let out = param_walk(&order, &pieces);
+        assert_eq!((out[4], out[10], out[16]), (7, 8, 9));
+        // Everything else is the model's own token.
+        assert_eq!(out[5], 1005);
+        // A function outside the order is left alone.
+        let other = ["<function=type_text>", "<parameter=", "text", ">"];
+        assert_eq!(param_walk(&order, &other)[2], 1002);
+    }
+
+    #[test]
+    fn lookup_draft_copies_the_continuation_of_the_longest_recent_match() {
+        // "1 2 3 4 [5 6 7]" earlier; suffix "... 2 3 4" + pending.
+        let keys = [9, 1, 2, 3, 4, 5, 6, 7, 8, 2, 3];
+        assert_eq!(lookup_draft(&keys, 4, 3, 8, 100), Some(vec![5, 6, 7, 8, 2, 3, 4]));
+        // Below the minimum match, or turned off.
+        assert_eq!(lookup_draft(&keys, 4, 4, 8, 100), None);
+        assert_eq!(lookup_draft(&keys, 4, 0, 8, 100), None);
+        // `max` and the vocabulary (image keys) bound the draft.
+        assert_eq!(lookup_draft(&keys, 4, 3, 2, 100), Some(vec![5, 6]));
+        let img = [1, 2, 3, 0x8000_0001, 7, 1, 2];
+        assert_eq!(lookup_draft(&img, 3, 3, 8, 100), None);
+        // The most recent of equally long matches wins.
+        let keys = [1, 2, 7, 1, 2, 8, 1];
+        assert_eq!(lookup_draft(&keys, 2, 2, 1, 100), Some(vec![8]));
+        // No earlier occurrence of the pending token.
+        assert_eq!(lookup_draft(&[1, 2, 3], 4, 1, 8, 100), None);
+    }
+
     #[test]
     fn messages_follow_ninfer_shape() {
         let r = json!({"messages": [
@@ -5631,6 +6245,27 @@ mod tests {
         assert_eq!(min_systemone_layers(64, false), MIN_SYSTEMONE_LAYERS);
         // Qwen4-35B-A3B (40 layers): no early exit, only its full depth.
         assert_eq!(min_systemone_layers(40, true), 40);
+    }
+
+    #[test]
+    fn window_image_cache_keeps_its_budget_and_returns_hits() {
+        let mut c: WindowImageCache<u8> = WindowImageCache::default();
+        let mb = 1 << 20;
+        let budget = WindowImageCache::<u8>::budget();
+        for i in 0..(budget / mb + 4) as u64 {
+            c.put((i, 16, 16), Arc::new(0), mb);
+        }
+        assert!(c.bytes <= budget);
+        assert_eq!(c.bytes, c.entries.len() * mb);
+        // The oldest went first; the newest is a hit.
+        assert!(c.get((0, 16, 16)).is_none());
+        let last = (budget / mb + 3) as u64;
+        assert!(c.get((last, 16, 16)).is_some());
+        // Same hash, other grid: another entry.
+        assert!(c.get((last, 32, 32)).is_none());
+        // Nothing lapses within the TTL.
+        assert!(c.sweep().is_some());
+        assert_eq!(c.bytes, c.entries.len() * mb);
     }
 
     #[test]

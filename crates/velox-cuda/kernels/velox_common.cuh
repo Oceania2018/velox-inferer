@@ -49,31 +49,37 @@ static inline unsigned velox_grid_1d(long long n, int block) {
 }
 
 #include <mutex>
+#include <unordered_map>
 
 // A bump allocation of `bytes` from the scratch arena velox_cuda_scratch_reserve set aside at
 // startup, or null (no arena, or exhausted). Defined in shim.cu.
 VELOX_API void* velox_cuda_scratch_take(size_t bytes);
 
-// Grow-only device scratch for one kernel family (engine work is serialized). Old buffers are never
-// freed: a recorded CUDA graph may still reference them, and geometric growth bounds the total.
-// Growth draws on the startup arena first: a cudaMalloc once the device is nearly full (the
-// attention pool allocated) took up to 11 s under WSL, mid-request.
+// Grow-only device scratch for one kernel family, one buffer per calling thread: each engine
+// thread queues on its own (per-thread default) stream, so two engines in one process (`serve
+// --asr-gguf`: the chat model and Qwen3-ASR) running the same kernel family at once must not share
+// it; within a thread engine work is serialized. Old buffers are never freed: a recorded CUDA
+// graph may still reference them, and geometric growth bounds the total. Growth draws on the
+// startup arena first: a cudaMalloc once the device is nearly full (the attention pool allocated)
+// took up to 11 s under WSL, mid-request.
 struct VeloxScratch {
-    std::mutex mu;
-    void* ptr = nullptr;
-    size_t cap = 0;
-
     void* get(size_t bytes) {
-        std::lock_guard<std::mutex> lock(mu);
-        if (bytes > cap) {
-            size_t n = cap * 2 > bytes ? cap * 2 : bytes;
+        struct Mine {
+            void* ptr = nullptr;
+            size_t cap = 0;
+        };
+        // Keyed by the scratch object: every kernel family's static VeloxScratch has its own.
+        thread_local std::unordered_map<const VeloxScratch*, Mine> mine;
+        Mine& m = mine[this];
+        if (bytes > m.cap) {
+            size_t n = m.cap * 2 > bytes ? m.cap * 2 : bytes;
             if (n < (1u << 20)) n = 1u << 20;
             void* p = velox_cuda_scratch_take(n);
             if (p == nullptr && cudaMalloc(&p, n) != cudaSuccess) return nullptr;
-            ptr = p;
-            cap = n;
+            m.ptr = p;
+            m.cap = n;
         }
-        return ptr;
+        return m.ptr;
     }
 };
 
