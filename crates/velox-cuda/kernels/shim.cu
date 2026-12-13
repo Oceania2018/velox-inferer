@@ -316,6 +316,17 @@ VELOX_API int velox_cuda_malloc_pooled(void** ptr, size_t bytes, int* from_pool)
     return velox_cuda_malloc_zeroed(ptr, bytes);
 }
 
+// Every unused pool byte back to the driver (not just past VELOX_POOL_KEEP_MIB), after this thread's
+// pending frees: for memory freed on purpose (a parked model), which other users of the device should
+// get.
+VELOX_API int velox_cuda_pool_release() {
+    if (!velox_pool().pool) return 0;
+    cudaStreamSynchronize(cudaStreamPerThread);
+    cudaGetLastError();
+    velox_pool_trim(0);
+    return 0;
+}
+
 VELOX_API int velox_cuda_free_pooled(void* ptr) {
     const cudaError_t e = cudaFreeAsync(ptr, 0);
     velox_pool_trim(velox_pool().keep);
