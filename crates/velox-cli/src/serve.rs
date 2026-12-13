@@ -349,7 +349,7 @@ where
                 t5.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            Some(velox_engine::Reranker { model, tokenizer, id })
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
     };
@@ -359,7 +359,7 @@ where
         Some(p) => {
             let t6 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
-            let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            let mut model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
             if model.vision.is_some() {
                 return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
             }
@@ -372,7 +372,12 @@ where
                 t6.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            Some(velox_engine::Reranker { model, tokenizer, id })
+            // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
+            // below (prefill chunk, attention pool) does not count it.
+            if velox_engine::side_park_idle().is_some() {
+                model.park(&b)?;
+            }
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
     };
