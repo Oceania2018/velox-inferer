@@ -2794,6 +2794,33 @@ extern "C" {
         dil: i32,
         params: *const i64,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_ple_mix(
+        key_gv: *mut f32,
+        r: *const f32,
+        value: *const f32,
+        norm_key: *const f32,
+        norm_query: *const f32,
+        norm_conv: *const f32,
+        xn: *mut f32,
+        rows: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_portable_conv1d_dilated_add(
+        x: *const f32,
+        w: *const f32,
+        state: *mut f32,
+        r: *mut f32,
+        gv: *const f32,
+        tokens: i32,
+        channels: i32,
+        width: i32,
+        dil: i32,
+        params: *const i64,
+    ) -> i32;
     fn velox_portable_sigmoid_scale_rows(
         x: *mut f32,
         gate: *const f32,
@@ -3266,6 +3293,95 @@ pub fn conv1d_dilated_silu(
             )
         },
         "portable conv1d_dilated_silu",
+    )
+}
+
+/// [`velox_core::Backend::ple_mix`] in one kernel (dim up to 2048); larger rows compose the four
+/// ops through `q_scratch`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_mix(
+    key_gv: &mut CudaBuffer,
+    r: &CudaBuffer,
+    value: &CudaBuffer,
+    norm_key: &CudaBuffer,
+    norm_query: &CudaBuffer,
+    norm_conv: &CudaBuffer,
+    xn: &mut CudaBuffer,
+    q_scratch: &mut CudaBuffer,
+    rows: usize,
+    streams: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<()> {
+    check::ple_mix(
+        key_gv.len(),
+        r.len(),
+        value.len(),
+        [norm_key.len(), norm_query.len(), norm_conv.len()],
+        xn.len(),
+        q_scratch.len(),
+        rows,
+        streams,
+        dim,
+    )?;
+    to_i32("rows * streams", rows * streams)?;
+    // SAFETY: buffer extents validated above.
+    let e = unsafe {
+        velox_portable_ple_mix(
+            key_gv.as_mut_ptr(),
+            r.as_ptr(),
+            value.as_ptr(),
+            norm_key.as_ptr(),
+            norm_query.as_ptr(),
+            norm_conv.as_ptr(),
+            xn.as_mut_ptr(),
+            to_i32("rows", rows)?,
+            to_i32("streams", streams)?,
+            to_i32("dim", dim)?,
+            eps,
+        )
+    };
+    if e != crate::VELOX_ERR_UNSUPPORTED {
+        return status(e, "portable ple_mix");
+    }
+    rms_norm_groups(key_gv, norm_key, xn, rows, streams, dim, eps)?;
+    rms_norm_groups(r, norm_query, q_scratch, rows, streams, dim, eps)?;
+    ple_gate(xn, q_scratch, value, key_gv, rows, streams, dim)?;
+    rms_norm_groups(key_gv, norm_conv, xn, rows, streams, dim, eps)
+}
+
+/// [`velox_core::Backend::conv1d_dilated_silu_add`]: the convolution adds straight into `r`.
+pub fn conv1d_dilated_silu_add(
+    x: &CudaBuffer,
+    weight: &CudaBuffer,
+    state: &mut CudaBuffer,
+    r: &mut CudaBuffer,
+    gv: &CudaBuffer,
+    s: DilatedConvShape,
+) -> Result<()> {
+    check::conv1d_dilated(x.len(), weight.len(), state.len(), r.len(), &s)?;
+    check::elementwise("conv1d_dilated_silu_add", &[gv.len()], s.tokens * s.channels)?;
+    // Graph steps stage the state: a recording serves any session.
+    let Some(params) = graph_params(&[state.as_ptr() as i64])? else {
+        return Ok(());
+    };
+    // SAFETY: buffer extents validated above.
+    status(
+        unsafe {
+            velox_portable_conv1d_dilated_add(
+                x.as_ptr(),
+                weight.as_ptr(),
+                state.as_mut_ptr(),
+                r.as_mut_ptr(),
+                gv.as_ptr(),
+                to_i32("tokens", s.tokens)?,
+                to_i32("channels", s.channels)?,
+                to_i32("width", s.width)?,
+                to_i32("dilation", s.dilation)?,
+                params,
+            )
+        },
+        "portable conv1d_dilated_silu_add",
     )
 }
 
