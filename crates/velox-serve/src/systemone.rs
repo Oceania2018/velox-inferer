@@ -1,7 +1,7 @@
 //! Ollama-compatible System One decision endpoint (`POST /v1/systemone`), as ninfer serves it
 //! (`src/serve/systemone.cpp`): every question becomes one scoring request whose answer comes
 //! from candidate-token log-probabilities at a fixed position; nothing is decoded. Besides the
-//! standard `choice`, `noul` and `score` questions, ninfer's `rank` extension grades up to 256
+//! standard `choice`, `noul` and `score` questions, ninfer's `rank` extension grades up to 512
 //! keyed candidates against the shared state in one request (one prefill plus one short branch per
 //! candidate) on an ordered similarity scale. As in the spec (docs.ollama.com/api/systemone),
 //! `images` are base64 strings shared by every question, answers carry their `type`, and errors
@@ -25,14 +25,14 @@ const MAX_CHOICE_OPTIONS: usize = 26;
 const MAX_SCORE_LEVELS: usize = 10;
 /// Rank candidates. A rank branch is `"<id>] "` with a two-letter id (`rank_id`), well within
 /// [`MAX_BRANCH_TOKENS`].
-pub const MAX_RANK_CANDIDATES: usize = 256;
+pub const MAX_RANK_CANDIDATES: usize = 512;
 /// Rank candidates of a question with a `prefilter`, at most: the embedding model ranks them all,
 /// the chat model still grades at most `top_k` (<= [`MAX_RANK_CANDIDATES`]).
 pub const MAX_PREFILTER_CANDIDATES: usize = 4096;
 /// Tokens of one rank branch, at most.
 pub const MAX_BRANCH_TOKENS: usize = 5;
 /// Prompts a request's `each_image` questions expand to (questions x images), at most.
-pub const MAX_EACH_IMAGE_PROMPTS: usize = 256;
+pub const MAX_EACH_IMAGE_PROMPTS: usize = 512;
 
 /// Default rank scale, lowest first; callers replace it with `scale`. Level 3 separates problems
 /// on the same item that may share the cause or the remedy (including vague complaints) from
@@ -538,7 +538,7 @@ fn parse_score(
 }
 
 /// The id of the `n`th rank candidate: two letters, the first cycling fastest (AA, BA, .., ZA,
-/// AB, BB, ..; 256 candidates end at VJ).
+/// AB, BB, ..; 512 candidates end at RT; 676 fit).
 ///
 /// The model scores a candidate after only its id, so it has to find that id's line in the list.
 /// Numeric ids made that lookup unreliable: neighbours share leading digits ("12", "13"), and the
@@ -1608,7 +1608,7 @@ mod tests {
             [rank_id(25), rank_id(26), rank_id(27)],
             ["ZA", "AB", "BB"]
         );
-        assert_eq!(rank_id(MAX_RANK_CANDIDATES - 1), "VJ");
+        assert_eq!(rank_id(MAX_RANK_CANDIDATES - 1), "RT");
         let ids: Vec<String> = (0..MAX_RANK_CANDIDATES).map(rank_id).collect();
         let distinct: std::collections::HashSet<&String> = ids.iter().collect();
         assert_eq!(distinct.len(), ids.len());
@@ -1710,7 +1710,7 @@ mod tests {
         let b = r.questions.iter().find(|x| x.name == "b").unwrap().prefilter.clone().unwrap();
         assert_eq!((b.query.as_str(), b.min_score), ("a cat", Some(0.1)));
         assert_eq!(r.images.len(), 200);
-        for bad in [json!({"top_k": 0}), json!({"top_k": 300}), json!({}), json!({"top_k": 4, "min_score": 2}), json!("x")] {
+        for bad in [json!({"top_k": 0}), json!({"top_k": 600}), json!({}), json!({"top_k": 4, "min_score": 2}), json!("x")] {
             assert!(parse(&json!({"state": "s", "images": [img], "questions": {"a": q(bad.clone())}})).is_err(), "{bad}");
         }
         let plain = json!({"type": "noul", "instructions": "x", "prefilter": {"top_k": 4}});
@@ -2045,7 +2045,7 @@ mod tests {
         // The placeholder prompt lists at most one prompt's worth; the cut lists only its own.
         assert_eq!(q.keys.len(), MAX_RANK_CANDIDATES);
         restrict_rank(&mut q, &[MAX_RANK_CANDIDATES, 3]);
-        assert_eq!(q.keys, ["k0003", "k0256"]);
+        assert_eq!(q.keys, ["k0003", "k0512"]);
         body["questions"]["similar"]["criteria"] = many(MAX_PREFILTER_CANDIDATES + 1);
         assert!(parse(&body).is_err(), "over the prefilter limit");
     }
@@ -2063,7 +2063,7 @@ mod tests {
         let p = parse(&body).unwrap().questions[0].prefilter.clone().unwrap();
         assert_eq!((p.query.as_str(), p.instruction.as_str(), p.min_score), ("leak", "Find leaks", Some(-0.25)));
         for bad in [
-            json!({"top_k": 257}),
+            json!({"top_k": 513}),
             json!({"top_k": 0}),
             json!({"top_k": 4, "max_num_patches": 256}),
             json!({"top_k": 4, "min_score": -1.5}),

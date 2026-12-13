@@ -131,7 +131,15 @@ pub struct DecWeights<B: Backend> {
     pub embed: Mat<B>,
     pub layers: Vec<DecLayer<B>>,
     pub norm: B::Buffer,
-    pub lm_head: Mat<B>,
+    /// The output projection; None when it is the token embedding (see [`Self::lm_head`]).
+    pub output: Option<Mat<B>>,
+}
+
+impl<B: Backend> DecWeights<B> {
+    /// The output projection: its own matrix, or the token embedding when they are tied.
+    pub fn lm_head(&self) -> &Mat<B> {
+        self.output.as_ref().unwrap_or(&self.embed)
+    }
 }
 
 pub struct Files {
@@ -168,6 +176,35 @@ impl<B: Backend> Loader<'_, B> {
         self.g
             .tensor(name)
             .ok_or_else(|| Error::Config(format!("{}: no tensor {name}", self.g.path.display())))
+    }
+
+    /// Whether tensors `a` and `b` hold the same type, shape and bytes (compared in pieces).
+    fn same(&self, a: &GgufTensor, b: &GgufTensor) -> Result<bool> {
+        if a.ggml_type != b.ggml_type || extents(a) != extents(b) {
+            return Ok(false);
+        }
+        let (k, n) = extents(a);
+        let len = match GgmlType::from_gguf_id(a.ggml_type) {
+            Some(g) => n * g.row_bytes(k),
+            None => return Ok(false),
+        };
+        const PIECE: usize = 8 << 20;
+        let (mut x, mut y) = (vec![0u8; PIECE.min(len)], vec![0u8; PIECE.min(len)]);
+        let mut at = 0;
+        while at < len {
+            let m = PIECE.min(len - at);
+            self.g
+                .read_at(a.offset + at as u64, &mut x[..m])
+                .map_err(werr)?;
+            self.g
+                .read_at(b.offset + at as u64, &mut y[..m])
+                .map_err(werr)?;
+            if x[..m] != y[..m] {
+                return Ok(false);
+            }
+            at += m;
+        }
+        Ok(true)
     }
 
     fn raw(&self, t: &GgufTensor, len: usize) -> Result<Vec<u8>> {
@@ -508,9 +545,14 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
         });
     }
     let norm = l.vector("output_norm.weight", h)?;
-    let lm_head = match f.text.tensor("output.weight") {
-        Some(_) => l.matrix("output.weight", t.vocab, h)?,
-        None => l.matrix("token_embd.weight", t.vocab, h)?,
+    // Qwen3-ASR ties the output projection to the token embedding; converters still write
+    // output.weight, byte for byte the same (Qwen3-ASR-1.7B Q8_0: 331 MB). One device copy
+    // serves both: same matrix, so the same logits.
+    let output = match f.text.tensor("output.weight") {
+        Some(o) if !l.same(o, l.tensor("token_embd.weight")?)? => {
+            Some(l.matrix("output.weight", t.vocab, h)?)
+        }
+        _ => None,
     };
     let bytes = l.bytes;
     Ok((
@@ -518,7 +560,7 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
             embed,
             layers,
             norm,
-            lm_head,
+            output,
         },
         bytes,
     ))

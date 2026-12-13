@@ -226,6 +226,44 @@ impl SafeTensors {
         self.read_at(t.file, t.at, &mut v)?;
         Ok(v)
     }
+
+    /// A tensor's stored bytes, with its dtype and shape.
+    pub fn read_raw(&self, name: &str) -> Result<(Vec<u8>, String, Vec<u64>)> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| Error::Config(format!("no tensor {name}")))?;
+        Ok((self.read_all(t)?, t.dtype.clone(), t.shape.clone()))
+    }
+
+    /// A float tensor (F32, BF16 or F16) widened to f32, flat in row-major order, with its shape.
+    pub fn read_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| Error::Config(format!("no tensor {name}")))?;
+        let raw = self.read_all(t)?;
+        let v: Vec<f32> = match t.dtype.as_str() {
+            "F32" => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            "BF16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            "F16" => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| velox_core::format::f16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            d => return Err(Error::Unsupported(format!("{name}: dtype {d} as f32"))),
+        };
+        Ok((v, t.shape.clone()))
+    }
 }
 
 fn read_json(p: &Path) -> Result<Value> {
@@ -1220,7 +1258,7 @@ pub fn import_with(
     }
 
     if let Some(v) = &dflash_cfg {
-        dflash2(&mut b, &c, v, dflash_nvfp4)?;
+        dflash2(&mut b, DFLASH, c.hidden, c.layers.len(), c.vocab, v, dflash_nvfp4)?;
     }
 
     // The vision tower (`model.visual.*`) when the checkpoint has one.
@@ -1283,6 +1321,55 @@ pub fn import_with(
         uses: w.uses,
         payload_bytes: w.payload,
         mtp,
+    })
+}
+
+/// A DFlash2 drafter checkpoint on its own (`dir`: config.json + safetensors) as a `.vi` holding
+/// only the `dflash2` component, for a target with `hidden` channels, `target_layers` layers and
+/// `vocab` tokens: composed into the target's artifact with
+/// `compose --take-components dflash2 --match 'dflash2/*' --replace 'dflash2/*'`. Matrices BF16 as
+/// stored, or the MLP as NVFP4 with `nvfp4` (see [`import_with`]).
+pub fn import_dflash(
+    dir: &Path,
+    out: &Path,
+    hidden: usize,
+    target_layers: usize,
+    vocab: usize,
+    nvfp4: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<ImportReport> {
+    let v = read_json(&dir.join("config.json"))?;
+    let st = SafeTensors::open_dir(dir)?;
+    let mut b = Builder::new(&st);
+    dflash2(&mut b, "", hidden, target_layers, vocab, &v, nvfp4)?;
+    let mut components = Map::new();
+    components.insert("dflash2".into(), json!({ "config": v, "target": "text" }));
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let provenance = json!({
+        "converter": "velox import-dflash",
+        "hf": { "dir": name, "architectures": v.get("architectures") },
+        "dflash_nvfp4": nvfp4,
+    });
+    let w = write_artifact(
+        &st,
+        b,
+        components,
+        json!({ "name": name }),
+        provenance,
+        out,
+        progress,
+    )?;
+    Ok(ImportReport {
+        formats: w.formats,
+        objects: w.objects,
+        bindings: w.bindings,
+        uses: w.uses,
+        payload_bytes: w.payload,
+        mtp: false,
     })
 }
 
@@ -1489,18 +1576,26 @@ pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, Reran
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections
-/// share the block's key / value rows.
-fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Result<()> {
+/// share the block's key / value rows. `pfx` prefixes the checkpoint's tensor names; the target
+/// has `hidden` channels, `target_layers` layers and `vocab` tokens.
+fn dflash2(
+    b: &mut Builder<'_>,
+    pfx: &str,
+    hidden: usize,
+    target_layers: usize,
+    vocab: usize,
+    v: &Value,
+    nvfp4: bool,
+) -> Result<()> {
     let dc = super::dflash::DFlashConfig::from_json(v)?;
-    let h = c.hidden as u64;
-    if dc.target_layers.iter().any(|&l| l >= c.layers.len()) {
+    let h = hidden as u64;
+    if dc.target_layers.iter().any(|&l| l >= target_layers) {
         return Err(Error::Config(format!(
-            "dflash2 target layers {:?} past the target's {} layers",
+            "dflash2 target layers {:?} past the target's {target_layers} layers",
             dc.target_layers,
-            c.layers.len()
         )));
     }
-    let t = |s: &str| format!("{DFLASH}{s}");
+    let t = |s: &str| format!("{pfx}{s}");
     // Whole tensors `srcs` stacked into one matrix `id`, bound as `parts`: NVFP4 when asked and
     // the shape allows, else as stored.
     let mat =
@@ -1532,8 +1627,8 @@ fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Resul
         "dflash2/feature_projection",
         h * dc.target_layers.len() as u64,
     )?;
-    b.vector("dflash2/context_norm", &t("hidden_norm.weight"), c.hidden)?;
-    b.vector("dflash2/final_norm", &t("norm.weight"), c.hidden)?;
+    b.vector("dflash2/context_norm", &t("hidden_norm.weight"), hidden)?;
+    b.vector("dflash2/final_norm", &t("norm.weight"), hidden)?;
     let (qd, kvd) = (
         (dc.heads * dc.head_dim) as u64,
         (dc.kv_heads * dc.head_dim) as u64,
@@ -1542,11 +1637,11 @@ fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Resul
     for i in 0..dc.layers {
         let l = |s: &str| t(&format!("layers.{i}.{s}"));
         let q = |s: &str| format!("dflash2/layers/{i}/{s}");
-        b.vector(&q("input_norm"), &l("input_layernorm.weight"), c.hidden)?;
+        b.vector(&q("input_norm"), &l("input_layernorm.weight"), hidden)?;
         b.vector(
             &q("post_attention_norm"),
             &l("post_attention_layernorm.weight"),
-            c.hidden,
+            hidden,
         )?;
         b.vector(
             &q("attention/query_norm"),
@@ -1595,7 +1690,7 @@ fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Resul
             b.vector(
                 &q(&format!("{conv}/base_kernel")),
                 &l(&format!("{conv}.base_kernel")),
-                4 * c.hidden,
+                4 * hidden,
             )?;
             one(
                 b,
@@ -1612,7 +1707,7 @@ fn dflash2(b: &mut Builder<'_>, c: &TextConfig, v: &Value, nvfp4: bool) -> Resul
         "dflash2/candidate_selector/hidden_projection",
         rank,
     )?;
-    let vocab = c.vocab as u64;
+    let vocab = vocab as u64;
     for book in ["predecessor_codebook", "successor_codebook"] {
         let name = t(&format!("candidate_selector.{book}"));
         b.stacked(

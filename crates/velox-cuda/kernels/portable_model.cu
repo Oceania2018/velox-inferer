@@ -2427,6 +2427,19 @@ __global__ void add_bias_kernel(float* __restrict__ x, const float* __restrict__
         x[i] += bias[i % dim];
 }
 
+// SnakeBeta: x += inv_beta[c] * sin(x * alpha[c])^2, c = i % dim. sinf, not __sinf: arguments
+// reach ~1e2 and the fast path loses accuracy there.
+__global__ void snake_beta_kernel(float* __restrict__ x, const float* __restrict__ alpha,
+                                  const float* __restrict__ inv_beta, long long len, int dim) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int c = static_cast<int>(i % dim);
+        const float v = x[i];
+        const float s = sinf(v * alpha[c]);
+        x[i] = v + inv_beta[c] * s * s;
+    }
+}
+
 __global__ void gelu_kernel(float* __restrict__ x, long long len, int erf_kind) {
     for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
@@ -2536,6 +2549,11 @@ VELOX_API int velox_portable_layer_norm(const float* x, const float* w, const fl
 
 VELOX_API int velox_portable_add_bias(float* x, const float* bias, long long len, int dim) {
     add_bias_kernel<<<velox_grid_1d(len, 256), 256>>>(x, bias, len, dim);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_snake_beta(float* x, const float* alpha, const float* inv_beta, long long len, int dim) {
+    snake_beta_kernel<<<velox_grid_1d(len, 256), 256>>>(x, alpha, inv_beta, len, dim);
     return velox_launch_status();
 }
 

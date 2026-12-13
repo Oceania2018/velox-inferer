@@ -619,7 +619,7 @@ pub const DEFAULT_TEXT_ANCHOR_SLOPE_RANK: f64 = 0.40;
 
 /// Candidates the chat model grades for a `retrieve` question on the text route when the question
 /// sets no `pipeline.retrieve_top`: the text reranker's best (`VELOX_TEXT_RETRIEVE_TOP`, default 32,
-/// at most 256; 0: the reranker alone; operators only). Under the short-task reranker scores 48
+/// at most 512; 0: the reranker alone; operators only). Under the short-task reranker scores 48
 /// passed the refit on the label sets (fresh 0.827 -> 0.839) and 32 gave part of it (0.831) for
 /// ~80 ms less; 32 is the default (user decision, docs/systemone.md).
 pub fn text_retrieve_top() -> usize {
@@ -641,7 +641,7 @@ pub fn text_retrieve_floor() -> Option<f64> {
 }
 
 /// Candidates the chat model grades for an `exclude` question on the text route
-/// (`VELOX_TEXT_EXCLUDE_TOP`, default [`text_reason_top`], at most 256; operators only). 0: the
+/// (`VELOX_TEXT_EXCLUDE_TOP`, default [`text_reason_top`], at most 512; operators only). 0: the
 /// reranker alone, its probability unverified (as `retrieve_top` 0): with a reranker fine-tuned on
 /// exclusions the 27B's verdicts and the calibration of the rest undid its gains (live, fresh +
 /// fresh2 exclude 0.73 with the 27B vs 0.92 offline for the reranker alone; 12-06).
@@ -655,12 +655,14 @@ fn exclude_top_from(v: Option<usize>) -> usize {
 }
 
 /// Candidates the chat model grades for a `reason` question on the text route: the text
-/// reranker's best (`VELOX_TEXT_REASON_TOP`, default 32, at most 256; operators only).
+/// reranker's best (`VELOX_TEXT_REASON_TOP`, default 32, at most 512; operators only). 0: the
+/// reranker alone, its probability unverified (as `VELOX_TEXT_EXCLUDE_TOP` 0), for a chat model
+/// that judges reasons worse than the reranker ranks them.
 pub fn text_reason_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         env_parse("VELOX_TEXT_REASON_TOP")
-            .filter(|n: &usize| (1..=systemone::MAX_RANK_CANDIDATES).contains(n))
+            .filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES)
             .unwrap_or(32)
     })
 }

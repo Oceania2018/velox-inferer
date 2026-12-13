@@ -152,6 +152,31 @@ pub fn import_gguf(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn import_qwen4_gguf(a: &Args) -> Result<ExitCode> {
+    let (gguf, hf) = (
+        Path::new(required(a, "gguf")?),
+        Path::new(required(a, "hf-dir")?),
+    );
+    let output = Path::new(required(a, "output")?);
+    let threads: usize = a.parse("threads", 16)?;
+    let ple = a.get("ple-artifact").map(Path::new);
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::gguf_qwen4::import(gguf, hf, output, threads, ple, &mut |line| {
+        eprintln!("[import] {line}")
+    })?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    println!(
+        "wrote {} ({:.2} GB, n-gram table as {} NF4 shards) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.ple_shards,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn import_hf(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "hf-dir")?);
     let output = Path::new(required(a, "output")?);
@@ -197,6 +222,54 @@ pub fn import_hf(a: &Args) -> Result<ExitCode> {
         r.bindings,
         r.uses,
         if r.mtp { "yes" } else { "no" },
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `velox import-dflash`: a DFlash2 drafter checkpoint alone -> a `.vi` with the `dflash2`
+/// component, sized for `--target`'s text component (to compose into it).
+pub fn import_dflash(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let target = open(required(a, "target")?)?;
+    let text = target
+        .components()
+        .get("text")
+        .and_then(|c| c.get("config"))
+        .ok_or_else(|| Error::Config("--target has no text component".into()))?;
+    // Qwen4 nests the text fields under text_config in some checkpoints.
+    let tc = text.get("text_config").unwrap_or(text);
+    let field = |k: &str| -> Result<usize> {
+        tc.get(k)
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .ok_or_else(|| Error::Config(format!("--target text config has no {k}")))
+    };
+    let (hidden, layers, vocab) = (
+        field("hidden_size")?,
+        field("num_hidden_layers")?,
+        field("vocab_size")?,
+    );
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::hf::import_dflash(
+        dir,
+        output,
+        hidden,
+        layers,
+        vocab,
+        a.get("nvfp4").is_some(),
+        &mut |line| eprintln!("[import] {line}"),
+    )?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    open(&output.to_string_lossy())?;
+    println!(
+        "wrote {} ({:.2} GB, {} bindings; target hidden {hidden}, {layers} layers, vocab {vocab}) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.bindings,
         t0.elapsed().as_secs_f64()
     );
     Ok(ExitCode::SUCCESS)
@@ -344,6 +417,33 @@ fn glob(pattern: &str, name: &str) -> bool {
     rest.is_empty()
 }
 
+/// `extract`: the bindings of `--artifact` matching one of the comma-separated `--match` globs
+/// (with the objects they name) and the `--components` listed, as a `.vi` of their own: a vision
+/// tower (`--match 'vision/*' --components vision`) or a binding pack such as Qwen4's n-gram table
+/// (`--match 'text/layers/*/ple/table'`, which `import-qwen4-gguf --ple-artifact` takes).
+pub fn extract(a: &Args) -> Result<ExitCode> {
+    let art = open(required(a, "artifact")?)?;
+    let out = Path::new(required(a, "output")?);
+    let globs: Vec<&str> = required(a, "match")?.split(',').filter(|g| !g.is_empty()).collect();
+    let comps: Vec<&str> = a
+        .get("components")
+        .map_or(Vec::new(), |c| c.split(',').filter(|c| !c.is_empty()).collect());
+    let keep = |b: &str| globs.iter().any(|g| glob(g, b));
+    let limit = a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?;
+    let t0 = std::time::Instant::now();
+    let (bindings, objects, bytes) = velox_weights::extract(&art, out, &keep, &comps, limit)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    // The written file must pass the reader's structural checks.
+    Artifact::open(out).map_err(|e| Error::Config(e.to_string()))?;
+    println!(
+        "wrote {} ({:.3} GB): {bindings} bindings, {objects} objects, components {comps:?} in {:.1}s; structure ok",
+        out.display(),
+        gb(bytes),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `compose`: `--base` plus `--alt`'s bindings whose names match one of the comma-separated
 /// `--match` globs, as `<name>@<suffix>` alternate encodings (see
 /// `velox_weights::compose_alternates`).
@@ -373,6 +473,8 @@ pub fn compose(a: &Args) -> Result<ExitCode> {
             .collect()
     };
     let (drop, drop_components) = (list("drop"), list("drop-components"));
+    let take_components = list("take-components");
+    let take_components: Vec<&str> = take_components.iter().map(String::as_str).collect();
     let drop_components: Vec<&str> = drop_components.iter().map(String::as_str).collect();
     let limit = a.parse("part-limit", velox_weights::DEFAULT_PART_LIMIT)?;
     let t0 = std::time::Instant::now();
@@ -381,6 +483,7 @@ pub fn compose(a: &Args) -> Result<ExitCode> {
         replace: &|name| replace.iter().any(|p| glob(p, name)),
         drop: &|name| drop.iter().any(|p| glob(p, name)),
         drop_components: &drop_components,
+        take_components: &take_components,
         suffix,
     };
     let r = velox_weights::compose_alternates(&base, &alt, &spec, output, limit)

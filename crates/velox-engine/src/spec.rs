@@ -49,7 +49,7 @@ impl<B: Backend> MtpDrafter<B> {
             accept_ema: 0.6,
             session: model.mtp_session(b, capacity)?,
             mw: model.mtp_workspace(b, rows.max(velox_models::qwen3_5::VERIFY_MAX))?,
-            prev: b.alloc(model.cfg.hidden)?,
+            prev: b.alloc(model.mtp_dim())?,
             carry: None,
         })
     }
@@ -92,7 +92,7 @@ impl<B: Backend> MtpDrafter<B> {
         if t == 0 {
             return Ok(());
         }
-        let hd = model.cfg.hidden;
+        let hd = model.mtp_dim();
         let at = |row: usize| MtpRope::At((row as i64 + rope_delta).max(0) as usize);
         // The previous chunk's last row pairs with this chunk's first token.
         if let Some(c) = self.carry.take() {
@@ -131,7 +131,7 @@ impl<B: Backend> MtpDrafter<B> {
                 b,
                 &mut self.session,
                 &mut self.mw,
-                &ws.rows_hidden,
+                model.mtp_source(ws, false),
                 0,
                 next,
                 t - 1,
@@ -139,7 +139,7 @@ impl<B: Backend> MtpDrafter<B> {
                 rope,
             )?;
         }
-        b.copy(&ws.rows_hidden, (t - 1) * hd, &mut self.prev, 0, hd)?;
+        b.copy(model.mtp_source(ws, false), (t - 1) * hd, &mut self.prev, 0, hd)?;
         self.carry = Some(Carry {
             row: row0 + t - 1,
             pos: positions.map(|p| p[t - 1]),
@@ -162,7 +162,7 @@ impl<B: Backend> MtpDrafter<B> {
         pending: u32,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        let hd = model.cfg.hidden;
+        let hd = model.mtp_dim();
         let delta = s.rope_delta;
         let at = |row: usize| MtpRope::At((row as i64 + delta).max(0) as usize);
         // Catch-up rows; the last one pairs with `pending` and yields the first draft. `row` is the
@@ -197,7 +197,7 @@ impl<B: Backend> MtpDrafter<B> {
                     b,
                     &mut self.session,
                     &mut self.mw,
-                    &ws.hidden,
+                    model.mtp_source(ws, true),
                     0,
                     MtpNext::Ids(&ids),
                     t,
@@ -403,10 +403,11 @@ impl<B: Backend> DFlashDrafter<B> {
         row0: usize,
         t: usize,
     ) -> Result<()> {
-        if t > dm.cfg.window {
-            return Err(velox_core::Error::Shape(format!(
-                "prefill chunk of {t} rows exceeds the DFlash window"
-            )));
+        // Only the chunk's last `window` rows stay in the drafter's sliding window: earlier ones
+        // would be overwritten by them at once, so a longer chunk skips materializing them.
+        let w = dm.cfg.window;
+        if t > w {
+            return dm.materialize(b, &mut self.state, dw, ws, t - w, row0 + t - w, w);
         }
         dm.materialize(b, &mut self.state, dw, ws, 0, row0, t)
     }

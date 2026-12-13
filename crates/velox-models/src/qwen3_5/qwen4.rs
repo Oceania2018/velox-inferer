@@ -24,6 +24,15 @@ use super::*;
 pub(super) struct Q4Bufs<B: Backend> {
     /// The residual streams `[t, wide]`.
     r: B::Buffer,
+    /// The residual as bf16 (`[t, wide]`, two per slot) while `rb_mode`: a prefill chunk on a
+    /// backend serving [`Backend::hc_premix_bf16r`] keeps it there across the layers, and `r`
+    /// holds it (widened) only while `r_live`, for the PLE block and the final mixer.
+    rb: B::Buffer,
+    rb_mode: bool,
+    r_live: bool,
+    /// The chunk's PLE lookup was queued ahead ([`Backend::ple_embed_ahead`]): the PLE block
+    /// joins it instead of looking up.
+    ple_ahead: bool,
     /// Per-stream normalised residual and mixer gates `[t, wide]`.
     xn: B::Buffer,
     gate: B::Buffer,
@@ -56,6 +65,79 @@ pub(super) struct Q4Bufs<B: Backend> {
     block_pos: B::Buffer,
     /// DFlash features of a batch being assembled (`verify_batch`, `mixed_step`).
     feat_tmp: Option<B::Buffer>,
+    /// Scratch of the batched scoring pass (`score_pass_qwen4`).
+    score: ScoreBufs<B>,
+}
+
+/// Rows of `[history, window]` segments one PLE convolution call of a scoring pass takes.
+const SCORE_SEG_ROWS: usize = 1024;
+
+/// Scratch of the batched scoring pass, each grown on first use: the projected attention rows
+/// of every window and their outputs, the PLE lookup (with context rows, then without) and
+/// its n-gram context out, and the PLE convolution's segments and state.
+pub(super) struct ScoreBufs<B: Backend> {
+    qn: Option<B::Buffer>,
+    kn: Option<B::Buffer>,
+    v: Option<B::Buffer>,
+    ik: Option<B::Buffer>,
+    iqn: Option<B::Buffer>,
+    attn: Option<B::Buffer>,
+    ple_seg: Option<B::Buffer>,
+    ple_rows: Option<B::Buffer>,
+    hist: Option<B::Buffer>,
+    seg_in: Option<B::Buffer>,
+    seg_out: Option<B::Buffer>,
+    seg_state: Option<B::Buffer>,
+    /// Batched attention: copies of the prompt's open-block index keys, the pooled blocks'
+    /// rotary positions and `qsa_select_windows`' scratch; `no_batch` once the backend said no.
+    tail_a: Option<B::Buffer>,
+    tail_b: Option<B::Buffer>,
+    block_pos: Option<B::Buffer>,
+    sel_scratch: Option<B::Buffer>,
+    no_batch: bool,
+}
+
+impl<B: Backend> Default for ScoreBufs<B> {
+    fn default() -> Self {
+        Self {
+            qn: None,
+            kn: None,
+            v: None,
+            ik: None,
+            iqn: None,
+            attn: None,
+            ple_seg: None,
+            ple_rows: None,
+            hist: None,
+            seg_in: None,
+            seg_out: None,
+            seg_state: None,
+            tail_a: None,
+            tail_b: None,
+            block_pos: None,
+            sel_scratch: None,
+            no_batch: false,
+        }
+    }
+}
+
+/// The most windows one scoring pass takes (`VELOX_Q4_SCORE_WINDOWS`; default: as many as fit).
+fn score_pass_windows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_Q4_SCORE_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
+/// `slot`, (re)allocated to at least `n` slots.
+fn sized<'a, B: Backend>(b: &B, slot: &'a mut Option<B::Buffer>, n: usize) -> Result<&'a mut B::Buffer> {
+    if slot.as_ref().is_none_or(|x| b.len(x) < n) {
+        *slot = Some(b.alloc(n.max(1))?);
+    }
+    Ok(slot.as_mut().expect("allocated above"))
 }
 
 /// Host-side Qwen4 state of a session.
@@ -85,6 +167,10 @@ impl<B: Backend> Qwen35Text<B> {
         let sel_len = q.qsa.budget + q.qsa.ratio - 1;
         Ok(Some(Q4Bufs {
             r: a(t * wide)?,
+            rb: a((t * wide).div_ceil(2))?,
+            rb_mode: false,
+            r_live: true,
+            ple_ahead: false,
             xn: a(t * wide)?,
             gate: a(t * wide)?,
             lo: a(t * q.hc_rank)?,
@@ -105,6 +191,7 @@ impl<B: Backend> Qwen35Text<B> {
             graph_step: false,
             block_pos: a(3 * t.div_ceil(q.qsa.ratio) + 3)?,
             feat_tmp: None,
+            score: ScoreBufs::default(),
         }))
     }
 
@@ -168,8 +255,23 @@ impl<B: Backend> Qwen35Text<B> {
         combine: bool,
         t: usize,
     ) -> Result<()> {
-        let Q4Bufs { r, xn, lo, gate, inj, inj_ffn, .. } = q4;
-        let (out, prev) = if ffn { (inj_ffn, &*inj) } else { (inj, &*inj_ffn) };
+        let Q4Bufs {
+            r,
+            rb,
+            rb_mode,
+            r_live,
+            xn,
+            lo,
+            gate,
+            inj,
+            inj_ffn,
+            ..
+        } = q4;
+        let (out, prev) = if ffn {
+            (inj_ffn, &*inj)
+        } else {
+            (inj, &*inj_ffn)
+        };
         let combine = combine.then(|| HcCombineIn {
             y,
             inject: prev,
@@ -177,19 +279,40 @@ impl<B: Backend> Qwen35Text<B> {
             inject_col: 0,
         });
         let inj = hc.inject.as_ref().map(|_| out);
-        self.hc_premix(b, hc, r, xn, lo, gate, inj, combine, h, t)
+        let bf = rb_mode.then(|| (rb, std::mem::replace(r_live, false)));
+        self.hc_premix(b, hc, r, bf, xn, lo, gate, inj, combine, h, t)
+    }
+
+    /// The HC pre-mix shape of `t` rows.
+    fn hc_shape(&self, t: usize) -> HcPreShape {
+        HcPreShape {
+            rows: t,
+            streams: self.q4().streams,
+            dim: self.cfg.hidden,
+            eps: self.cfg.eps,
+        }
+    }
+
+    /// Makes `r` hold the residual (widening `rb` when it is the live copy).
+    fn q4_r_live(&self, b: &B, q4: &mut Q4Bufs<B>, t: usize) -> Result<()> {
+        if q4.rb_mode && !q4.r_live {
+            b.bf16_to_f32(&q4.rb, &mut q4.r, t * self.cfg.wide())?;
+            q4.r_live = true;
+        }
+        Ok(())
     }
 
     /// One hyper-connection mix of `t` rows of `r` into `out` (`[t, hidden]`): per-stream norm into
     /// `xn`, down + SiLU into `lo`, the inject gates into `inj` (when the mixer has them), up into
-    /// `gate` (scratch), mix. Two fused ops (`hc_lo`, `hc_mix_up`); backends without them run the
-    /// six-op sequence.
+    /// `gate` (scratch), mix: `hc_premix` (`hc_lo` + `hc_mix_up`; `xn`, `lo` and `gate` are scratch
+    /// after it); backends without the fused ops run the six-op sequence.
     #[allow(clippy::too_many_arguments)]
     fn hc_premix(
         &self,
         b: &B,
         hc: &HcWeights,
         r: &mut B::Buffer,
+        bf: Option<(&mut B::Buffer, bool)>,
         xn: &mut B::Buffer,
         lo: &mut B::Buffer,
         gate: &mut B::Buffer,
@@ -198,26 +321,50 @@ impl<B: Backend> Qwen35Text<B> {
         out: &mut B::Buffer,
         t: usize,
     ) -> Result<()> {
-        let (c, w) = (&self.cfg, &self.w);
-        let shape = HcPreShape {
-            rows: t,
-            streams: self.q4().streams,
-            dim: c.hidden,
-            eps: c.eps,
-        };
+        let w = &self.w;
+        let shape = self.hc_shape(t);
         let inject_view = hc.inject.as_ref().map(|d| w.view(d));
         let inject = match (&inject_view, inj) {
             (Some(v), Some(buf)) => Some((v, buf)),
             _ => None,
         };
-        b.hc_lo(r, w.param(hc.norm), &w.view(&hc.down), inject, combine, xn, lo, shape)?;
-        b.hc_mix_up(xn, lo, &w.view(&hc.up), gate, out, shape)
+        if let Some((rb, r_live)) = bf {
+            return b.hc_premix_bf16r(
+                rb,
+                r,
+                r_live,
+                w.param(hc.norm),
+                &w.view(&hc.down),
+                &w.view(&hc.up),
+                inject,
+                combine,
+                xn,
+                lo,
+                gate,
+                out,
+                shape,
+            );
+        }
+        b.hc_premix(
+            r,
+            w.param(hc.norm),
+            &w.view(&hc.down),
+            &w.view(&hc.up),
+            inject,
+            combine,
+            xn,
+            lo,
+            gate,
+            out,
+            shape,
+        )
     }
 
     /// The FFN block's write-back `R += y · 2 sigmoid(inj_ffn)` per stream on its own, for a
     /// reader of `R` other than the next layer's `hc_lo` (the PLE layer, the final mixer).
     fn hc_post(&self, b: &B, q4: &mut Q4Bufs<B>, y: &B::Buffer, t: usize) -> Result<()> {
         let q = self.q4();
+        self.q4_r_live(b, q4, t)?;
         b.hc_combine(
             &mut q4.r,
             y,
@@ -244,7 +391,7 @@ impl<B: Backend> Qwen35Text<B> {
         b.copy(&q4.r, row * wide, &mut q4.ple_gv, 0, wide)?;
         let _ = (last, q);
         let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, ple_gv, xn, lo, gate, None, None, last_n, 1)
+        self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, last_n, 1)
     }
 
     /// One chunk of a Qwen4 model; see [`Self::chunk`].
@@ -273,6 +420,9 @@ impl<B: Backend> Qwen35Text<B> {
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
+        // A lookup an earlier chunk queued ahead and never joined (it failed in between) must not
+        // overlap this chunk's writes to its buffers.
+        b.ple_join()?;
         match ids {
             Ids::Host(ids) => b.embed(ids, &w.view(&w.embed), &mut ws.x)?,
             Ids::Slot(n) => b.embed_from(&ws.next_id, 0, n, &w.view(&w.embed), &mut ws.x)?,
@@ -314,6 +464,9 @@ impl<B: Backend> Qwen35Text<B> {
                     },
                 )?;
             }
+            // Prefill chunks keep the residual in bf16 between the layers where served.
+            q4.rb_mode = !q4.graph_step && b.serves_hc_bf16r(&self.hc_shape(t));
+            q4.r_live = true;
             // Token ids for the PLE hash: the slot already holds them, host ids are staged.
             if q.ple.is_some() {
                 if let Ids::Host(ids) = ids {
@@ -324,6 +477,16 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let n_gdn = s.ssm.len();
         let n_attn = c.attention_layers();
+        // Prefill chunks queue the PLE lookup (host table reads over PCIe) ahead, to overlap the
+        // layers before the PLE block.
+        if let Some(pc) = &q.ple {
+            let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
+            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+            if t > FUSE_MAX_TOKENS && !q4.graph_step && !recording {
+                self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, true)?;
+                ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead = true;
+            }
+        }
         let (mut ai, mut gi) = (0, 0);
         for (li, l) in w.layers.iter().enumerate() {
             if GRAPH_SEGMENT_STARTS.contains(&li) {
@@ -339,6 +502,7 @@ impl<B: Backend> Qwen35Text<B> {
                     self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
                     pending = false;
                 }
+                self.q4_r_live(b, ws.q4.as_mut().expect("Qwen4 workspace"), t)?;
                 self.ple_block(b, s, ws, pw, pc, ids, pos0, t, &cuts, snaps, n_gdn)?;
             }
             {
@@ -374,7 +538,13 @@ impl<B: Backend> Qwen35Text<B> {
                             }
                             _ => (&mut ws.qkv, &mut ws.ab, None),
                         };
-                    gdn_projections(
+                    // Prefill chunks (not a recorded verify window) on a backend serving it: qkv,
+                    // z and the recurrence's output as bf16 (in their f32 buffers, two per slot).
+                    let bf = state_out.is_none()
+                        && c.gdn_sigmoid_gate
+                        && !c.gdn_v_tiled
+                        && b.gdn_bf16(t);
+                    let bf = gdn_projections(
                         b,
                         |d| w.view(d),
                         &ws.h,
@@ -385,6 +555,7 @@ impl<B: Backend> Qwen35Text<B> {
                         (ab, &mut *ab_buf),
                         &mut ws.conv_out,
                         t,
+                        bf,
                     )?;
                     let mut row0 = 0;
                     for &end in &cuts {
@@ -404,46 +575,85 @@ impl<B: Backend> Qwen35Text<B> {
                         };
                         let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
                         match &mut state_out {
+                            None if bf => b.conv1d_silu_gated_delta_net_bf16(
+                                qkv_buf,
+                                cw,
+                                &mut s_conv[gi],
+                                ab_buf,
+                                al,
+                                dt,
+                                &mut s_ssm[gi],
+                                &mut ws.o,
+                                cs,
+                                gs,
+                            )?,
                             Some((sc, ss, so)) => {
                                 b.conv1d_silu_from(qkv_buf, cw, &s_conv[gi], sc, so, cs)?;
                                 b.gated_delta_net_out(so, ab_buf, al, dt, &s_ssm[gi], ss, &mut ws.o, gs)?;
                             }
-                            None => {
-                                b.conv1d_silu(qkv_buf, cw, &mut s_conv[gi], &mut ws.conv_out, cs)?;
-                                b.gated_delta_net(&ws.conv_out, ab_buf, al, dt, &mut s_ssm[gi], &mut ws.o, gs)?;
-                            }
+                            None => b.conv1d_silu_gated_delta_net(
+                                qkv_buf,
+                                cw,
+                                &mut s_conv[gi],
+                                &mut ws.conv_out,
+                                ab_buf,
+                                al,
+                                dt,
+                                &mut s_ssm[gi],
+                                &mut ws.o,
+                                cs,
+                                gs,
+                            )?,
                         }
                         for cp in snaps.iter_mut().filter(|cp| cp.pos == pos0 + end) {
                             cp.put_layer(b, gi, &s_conv[gi], &s_ssm[gi])?;
                         }
                         row0 = end;
                     }
-                    let tiled = tile_v_heads(b, c, ws, t)?;
                     let rows = t * c.gdn_v_heads;
-                    let o = if tiled { &ws.conv_out } else { &ws.o };
-                    if c.gdn_sigmoid_gate {
-                        // y = out(plain_rmsnorm(o) * sigmoid(z)), the gated rows written over z.
-                        b.rms_norm_sigmoid_gated(
-                            o,
+                    if bf {
+                        b.rms_norm_sigmoid_gated_linear_bf16(
+                            &ws.o,
                             w.param(*norm),
-                            &mut ws.z,
+                            &ws.z,
                             rows,
                             c.gdn_v_dim,
                             c.eps,
                             NormKind::Plain,
+                            &w.view(out),
+                            &mut ws.y,
+                            t,
                         )?;
                     } else {
-                        b.rms_norm_gated(
-                            o,
-                            w.param(*norm),
-                            &mut ws.z,
-                            rows,
-                            c.gdn_v_dim,
-                            c.eps,
-                            NormKind::Plain,
-                        )?;
+                        let tiled = tile_v_heads(b, c, ws, t)?;
+                        let o = if tiled { &ws.conv_out } else { &ws.o };
+                        if c.gdn_sigmoid_gate {
+                            // y = out(plain_rmsnorm(o) * sigmoid(z)); z is scratch after it.
+                            b.rms_norm_sigmoid_gated_linear(
+                                o,
+                                w.param(*norm),
+                                &mut ws.z,
+                                rows,
+                                c.gdn_v_dim,
+                                c.eps,
+                                NormKind::Plain,
+                                &w.view(out),
+                                &mut ws.y,
+                                t,
+                            )?;
+                        } else {
+                            b.rms_norm_gated(
+                                o,
+                                w.param(*norm),
+                                &mut ws.z,
+                                rows,
+                                c.gdn_v_dim,
+                                c.eps,
+                                NormKind::Plain,
+                            )?;
+                            b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
+                        }
                     }
-                    b.linear(&ws.z, &w.view(out), &mut ws.y, t)?;
                     gi += 1;
                 }
                 Mixer::Attention { .. } => {
@@ -451,7 +661,7 @@ impl<B: Backend> Qwen35Text<B> {
                         Some(p) => Rope::Axes(p),
                         None => Rope::At(rope_pos0),
                     };
-                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, positions)?;
+                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, positions, None)?;
                     ai += 1;
                 }
             }
@@ -471,8 +681,13 @@ impl<B: Backend> Qwen35Text<B> {
         // Qwen4 captures layers whose L + 1 exists, so nothing more to capture here.
         if ws.keep_rows && ws.rows {
             // The rows the head reads: the final mixer's output (no norm after it).
-            let Workspace { q4, rows_hidden, .. } = &mut *ws;
-            self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), rows_hidden, t)?;
+            let Workspace { q4, rows_hidden, resid, .. } = &mut *ws;
+            let q4 = q4.as_mut().expect("Qwen4 workspace");
+            // MTP's stem reads the residual streams themselves.
+            if w.mtp.is_some() {
+                b.copy(&q4.r, 0, resid, 0, t * wide)?;
+            }
+            self.q4_final_rows(b, q4, rows_hidden, t)?;
         }
         // The open block's first rotary position, for pooling it once it completes.
         let end = pos0 + t;
@@ -512,6 +727,67 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
+    /// The PLE n-gram rows of the chunk's ids into `ple_e` (and the n-gram context after them into
+    /// `hist`), in order or queued `ahead` ([`Backend::ple_embed_ahead`]).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_lookup(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pc: &super::config::PleConfig,
+        ids: Ids<'_>,
+        t: usize,
+        n_gdn: usize,
+        ahead: bool,
+    ) -> Result<()> {
+        let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        let Workspace { q4, next_id, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        let ids_buf: &B::Buffer = match ids {
+            Ids::Host(_) => &q4.ids,
+            Ids::Slot(_) => &*next_id,
+        };
+        let shape = PleEmbedShape {
+            tokens: t,
+            heads_per_ngram: pc.heads_per_ngram,
+            row_dim: pc.row_dim,
+            eos: pc.eos,
+            shards: pc.shards,
+            shard_rows: pc.shard_rows,
+            shard_stride: table.shard_stride,
+            rows_per_page: table.rows_per_page,
+            row_bytes: table.row_bytes,
+        };
+        let hist_in = &s.conv[n_gdn + 1];
+        let (tb, lut, ctl) = (&table.table, &table.lut, &table.ctl);
+        if ahead {
+            b.ple_embed_ahead(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        } else {
+            b.ple_embed(
+                tb,
+                lut,
+                ctl,
+                ids_buf,
+                0,
+                hist_in,
+                &mut q4.hist,
+                &mut q4.ple_e,
+                shape,
+            )
+        }
+    }
+
     /// The PLE block: `R += gated values + their dilated convolution`, from the n-gram rows of
     /// the chunk's ids. Fills the PLE entries of `snaps` inside the chunk.
     #[allow(clippy::too_many_arguments)]
@@ -532,35 +808,16 @@ impl<B: Backend> Qwen35Text<B> {
         let (c, w) = (&self.cfg, &self.w);
         let q = self.q4();
         let (st, hd, wide) = (q.streams, c.hidden, c.wide());
-        let table = w.ple_table.as_ref().expect("Qwen4 PLE table");
-        let Workspace { q4, next_id, .. } = &mut *ws;
-        let q4 = q4.as_mut().expect("Qwen4 workspace");
-        let (ids_buf, ids_off): (&B::Buffer, usize) = match ids {
-            Ids::Host(_) => (&q4.ids, 0),
-            Ids::Slot(_) => (&*next_id, 0),
-        };
+        if std::mem::replace(
+            &mut ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead,
+            false,
+        ) {
+            b.ple_join()?;
+        } else {
+            self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, false)?;
+        }
         let (conv_i, hist_i) = (n_gdn, n_gdn + 1);
-        b.ple_embed(
-            &table.table,
-            &table.lut,
-            &table.ctl,
-            ids_buf,
-            ids_off,
-            &s.conv[hist_i],
-            &mut q4.hist,
-            &mut q4.ple_e,
-            PleEmbedShape {
-                tokens: t,
-                heads_per_ngram: pc.heads_per_ngram,
-                row_dim: pc.row_dim,
-                eos: pc.eos,
-                shards: pc.shards,
-                shard_rows: pc.shard_rows,
-                shard_stride: table.shard_stride,
-                rows_per_page: table.rows_per_page,
-                row_bytes: table.row_bytes,
-            },
-        )?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         // key -> ple_gv (scratch), value -> ple_val; kn -> xn, qn -> gate.
         b.linear(&q4.ple_e, &w.view(&pw.key), &mut q4.ple_gv, t)?;
         b.linear(&q4.ple_e, &w.view(&pw.value), &mut q4.ple_val, t)?;
@@ -652,6 +909,7 @@ impl<B: Backend> Qwen35Text<B> {
         (t, pos0): (usize, usize),
         rope: Rope<'_>,
         positions: Option<&[[u32; 3]]>,
+        windows: Option<(usize, usize, &[[u32; 3]])>,
     ) -> Result<()> {
         let (c, w) = (&self.cfg, &self.w);
         let q = *self.q4();
@@ -786,6 +1044,32 @@ impl<B: Backend> Qwen35Text<B> {
                 )?;
             }
         }
+        match windows {
+            None => self.qsa_attend(b, s, ws, qw, ai, n_attn, (t, pos0), positions)?,
+            Some((n, len, pos)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len, pos)?,
+        }
+        b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
+        b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
+    }
+
+    /// The part of [`Self::qsa_mixer`] after the projections: stores rows `0 .. t` of `ws.kn`,
+    /// `ws.v` and the index keys at cache rows `pos0 ..`, pools the blocks they complete, and
+    /// attends `ws.qn`'s rows (dense, or over the QSA selection of `q4.iqn`'s) into `ws.attn`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        (t, pos0): (usize, usize),
+        positions: Option<&[[u32; 3]]>,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         let kv_format = s.kv_format;
         let kv_row = s.kv_row;
         {
@@ -920,7 +1204,10 @@ impl<B: Backend> Qwen35Text<B> {
                 let blocks = (pos0 + t) / ratio + 1;
                 let need = t * blocks;
                 if q4.scratch.as_ref().is_none_or(|x| b.len(x) < need) {
-                    q4.scratch = Some(b.alloc(need.next_power_of_two())?);
+                    // Doubling, but never past what this chunk can need at the session's
+                    // capacity: at 4096 rows x 72K that is 302 MiB, not the next power of two (512).
+                    let most = t * (s.capacity / ratio + 1);
+                    q4.scratch = Some(b.alloc(need.next_power_of_two().min(most).max(need))?);
                 }
                 q4.scratch.as_mut().expect("allocated above")
             };
@@ -929,8 +1216,7 @@ impl<B: Backend> Qwen35Text<B> {
             let (kc, vc) = &s.kv[ai];
             b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
         }
-        b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
-        b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
+        Ok(())
     }
 
     /// Dense attention of `t` queries in `ws.qn` over cache rows `0 .. pos0 + t` (already
@@ -1012,7 +1298,7 @@ impl<B: Backend> Qwen35Text<B> {
         let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
         let _ = (c, q);
         let Q4Bufs { r, xn, lo, gate, .. } = q4;
-        self.hc_premix(b, hc, r, xn, lo, gate, None, None, out, t)
+        self.hc_premix(b, hc, r, None, xn, lo, gate, None, None, out, t)
     }
 
     /// [`Self::verify`] of a Qwen4 model (the window's GDN rows go to the session's own record).
@@ -1055,14 +1341,707 @@ impl<B: Backend> Qwen35Text<B> {
         r
     }
 
-    /// [`Self::score_windows`] of a Qwen4 model: every window runs the Qwen4 forward
+    /// [`Self::score_windows`] of a Qwen4 model. Text windows share forward passes: the windows
+    /// of a pass (longest first, each padded to the pass's longest) run from the session's state
+    /// in one Qwen4 forward over all their rows, so every weight is read once per pass rather than
+    /// once per window. Row-wise work (projections, hyper-connections, MoE, the head) takes all
+    /// rows at once; the GDN recurrences run every window from the session's state (the
+    /// `*_windows` ops); the PLE lookup and convolution see every window behind the session's
+    /// n-gram context and history; the attention layers store and attend one window at a time at
+    /// cache rows `s.pos ..`, as the serial path does, so QSA's selection is the same. Windows with
+    /// images, or too long for a pass, go one at a time ([`Self::score_windows_qwen4_serial`]),
+    /// as does everything under `VELOX_Q4_SERIAL_SCORE`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_windows_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sw: &mut BatchWorkspace<B>,
+        windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
+        targets: &[u32],
+        limit: usize,
+    ) -> Result<Vec<f32>> {
+        static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let longest = windows.iter().map(|w| w.len()).max().unwrap_or(0);
+        if *SERIAL.get_or_init(|| std::env::var_os("VELOX_Q4_SERIAL_SCORE").is_some())
+            || (!media.is_empty() && media.len() != windows.len())
+            || longest + 2 > ws.max_tokens
+            || s.pos + longest > s.capacity
+        {
+            return self.score_windows_qwen4_serial(b, s, ws, sw, windows, media, targets, limit);
+        }
+        let n = targets.len();
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
+        let mut out = vec![0f32; windows.len() * n];
+        let mut rest = &order[..];
+        while let Some(&head) = rest.first() {
+            let len = windows[head].len();
+            // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
+            let k = (ws.max_tokens / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
+            let (group, tail) = rest.split_at(k);
+            self.score_pass_qwen4(b, s, ws, windows, media, group, len, targets, limit, &mut out)?;
+            rest = tail;
+        }
+        Ok(out)
+    }
+
+    /// One pass of [`Self::score_windows_qwen4`]: windows `group` padded to `len` tokens, their
+    /// scores into `out` (window-major). The session is left as it was (rows past `s.pos` hold
+    /// nothing afterwards, as after a rejected verify).
+    #[allow(clippy::too_many_arguments)]
+    fn score_pass_qwen4(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        media: &[Option<WindowMedia<'_, B::Buffer>>],
+        group: &[usize],
+        len: usize,
+        targets: &[u32],
+        limit: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let (hd, wide) = (c.hidden, c.wide());
+        let nwin = group.len();
+        let t = nwin * len;
+        let pos0 = s.pos;
+        // Padding repeats a window's last token: rows after it do not change it (all causal).
+        let mut ids = Vec::with_capacity(t);
+        let mut last = Vec::with_capacity(nwin);
+        for &wi in group {
+            let win = windows[wi];
+            last.push(ids.len() + win.len() - 1);
+            ids.extend_from_slice(win);
+            ids.resize(ids.len() + len - win.len(), win[win.len() - 1]);
+        }
+        s.prepare_kv(b, pos0, pos0 + len)?;
+        self.expert_tick(b, t)?;
+        b.ple_join()?;
+        b.embed(&ids, &w.view(&w.embed), &mut ws.x)?;
+        // Every row's rotary position: a window with an image takes its MRoPE positions, a text
+        // window the session's next ones; padding continues from the window's last.
+        let base = pos0 as i64 + s.rope_delta;
+        let mut win_pos: Vec<[u32; 3]> = Vec::with_capacity(t);
+        for (k, &wi) in group.iter().enumerate() {
+            let n = windows[wi].len();
+            match media.get(wi).and_then(Option::as_ref) {
+                Some(m) => {
+                    // The image's vision embeddings replace its placeholder rows.
+                    b.copy(m.embeds, m.row_offset * hd, &mut ws.x, (k * len + m.start) * hd, m.rows * hd)?;
+                    win_pos.extend_from_slice(&m.positions[..n]);
+                }
+                None => win_pos.extend((0..n).map(|j| [(base + j as i64).max(0) as u32; 3])),
+            }
+            let last = win_pos[win_pos.len() - 1];
+            win_pos.extend((1..=len - n).map(|d| last.map(|v| v + d as u32)));
+        }
+        {
+            let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+            for k in 0..q.streams {
+                b.copy2d(
+                    &ws.x,
+                    &mut q4.r,
+                    Copy2dShape {
+                        rows: t,
+                        cols: hd,
+                        src_offset: 0,
+                        src_stride: hd,
+                        dst_offset: k * hd,
+                        dst_stride: wide,
+                    },
+                )?;
+            }
+            // The residual stays f32 (the bf16 copy is a prefill-chunk path).
+            q4.rb_mode = false;
+            q4.r_live = true;
+        }
+        let n_gdn = s.ssm.len();
+        let n_attn = c.attention_layers();
+        if let Some(pc) = &q.ple {
+            self.score_ple_lookup(b, s, ws, pc, &ids, nwin, len, n_gdn)?;
+        }
+        let axis: Vec<u32> = (0..3).flat_map(|a| win_pos.iter().map(move |p| p[a])).collect();
+        let (mut ai, mut gi) = (0, 0);
+        for (li, l) in w.layers.iter().enumerate() {
+            let hc = l.hc.as_ref().expect("Qwen4 layer has hyper-connections");
+            let mut pending = li > 0;
+            if let (Some(pw), Some(pc)) = (&hc.ple, &q.ple) {
+                if pending {
+                    let Workspace { q4, y, .. } = &mut *ws;
+                    self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
+                    pending = false;
+                }
+                self.score_ple_block(b, s, ws, pw, pc, nwin, len, n_gdn)?;
+            }
+            {
+                let Workspace { q4, h, y, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?;
+            }
+            match &l.mixer {
+                Mixer::Gdn {
+                    qkv,
+                    z,
+                    ab,
+                    out: o_w,
+                    conv,
+                    a_log,
+                    dt_bias,
+                    norm,
+                    ..
+                } => {
+                    let bf = gdn_projections(
+                        b,
+                        |d| w.view(d),
+                        &ws.h,
+                        None,
+                        None,
+                        (qkv, &mut ws.qkv),
+                        (z, &mut ws.z),
+                        (ab, &mut ws.ab),
+                        &mut ws.conv_out,
+                        t,
+                        false,
+                    )?;
+                    if bf {
+                        return Err(Error::Unsupported("Qwen4 scoring: bf16 GDN projections".into()));
+                    }
+                    let cs = ConvShape {
+                        tokens: len,
+                        channels: c.gdn_qkv(),
+                        width: c.conv_width,
+                        row0: 0,
+                    };
+                    let gs = GdnShape {
+                        tokens: len,
+                        k_heads: c.gdn_k_heads,
+                        v_heads: c.gdn_v_heads,
+                        k_dim: c.gdn_k_dim,
+                        v_dim: c.gdn_v_dim,
+                        row0: 0,
+                    };
+                    let (cw, al, dt) = (w.param(*conv), w.param(*a_log), w.param(*dt_bias));
+                    b.conv1d_silu_windows(&ws.qkv, cw, &s.conv[gi], &mut ws.conv_out, cs, nwin)?;
+                    b.gated_delta_net_windows(&ws.conv_out, &ws.ab, al, dt, &s.ssm[gi], &mut ws.o, gs, nwin)?;
+                    let rows = t * c.gdn_v_heads;
+                    let tiled = tile_v_heads(b, c, ws, t)?;
+                    let o = if tiled { &ws.conv_out } else { &ws.o };
+                    if c.gdn_sigmoid_gate {
+                        b.rms_norm_sigmoid_gated_linear(
+                            o,
+                            w.param(*norm),
+                            &mut ws.z,
+                            rows,
+                            c.gdn_v_dim,
+                            c.eps,
+                            NormKind::Plain,
+                            &w.view(o_w),
+                            &mut ws.y,
+                            t,
+                        )?;
+                    } else {
+                        b.rms_norm_gated(o, w.param(*norm), &mut ws.z, rows, c.gdn_v_dim, c.eps, NormKind::Plain)?;
+                        b.linear(&ws.z, &w.view(o_w), &mut ws.y, t)?;
+                    }
+                    gi += 1;
+                }
+                Mixer::Attention { .. } => {
+                    let rope = Rope::Axes(&axis);
+                    let win = Some((nwin, len, &win_pos[..]));
+                    self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, None, win)?;
+                    ai += 1;
+                }
+            }
+            {
+                let Workspace { q4, h, y, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                self.hc_pre(b, &hc.ffn, q4, h, y, true, true, t)?;
+            }
+            self.mlp(b, ws, l, t, HTwin::NONE)?;
+        }
+        if !w.layers.is_empty() {
+            let Workspace { q4, y, .. } = &mut *ws;
+            self.hc_post(b, q4.as_mut().expect("Qwen4 workspace"), y, t)?;
+        }
+        self.score_head_qwen4(b, ws, &last, group, targets, limit, out)
+    }
+
+    /// The PLE n-gram rows of a scoring pass's windows (`ids`, `nwin` windows of `len`) into the
+    /// score scratch: every window is looked up behind the session's n-gram context (two ids), as
+    /// if it were the only one, in one lookup over `[context, window]` segments.
+    #[allow(clippy::too_many_arguments)]
+    fn score_ple_lookup(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pc: &super::config::PleConfig,
+        ids: &[u32],
+        nwin: usize,
+        len: usize,
+        n_gdn: usize,
+    ) -> Result<()> {
+        let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        let seg = len + 2;
+        let hist_in = &s.conv[n_gdn + 1];
+        let mut ctx = vec![0f32; b.len(hist_in)];
+        b.download(hist_in, &mut ctx)?;
+        let mut seg_ids = Vec::with_capacity(nwin * seg);
+        for win in ids.chunks(len) {
+            seg_ids.extend_from_slice(&ctx[..2]);
+            seg_ids.extend(win.iter().map(|&i| f32::from_bits(i)));
+        }
+        let embed = pc.embed_dim();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        b.write_at(&mut q4.ids, 0, &seg_ids)?;
+        let Q4Bufs { ids: q_ids, score: sb, .. } = q4;
+        let shape = PleEmbedShape {
+            tokens: nwin * seg,
+            heads_per_ngram: pc.heads_per_ngram,
+            row_dim: pc.row_dim,
+            eos: pc.eos,
+            shards: pc.shards,
+            shard_rows: pc.shard_rows,
+            shard_stride: table.shard_stride,
+            rows_per_page: table.rows_per_page,
+            row_bytes: table.row_bytes,
+        };
+        let e = sized(b, &mut sb.ple_seg, nwin * seg * embed)?;
+        let hist = sized(b, &mut sb.hist, 2)?;
+        b.ple_embed(&table.table, &table.lut, &table.ctl, q_ids, 0, hist_in, hist, e, shape)?;
+        let rows = sized(b, &mut sb.ple_rows, nwin * len * embed)?;
+        b.copy2d(
+            sb.ple_seg.as_ref().expect("allocated above"),
+            rows,
+            Copy2dShape {
+                rows: nwin,
+                cols: len * embed,
+                src_offset: 2 * embed,
+                src_stride: seg * embed,
+                dst_offset: 0,
+                dst_stride: len * embed,
+            },
+        )
+    }
+
+    /// [`Self::ple_block`] of a scoring pass: the rows looked up by [`Self::score_ple_lookup`], and
+    /// the dilated convolution of every window behind the session's history (in groups of
+    /// `[history, window]` segments), which it leaves as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn score_ple_block(
+        &self,
+        b: &B,
+        s: &Session<B>,
+        ws: &mut Workspace<B>,
+        pw: &PleWeights,
+        pc: &super::config::PleConfig,
+        nwin: usize,
+        len: usize,
+        n_gdn: usize,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = self.q4();
+        let (st, hd, wide) = (q.streams, c.hidden, c.wide());
+        let t = nwin * len;
+        let embed = pc.embed_dim();
+        let hist = pc.history();
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        let Q4Bufs {
+            score: sb,
+            ple_e,
+            ple_gv,
+            ple_val,
+            xn,
+            r,
+            gate,
+            ..
+        } = q4;
+        b.copy(sb.ple_rows.as_ref().expect("score_ple_lookup ran"), 0, ple_e, 0, t * embed)?;
+        b.linear(ple_e, &w.view(&pw.key), ple_gv, t)?;
+        b.linear(ple_e, &w.view(&pw.value), ple_val, t)?;
+        b.rms_norm_groups(ple_gv, w.param(pw.norm_key), xn, t, st, hd, c.eps)?;
+        b.rms_norm_groups(r, w.param(pw.norm_query), gate, t, st, hd, c.eps)?;
+        b.ple_gate(xn, gate, ple_val, ple_gv, t, st, hd)?;
+        b.rms_norm_groups(ple_gv, w.param(pw.norm_conv), xn, t, st, hd, c.eps)?;
+        // A segment's first `hist` rows are the session's history, so each window's rows see
+        // exactly what they would after the prompt; the history rows' outputs are dropped.
+        let seg = hist + len;
+        let per = (SCORE_SEG_ROWS / seg).clamp(1, nwin);
+        let state = &s.conv[n_gdn];
+        let cin = sized(b, &mut sb.seg_in, per * seg * wide)?;
+        let cout = sized(b, &mut sb.seg_out, per * seg * wide)?;
+        let cst = sized(b, &mut sb.seg_state, hist * wide)?;
+        let dshape = |g: usize| DilatedConvShape {
+            tokens: g * seg,
+            channels: wide,
+            width: pc.conv_width,
+            dilation: pc.dilation,
+        };
+        for g0 in (0..nwin).step_by(per) {
+            let g = per.min(nwin - g0);
+            for i in 0..g {
+                b.copy(state, 0, cin, i * seg * wide, hist * wide)?;
+            }
+            b.copy2d(
+                xn,
+                cin,
+                Copy2dShape {
+                    rows: g,
+                    cols: len * wide,
+                    src_offset: g0 * len * wide,
+                    src_stride: len * wide,
+                    dst_offset: hist * wide,
+                    dst_stride: seg * wide,
+                },
+            )?;
+            b.copy(state, 0, cst, 0, hist * wide)?;
+            b.conv1d_dilated_silu(cin, w.param(pw.conv), cst, cout, dshape(g))?;
+            b.copy2d(
+                cout,
+                gate,
+                Copy2dShape {
+                    rows: g,
+                    cols: len * wide,
+                    src_offset: hist * wide,
+                    src_stride: seg * wide,
+                    dst_offset: g0 * len * wide,
+                    dst_stride: len * wide,
+                },
+            )?;
+        }
+        b.add(r, ple_gv, t * wide)?;
+        b.add(r, gate, t * wide)
+    }
+
+    /// The attention of a scoring pass after its projections (rows of `nwin` windows of `len` in
+    /// `ws`): one window at a time, each stored at cache rows `s.pos ..` and attended there
+    /// ([`Self::qsa_attend`]), outputs back in window order in `ws.attn`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+        pos: &[[u32; 3]],
+    ) -> Result<()> {
+        let mut sb = std::mem::take(&mut ws.q4.as_mut().expect("Qwen4 workspace").score);
+        let batched = if sb.no_batch || nwin == 1 {
+            Ok(false)
+        } else {
+            match self.qsa_attend_windows_batched(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len, pos) {
+                Err(Error::Unsupported(_)) => {
+                    sb.no_batch = true;
+                    Ok(false)
+                }
+                r => r,
+            }
+        };
+        let r = match batched {
+            Ok(true) => Ok(()),
+            Ok(false) => self.qsa_attend_windows_in(b, s, ws, &mut sb, qw, ai, n_attn, nwin, len, pos),
+            Err(e) => Err(e),
+        };
+        ws.q4.as_mut().expect("Qwen4 workspace").score = sb;
+        r
+    }
+
+    /// [`Self::qsa_attend_windows`] in one pass: window `w`'s rows go to cache rows
+    /// `pos0 + w * seg ..` (`seg` = the prompt's open-block rows plus the window, in whole blocks),
+    /// each window's first block starting with copies of the prompt's open-block index keys, so
+    /// window `w`'s blocks are the logical ones `w * seg / ratio` blocks on. One store, one pool
+    /// (each block rotated at its logical position), one [`Backend::qsa_select_windows`] and one
+    /// sparse attention then serve every window. `Ok(false)` when the cache cannot hold the
+    /// layout.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows_batched(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sb: &mut ScoreBufs<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+        pos: &[[u32; 3]],
+    ) -> Result<bool> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let ratio = q.qsa.ratio;
+        let pos0 = s.pos;
+        let (b0, rt) = (pos0 / ratio, pos0 % ratio);
+        let seg = (rt + len).div_ceil(ratio) * ratio;
+        let m = seg / ratio;
+        let end = b0 * ratio + nwin * seg;
+        let t = nwin * len;
+        let stored = (nwin - 1) * seg + len;
+        if end > s.capacity {
+            return Ok(false);
+        }
+        s.prepare_kv(b, pos0, end)?;
+        let (kd, id) = (c.kv_heads * c.head_dim, q.qsa.dim);
+        let kv_row = s.kv_row;
+        let kv_format = s.kv_format;
+        // The windows' rows `seg` apart (the gaps are rows nothing reads).
+        let stage = |src: &B::Buffer, dst: &mut Option<B::Buffer>, cols: usize| -> Result<()> {
+            let d = sized(b, dst, stored * cols)?;
+            b.copy2d(
+                src,
+                d,
+                Copy2dShape {
+                    rows: nwin,
+                    cols: len * cols,
+                    src_offset: 0,
+                    src_stride: len * cols,
+                    dst_offset: 0,
+                    dst_stride: seg * cols,
+                },
+            )
+        };
+        stage(&ws.kn, &mut sb.kn, kd)?;
+        stage(&ws.v, &mut sb.v, kd)?;
+        stage(&ws.q4.as_ref().expect("Qwen4 workspace").ik, &mut sb.ik, id)?;
+        fn got<X>(x: &Option<X>) -> &X {
+            x.as_ref().expect("allocated above")
+        }
+        {
+            let (kc, vc) = &mut s.kv[ai];
+            b.kv_store(
+                got(&sb.kn),
+                got(&sb.v),
+                kc,
+                vc,
+                KvStoreShape {
+                    tokens: stored,
+                    kv_heads: c.kv_heads,
+                    head_dim: c.head_dim,
+                    pos0,
+                    format: kv_format,
+                },
+            )?;
+        }
+        let raw_stride = 2 * kv_row;
+        let (pooled_off, pooled_stride) = ((ratio - 1) * raw_stride, ratio * raw_stride);
+        // Each block's rotary position: its logical first token's, a window token's own (MRoPE
+        // with an image), else the prompt's (the open block's own when the prompt gave it one).
+        let first = |wi: usize, k: usize| -> [u32; 3] {
+            let p = (b0 + k) * ratio;
+            if p >= pos0 && p - pos0 < len {
+                return pos[wi * len + p - pos0];
+            }
+            match s.q4.open_rope {
+                Some((ob, r)) if ob == b0 + k && p < pos0 => r,
+                _ => [(p as i64 + s.rope_delta).max(0) as u32; 3],
+            }
+        };
+        let firsts: Vec<[u32; 3]> = (0..nwin).flat_map(|wi| (0..m).map(move |k| (wi, k))).map(|(wi, k)| first(wi, k)).collect();
+        let blocks = nwin * m;
+        let mut tri = Vec::with_capacity(3 * blocks);
+        for a in 0..3 {
+            tri.extend(firsts.iter().map(|f| f32::from_bits(f[a])));
+        }
+        {
+            let (raw, pooled) = &mut s.kv[n_attn + ai];
+            b.store_rows_bf16(
+                got(&sb.ik),
+                raw,
+                StoreRowsShape {
+                    rows: stored,
+                    dim: id,
+                    row0: pos0,
+                    stride: raw_stride,
+                    offset: 0,
+                },
+            )?;
+            if rt > 0 {
+                // Windows 1.. start their first block with the prompt's open-block index keys
+                // (window 0 has them in place): copies doubled in scratch, then one strided copy.
+                let n = rt * kv_row;
+                b.copy(raw, b0 * ratio * kv_row, sized(b, &mut sb.tail_a, (nwin - 1) * n)?, 0, n)?;
+                sized(b, &mut sb.tail_b, (nwin - 1) * n)?;
+                let mut have = 1;
+                while have < nwin - 1 {
+                    let k = have.min(nwin - 1 - have);
+                    let (a, z) = (got(&sb.tail_a), sb.tail_b.as_mut().expect("allocated above"));
+                    b.copy(a, 0, z, 0, have * n)?;
+                    b.copy(a, 0, z, have * n, k * n)?;
+                    have += k;
+                    std::mem::swap(&mut sb.tail_a, &mut sb.tail_b);
+                }
+                b.copy2d(
+                    got(&sb.tail_a),
+                    raw,
+                    Copy2dShape {
+                        rows: nwin - 1,
+                        cols: n,
+                        src_offset: 0,
+                        src_stride: n,
+                        dst_offset: (b0 * ratio + seg) * kv_row,
+                        dst_stride: seg * kv_row,
+                    },
+                )?;
+            }
+            let bp = sized(b, &mut sb.block_pos, tri.len())?;
+            b.write_at(bp, 0, &tri)?;
+            let shape = QsaPoolShape {
+                block0: b0,
+                blocks,
+                ratio,
+                dim: id,
+                rotary_dim: c.rotary_dim,
+                theta: c.rope_theta,
+                eps: c.eps,
+                raw_offset: 0,
+                raw_stride,
+                pooled_offset: pooled_off,
+                pooled_stride,
+                bf16: true,
+                pos_delta: 0,
+                axes: 3,
+            };
+            b.qsa_pool(raw, w.param(qw.index_key_norm), Some(got(&sb.block_pos)), pooled, shape)?;
+        }
+        let sel = QsaSelectShape {
+            tokens: t,
+            heads: q.qsa.heads,
+            dim: id,
+            pos0,
+            ratio,
+            budget: q.qsa.budget,
+            pooled_offset: pooled_off,
+            pooled_stride,
+            bf16: true,
+        };
+        let scratch = sized(b, &mut sb.sel_scratch, t * ((pos0 + len) / ratio).max(1))?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        let (_, pooled) = &s.kv[n_attn + ai];
+        b.qsa_select_windows(&q4.iqn, pooled, &mut q4.sel, scratch, sel, len, seg)?;
+        let (kc, vc) = &s.kv[ai];
+        // Window w's queries reach row pos0 + w * seg + j; a first position of end - t keeps
+        // every one of them inside what its row may see, and the rows read inside the cache.
+        let shape = AttnShape {
+            tokens: t,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            pos0: end - t,
+            kv: kv_format,
+        };
+        b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attend_windows_in(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        sb: &mut ScoreBufs<B>,
+        qw: &QsaWeights,
+        ai: usize,
+        n_attn: usize,
+        nwin: usize,
+        len: usize,
+        pos: &[[u32; 3]],
+    ) -> Result<()> {
+        let (c, q) = (&self.cfg, *self.q4());
+        let pos0 = s.pos;
+        let t = nwin * len;
+        let (qd, kd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (id, iqd) = (q.qsa.dim, q.qsa.heads * q.qsa.dim);
+        if nwin > 1 {
+            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+            b.copy(&ws.qn, 0, sized(b, &mut sb.qn, t * qd)?, 0, t * qd)?;
+            b.copy(&ws.kn, 0, sized(b, &mut sb.kn, t * kd)?, 0, t * kd)?;
+            b.copy(&ws.v, 0, sized(b, &mut sb.v, t * kd)?, 0, t * kd)?;
+            b.copy(&q4.ik, 0, sized(b, &mut sb.ik, t * id)?, 0, t * id)?;
+            b.copy(&q4.iqn, 0, sized(b, &mut sb.iqn, t * iqd)?, 0, t * iqd)?;
+            sized(b, &mut sb.attn, t * qd)?;
+        }
+        fn got<X>(x: &Option<X>) -> &X {
+            x.as_ref().expect("allocated above")
+        }
+        for i in 0..nwin {
+            // Window 0's rows are in place; the others come to rows 0 .. len.
+            if i > 0 {
+                b.copy(got(&sb.qn), i * len * qd, &mut ws.qn, 0, len * qd)?;
+                b.copy(got(&sb.kn), i * len * kd, &mut ws.kn, 0, len * kd)?;
+                b.copy(got(&sb.v), i * len * kd, &mut ws.v, 0, len * kd)?;
+                let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+                b.copy(got(&sb.ik), i * len * id, &mut q4.ik, 0, len * id)?;
+                b.copy(got(&sb.iqn), i * len * iqd, &mut q4.iqn, 0, len * iqd)?;
+            }
+            self.qsa_attend(b, s, ws, qw, ai, n_attn, (len, pos0), Some(&pos[i * len..(i + 1) * len]))?;
+            if nwin > 1 {
+                b.copy(&ws.attn, 0, sb.attn.as_mut().expect("allocated above"), i * len * qd, len * qd)?;
+            }
+        }
+        if nwin > 1 {
+            b.copy(got(&sb.attn), 0, &mut ws.attn, 0, t * qd)?;
+        }
+        Ok(())
+    }
+
+    /// The scores of a scoring pass: the final mixer and head over each window's last row (`last`,
+    /// rows of the pass), into `out` at the windows of `group`.
+    #[allow(clippy::too_many_arguments)]
+    fn score_head_qwen4(
+        &self,
+        b: &B,
+        ws: &mut Workspace<B>,
+        last: &[usize],
+        group: &[usize],
+        targets: &[u32],
+        limit: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let wide = c.wide();
+        let hc = w.final_hc.as_ref().expect("Qwen4 weights have a final mixer");
+        let n = targets.len();
+        let head_rows = VERIFY_MAX.min(ws.max_tokens);
+        for (k, part) in last.chunks(head_rows).enumerate() {
+            let g = part.len();
+            {
+                let Workspace { q4, hidden, .. } = &mut *ws;
+                let q4 = q4.as_mut().expect("Qwen4 workspace");
+                for (j, &row) in part.iter().enumerate() {
+                    b.copy(&q4.r, row * wide, &mut q4.ple_gv, j * wide, wide)?;
+                }
+                let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
+                self.hc_premix(b, hc, ple_gv, None, xn, lo, gate, None, None, hidden, g)?;
+            }
+            b.linear(&ws.hidden, &w.view(&w.head), &mut ws.logits_rows, g)?;
+            let scores = b.log_softmax_gather(&ws.logits_rows, g, c.vocab, limit.min(c.vocab), targets)?;
+            for (j, row) in scores.chunks(n).enumerate() {
+                let wi = group[k * head_rows + j];
+                out[wi * n..(wi + 1) * n].copy_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::score_windows_qwen4`] one window at a time: every window runs the Qwen4 forward
     /// (hyper-connections, PLE, QSA) from the session's state, one window at a time, and the
     /// session is left as it was. A text window of up to [`VERIFY_MAX`] tokens is a verify
     /// window (its recurrences advance into scratch, the session keeps its state; a recorded step
     /// when it can be); a longer one or one carrying an image runs as a prompt chunk, the state
     /// put back from a checkpoint taken before it (kept in `sw` for the next request).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn score_windows_qwen4(
+    fn score_windows_qwen4_serial(
         &self,
         b: &B,
         s: &mut Session<B>,
@@ -1193,8 +2172,13 @@ impl<B: Backend> Qwen35Text<B> {
         }
         r?;
         ws.last_row = t - 1;
-        let Workspace { q4, hidden, .. } = &mut *ws;
-        self.q4_final_rows(b, q4.as_mut().expect("Qwen4 workspace"), hidden, t)
+        let Workspace { q4, hidden, resid, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        // MTP's stem reads the window's residual streams (see Workspace::resid).
+        if self.w.mtp.is_some() {
+            b.copy(&q4.r, 0, resid, 0, t * self.cfg.wide())?;
+        }
+        self.q4_final_rows(b, q4, hidden, t)
     }
 
     /// [`Self::commit`] of a Qwen4 model: replays the kept prefix's GDN rows and moves the PLE
@@ -1373,5 +2357,150 @@ impl<B: Backend> Qwen35Text<B> {
             None
         };
         Ok((cands, rows))
+    }
+}
+
+/// Qwen4's MTP predictor (`Qwen4MoeMTP`, llama.cpp's qwen4exp `graph_mtp`). MTP row `r` pairs the
+/// target's residual streams at cache row `r` with the token at `r + 1`:
+///
+/// ```text
+/// R_s = fc_hidden(norm_s(H_r,s)) + fc_embedding(norm(embed(x_(r+1))))   for each stream s
+/// R   = QSA layer with its hyper-connections and MoE (private K/V and index caches)
+/// draft logits = head(final_mixer(R))   // R itself feeds the next MTP step
+/// ```
+impl<B: Backend> Qwen35Text<B> {
+    /// The MTP layer's session: one QSA layer's K/V caches (bf16) and its index caches, for
+    /// `capacity` rows (rounded up to whole QSA blocks).
+    pub(super) fn q4_mtp_session(&self, b: &B, capacity: usize) -> Result<Session<B>> {
+        let c = &self.cfg;
+        let ratio = self.q4().qsa.ratio;
+        let capacity = capacity.max(1).div_ceil(ratio) * ratio;
+        let kv_format = KvFormat::Bf16;
+        kv_format.check_head_dim(c.head_dim)?;
+        let kv_len = kv_format
+            .cache_slots(capacity, c.kv_heads, c.head_dim)
+            .ok_or_else(|| Error::Config("MTP KV cache size overflows".into()))?;
+        let kv_row = c.kv_heads * kv_format.row_slots(c.head_dim);
+        self.q4_check_kv_row(kv_row)?;
+        Ok(Session {
+            pos: 0,
+            capacity,
+            rope_delta: 0,
+            kv_format,
+            // The attention layer's K/V, then its (raw, pooled) index caches (`n_attn` = 1).
+            kv: vec![
+                (b.alloc(kv_len)?, b.alloc(kv_len)?),
+                (b.alloc(kv_len)?, b.alloc(kv_len)?),
+            ],
+            kv_row,
+            conv: Vec::new(),
+            ssm: Vec::new(),
+            spec: None,
+            id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            layers: None,
+            q4: Q4Session::default(),
+            q4_spec: None,
+            paging: None,
+        })
+    }
+
+    /// `t` MTP rows at cache rows `pos0 ..`: residual rows `hidden[hidden_row0 ..]` (`[t, wide]`)
+    /// with the embedded next tokens `e` (`[t, hidden]`), through the MTP layer in `s` / `ws` (the
+    /// MTP workspace). The rows' residual streams after the layer land in `out` (`[t, wide]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn q4_mtp_rows(
+        &self,
+        b: &B,
+        m: &super::weights::MtpWeights,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        hidden: &B::Buffer,
+        hidden_row0: usize,
+        e: &B::Buffer,
+        out: &mut B::Buffer,
+        (t, pos0): (usize, usize),
+        rope: Rope<'_>,
+        positions: Option<&[[u32; 3]]>,
+    ) -> Result<()> {
+        let (c, w) = (&self.cfg, &self.w);
+        let q = *self.q4();
+        let (st, hd, wide) = (q.streams, c.hidden, c.wide());
+        let mq = m
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP weights without fc_embedding".into()))?;
+        let l = &m.layer;
+        let hc = l
+            .hc
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP layer without hyper-connections".into()))?;
+        if pos0 + t > s.capacity {
+            return Err(Error::Shape(format!(
+                "MTP rows {pos0}+{t} past capacity {}",
+                s.capacity
+            )));
+        }
+        {
+            let Workspace { q4, h, y, .. } = &mut *ws;
+            let q4 = q4.as_mut().expect("Qwen4 workspace");
+            q4.rb_mode = false;
+            q4.r_live = true;
+            q4.graph_step = false;
+            // Stem: per-stream norm and fc_hidden over the t * streams rows, then fc_embedding of
+            // the normed embedding added to every stream.
+            b.copy(hidden, hidden_row0 * wide, &mut q4.gate, 0, t * wide)?;
+            b.rms_norm_groups(&q4.gate, w.param(m.hidden_norm), &mut q4.xn, t, st, hd, c.eps)?;
+            b.linear(&q4.xn, &w.view(&m.input_projection), &mut q4.r, t * st)?;
+            b.rms_norm(e, w.param(m.embedding_norm), h, t, hd, c.eps, NormKind::Plain)?;
+            b.linear(h, &w.view(&mq.fc_embedding), y, t)?;
+            for k in 0..st {
+                b.copy2d(
+                    y,
+                    &mut q4.gate,
+                    Copy2dShape {
+                        rows: t,
+                        cols: hd,
+                        src_offset: 0,
+                        src_stride: hd,
+                        dst_offset: k * hd,
+                        dst_stride: wide,
+                    },
+                )?;
+            }
+            b.add(&mut q4.r, &q4.gate, t * wide)?;
+            self.hc_pre(b, &hc.attn, q4, h, y, false, false, t)?;
+        }
+        self.qsa_mixer(b, s, ws, &l.mixer, 0, 1, (t, pos0), rope, positions, None)?;
+        {
+            let Workspace { q4, h, y, .. } = &mut *ws;
+            self.hc_pre(b, &hc.ffn, q4.as_mut().expect("Qwen4 workspace"), h, y, true, true, t)?;
+        }
+        self.mlp(b, ws, l, t, HTwin::NONE)?;
+        let Workspace { q4, y, .. } = &mut *ws;
+        let q4 = q4.as_mut().expect("Qwen4 workspace");
+        self.hc_post(b, q4, y, t)?;
+        b.copy(&q4.r, 0, out, 0, t * wide)
+    }
+
+    /// The MTP head's final mixer of residual row `row` of `src` (`[.., wide]`) into `out`
+    /// (`[hidden]`), what the output head reads; `ws` is the MTP workspace.
+    pub(super) fn q4_mtp_head(
+        &self,
+        b: &B,
+        m: &super::weights::MtpWeights,
+        ws: &mut Workspace<B>,
+        src: &B::Buffer,
+        row: usize,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        let wide = self.cfg.wide();
+        let mq = m
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Config("Qwen4 MTP weights without a final mixer".into()))?;
+        let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+        b.copy(src, row * wide, &mut q4.ple_gv, 0, wide)?;
+        let Q4Bufs { ple_gv, xn, lo, gate, .. } = q4;
+        self.hc_premix(b, &mq.final_hc, ple_gv, None, xn, lo, gate, None, None, out, 1)
     }
 }

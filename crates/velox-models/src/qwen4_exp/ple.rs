@@ -32,8 +32,16 @@ impl PleTable {
                 cfg.row_dim
             )));
         }
-        let ty = GgmlType::from_gguf_id(t.ggml_type)
-            .ok_or_else(|| Error::Unsupported(format!("PLE table of ggml type {}", t.ggml_type)))?;
+        // GGML blocks (Flash-Next's Q8_0), or plain BF16 / F32 (Qwen4-35B-A3B's BF16 table).
+        let (format, row_bytes) = match t.ggml_type {
+            0 => (WeightFormat::F32, 4 * k as usize),
+            30 => (WeightFormat::Bf16, 2 * k as usize),
+            id => {
+                let ty = GgmlType::from_gguf_id(id)
+                    .ok_or_else(|| Error::Unsupported(format!("PLE table of ggml type {id}")))?;
+                (WeightFormat::Ggml(ty), ty.row_bytes(k as usize))
+            }
+        };
         let need = (0..cfg.heads())
             .map(|h| cfg.offsets[h] + cfg.vocab_sizes[h])
             .max()
@@ -50,8 +58,8 @@ impl PleTable {
             file,
             offset: t.offset,
             rows,
-            row_bytes: ty.row_bytes(k as usize),
-            format: WeightFormat::Ggml(ty),
+            row_bytes,
+            format,
             cfg: cfg.clone(),
         })
     }
