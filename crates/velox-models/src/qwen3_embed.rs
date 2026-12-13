@@ -313,6 +313,8 @@ impl<B: Backend> Qwen3Embed<B> {
             parked.push(i);
         }
         self.parked = parked;
+        // Small matrices came from the allocator's pool, which would keep them: back to the driver.
+        b.release_unused_memory()?;
         Ok(freed)
     }
 
