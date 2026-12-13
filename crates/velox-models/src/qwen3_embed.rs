@@ -173,6 +173,11 @@ pub struct Qwen3Embed<B: Backend> {
     pub bytes: u64,
     pub host_bytes: u64,
     ws: Mutex<Option<EmbedWs<B>>>,
+    /// While parked ([`Self::park`]): the weight matrices moved to system RAM, by parent index.
+    parked: Vec<usize>,
+    /// Pinned copies of the device matrices kept across [`Self::unpark`], so parking again moves
+    /// no data.
+    host_copies: Vec<Option<B::Buffer>>,
 }
 
 impl<B: Backend> Qwen3Embed<B> {
@@ -260,7 +265,72 @@ impl<B: Backend> Qwen3Embed<B> {
             bytes: bytes + norm_bytes as u64,
             host_bytes,
             ws: Mutex::new(None),
+            parked: Vec::new(),
+            host_copies: Vec::new(),
         })
+    }
+
+    /// Whether the weight matrices are in system RAM ([`Self::park`]).
+    pub fn is_parked(&self) -> bool {
+        !self.parked.is_empty()
+    }
+
+    /// Moves the weight matrices in device memory to pinned system RAM the device can read
+    /// ([`Backend::alloc_host`]) and frees their device memory; returns the bytes freed. The first
+    /// call copies them out; later ones reuse the copies [`Self::unpark`] kept. A parked model
+    /// still runs (reading its weights over PCIe), but callers [`Self::unpark`] it first.
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        if self.is_parked() {
+            return Ok(0);
+        }
+        if self.host_copies.len() != self.parents.len() {
+            self.host_copies = (0..self.parents.len()).map(|_| None).collect();
+        }
+        b.synchronize()?;
+        let mut freed = 0u64;
+        let mut parked = Vec::new();
+        for i in 0..self.parents.len() {
+            if b.host_bytes(&self.parents[i]).is_some() {
+                continue; // already in system RAM (the token embedding)
+            }
+            let len = b.len(&self.parents[i]);
+            let host = match self.host_copies[i].take() {
+                Some(h) => h,
+                None => {
+                    let mut h = b.alloc_host(len)?;
+                    if b.host_bytes(&h).is_none() {
+                        return Err(Error::Unsupported("park: no pinned system memory".into()));
+                    }
+                    b.copy(&self.parents[i], 0, &mut h, 0, len)?;
+                    h
+                }
+            };
+            let dev = std::mem::replace(&mut self.parents[i], host);
+            // The copy has read it before it goes.
+            b.synchronize()?;
+            drop(dev);
+            freed += 4 * len as u64;
+            parked.push(i);
+        }
+        self.parked = parked;
+        // Small matrices came from the allocator's pool, which would keep them: back to the driver.
+        b.release_unused_memory()?;
+        Ok(freed)
+    }
+
+    /// Brings parked weight matrices back to device memory (keeping their pinned copies for the
+    /// next [`Self::park`]); returns the bytes allocated.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        let mut bytes = 0u64;
+        for i in std::mem::take(&mut self.parked) {
+            let len = b.len(&self.parents[i]);
+            let mut dev = b.alloc(len)?;
+            b.copy(&self.parents[i], 0, &mut dev, 0, len)?;
+            self.host_copies[i] = Some(std::mem::replace(&mut self.parents[i], dev));
+            bytes += 4 * len as u64;
+        }
+        b.synchronize()?;
+        Ok(bytes)
     }
 
     fn view(&self, d: &WDesc) -> WeightView<'_, B::Buffer> {
