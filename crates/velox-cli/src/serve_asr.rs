@@ -311,6 +311,14 @@ fn anchor(draft: &[u32], ids: &[u32], from: usize) -> Option<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Parks the ASR weights (see `Qwen3Asr::park`) and drops the graphs that read them.
+fn park<B: Backend>(b: &B, m: &mut Qwen3Asr<B>, why: &str) {
+    match m.park(b).and_then(|n| b.forget_graphs().map(|_| n)) {
+        Ok(n) => eprintln!("[side] asr to system RAM {why} ({:.2} GB of device memory free)", n as f64 / 1e9),
+        Err(e) => eprintln!("[side] asr park failed: {e}"),
+    }
+}
+
 fn engine<B: Backend>(
     b: &B,
     text: &std::path::Path,
@@ -324,7 +332,12 @@ fn engine<B: Backend>(
 ) -> Result<()> {
     b.bind_thread()?;
     let t0 = Instant::now();
-    let m = Qwen3Asr::load(b, text, mmproj)?;
+    let mut m = Qwen3Asr::load(b, text, mmproj)?;
+    // VELOX_SIDE_PARK_IDLE_S: the weights wait in system RAM (parked once warmed up, before the
+    // chat model sizes its memory) and come back on the first request; idle that long, they go
+    // back.
+    let park_idle = velox_engine::side_park_idle();
+    let mut last_use = Instant::now();
     let mut bw = BatchWorkspace::new(b, &m)?;
     let mut pool = KvPool::new(b, &m.cfg, kv_rows, kv_format)?;
     eprintln!(
@@ -382,9 +395,23 @@ fn engine<B: Backend>(
             if phases && serving {
                 ph.report();
             }
-            match rx.recv() {
-                Ok(j) => waiting.push_back(j),
-                Err(_) => return Ok(()),
+            let got = match park_idle.filter(|_| serving && !m.is_parked()) {
+                Some(idle) => {
+                    let left = (last_use + idle).saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(left) {
+                        Ok(j) => Some(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            park(b, &mut m, &format!("unused for {} s", idle.as_secs()));
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+                None => rx.recv().ok(),
+            };
+            match got {
+                Some(j) => waiting.push_back(j),
+                None => return Ok(()),
             }
         }
         loop {
@@ -395,6 +422,21 @@ fn engine<B: Backend>(
                     return Ok(())
                 }
                 Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if !waiting.is_empty() || !active.is_empty() {
+            last_use = Instant::now();
+            if m.is_parked() && serving {
+                let t = Instant::now();
+                match m.unpark(b).and_then(|n| b.forget_graphs().map(|_| n)) {
+                    Ok(n) => eprintln!(
+                        "[side] asr back in device memory ({:.2} GB) in {:.1} ms",
+                        n as f64 / 1e9,
+                        t.elapsed().as_secs_f64() * 1e3
+                    ),
+                    // Still runs, reading its weights from system RAM.
+                    Err(e) => eprintln!("[side] asr stays in system RAM: {e}"),
+                }
             }
         }
         // Admit by priority, then arrival, while the batch and the pool have room: one encoder pass
@@ -465,6 +507,9 @@ fn engine<B: Backend>(
             if !serving && warm_left == 0 && waiting.is_empty() {
                 serving = true;
                 eprintln!("warmed up in {:.1?}", t_warm.elapsed());
+                if park_idle.is_some() {
+                    park(b, &mut m, "until used");
+                }
                 let _ = ready.send(Ok(()));
             }
             continue;
@@ -518,6 +563,9 @@ fn engine<B: Backend>(
         if !serving && warm_left == 0 {
             serving = true;
             eprintln!("warmed up in {:.1?}", t_warm.elapsed());
+            if park_idle.is_some() {
+                park(b, &mut m, "until used");
+            }
             let _ = ready.send(Ok(()));
         }
         if steps % 5000 == 0 {
