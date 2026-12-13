@@ -1205,6 +1205,42 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.conv1d_dilated_silu(x, weight, state, out, s)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn ple_mix(
+        &self,
+        key_gv: &mut B::Buffer,
+        r: &B::Buffer,
+        value: &B::Buffer,
+        norm_key: &B::Buffer,
+        norm_query: &B::Buffer,
+        norm_conv: &B::Buffer,
+        xn: &mut B::Buffer,
+        q_scratch: &mut B::Buffer,
+        rows: usize,
+        streams: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.time("ple_mix", || {
+            self.inner.ple_mix(
+                key_gv, r, value, norm_key, norm_query, norm_conv, xn, q_scratch, rows, streams, dim, eps,
+            )
+        })
+    }
+    fn conv1d_dilated_silu_add(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        state: &mut B::Buffer,
+        r: &mut B::Buffer,
+        gv: &B::Buffer,
+        conv: &mut B::Buffer,
+        s: DilatedConvShape,
+    ) -> Result<()> {
+        self.time("conv1d_dilated_silu_add", || {
+            self.inner.conv1d_dilated_silu_add(x, weight, state, r, gv, conv, s)
+        })
+    }
     fn prev_gate(
         &self,
         packed: &Self::Buffer,

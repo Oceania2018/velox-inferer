@@ -1669,6 +1669,39 @@ pub trait CudaKernels: Send + Sync {
         portable::conv1d_dilated_silu(x, weight, state, out, shape)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ple_mix(
+        &self,
+        key_gv: &mut CudaBuffer,
+        r: &CudaBuffer,
+        value: &CudaBuffer,
+        norm_key: &CudaBuffer,
+        norm_query: &CudaBuffer,
+        norm_conv: &CudaBuffer,
+        xn: &mut CudaBuffer,
+        q_scratch: &mut CudaBuffer,
+        rows: usize,
+        streams: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        portable::ple_mix(
+            key_gv, r, value, norm_key, norm_query, norm_conv, xn, q_scratch, rows, streams, dim, eps,
+        )
+    }
+
+    fn conv1d_dilated_silu_add(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        state: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        gv: &CudaBuffer,
+        shape: DilatedConvShape,
+    ) -> Result<()> {
+        portable::conv1d_dilated_silu_add(x, weight, state, r, gv, shape)
+    }
+
     fn sigmoid_scale_rows(
         &self,
         x: &mut CudaBuffer,
@@ -3434,6 +3467,58 @@ impl Backend for CudaBackend {
         self.staged("conv1d_dilated_silu", || {
             self.kernels
                 .conv1d_dilated_silu(x, weight, state, out, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_mix(
+        &self,
+        key_gv: &mut CudaBuffer,
+        r: &CudaBuffer,
+        value: &CudaBuffer,
+        norm_key: &CudaBuffer,
+        norm_query: &CudaBuffer,
+        norm_conv: &CudaBuffer,
+        xn: &mut CudaBuffer,
+        q_scratch: &mut CudaBuffer,
+        rows: usize,
+        streams: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        check::ple_mix(
+            key_gv.len,
+            r.len,
+            value.len,
+            [norm_key.len, norm_query.len, norm_conv.len],
+            xn.len,
+            q_scratch.len,
+            rows,
+            streams,
+            dim,
+        )?;
+        self.timed("ple_mix", || {
+            self.kernels.ple_mix(
+                key_gv, r, value, norm_key, norm_query, norm_conv, xn, q_scratch, rows, streams, dim, eps,
+            )
+        })
+    }
+
+    fn conv1d_dilated_silu_add(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        state: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        gv: &CudaBuffer,
+        conv: &mut CudaBuffer,
+        shape: DilatedConvShape,
+    ) -> Result<()> {
+        check::conv1d_dilated(x.len, weight.len, state.len, conv.len, &shape)?;
+        check::elementwise("conv1d_dilated_silu_add", &[r.len, gv.len], shape.tokens * shape.channels)?;
+        // Stages its state for graph steps: runs (to stage) in replays too.
+        self.staged("conv1d_dilated_silu_add", || {
+            self.kernels.conv1d_dilated_silu_add(x, weight, state, r, gv, shape)
         })
     }
 
