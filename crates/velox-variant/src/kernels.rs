@@ -1117,11 +1117,12 @@ fn linears_a4() -> bool {
 /// prefill widths, where the quantization is a pass of its own over x).
 const A8_SHARED_MIN_M: usize = 64;
 
-/// `VELOX_GDN_BF16=1`: the bf16 GDN prefill path ([`velox_core::Backend::gdn_bf16`]): qkv, z and the
-/// recurrence's output stored as bf16. A precision change (off by default).
+/// The bf16 GDN prefill path ([`velox_core::Backend::gdn_bf16`]): qkv, z and the recurrence's
+/// output stored as bf16, as ninfer stores them. A precision change, on by default since CUA replay
+/// matched f32 (3 + 3 runs: points hit 173/214 both); `VELOX_GDN_BF16=0` keeps them f32.
 fn gdn_bf16_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VELOX_GDN_BF16").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VELOX_GDN_BF16").map_or(true, |v| v != "0"))
 }
 
 /// Fused NVFP4 / FP8 SwiGLU from here (rtx5090_gemm.cu's prefill tiles start above 64 rows).
