@@ -1927,6 +1927,12 @@ pub trait Backend {
     fn alloc_host(&self, len: usize) -> Result<Self::Buffer> {
         self.alloc(len)
     }
+    /// Drops every recorded graph of this backend instance, so the next run of each step records
+    /// again: for buffers a recorded step reads that have moved (a parked model back in device
+    /// memory). Backends without graphs do nothing.
+    fn forget_graphs(&self) -> Result<()> {
+        Ok(())
+    }
     /// Prepares `bytes` of [`Self::alloc_host`] storage ahead of use, so later allocations up to
     /// that much do not pin memory (slow: see [`HostAlloc`]). Returns the bytes it prepared;
     /// backends without pinned memory prepare nothing.

@@ -655,12 +655,14 @@ fn exclude_top_from(v: Option<usize>) -> usize {
 }
 
 /// Candidates the chat model grades for a `reason` question on the text route: the text
-/// reranker's best (`VELOX_TEXT_REASON_TOP`, default 32, at most 512; operators only).
+/// reranker's best (`VELOX_TEXT_REASON_TOP`, default 32, at most 512; operators only). 0: the
+/// reranker alone, its probability unverified (as `VELOX_TEXT_EXCLUDE_TOP` 0), for a chat model
+/// that judges reasons worse than the reranker ranks them.
 pub fn text_reason_top() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         env_parse("VELOX_TEXT_REASON_TOP")
-            .filter(|n: &usize| (1..=systemone::MAX_RANK_CANDIDATES).contains(n))
+            .filter(|n: &usize| *n <= systemone::MAX_RANK_CANDIDATES)
             .unwrap_or(32)
     })
 }

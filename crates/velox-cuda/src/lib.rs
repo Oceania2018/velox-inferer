@@ -2819,6 +2819,22 @@ impl Backend for CudaBackend {
             })
     }
 
+    fn forget_graphs(&self) -> Result<()> {
+        let Some(graphs) = &self.graphs else {
+            return Ok(());
+        };
+        let mut g = graphs
+            .lock()
+            .map_err(|_| Error::Backend("graph keys poisoned".into()))?;
+        let steps: Vec<u64> = g.steps.keys().copied().collect();
+        for s in steps {
+            g.release(s)?;
+        }
+        g.seen.clear();
+        g.recorded.clear();
+        Ok(())
+    }
+
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         let Some(graphs) = &self.graphs else {
             return f();
