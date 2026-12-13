@@ -257,8 +257,12 @@ VELOX_API int velox_4090_linear_a16_fp8(const float* x, int m, const uint8_t* w,
     const A16Args a{x, w, parent_rows, row_begin, rows, m, static_cast<int>(k), y};
     // Shapes measured on RTX 5090 (bench-linear --format fp8): 16 warps over two row groups and eight
     // K slices up to 16 tokens; wider batches trade K slices for row groups so stages fit.
-    if (m <= 8) return launch_tile<8, 2, 8, 3>(a);
-    if (m <= 16) return launch_tile<16, 2, 8, 3>(a);
+    // The 8 / 16-token tiles take K in 512-wide stages; K = 256 x odd (allowed above) runs the
+    // 32-token tile (256-wide stages) instead. Callers block wider batches by 64 rows, so a 65-80
+    // token prefill reaches this with a 1-16 row tail and must not be refused.
+    const bool slices8 = k % TileGeo<16, 2, 8, 3>::BK == 0;
+    if (m <= 8 && slices8) return launch_tile<8, 2, 8, 3>(a);
+    if (m <= 16 && slices8) return launch_tile<16, 2, 8, 3>(a);
     if (m <= 32) return launch_tile<32, 4, 4, 3>(a);
     return launch_tile<64, 4, 2, 3>(a);
 }
