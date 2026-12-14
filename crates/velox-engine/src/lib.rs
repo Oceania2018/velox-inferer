@@ -921,7 +921,7 @@ impl Preamble {
 /// tool calls (Qwen3.x) never contain `<parameter=`; for them nothing changes.
 #[derive(Debug, Default)]
 struct ParamOrder {
-    /// (function name, [(parameter, its token ids after `<parameter=`)]).
+    /// (function name, [(parameter, its token ids after `<parameter=`, closing `>` included)]).
     fns: Vec<(String, Vec<(String, Vec<u32>)>)>,
 }
 
@@ -957,11 +957,19 @@ impl ParamOrder {
             };
             let mut names = Vec::new();
             for p in required {
-                // The name's ids as the tokenizer splits it after the tag.
-                let full = fe.encode(&format!("{PARAM_OPEN}{p}")).ok()?;
+                // The name's ids as the tokenizer splits it after the tag, AND the `>` that closes
+                // it. Forcing the name alone left the model free to keep writing it: on
+                // qwen3.8-27b a zoom_in(target, at) call that meant `at` came back as
+                // `target_rect` or `target name="at"`, so `at` never appeared (autoplay runs
+                // mxnffrq5-4llwfs, mxnf35xj-sq43gp: "zoom_in() named no target").
+                let full = fe.encode(&format!("{PARAM_OPEN}{p}>")).ok()?;
                 let ids = match full.strip_prefix(open.as_slice()) {
                     Some(rest) if !rest.is_empty() => rest.to_vec(),
-                    _ => fe.encode(p).ok()?,
+                    _ => {
+                        let mut ids = fe.encode(p).ok()?;
+                        ids.extend(fe.encode(">").ok()?);
+                        ids
+                    }
                 };
                 names.push((p.to_string(), ids));
             }
@@ -6113,8 +6121,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The closing `>` of a forced parameter name, in [`param_walk`]'s orders.
+    const CLOSE: u32 = 99;
+
     /// Feeds `pieces` to a [`ParamState`] as one token each (id = index + 1000). A steered token
-    /// is committed instead, and observed as its parameter name, as the engine decodes it.
+    /// is committed instead, and observed as the engine decodes it: its parameter name, or `>`.
     fn param_walk(order: &ParamOrder, pieces: &[&str]) -> Vec<u32> {
         let mut st = ParamState::default();
         let mut out = Vec::new();
@@ -6124,8 +6135,9 @@ mod tests {
                 .fns
                 .iter()
                 .flat_map(|(_, ps)| ps)
-                .find(|(_, ids)| ids == &[t]);
-            st.observe(order, t, name.map_or(*p, |(n, _)| n.as_str()));
+                .find(|(_, ids)| ids[0] == t);
+            let text = if t == CLOSE { ">" } else { name.map_or(*p, |(n, _)| n.as_str()) };
+            st.observe(order, t, text);
             out.push(t);
         }
         out
@@ -6137,9 +6149,9 @@ mod tests {
             fns: vec![(
                 "click".into(),
                 vec![
-                    ("visible".into(), vec![7]),
-                    ("type".into(), vec![8]),
-                    ("at".into(), vec![9]),
+                    ("visible".into(), vec![7, CLOSE]),
+                    ("type".into(), vec![8, CLOSE]),
+                    ("at".into(), vec![9, CLOSE]),
                 ],
             )],
         };
@@ -6169,11 +6181,43 @@ mod tests {
         ];
         let out = param_walk(&order, &pieces);
         assert_eq!((out[4], out[10], out[16]), (7, 8, 9));
-        // Everything else is the model's own token.
-        assert_eq!(out[5], 1005);
+        // The `>` after each forced name is forced too; everything else is the model's own token.
+        assert_eq!((out[5], out[11], out[17]), (CLOSE, CLOSE, CLOSE));
+        assert_eq!(out[6], 1006);
         // A function outside the order is left alone.
         let other = ["<function=type_text>", "<parameter=", "text", ">"];
         assert_eq!(param_walk(&order, &other)[2], 1002);
+    }
+
+    #[test]
+    fn a_forced_name_cannot_be_written_on() {
+        // zoom_in(target, at) on qwen3.8-27b: the model meant `at`, the name was forced to
+        // `target`, and the model kept writing it — `target_rect`, `target name="at"` — so `at`
+        // never appeared. The `>` is forced right after the name, and the next name is `at`.
+        let order = ParamOrder {
+            fns: vec![(
+                "zoom_in".into(),
+                vec![("target".into(), vec![7, CLOSE]), ("at".into(), vec![9, CLOSE])],
+            )],
+        };
+        let pieces = [
+            "<function=zoom_in>",
+            "\n",
+            "<parameter=",
+            "at",
+            "_rect",
+            "text",
+            "</parameter>",
+            "\n",
+            "<parameter=",
+            "target",
+            ">",
+            "[870, 60]",
+            "</parameter>",
+        ];
+        let out = param_walk(&order, &pieces);
+        assert_eq!((out[3], out[4]), (7, CLOSE));
+        assert_eq!((out[9], out[10]), (9, CLOSE));
     }
 
     #[test]
