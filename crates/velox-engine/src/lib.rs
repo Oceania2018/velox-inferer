@@ -917,8 +917,9 @@ impl Preamble {
 /// Parameter order inside Qwen XML tool calls (`<function=F>` `<parameter=P>` ...): once the model
 /// opens a parameter, its name is the first of F's required parameters (schema order) not yet
 /// written. Qwen4 otherwise picks its own order (`at` before `visible` / `type` in a click), so
-/// a schema that asks for a judgement before the coordinates got the coordinates first. JSON
-/// tool calls (Qwen3.x) never contain `<parameter=`; for them nothing changes.
+/// a schema that asks for a judgement before the coordinates got the coordinates first. Only
+/// Qwen4 requests are steered: Qwen3.8 writes the same XML, but a forced name there carried the
+/// value the model had planned for another parameter (see the `param_order` field's setup).
 #[derive(Debug, Default)]
 struct ParamOrder {
     /// (function name, [(parameter, its token ids after `<parameter=`, closing `>` included)]).
@@ -5898,7 +5899,17 @@ where
                 queued: Instant::now(),
                 score: None,
                 preamble,
-                param_order: ParamOrder::from_tools(&core_.fe, tools.as_ref())
+                // Qwen4 only. Forcing the order changes what the model writes, not just where:
+                // qwen3.8-27b plans `at` first in zoom_in(target, at), and with the name forced to
+                // `target` it writes the coordinates there and closes the call without `at`
+                // (4 of 12 replays on :8010 after #211; autoplay "zoom_in() named no target").
+                param_order: core_
+                    .model
+                    .cfg
+                    .qwen4
+                    .is_some()
+                    .then(|| ParamOrder::from_tools(&core_.fe, tools.as_ref()))
+                    .flatten()
                     .map(std::sync::Arc::new),
                 // An unknown or lapsed token is not an error: the request then runs normally.
                 slot: req
