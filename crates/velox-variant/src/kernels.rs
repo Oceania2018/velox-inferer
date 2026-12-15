@@ -3,13 +3,129 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    HcCombineIn, HcPreShape, LinearDst, NormKind, WeightView,
+    HcCombineIn, HcPreShape, KvStoreShape, LinearDst, NormKind, QsaPoolShape, QsaSelectShape,
+    WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
 use velox_cuda::{graph_mode, portable, status, CudaBuffer, CudaKernels, GraphMode};
 
 extern "C" {
+    fn velox_4090_hc_lo(
+        r: *mut f32,
+        norm: *const f32,
+        down: *const u8,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_4090_hc_mix_up(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+    ) -> i32;
+    fn velox_4090_qsa_pool(
+        raw: *const f32,
+        weight: *const f32,
+        positions: *const f32,
+        pooled: *mut f32,
+        block0: i32,
+        blocks: i32,
+        ratio: i32,
+        dim: i32,
+        rotary_dim: i32,
+        theta: f32,
+        eps: f32,
+        raw_offset: i64,
+        raw_stride: i64,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        pos_delta: i64,
+        axes: i32,
+        params: *const i64,
+        capturing: i32,
+    ) -> i32;
+    fn velox_4090_qsa_select(
+        q: *const f32,
+        pooled: *const f32,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        grid_blocks: i32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_4090_kv_store_nvfp4(
+        k: *const f32,
+        v: *const f32,
+        k_cache: *mut u8,
+        v_cache: *mut u8,
+        tokens: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i64,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_4090_attention_sparse_verify_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_4090_attention_sparse_verify_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
     fn velox_4090_hc_premix(
         r: *mut f32,
         gain: *const f32,
@@ -558,7 +674,7 @@ fn fp8_pv(s: &AttnShape) -> bool {
 
 /// From this many tokens (prefill chunks) attention_sparse over an FP8 or NVFP4 cache with head_dim
 /// 256 and 8 query heads per KV head (Qwen4's QSA layers) takes the tensor-core kernel of
-/// rtx4090_sparse_attn.cu; decode and verify widths keep the portable kernels.
+/// rtx4090_sparse_attn.cu; decode and verify widths: `sparse_verify`.
 const SPARSE_MMA_MIN_TOKENS: usize = 32;
 
 fn sparse_mma(s: &AttnShape) -> bool {
@@ -567,6 +683,67 @@ fn sparse_mma(s: &AttnShape) -> bool {
         && s.heads == 8 * s.kv_heads
         && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
         && s.kv_len() <= i32::MAX as usize
+}
+
+/// `VELOX_NO_HC_DECODE=1`: the portable hyper-connection kernels at decode / verify widths (A/B).
+fn hc_decode_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_DECODE").is_none())
+}
+
+/// `VELOX_NO_QSA_DECODE=1`: the portable QSA pool, select, sparse attention and NVFP4 kv_store at
+/// decode / verify widths instead of rtx4090_qsa.cu (A/B).
+fn qsa_decode_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_QSA_DECODE").is_none())
+}
+
+/// Below `SPARSE_MMA_MIN_TOKENS` (decode, speculative verify) the same shapes take the f32 kernel of
+/// rtx4090_qsa.cu (AttnPrecision::Exact).
+fn sparse_verify(s: &AttnShape) -> bool {
+    qsa_decode_on()
+        && sparse_kv(s)
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (1..SPARSE_MMA_MIN_TOKENS).contains(&s.tokens)
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// velox_4090_attention_sparse_verify_{fp8,nvfp4}.
+type VerifySparseFn = unsafe extern "C" fn(
+    *const f32,
+    *const u8,
+    *const u8,
+    *const f32,
+    i32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    f32,
+    *const i64,
+) -> i32;
+
+const QSA_VERIFY_MAX_TOKENS: usize = 16;
+/// Blocks the radix select keeps in registers (32 per thread of a 1024-thread CTA).
+const QSA_VERIFY_MAX_BLOCKS: usize = 32 * 1024;
+
+/// qsa_select at decode / verify widths for Qwen4-35B-A3B's indexer (4 heads of 128 channels over
+/// a bf16 pooled cache whose rows are 16-byte aligned); `blocks` bounds the blocks of the call (in
+/// a graph step: of every replay of the recording).
+fn qsa_verify(s: &QsaSelectShape, blocks: usize) -> bool {
+    qsa_decode_on()
+        && (1..=QSA_VERIFY_MAX_TOKENS).contains(&s.tokens)
+        && s.heads == 4
+        && s.dim == 128
+        && s.bf16
+        && s.pooled_offset % 8 == 0
+        && s.pooled_stride % 8 == 0
+        && s.ratio >= 1
+        && s.budget >= s.ratio
+        && blocks <= QSA_VERIFY_MAX_BLOCKS
 }
 
 /// FP8 caches always; NVFP4 unless VELOX_QSA_NVFP4=0 (back to the portable kernel).
@@ -1573,6 +1750,273 @@ impl CudaKernels for Rtx4090Kernels {
         self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
     }
 
+    /// [`velox_core::Backend::hc_lo`]: the tensor-core kernels (write-back folded in) for FP8-row
+    /// down and bf16 inject rows at decode / verify widths; otherwise the trait's path.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_lo(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let inject_ok = inject
+            .as_ref()
+            .is_none_or(|(w, _)| w.format == WeightFormat::Bf16);
+        if hc_decode_on() && down.format == WeightFormat::Fp8RowBf16 && inject_ok {
+            let (injw, irow0, irows, inj) = match inject.as_mut() {
+                Some((w, inj)) => (
+                    w.buf.as_ptr().cast::<u8>(),
+                    w.row_begin as i64,
+                    to_i32("inject rows", w.rows)?,
+                    inj.as_mut_ptr(),
+                ),
+                None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            };
+            let (y, injp, ld, col) = match combine {
+                Some(c) => (
+                    c.y.as_ptr(),
+                    c.inject.as_ptr(),
+                    to_i32("inject_ld", c.inject_ld)?,
+                    to_i32("inject_col", c.inject_col)?,
+                ),
+                None => (std::ptr::null(), std::ptr::null(), 0, 0),
+            };
+            // SAFETY: extents validated by CudaBackend (check::hc_lo); the kernel reads the
+            // weight views' rows only.
+            let code = unsafe {
+                velox_4090_hc_lo(
+                    r.as_mut_ptr(),
+                    norm.as_ptr(),
+                    down.buf.as_ptr().cast(),
+                    down.parent_rows as i64,
+                    down.row_begin as i64,
+                    to_i32("down rows", down.rows)?,
+                    injw,
+                    irow0,
+                    irows,
+                    y,
+                    injp,
+                    ld,
+                    col,
+                    xn.as_mut_ptr(),
+                    lo.as_mut_ptr(),
+                    inj,
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    shape.eps,
+                )
+            };
+            match status(code, "rtx4090 hc_lo") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        // The trait's default: the portable fused kernel, or the ops through this card's linears.
+        if let Some(c) = combine {
+            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
+        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
+            return Ok(());
+        }
+        let t = shape.rows;
+        self.rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        self.linear(xn, down, lo, t)?;
+        self.silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            self.linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+
+    /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
+    /// verify widths (`gate` untouched); otherwise the trait's path.
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if hc_decode_on() && up.format == WeightFormat::Fp8RowBf16 {
+            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
+            let code = unsafe {
+                velox_4090_hc_mix_up(
+                    xn.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                )
+            };
+            match status(code, "rtx4090 hc_mix_up") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
+            return Ok(());
+        }
+        self.linear(lo, up, gate, shape.rows)?;
+        self.hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
+    }
+
+    fn kv_store(
+        &self,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        k_cache: &mut CudaBuffer,
+        v_cache: &mut CudaBuffer,
+        s: KvStoreShape,
+    ) -> Result<()> {
+        if s.format != KvFormat::Nvfp4 || s.head_dim != 256 || s.kv_heads != 2 || !qsa_decode_on() {
+            return portable::kv_store(k, v, k_cache, v_cache, s);
+        }
+        velox_core::check::kv_store(k.len(), v.len(), k_cache.len(), v_cache.len(), &s)?;
+        let Some(params) = portable::graph_params(&[
+            s.pos0 as i64,
+            k_cache.as_ptr() as i64,
+            v_cache.as_ptr() as i64,
+        ])?
+        else {
+            return Ok(());
+        };
+        // SAFETY: buffer extents validated above.
+        status(
+            unsafe {
+                velox_4090_kv_store_nvfp4(
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    k_cache.as_mut_ptr().cast(),
+                    v_cache.as_mut_ptr().cast(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("kv_heads", s.kv_heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    s.pos0 as i64,
+                    velox_core::kv::hadamard_norm(s.head_dim),
+                    params,
+                )
+            },
+            "rtx4090 kv_store (nvfp4)",
+        )
+    }
+
+    fn qsa_pool(
+        &self,
+        raw: &CudaBuffer,
+        weight: &CudaBuffer,
+        positions: Option<&CudaBuffer>,
+        pooled: &mut CudaBuffer,
+        s: QsaPoolShape,
+    ) -> Result<()> {
+        // rtx4090_qsa.cu: the portable bf16 kernel with its f64 pow per pair from a table.
+        if !qsa_decode_on() || !s.bf16 || s.dim > 1024 || s.rotary_dim / 2 > 512 {
+            return portable::qsa_pool(raw, weight, positions, pooled, s);
+        }
+        to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
+        let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
+        // Graph steps stage what the portable kernel stages: the first block, the block count (0
+        // included), the caches and the positions.
+        let Some(params) = portable::graph_params(&[
+            s.block0 as i64,
+            raw.as_ptr() as i64,
+            pooled.as_ptr() as i64,
+            s.pos_delta,
+            pos as i64,
+            s.blocks as i64,
+        ])?
+        else {
+            return Ok(());
+        };
+        // SAFETY: extents validated by CudaBackend (check::qsa_pool).
+        status(
+            unsafe {
+                velox_4090_qsa_pool(
+                    raw.as_ptr(),
+                    weight.as_ptr(),
+                    pos,
+                    pooled.as_mut_ptr(),
+                    s.block0 as i32,
+                    to_i32("blocks", s.blocks)?,
+                    to_i32("ratio", s.ratio)?,
+                    to_i32("dim", s.dim)?,
+                    to_i32("rotary_dim", s.rotary_dim)?,
+                    s.theta,
+                    s.eps,
+                    s.raw_offset as i64,
+                    s.raw_stride as i64,
+                    s.pooled_offset as i64,
+                    s.pooled_stride as i64,
+                    i32::from(s.bf16),
+                    s.pos_delta,
+                    to_i32("axes", s.axes.max(1))?,
+                    params,
+                    i32::from(graph_mode() != GraphMode::None),
+                )
+            },
+            "rtx4090 qsa_pool",
+        )
+    }
+
+    fn qsa_select(
+        &self,
+        q: &CudaBuffer,
+        pooled: &CudaBuffer,
+        sel: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        s: QsaSelectShape,
+    ) -> Result<()> {
+        // Graph steps size the grids for the step's KV bucket and read the position (hence the
+        // block count) from the staged values, as the portable kernels do.
+        let grid_blocks = match graph_mode() {
+            GraphMode::None => s.complete_blocks(s.tokens - 1),
+            _ => portable::kv_grid(s.pos0 + s.tokens) / s.ratio,
+        };
+        if !qsa_verify(&s, grid_blocks) {
+            return portable::qsa_select(q, pooled, sel, scratch, s);
+        }
+        to_i32("positions", s.pos0 + s.tokens)?;
+        let Some(params) = portable::graph_params(&[s.pos0 as i64, pooled.as_ptr() as i64])? else {
+            return Ok(());
+        };
+        // SAFETY: extents validated by CudaBackend (check::qsa_select).
+        status(
+            unsafe {
+                velox_4090_qsa_select(
+                    q.as_ptr(),
+                    pooled.as_ptr(),
+                    sel.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("dim", s.dim)?,
+                    s.pos0 as i32,
+                    to_i32("ratio", s.ratio)?,
+                    to_i32("budget", s.budget)?,
+                    s.pooled_offset as i64,
+                    s.pooled_stride as i64,
+                    i32::from(s.bf16),
+                    to_i32("grid blocks", grid_blocks)?,
+                    params,
+                )
+            },
+            "rtx4090 qsa_select",
+        )
+    }
+
     fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
         if sparse_mma(s) && !(s.kv == KvFormat::Nvfp4 && sparse_nvfp4_split()) {
             AttnPrecision::F16
@@ -1592,6 +2036,46 @@ impl CudaKernels for Rtx4090Kernels {
         out: &mut CudaBuffer,
         s: AttnShape,
     ) -> Result<()> {
+        if sparse_verify(&s) {
+            // Graph steps stage the caches, as the portable kernel does.
+            let Some(params) = portable::graph_params(&[k.as_ptr() as i64, v.as_ptr() as i64])?
+            else {
+                return Ok(());
+            };
+            let (kernel, label) = if s.kv == KvFormat::Nvfp4 {
+                (
+                    velox_4090_attention_sparse_verify_nvfp4 as VerifySparseFn,
+                    "rtx4090 attention_sparse (nvfp4 verify)",
+                )
+            } else {
+                (
+                    velox_4090_attention_sparse_verify_fp8 as VerifySparseFn,
+                    "rtx4090 attention_sparse (fp8 verify)",
+                )
+            };
+            // SAFETY: extents validated by CudaBackend (check::attention_sparse); selected
+            // positions index rows below kv_len.
+            return status(
+                unsafe {
+                    kernel(
+                        q.as_ptr(),
+                        k.as_ptr().cast(),
+                        v.as_ptr().cast(),
+                        sel.as_ptr(),
+                        to_i32("sel_len", sel_len)?,
+                        out.as_mut_ptr(),
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("kv_heads", s.kv_heads)?,
+                        to_i32("head_dim", s.head_dim)?,
+                        s.scale(),
+                        velox_core::kv::hadamard_norm(s.head_dim),
+                        params,
+                    )
+                },
+                label,
+            );
+        }
         if !sparse_mma(&s) {
             return portable::attention_sparse(q, k, v, sel, sel_len, out, s);
         }
