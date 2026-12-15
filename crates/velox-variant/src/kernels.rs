@@ -3,8 +3,8 @@
 
 use velox_core::backend::{
     linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
-    HcCombineIn, HcPreShape, KvStoreShape, LinearDst, NormKind, QsaPoolShape, QsaSelectShape,
-    WeightView,
+    HcCombineIn, HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, MoeSharedDown, NormKind,
+    QsaPoolShape, QsaSelectShape, WeightView,
 };
 use velox_core::check::to_i32;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
@@ -1317,6 +1317,148 @@ extern "C" {
     ) -> i32;
 }
 
+extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn velox_4090_moe_fused(
+        x: *const f32,
+        ids: *mut f32,
+        wts: *mut f32,
+        records: *const u8,
+        slots: *const u8,
+        map: *const f32,
+        record_bytes: i64,
+        slot_bytes: i64,
+        up_type: i32,
+        gate_off: i64,
+        up_off: i64,
+        down_type: i32,
+        down_off: i64,
+        width: i32,
+        hidden: i32,
+        rows: i32,
+        k: i32,
+        experts: i32,
+        y: *mut f32,
+        scratch: *mut f32,
+        shared_w: *const u8,
+        shared_parent_rows: i64,
+        shared_row_begin: i64,
+        mid: *const f32,
+        shared_exact: i32,
+        gate: *const f32,
+        goff: i64,
+        gstride: i64,
+        logits: *const f32,
+        row_len: i32,
+        counts: *mut f32,
+    ) -> i32;
+}
+
+/// The shared expert width rtx4090_ggml.cu's fused MoE kernels take, and the experts and route
+/// slots their in-kernel top-k takes.
+const MOE_SHARED_K: usize = 512;
+const MOE_ROUTE_FUSE_MAX_EXPERTS: usize = 512;
+const MOE_ROUTE_FUSE_MAX_K: usize = 32;
+
+/// Whether rtx4090_ggml.cu's two-launch kernels (velox_4090_moe_fused) run `bank` at `rows` rows of
+/// `k` experts: GGML experts of Qwen4-35B-A3B's geometry at decode and verify widths.
+/// `VELOX_NO_MOE_DECODE` keeps the previous kernels and the composed shared expert (A/B).
+fn moe_fused(bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> Option<(i32, i32)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let covered = *ON.get_or_init(|| std::env::var_os("VELOX_NO_MOE_DECODE").is_none())
+        && (1..=MOE_DECODE_MAX).contains(&rows)
+        && (1..=128).contains(&(rows * k))
+        && bank.hidden() == 2048
+        && bank.width() == 512
+        && bank.record_bytes % 4 == 0
+        && bank.slot_bytes % 4 == 0;
+    // The served GgmlType::ALL positions: Q4_K ..= IQ4_XS.
+    moe_types(bank, rows).filter(|(u, d)| covered && (1..=8).contains(u) && (1..=8).contains(d))
+}
+
+/// The gated shared expert fused into velox_4090_moe_fused.
+struct FusedShared<'a, 'b> {
+    op: &'a MoeSharedDown<'b, CudaBuffer>,
+    exact: bool,
+}
+
+/// Runs velox_4090_moe_fused for types `t` from [`moe_fused`]. `route`: (logits, row_len, counts),
+/// then `ids` and `wts` are written.
+///
+/// # Safety
+/// The extents were validated by CudaBackend (check::moe_experts; check::linear and
+/// check::row_gate for `shared`; check::moe_route for `route`), `scratch` holds moe_scratch_len
+/// slots, and with `route` the caller has exclusive access to `ids` and `wts`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_moe_fused(
+    t: (i32, i32),
+    x: &CudaBuffer,
+    ids: *mut f32,
+    wts: *mut f32,
+    bank: &ExpertBank<'_, CudaBuffer>,
+    y: &mut CudaBuffer,
+    scratch: &mut CudaBuffer,
+    rows: usize,
+    k: usize,
+    shared: Option<FusedShared<'_, '_>>,
+    route: Option<(&CudaBuffer, usize, *mut f32)>,
+) -> Result<()> {
+    let null = std::ptr::null();
+    let (sw, parent, begin, mid, exact, gate, goff, gstride) = match &shared {
+        Some(FusedShared { op, exact }) => (
+            op.down.buf.as_ptr().cast(),
+            op.down.parent_rows as i64,
+            op.down.row_begin as i64,
+            op.mid.as_ptr(),
+            i32::from(*exact),
+            op.gate.as_ptr(),
+            op.shape.gate_offset as i64,
+            op.shape.gate_stride as i64,
+        ),
+        None => (std::ptr::null(), 0, 0, null, 0, null, 0, 0),
+    };
+    let (logits, row_len, counts) = match route {
+        Some((l, n, c)) => (l.as_ptr(), to_i32("row_len", n)?, c),
+        None => (null, 0, std::ptr::null_mut()),
+    };
+    status(
+        velox_4090_moe_fused(
+            x.as_ptr(),
+            ids,
+            wts,
+            bank.records.as_ptr().cast(),
+            bank.slots.as_ptr().cast(),
+            bank.map.as_ptr(),
+            bank.record_bytes as i64,
+            bank.slot_bytes as i64,
+            t.0,
+            bank.gate.offset as i64,
+            bank.up.offset as i64,
+            t.1,
+            bank.down.offset as i64,
+            to_i32("width", bank.width())?,
+            to_i32("hidden", bank.hidden())?,
+            to_i32("rows", rows)?,
+            to_i32("k", k)?,
+            to_i32("experts", bank.experts)?,
+            y.as_mut_ptr(),
+            scratch.as_mut_ptr(),
+            sw,
+            parent,
+            begin,
+            mid,
+            exact,
+            gate,
+            goff,
+            gstride,
+            logits,
+            row_len,
+            counts,
+        ),
+        "rtx4090 moe_experts (fused)",
+    )
+}
+
 /// Most rows the decode MoE kernels take (decode and verify windows); larger chunks run the
 /// kernels grouped by expert.
 const MOE_DECODE_MAX: usize = 16;
@@ -1577,6 +1719,28 @@ impl CudaKernels for Rtx4090Kernels {
                 portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
             });
         }
+        if let Some(t) = moe_fused(bank, rows, k) {
+            // SAFETY: extents validated by CudaBackend; without a route ids and weights are only
+            // read.
+            let done = unsafe {
+                run_moe_fused(
+                    t,
+                    x,
+                    ids.as_ptr().cast_mut(),
+                    weights.as_ptr().cast_mut(),
+                    bank,
+                    y,
+                    scratch,
+                    rows,
+                    k,
+                    None,
+                    None,
+                )
+            };
+            if !matches!(done, Err(Error::Unsupported(_))) {
+                return done;
+            }
+        }
         let Some((tu, td)) = moe_types(bank, rows) else {
             return portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k);
         };
@@ -1645,6 +1809,111 @@ impl CudaKernels for Rtx4090Kernels {
         or_fallback(r, || {
             portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
         })
+    }
+
+    /// The shared down an FP8 row-scaled [2048, 512] view that `linear` runs on bf16 or exact f32
+    /// activations (what the fused kernel does with the shared product).
+    fn serves_moe_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        let d = &shared.down;
+        moe_fused(bank, rows, k).is_some()
+            && d.format == WeightFormat::Fp8RowBf16
+            && d.k == MOE_SHARED_K
+            && d.rows == bank.hidden()
+            && matches!(self.linear_act(d, rows), ActQuant::Bf16 | ActQuant::Exact)
+            && shared.shape.rows == rows
+            && shared.shape.dim == bank.hidden()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let t = moe_fused(bank, rows, k)
+            .ok_or_else(|| Error::Unsupported("moe_experts_shared bank".into()))?;
+        let exact = self.linear_act(&shared.down, rows) == ActQuant::Exact;
+        // SAFETY: CudaBackend validated the bank, the shared operands and the extents, and
+        // serves_moe_experts_shared the shapes; ids and weights are only read.
+        unsafe {
+            run_moe_fused(
+                t,
+                x,
+                ids.as_ptr().cast_mut(),
+                weights.as_ptr().cast_mut(),
+                bank,
+                y,
+                scratch,
+                rows,
+                k,
+                Some(FusedShared { op: shared, exact }),
+                None,
+            )
+        }
+    }
+
+    fn serves_moe_route_experts_shared(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        route: MoeRouteShape,
+    ) -> bool {
+        route.experts == bank.experts
+            && route.experts <= MOE_ROUTE_FUSE_MAX_EXPERTS
+            && route.k <= MOE_ROUTE_FUSE_MAX_K.min(route.experts)
+            && route.row_len >= route.experts
+            && self.serves_moe_experts_shared(bank, shared, route.rows, route.k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, k) = (route.rows, route.k);
+        let t = moe_fused(bank, rows, k)
+            .ok_or_else(|| Error::Unsupported("moe_route_experts_shared bank".into()))?;
+        let exact = self.linear_act(&shared.down, rows) == ActQuant::Exact;
+        let counts = counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr());
+        // SAFETY: as moe_experts_shared; the routes' extents were validated too
+        // (check::moe_route), and ids and weights are borrowed mutably.
+        unsafe {
+            run_moe_fused(
+                t,
+                x,
+                ids.as_mut_ptr(),
+                weights.as_mut_ptr(),
+                bank,
+                y,
+                scratch,
+                rows,
+                k,
+                Some(FusedShared { op: shared, exact }),
+                Some((logits, route.row_len, counts)),
+            )
+        }
     }
 
     /// The fused prefill pre-mix (rtx4090_hc.cu) for Qwen4's shape when every projection of the
