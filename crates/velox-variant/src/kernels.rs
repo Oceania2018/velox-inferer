@@ -815,6 +815,75 @@ fn a16_fp8_blocks(m: usize) -> impl Iterator<Item = usize> {
         .map(move |r0| (m - r0).min(A16_FP8_BLOCK_M))
 }
 
+/// One projection of `velox_4090_linears_stream` (C layout `VeloxStreamPart`).
+#[repr(C)]
+struct VeloxStreamPart {
+    w: *const u8,
+    parent_rows: i64,
+    row_begin: i64,
+    rows: i32,
+    bf16: i32,
+    y: *mut f32,
+    ld: i64,
+}
+
+extern "C" {
+    fn velox_4090_linears_stream(
+        x: *const f32,
+        m: i32,
+        k: i64,
+        n: i32,
+        parts: *const VeloxStreamPart,
+        swiglu: i32,
+    ) -> i32;
+}
+
+/// Projections one `velox_4090_linears_stream` launch takes, its most tokens, and the widest K it is
+/// used for (Qwen4's 2048 and 4096; Qwen3.8-27B's K 5120 keeps its measured kernels).
+const STREAM_MAX_PARTS: usize = 8;
+const STREAM_MAX_M: usize = 16;
+const STREAM_MAX_K: usize = 4096;
+
+/// `VELOX_NO_STREAM_GROUP` keeps one launch per FP8 projection and the composed FP8 SwiGLU (A/B).
+fn stream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_GROUP").is_none())
+}
+
+/// Whether a `linears` part joins the grouped stream launch (rtx4090_stream.cu) at `m` tokens: an
+/// FP8 row-scaled view `linear` would run on bf16 activations too.
+fn stream_fp8(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    stream_on()
+        && w.k <= STREAM_MAX_K
+        && w.k % 256 == 0
+        && (2..=STREAM_MAX_M).contains(&m)
+        && a16_fp8(w, m)
+}
+
+/// A bf16 view that rides along in a grouped launch of FP8 projections (the GDN a | b rows).
+fn stream_bf16(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    stream_on() && w.k <= STREAM_MAX_K && w.k % 256 == 0 && m <= STREAM_MAX_M && bf16_skinny(w, m)
+}
+
+/// Rows up to which a lone FP8 projection takes the stream kernel too: one launch instead of the
+/// a16-FP8 pair, [512, 2048] at 3 tokens 5.1 -> 3.1 us; [2048, 4096] ties and keeps its kernel.
+const STREAM_LONE_MAX_ROWS: usize = 1024;
+
+/// An FP8 gate / up pair (Qwen4's shared expert) at decode and verify widths: one stream launch with
+/// SwiGLU in its epilogue, bit-identical to `linear` over both rows (on the same kernel, hence the row
+/// limit) then the swiglu kernel.
+fn stream_swiglu(
+    gate: &WeightView<'_, CudaBuffer>,
+    up: &WeightView<'_, CudaBuffer>,
+    m: usize,
+) -> bool {
+    stream_fp8(gate, m)
+        && stream_fp8(up, m)
+        && gate.k == up.k
+        && gate.rows == up.rows
+        && 2 * gate.rows <= STREAM_LONE_MAX_ROWS
+}
+
 /// K per stage of the tile rtx4090_a16_fp8.cu launches for `m` rows (KS x kWarpK = 64): 8 warps
 /// along K up to 16 rows (512), 4 up to 32 (256), 2 above (128). The kernel refuses any k that is
 /// not a multiple of it, and its entry guard wants k % 256.
@@ -2675,10 +2744,14 @@ impl CudaKernels for Rtx4090Kernels {
             || parts()
                 .filter(|(p, _)| ggml_mmvq(&p.w, m).is_some())
                 .count()
-                > 1;
+                > 1
+            // FP8 projections at decode / verify widths: one grouped stream launch.
+            || parts().filter(|(p, _)| stream_fp8(&p.w, m)).count() > 1;
         let ranges = parts().any(|(p, ld)| !linear_part_whole(p, ld));
         (shared || ranges)
-            && parts().all(|(p, ld)| linears_in_place(&p.w, m) || linear_part_whole(p, ld))
+            && parts().all(|(p, ld)| {
+                linears_in_place(&p.w, m) || linear_part_whole(p, ld) || stream_fp8(&p.w, m)
+            })
     }
 
     fn linears(
@@ -2833,13 +2906,72 @@ impl CudaKernels for Rtx4090Kernels {
                     .run(&p.w, ty, m, y, ld, 0)?;
             }
         }
-        for d in dsts.iter_mut() {
+        // FP8 parts at decode / verify widths, and bf16 parts beside them: grouped stream launches
+        // per K, each part into its columns.
+        let mut groups: Vec<(usize, Vec<VeloxStreamPart>)> = Vec::new();
+        let mut streamed = Vec::new();
+        for bf16 in [false, true] {
+            for (di, d) in dsts.iter_mut().enumerate() {
+                let ld = d.ld;
+                for (pi, p) in d.parts.iter().enumerate() {
+                    let w = &p.w;
+                    let joins = if bf16 {
+                        stream_bf16(w, m)
+                    } else {
+                        stream_fp8(w, m)
+                    };
+                    if !joins {
+                        continue;
+                    }
+                    let room = groups
+                        .iter_mut()
+                        .find(|(k, g)| *k == w.k && g.len() < STREAM_MAX_PARTS);
+                    if bf16 && room.is_none() {
+                        continue;
+                    }
+                    let part = VeloxStreamPart {
+                        w: w.buf.as_ptr().cast::<u8>(),
+                        parent_rows: w.parent_rows as i64,
+                        row_begin: w.row_begin as i64,
+                        rows: to_i32("rows", w.rows)?,
+                        bf16: i32::from(bf16),
+                        // SAFETY: the destination holds m * ld values and col + rows <= ld (checked).
+                        y: unsafe { d.y.as_mut_ptr().add(p.col) },
+                        ld: ld as i64,
+                    };
+                    match room {
+                        Some((_, g)) => g.push(part),
+                        None => groups.push((w.k, vec![part])),
+                    }
+                    streamed.push((di, pi));
+                }
+            }
+        }
+        for (k, g) in &groups {
+            // SAFETY: every part's view and destination were checked by CudaBackend::linears (x
+            // holds m rows of the parts' common K).
+            status(
+                unsafe {
+                    velox_4090_linears_stream(
+                        x.as_ptr(),
+                        mi,
+                        *k as i64,
+                        g.len() as i32,
+                        g.as_ptr(),
+                        0,
+                    )
+                },
+                "rtx4090 linears stream",
+            )?;
+        }
+        for (di, d) in dsts.iter_mut().enumerate() {
             let ld = d.ld;
-            for p in d.parts {
+            for (pi, p) in d.parts.iter().enumerate() {
                 let w = &p.w;
                 if q8_format(w, m).is_some()
                     || rs_shared(w, m).is_some()
                     || ggml_mmvq(w, m).is_some()
+                    || streamed.contains(&(di, pi))
                 {
                     continue;
                 }
@@ -3228,6 +3360,9 @@ impl CudaKernels for Rtx4090Kernels {
         {
             return Some(ActQuant::Int8G32);
         }
+        if stream_swiglu(gate, up, m) {
+            return Some(ActQuant::Bf16);
+        }
         // IQ3_XXS gate / up (the dense MLP) at decode and verify widths: the IQ3 kernels with
         // gate and up rows paired in each MMA tile and SwiGLU in the epilogue.
         let pair = gate.format == WeightFormat::Iq3Xxs
@@ -3249,6 +3384,35 @@ impl CudaKernels for Rtx4090Kernels {
         out: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
+        if stream_swiglu(gate, up, m) {
+            let part = |w: &WeightView<'_, CudaBuffer>, y| -> Result<VeloxStreamPart> {
+                Ok(VeloxStreamPart {
+                    w: w.buf.as_ptr().cast::<u8>(),
+                    parent_rows: w.parent_rows as i64,
+                    row_begin: w.row_begin as i64,
+                    rows: to_i32("rows", w.rows)?,
+                    bf16: 0,
+                    y,
+                    ld: w.rows as i64,
+                })
+            };
+            let y = out.as_mut_ptr();
+            let parts = [part(gate, y)?, part(up, y)?];
+            // SAFETY: both views and the output were validated by CudaBackend (check::linear).
+            return status(
+                unsafe {
+                    velox_4090_linears_stream(
+                        x.as_ptr(),
+                        to_i32("m", m)?,
+                        gate.k as i64,
+                        2,
+                        parts.as_ptr(),
+                        1,
+                    )
+                },
+                "rtx4090 linear_swiglu stream",
+            );
+        }
         let launch = match self.linear_swiglu_act(gate, up, m) {
             None => return Err(Error::Unsupported("linear_swiglu shape".into())),
             Some(ActQuant::Int8G32) => {
@@ -3485,6 +3649,22 @@ impl CudaKernels for Rtx4090Kernels {
                             )
                         },
                         "rtx4090 linear fp8 mma",
+                    );
+                }
+                if stream_fp8(w, m) && w.rows <= STREAM_LONE_MAX_ROWS {
+                    let part = VeloxStreamPart {
+                        w: w.buf.as_ptr().cast::<u8>(),
+                        parent_rows: w.parent_rows as i64,
+                        row_begin: w.row_begin as i64,
+                        rows,
+                        bf16: 0,
+                        y: y.as_mut_ptr(),
+                        ld: w.rows as i64,
+                    };
+                    // SAFETY: extents validated by CudaBackend (check::linear).
+                    return status(
+                        unsafe { velox_4090_linears_stream(x.as_ptr(), mi, k, 1, &part, 0) },
+                        "rtx4090 linear stream",
                     );
                 }
                 if a16_fp8(w, m) {
