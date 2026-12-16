@@ -1210,7 +1210,13 @@ extern "C" {
         experts: i32,
     ) -> i64;
     fn velox_5090_moe_prefill_device(p: *const u8) -> i32;
-    fn velox_5090_moe_stage_reserve(records: *const u8, record_bytes: i64, experts: i32) -> i32;
+    fn velox_5090_moe_stage_reserve(
+        records: *const u8,
+        record_bytes: i64,
+        experts: i32,
+        slots: *mut u8,
+    ) -> i32;
+    fn velox_5090_moe_stage_lend(lend: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
@@ -1279,7 +1285,12 @@ fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f
             // reservation (system RAM records only, once per process, idempotent) happens the
             // first time workspaces are sized, so the budget counts the staging buffers.
             unsafe {
-                velox_5090_moe_stage_reserve(records, bank.record_bytes as i64, bank.experts as i32);
+                velox_5090_moe_stage_reserve(
+                    records,
+                    bank.record_bytes as i64,
+                    bank.experts as i32,
+                    std::ptr::null_mut(),
+                );
                 velox_5090_moe_prefill_device(records) != 0
             }
         };
@@ -1774,6 +1785,37 @@ impl CudaKernels for Rtx5060Kernels {
             "rtx5060 matmul",
         );
         or_fallback(r, || portable::matmul(x, w, y, m, n, k))
+    }
+
+    /// The prefill staging tier's two buffers of one record per expert, placed in the first slots
+    /// (rtx5090_moe_prefill.cu, "Staging tier"). `VELOX_MOE_LEND=0`: buffers of its own.
+    fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
+        let n = 2 * bank.experts;
+        if std::env::var("VELOX_MOE_LEND").is_ok_and(|v| v == "0")
+            || bank.slot_bytes != bank.record_bytes
+            || bank.slot_count <= n
+        {
+            return Ok(0);
+        }
+        // SAFETY: the pool holds slot_count > n slots of record_bytes; the caller keeps experts
+        // out of the first n while they are lent.
+        let placed = unsafe {
+            velox_5090_moe_stage_reserve(
+                bank.records.as_ptr().cast(),
+                bank.record_bytes as i64,
+                bank.experts as i32,
+                bank.slots.as_ptr().cast_mut().cast(),
+            )
+        };
+        Ok(if placed == 2 { n } else { 0 })
+    }
+
+    fn moe_lend_slots(&self, lend: bool) -> Result<()> {
+        // SAFETY: no pointers; stream-ordered.
+        status(
+            unsafe { velox_5090_moe_stage_lend(i32::from(lend)) },
+            "rtx5090 moe staging lend",
+        )
     }
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
