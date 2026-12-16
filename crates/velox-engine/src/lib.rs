@@ -20,7 +20,7 @@ mod store;
 
 use disk::DiskTier;
 use slots::Reservations;
-use store::{ContextStore, Pinner};
+use store::{ContextStore, Heat, Pinner, Src};
 
 use spec::{DFlashDrafter, Drafter, MtpDrafter};
 
@@ -235,6 +235,8 @@ struct Lane<B: Backend> {
     /// The lane's latest request was a scoring request: its state is not worth keeping for
     /// later (see `pick_lane`, `evict_heads`).
     scored: bool,
+    /// Roots the latest scoring request offered that the store takes, and their heat there.
+    offered: Vec<(usize, Heat)>,
     /// The lane's state ran every layer for its first `full_upto` keys; past them it ran only the
     /// System One layers (`usize::MAX`: everything is full depth). A chat prompt resumes at most here.
     full_upto: usize,
@@ -1155,6 +1157,8 @@ struct Scoring {
     /// Where the prompts of the request's later questions part from this one: the lane keeps a
     /// checkpoint there, so they resume after the shared state and images.
     fork: Option<usize>,
+    /// A later job of its request: the prefix it shares with the first is not one that came back.
+    follows: bool,
     /// System One early exit: decoder layers the prompt and windows run (`None`: all).
     layers: Option<usize>,
     /// Per window (empty: none has one), the image it carries: a question asked once per image
@@ -1564,6 +1568,7 @@ where
                 drafter,
                 last_used: 0,
                 scored: false,
+                offered: Vec::new(),
                 full_upto: usize::MAX,
                 part_depth: 0,
             });
@@ -3184,7 +3189,7 @@ impl<B: Backend> Core<B> {
                 lane.part_depth = d;
             }
             mark("reuse");
-            lane.chain = store.resumed(&p.keys, start, adopted);
+            lane.chain = store.resumed(&p.keys, start, adopted, scoring);
             if scoring {
                 // A scoring prompt is fed without the drafter (nothing is drafted after it), so
                 // the drafter's context ends where the prompt resumes.
@@ -3224,13 +3229,26 @@ impl<B: Backend> Core<B> {
                     lane.session.kv_bytes(&self.b) as f64 / 1e9
                 );
             }
-            // Scoring prompts place no roots in the context store: each would take reserved
-            // storage, pinned again on the engine thread before the next request is admitted.
-            let anchors: Vec<usize> = self
-                .checkpoint_positions(&p.ids, 0)
-                .into_iter()
-                .take(if scoring { 0 } else { 2 })
-                .collect();
+            let mut anchors = self.checkpoint_positions(&p.ids, 0);
+            anchors.truncate(2);
+            lane.offered.clear();
+            if let Some(s) = &job.score {
+                // Each scoring prompt differs in the text it judges, so it stores only roots
+                // earlier requests had too, and only over colder entries (`ContextStore::offer`).
+                // Never states that skipped layers: chat could not resume from them.
+                if store.enabled()
+                    && self.cfg.host_checkpoints
+                    && depth.is_none()
+                    && !s.follows
+                {
+                    for &pos in anchors.iter().filter(|&&pos| pos >= STORE_GAIN) {
+                        if let Some(heat) = store.offer(&self.b, &lane.session, &p.keys[..pos]) {
+                            lane.offered.push((pos, heat));
+                        }
+                    }
+                }
+                anchors = lane.offered.iter().map(|&(pos, _)| pos).collect();
+            }
             let fork = job.score.as_ref().and_then(|s| s.fork);
             self.begin_prefill(
                 lane,
@@ -4307,7 +4325,21 @@ impl<B: Backend> Core<B> {
                 lane.spare.extend(back);
                 continue;
             }
-            if store.enabled()
+            if lane.scored {
+                // Storage is ready for it, or it waits for a later request: nothing is pinned for
+                // a scoring prompt on the request path.
+                let offer = lane.offered.iter().find(|&&(pos, _)| pos == cp.pos).copied();
+                if let Some((_, heat)) = offer.filter(|_| cp.on_host() || store.has_spare_state()) {
+                    let (session, keys) = (&lane.session, &lane.keys);
+                    if Some(cp.pos) == head {
+                        store.insert_seen(&self.b, session, keys, Src::Copy(&cp), heat)?;
+                    } else {
+                        let back = store.insert_seen(&self.b, session, keys, Src::Own(cp), heat)?;
+                        lane.spare.extend(back);
+                        continue;
+                    }
+                }
+            } else if store.enabled()
                 && cp.pos >= MIN_REUSE
                 && anchors.contains(&cp.pos)
                 && !store.holds(&lane.keys[..cp.pos])
@@ -4694,7 +4726,7 @@ impl<B: Backend> Core<B> {
         // device), even past the media tail.
         if let Some(f) = fork.filter(|&f| f > start && f < p.ids.len()) {
             // The fork must be the deepest point: only the deepest snapshot stays on the lane
-            // (the others need anchors, which scoring prompts do not place), and a checkpoint
+            // (the others go to the context store, if anywhere), and a checkpoint
             // past the fork is of no use to the later questions, which part from this one there.
             positions.retain(|&pos| pos < f);
             positions.push(f);
@@ -5212,6 +5244,11 @@ impl<B: Backend> Core<B> {
                 s.fork = fork;
             }
         }
+        for (job, _) in plan.iter_mut().skip(1) {
+            if let Some(s) = job.score.as_mut() {
+                s.follows = true;
+            }
+        }
         plan
     }
 }
@@ -5337,6 +5374,7 @@ fn score_job(
             candidates,
             windows,
             fork: None,
+            follows: false,
             layers: None,
             media: Vec::new(),
         }),
