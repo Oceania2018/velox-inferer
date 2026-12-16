@@ -20,6 +20,14 @@ system RAM), a fixed system prompt and a new line each time: p50 633 -> 250 ms f
 request on; prompts never seen before are unchanged (620-640 ms). Put what is fixed in `system`:
 `criteria` follow `state`, so they are only shared when the state is.
 
+## 2026-12-16 · #233 · perf: prefill's expert staging shares the expert slots
+With experts in system RAM, a backend may keep its prefill staging buffers in the first expert slots
+instead of in memory of its own (`Backend::moe_lendable_slots`, `moe_lend_slots`). A prompt borrows
+them; after three decode steps they hold experts again. Placement only by design. Needs a
+hardware branch that implements the hooks; others are unchanged. RTX 5060 Ti, Qwen4-35B-A3B, one
+48K lane with ASR in the process, same image on / off: 2,858 / 2,335 slots, decode 90.5 / 83.5
+tok/s, 37K-token TTFT 7.5 s either way.
+
 ## 2026-12-14 · #223 · chore: version 0.2.1
 Everything since 0.2.0 (#94–#217). Highlights: Qwen3-TTS beside the chat model (#146–#150);
 side models (rerankers, in-process ASR) loaded on demand and parked in system RAM when idle
