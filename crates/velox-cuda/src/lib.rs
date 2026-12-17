@@ -4188,6 +4188,14 @@ impl Backend for CudaBackend {
         CudaBuffer::reserve_host(bytes)
     }
 
+    fn reserve_scratch(&self, bytes: usize) {
+        // SAFETY: plain value argument.
+        let code = unsafe { ffi::velox_cuda_scratch_reserve(bytes) };
+        if code != 0 {
+            eprintln!("cuda: {} MiB of kernel scratch not reserved (code {code})", bytes >> 20);
+        }
+    }
+
     fn host_fits(&self, lens: &[usize]) -> bool {
         HOST_ARENA
             .lock()
