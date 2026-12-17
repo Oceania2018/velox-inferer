@@ -99,6 +99,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn reserve_scratch(&self, bytes: usize) {
         self.inner.reserve_scratch(bytes)
     }
+    fn reserve_buffers(&self, bytes: usize) {
+        self.inner.reserve_buffers(bytes)
+    }
     fn host_fits(&self, lens: &[usize]) -> bool {
         self.inner.host_fits(lens)
     }

@@ -88,6 +88,8 @@ mod ffi {
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
+        pub fn velox_cuda_pool_ahead(bytes: usize) -> i32;
+        pub fn velox_cuda_ring_ahead() -> i32;
     }
 }
 
@@ -4193,6 +4195,16 @@ impl Backend for CudaBackend {
         let code = unsafe { ffi::velox_cuda_scratch_reserve(bytes) };
         if code != 0 {
             eprintln!("cuda: {} MiB of kernel scratch not reserved (code {code})", bytes >> 20);
+        }
+    }
+
+    fn reserve_buffers(&self, bytes: usize) {
+        // SAFETY: plain value argument.
+        let pool = unsafe { ffi::velox_cuda_pool_ahead(bytes) };
+        // SAFETY: no arguments.
+        let ring = unsafe { ffi::velox_cuda_ring_ahead() };
+        if pool != 0 || ring != 0 {
+            eprintln!("cuda: {} MiB for request buffers not reserved (codes {pool}, {ring})", bytes >> 20);
         }
     }
 
