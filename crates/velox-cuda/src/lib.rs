@@ -4279,7 +4279,9 @@ impl Backend for CudaBackend {
         // SAFETY: the address lies inside the reserved range (checked index); the handle is live.
         let va = unsafe { ptr.cast::<u8>().add(index * vm.chunk_bytes) };
         status(
-            unsafe { ffi::velox_vmm_map(va.cast(), vm.chunk_bytes, chunk.handle) },
+            timed_alloc("chunk map", vm.chunk_bytes, || unsafe {
+                ffi::velox_vmm_map(va.cast(), vm.chunk_bytes, chunk.handle)
+            }),
             "cuMemMap",
         )?;
         vm.mapped[index] = true;
@@ -4298,7 +4300,9 @@ impl Backend for CudaBackend {
         // SAFETY: a mapped chunk inside the reserved range; the caller synchronized its users.
         let va = unsafe { ptr.cast::<u8>().add(index * vm.chunk_bytes) };
         status(
-            unsafe { ffi::velox_vmm_unmap(va.cast(), vm.chunk_bytes) },
+            timed_alloc("chunk unmap", vm.chunk_bytes, || unsafe {
+                ffi::velox_vmm_unmap(va.cast(), vm.chunk_bytes)
+            }),
             "cuMemUnmap",
         )?;
         vm.mapped[index] = false;
