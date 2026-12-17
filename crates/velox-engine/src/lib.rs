@@ -419,6 +419,14 @@ const KV_TRIM_SLACK: usize = 4096;
 /// buffers sized by the largest call so far; a 6-way stress run went ~0.2 GB past warm-up).
 const SCRATCH_RESERVE: usize = 256 << 20;
 
+/// Of [`SCRATCH_RESERVE`], allocated before serving: under WSL a 40 MiB growth on a request took
+/// 8 s once the device was nearly full.
+const SCRATCH_AHEAD: usize = 128 << 20;
+
+/// Prompt length of [`Core::warm_long`]'s short pass: short enough that a model with sparse
+/// attention (Qwen4's QSA) still attends densely.
+const WARM_SHORT: usize = 64;
+
 /// Prefill snapshots by storage: a device checkpoint, a pinned state the store had ready, or
 /// one pinned on the request path (logged with device memory).
 static SNAPS_DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -1733,6 +1741,7 @@ where
         }
         core.budget_memory(&mut state)?;
         if std::env::var("VELOX_WARM_LONG").is_ok_and(|v| !v.is_empty() && v != "0") {
+            core.b.reserve_scratch(SCRATCH_AHEAD);
             core.warm_long(&mut state)?;
         }
         let queue = Arc::new(JobQueue {
@@ -2472,8 +2481,8 @@ impl<B: Backend> Core<B> {
     /// backs its whole capacity from the pool, prefills two chunks at its end (filling the
     /// drafter's window) and runs every decode step a request runs there: verify and commit (with
     /// the drafter's context rows) for each kept length, both draft blocks, then the same batched
-    /// across lanes; then again two chunks from position 0, verifying every window length — each
-    /// step twice (the eager first run, then the recording). On the RTX 5090 Laptop under WSL a
+    /// across lanes; then again two chunks from position 0 and after a short prompt, verifying
+    /// every window length — each step twice (the eager first run, then the recording). On the RTX 5090 Laptop under WSL a
     /// graph a request recorded for the first time spent 0.1–83 s in cudaGraphInstantiate (a WDDM
     /// allocation call) and once never returned; with every step recorded here (and
     /// `VELOX_GRAPH_REUSE` for other KV buckets), requests only update existing graphs.
@@ -2509,11 +2518,16 @@ impl<B: Backend> Core<B> {
                 return Ok(());
             };
             let chunk = self.cfg.chunk;
-            // Twice over: at the end of every lane's capacity (the long buckets), then at its
-            // start (the short buckets most requests decode in). There, every step a request
+            // At the end of every lane's capacity (the long buckets), then after two chunks from
+            // its start, then after a short prompt, where Qwen4 attends densely: those are
+            // graphs of their own, and most requests start in them. There, every step a request
             // runs, each twice (the eager first run, then the recording), so none records for
             // the first time on a request.
-            for long in [true, false] {
+            for (long, fill) in [
+                (true, [chunk, chunk]),
+                (false, [chunk, chunk]),
+                (false, [WARM_SHORT.min(chunk), 0]),
+            ] {
                 for (j, lane) in lanes.iter_mut().enumerate() {
                     let t = Instant::now();
                     let cap = lane.session.capacity;
@@ -2523,16 +2537,16 @@ impl<B: Backend> Core<B> {
                     };
                     d.forget(dm, 0);
                     d.reset();
-                    // Two prompt chunks fill the drafter's window, as after a real prefill.
+                    // Two whole chunks fill the drafter's window, as after a real prefill.
                     let start = if long {
                         cap.saturating_sub(2 * chunk + VERIFY_MAX + 1)
                     } else {
                         0
                     };
                     lane.session.pos = start;
-                    for c in 0..2 {
-                        let ids = vec![0u32; chunk];
-                        let base0 = start + c * chunk;
+                    for n in fill.into_iter().filter(|&n| n > 0) {
+                        let ids = vec![0u32; n];
+                        let base0 = lane.session.pos;
                         model.advance_rows(
                             b,
                             &mut lane.session,

@@ -455,33 +455,38 @@ int prepare_slot(int slot) {
 
 namespace {
 // The scratch arena (velox_cuda_scratch_reserve): never freed, like the scratch it serves.
+struct ScratchBlock {
+    char* base;
+    size_t cap, used;
+};
 struct ScratchArena {
     std::mutex mu;
-    char* base  = nullptr;
-    size_t cap  = 0;
-    size_t used = 0;
+    std::vector<ScratchBlock> blocks;
 } g_arena;
 }  // namespace
 
-// Sets aside `bytes` of device memory that VeloxScratch growth bump-allocates from (once; later
-// calls do nothing).
+// Makes sure one block of the arena that VeloxScratch growth bump-allocates from has `bytes` free.
 VELOX_API int velox_cuda_scratch_reserve(size_t bytes) {
     std::lock_guard<std::mutex> lock(g_arena.mu);
-    if (g_arena.base != nullptr || bytes == 0) return 0;
+    if (bytes == 0) return 0;
+    for (const ScratchBlock& b : g_arena.blocks)
+        if (b.cap - b.used >= bytes) return 0;
     void* p = nullptr;
     if (cudaError_t e = cudaMalloc(&p, bytes)) return static_cast<int>(e);
-    g_arena.base = static_cast<char*>(p);
-    g_arena.cap  = bytes;
+    g_arena.blocks.push_back({static_cast<char*>(p), bytes, 0});
     return 0;
 }
 
 VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
     std::lock_guard<std::mutex> lock(g_arena.mu);
     const size_t n = (bytes + 255) / 256 * 256;
-    if (g_arena.base == nullptr || g_arena.used + n > g_arena.cap) return nullptr;
-    void* p = g_arena.base + g_arena.used;
-    g_arena.used += n;
-    return p;
+    for (ScratchBlock& b : g_arena.blocks)
+        if (b.cap - b.used >= n) {
+            void* p = b.base + b.used;
+            b.used += n;
+            return p;
+        }
+    return nullptr;
 }
 
 VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
