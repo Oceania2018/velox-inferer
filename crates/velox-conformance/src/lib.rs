@@ -886,12 +886,14 @@ impl<B: Backend> Suite<'_, B> {
 
     /// `moe_experts_shared` against the composed ops on the same backend (`moe_experts`, `linear`
     /// of the shared product by an FP8 down projection `[hidden, shared_width]`, then
-    /// `sigmoid_scale_rows_add` with the gate in the router's extra column): Qwen4's NVFP4 experts
-    /// under AllowA4 in device records, some through slots. Backends that do not fuse these
+    /// `sigmoid_scale_rows_add` with the gate in the router's extra column): gate and up rows in
+    /// `fmt`, down rows in `dfmt`, in device records, some through slots. Backends that do not fuse these
     /// operands compose the op; the case then only checks that they say so.
     #[allow(clippy::too_many_arguments)]
     fn moe_experts_shared(
         &mut self,
+        fmt: WeightFormat,
+        dfmt: WeightFormat,
         experts: usize,
         width: usize,
         hidden: usize,
@@ -901,9 +903,8 @@ impl<B: Backend> Suite<'_, B> {
         policy: ActPolicy,
         down_policy: ActPolicy,
     ) -> Result<()> {
-        let fmt = WeightFormat::Nvfp4;
         let gb = fmt.payload_bytes(width, hidden);
-        let db = fmt.payload_bytes(hidden, width);
+        let db = dfmt.payload_bytes(hidden, width);
         let al = |x: usize| x.div_ceil(256) * 256;
         let offs = [0, al(gb), 2 * al(gb)];
         let record_bytes = (offs[2] + db).div_ceil(16) * 16;
@@ -911,7 +912,7 @@ impl<B: Backend> Suite<'_, B> {
         for rec in records.chunks_exact_mut(record_bytes) {
             rec[..gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
             rec[offs[1]..offs[1] + gb].copy_from_slice(&random_weight(&mut self.rng, fmt, width, hidden));
-            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(&mut self.rng, fmt, hidden, width));
+            rec[offs[2]..offs[2] + db].copy_from_slice(&random_weight(&mut self.rng, dfmt, hidden, width));
         }
         let resident: Vec<usize> = (0..experts).filter(|e| e % 3 == 1).rev().collect();
         let slot_bytes = record_bytes + 48;
@@ -960,7 +961,7 @@ impl<B: Backend> Suite<'_, B> {
             record_bytes,
             gate: mat(fmt, offs[0], width, hidden),
             up: mat(fmt, offs[1], width, hidden),
-            down: mat(fmt, offs[2], hidden, width),
+            down: mat(dfmt, offs[2], hidden, width),
             act: policy,
             down_act: down_policy,
         };
@@ -1011,7 +1012,9 @@ impl<B: Backend> Suite<'_, B> {
             want.clone()
         };
         let name = format!(
-            "moe_experts_shared {} == composed experts={experts} [{width},{hidden}] shared [{hidden},{shared_width}] rows={rows} k={k}",
+            "moe_experts_shared {}/{} {} == composed experts={experts} [{width},{hidden}] shared [{hidden},{shared_width}] rows={rows} k={k}",
+            fmt.name(),
+            dfmt.name(),
             if fused { "fused" } else { "(composed on this backend)" }
         );
         self.record(name, Some(Op::MoeExperts), &got, &want, 2e-4);
@@ -1050,7 +1053,11 @@ impl<B: Backend> Suite<'_, B> {
         // Ids are u32 bits in f32 slots: compare them as numbers.
         let bits = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x.to_bits() as f32).collect() };
         let tag = if fused { "fused" } else { "(composed on this backend)" };
-        let dims = format!("experts={experts} [{width},{hidden}] rows={rows} k={k}");
+        let dims = format!(
+            "{}/{} experts={experts} [{width},{hidden}] rows={rows} k={k}",
+            fmt.name(),
+            dfmt.name()
+        );
         self.record(
             format!("moe_route_experts_shared {tag} ids == moe_route {dims}"),
             Some(Op::MoeRoute),
@@ -5735,7 +5742,8 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             ActPolicy::AllowA4 { divisor: 0.75 },
         );
         for rows in [1, 2, 4, 5, 8, 16] {
-            s.moe_experts_shared(41, 512, 2048, 512, rows, 8, a4x, a4h)?;
+            let nv = WeightFormat::Nvfp4;
+            s.moe_experts_shared(nv, nv, 41, 512, 2048, 512, rows, 8, a4x, a4h)?;
         }
     }
     // attention_sparse over the NVFP4 cache at Qwen4-35B-A3B's shapes (16 / 2 x 256; after the
@@ -5810,6 +5818,27 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.argmax_rows_to(32, 151_936, 151_936)?;
     s.argmax_rows_to(3, 5000, 4097)?;
     s.argmax_rows_to(1, 50, 50)?;
+    // The fused MoE layer (moe_experts_shared, moe_route_experts_shared) with the GGML experts of
+    // Qwen4-35B-A3B's GGUF import, at decode and verify widths. After every other shared-seed case.
+    {
+        use velox_core::ggml::GgmlType::{Iq1M, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q4K};
+        use WeightFormat::Ggml;
+        let a8 = ActPolicy::AllowA8;
+        for (gate, down) in [
+            (Iq3S, Iq3S),
+            (Iq2S, Iq3S),
+            (Iq3Xxs, Iq3Xxs),
+            (Iq1M, Iq2Xxs),
+            (Iq2Xs, Iq3S),
+            (Q4K, Q4K),
+            (Iq4Xs, Iq4Xs),
+        ] {
+            for rows in [1, 2, 3, 8, 16] {
+                let (gate, down) = (Ggml(gate), Ggml(down));
+                s.moe_experts_shared(gate, down, 41, 512, 2048, 512, rows, 8, a8, a8)?;
+            }
+        }
+    }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;
     s.results.extend(stack);
