@@ -1339,6 +1339,12 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.moe_route(logits, ids, weights, counts, s)
         })
     }
+    fn moe_lendable_slots(&self, bank: &ExpertBank<'_, B::Buffer>) -> Result<usize> {
+        self.inner.moe_lendable_slots(bank)
+    }
+    fn moe_lend_slots(&self, lend: bool) -> Result<()> {
+        self.inner.moe_lend_slots(lend)
+    }
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize, k: usize) -> usize {
         self.inner.moe_scratch_len(bank, rows, k)
     }

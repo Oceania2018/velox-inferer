@@ -97,6 +97,10 @@ pub struct ExpertCache<B: Backend> {
     /// Physical chunks backing `slots` when it is virtual memory (see [`Self::shrink`]); empty
     /// when `slots` is one plain allocation.
     chunks: Vec<B::Chunk>,
+    /// The first slots the backend may stage prefill's experts in ([`Backend::moe_lend_slots`]),
+    /// and whether it has them now (no expert lives there then).
+    lendable: usize,
+    lent: bool,
 }
 
 impl<B: Backend> ExpertCache<B> {
@@ -144,7 +148,58 @@ impl<B: Backend> ExpertCache<B> {
             trace: None,
             snap: None,
             chunks,
+            lendable: 0,
+            lent: false,
         })
+    }
+
+    /// Offers the pool's first slots to the backend as prefill staging memory; they start lent.
+    /// Call before any expert is placed.
+    pub fn offer_slots(&mut self, b: &B, rec: &ExpertRecords<B>) -> Result<usize> {
+        if self.capacity > 0 && !self.host_map.is_empty() {
+            self.lendable = b.moe_lendable_slots(&self.bank(0, rec))?;
+            self.lent = self.lendable > 0;
+        }
+        Ok(self.lendable)
+    }
+
+    /// Whether the lendable slots are the backend's now; `None` when there are none.
+    pub fn lent(&self) -> Option<bool> {
+        (self.lendable > 0).then_some(self.lent)
+    }
+
+    /// Lends the lendable slots to the backend (their experts go back to system RAM; scores stay,
+    /// so the hot ones return first) or takes them back as free slots the next update fills.
+    pub fn lend(&mut self, b: &B, lend: bool) -> Result<()> {
+        if self.lendable == 0 || self.lent == lend {
+            return Ok(());
+        }
+        if lend {
+            let mut dirty = vec![false; self.maps.len()];
+            for o in &mut self.owner[..self.lendable] {
+                if let Some((l, e)) = o.take() {
+                    self.host_map[l][e] = UNMAPPED;
+                    dirty[l] = true;
+                }
+            }
+            for (l, d) in dirty.iter().enumerate() {
+                if *d {
+                    self.write_map(b, l)?;
+                }
+            }
+        }
+        b.moe_lend_slots(lend)?;
+        self.lent = lend;
+        Ok(())
+    }
+
+    /// The first slot experts may use now.
+    fn first_slot(&self) -> usize {
+        if self.lent {
+            self.lendable
+        } else {
+            0
+        }
     }
 
     /// Layer `l`'s bank over its records.
@@ -281,6 +336,8 @@ impl<B: Backend> ExpertCache<B> {
     /// whole chunks past slot `keep` are unmapped. The slots keep their address. Returns the
     /// bytes released; 0 when the slots are not virtual memory or `keep` keeps them all.
     pub fn shrink(&mut self, b: &B, keep: usize) -> Result<usize> {
+        // The lendable slots stay: the backend's staging lives there.
+        let keep = keep.max(self.lendable);
         if keep >= self.capacity || self.chunks.is_empty() {
             return Ok(0);
         }
@@ -591,11 +648,12 @@ impl<B: Backend> ExpertCache<B> {
             }
         }
         wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut free: Vec<usize> = (0..self.capacity)
+        let first = self.first_slot();
+        let mut free: Vec<usize> = (first..self.capacity)
             .rev()
             .filter(|&i| self.owner[i].is_none())
             .collect();
-        let mut residents: Vec<(f32, usize)> = (0..self.capacity)
+        let mut residents: Vec<(f32, usize)> = (first..self.capacity)
             .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
             .collect();
         residents.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -632,5 +690,66 @@ impl<B: Backend> ExpertCache<B> {
             .map(|&s| f32::from_bits(s as u32))
             .collect();
         b.write_at(&mut self.maps[l], 0, &v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velox_core::{ExpertMatrix, WeightFormat};
+    use velox_cpu::CpuBackend;
+
+    /// Slots lent to prefill staging hold no expert and no map names them; taken back, the next
+    /// update fills them with the best experts left, as exact copies.
+    #[test]
+    fn lent_slots_hold_no_experts() {
+        let b = CpuBackend;
+        let (experts, words) = (8usize, 4usize);
+        let data: Vec<f32> = (0..experts * words).map(|i| i as f32).collect();
+        let m = ExpertMatrix {
+            offset: 0,
+            rows: 1,
+            k: words,
+            format: WeightFormat::F32,
+        };
+        let rec = ExpertRecords {
+            records: b.upload(&data).unwrap(),
+            record_bytes: words * 4,
+            gate: m,
+            up: m,
+            down: m,
+            on_device: false,
+            act: Default::default(),
+            down_act: Default::default(),
+        };
+        let mut c = ExpertCache::new(&b, 1, experts, words * 4, 4).unwrap();
+        (c.lendable, c.lent) = (2, true);
+        let select = |c: &mut ExpertCache<CpuBackend>, n: &[f32]| {
+            b.write_at(c.counts_mut(0), 0, n).unwrap();
+        };
+        // Every mapped expert sits in a slot of its own, at or past `first`, with its own bytes.
+        let check = |c: &ExpertCache<CpuBackend>, first: i32, want: &[usize]| {
+            let (mut map, mut slots) = (vec![0f32; experts], vec![0f32; 4 * words]);
+            b.download(&c.maps[0], &mut map).unwrap();
+            b.download(&c.slots, &mut slots).unwrap();
+            let map: Vec<i32> = map.iter().map(|v| v.to_bits() as i32).collect();
+            assert_eq!(map, c.host_map[0]);
+            let have: Vec<usize> = (0..experts).filter(|&e| map[e] >= 0).collect();
+            assert_eq!(have, want);
+            for e in have {
+                let s = map[e] as usize;
+                assert!(map[e] >= first);
+                assert_eq!(slots[s * words..][..words], data[e * words..][..words]);
+            }
+        };
+        select(&mut c, &[8.0, 7.0, 6.0, 5.0, 0.0, 0.0, 0.0, 0.0]);
+        c.update_steps(&b, &[&rec], usize::MAX, 8, true).unwrap();
+        check(&c, 2, &[0, 1]);
+        c.lend(&b, false).unwrap();
+        c.update_steps(&b, &[&rec], 0, 8, true).unwrap();
+        check(&c, 0, &[0, 1, 2, 3]);
+        c.lend(&b, true).unwrap();
+        assert_eq!(c.lent(), Some(true));
+        check(&c, 2, &[0, 1]);
     }
 }
