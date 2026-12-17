@@ -1948,6 +1948,9 @@ pub trait Backend {
     /// Keeps `bytes` of device memory ready for kernel scratch that grows later, so its growth
     /// allocates nothing. Best effort; backends without growing scratch do nothing.
     fn reserve_scratch(&self, _bytes: usize) {}
+    /// Keeps `bytes` of device memory ready for [`Self::alloc`] buffers that live for part of a
+    /// request, so they allocate nothing from the driver. Best effort; the default does nothing.
+    fn reserve_buffers(&self, _bytes: usize) {}
     /// Whether [`Self::alloc_host`] buffers of `lens` f32 slots all fit what [`Self::reserve_host`]
     /// prepared, so allocating them pins nothing. True without a reservation: nothing to keep to.
     fn host_fits(&self, _lens: &[usize]) -> bool {

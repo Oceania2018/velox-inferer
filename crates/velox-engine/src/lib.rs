@@ -423,6 +423,10 @@ const SCRATCH_RESERVE: usize = 256 << 20;
 /// 8 s once the device was nearly full.
 const SCRATCH_AHEAD: usize = 128 << 20;
 
+/// Also of [`SCRATCH_RESERVE`]: kept free for buffers that live for part of a request (the vision
+/// tower of one image, a scoring pass).
+const BUFFERS_AHEAD: usize = 64 << 20;
+
 /// Prompt length of [`Core::warm_long`]'s short pass: short enough that a model with sparse
 /// attention (Qwen4's QSA) still attends densely.
 const WARM_SHORT: usize = 64;
@@ -1743,6 +1747,7 @@ where
         if std::env::var("VELOX_WARM_LONG").is_ok_and(|v| !v.is_empty() && v != "0") {
             core.b.reserve_scratch(SCRATCH_AHEAD);
             core.warm_long(&mut state)?;
+            core.b.reserve_buffers(BUFFERS_AHEAD);
         }
         let queue = Arc::new(JobQueue {
             jobs: Mutex::new(VecDeque::new()),
@@ -2663,7 +2668,9 @@ impl<B: Backend> Core<B> {
                         .min()
                         .unwrap_or(1)
                         .min(m_max.saturating_sub(1).max(1));
-                    for _ in 0..2 {
+                    // Every width up to the short block: the block shrinks near the end of an
+                    // answer, and each width is a recorded step of its own.
+                    for drafts in (1..=drafts).flat_map(|d| [d, d]) {
                         for (l, &p) in lanes.iter_mut().take(n).zip(&pos) {
                             l.session.pos = p;
                             if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {

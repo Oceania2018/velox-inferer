@@ -1,5 +1,6 @@
 // C ABI over the CUDA runtime. Rust binds only to these functions, never to cudaDeviceProp,
 // whose layout changes between toolkit versions.
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -272,6 +273,17 @@ static const VeloxPool& velox_pool() {
     }();
     return p;
 }
+// The spare bytes velox_cuda_pool_ahead keeps in the pool, and the pool size last seen: a growth past
+// it is a driver allocation while serving, and is logged.
+static std::atomic<unsigned long long> g_pool_ahead{0};
+static std::atomic<unsigned long long> g_pool_seen{0};
+
+static unsigned long long velox_pool_reserved() {
+    unsigned long long n = 0;
+    if (cudaMemPoolGetAttribute(velox_pool().pool, cudaMemPoolAttrReservedMemCurrent, &n) != cudaSuccess) cudaGetLastError();
+    return n;
+}
+
 static size_t velox_pool_max_bytes() { return velox_pool().max_bytes; }
 
 // The pool's unused memory back to the driver (all of it, or all but `keep` bytes). Returns
@@ -288,6 +300,7 @@ static bool velox_pool_trim(unsigned long long keep) {
     if (reserved <= used + keep) return false;
     cudaMemPoolTrimTo(p.pool, used + keep);
     cudaGetLastError();
+    if (g_pool_ahead) g_pool_seen = velox_pool_reserved();
     return true;
 }
 
@@ -309,6 +322,11 @@ VELOX_API int velox_cuda_malloc_pooled(void** ptr, size_t bytes, int* from_pool)
     if (max_bytes && bytes <= max_bytes) {
         if (cudaMallocAsync(ptr, bytes, 0) == cudaSuccess) {
             *from_pool = 1;
+            if (g_pool_ahead) {
+                const unsigned long long now = velox_pool_reserved();
+                if (now > g_pool_seen.exchange(now))
+                    std::fprintf(stderr, "[slow alloc] buffer pool grew to %llu MiB for a %.1f MiB buffer\n", now >> 20, bytes / 1048576.0);
+            }
             return static_cast<int>(cudaMemsetAsync(*ptr, 0, bytes, 0));
         }
         cudaGetLastError(); // fall back to cudaMalloc
@@ -316,14 +334,28 @@ VELOX_API int velox_cuda_malloc_pooled(void** ptr, size_t bytes, int* from_pool)
     return velox_cuda_malloc_zeroed(ptr, bytes);
 }
 
-// Every unused pool byte back to the driver (not just past VELOX_POOL_KEEP_MIB), after this thread's
+// Leaves `bytes` of unused memory in the pool, so short-lived buffers of requests (an image, a
+// scoring pass) allocate nothing from the driver.
+VELOX_API int velox_cuda_pool_ahead(size_t bytes) {
+    if (!velox_pool().pool || bytes == 0) return 0;
+    void* p = nullptr;
+    if (cudaError_t e = cudaMallocAsync(&p, bytes, 0)) return static_cast<int>(e);
+    cudaFreeAsync(p, 0);
+    const cudaError_t e = cudaStreamSynchronize(cudaStreamPerThread);
+    g_pool_seen = velox_pool_reserved();
+    g_pool_ahead = bytes;
+    return static_cast<int>(e);
+}
+
+// Every unused pool byte past velox_cuda_pool_ahead back to the driver (not just past
+// VELOX_POOL_KEEP_MIB), after this thread's
 // pending frees: for memory freed on purpose (a parked model), which other users of the device should
 // get.
 VELOX_API int velox_cuda_pool_release() {
     if (!velox_pool().pool) return 0;
     cudaStreamSynchronize(cudaStreamPerThread);
     cudaGetLastError();
-    velox_pool_trim(0);
+    velox_pool_trim(g_pool_ahead);
     return 0;
 }
 
@@ -487,6 +519,22 @@ VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
             return p;
         }
     return nullptr;
+}
+
+// One staging ring ready for the next thread that stages (the engine worker starts after warm-up,
+// with a ring of its own).
+VELOX_API int velox_cuda_ring_ahead() {
+    std::lock_guard<std::mutex> lock(g_spare_mu);
+    if (!g_spare_rings.empty()) return 0;
+    unsigned char* h = nullptr;
+    unsigned char* d = nullptr;
+    if (cudaError_t e = cudaMallocHost(&h, kStageBytes)) return static_cast<int>(e);
+    if (cudaError_t e = cudaMalloc(&d, kStageBytes)) {
+        cudaFreeHost(h);
+        return static_cast<int>(e);
+    }
+    g_spare_rings.emplace_back(h, d);
+    return 0;
 }
 
 VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
