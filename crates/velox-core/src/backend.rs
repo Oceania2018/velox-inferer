@@ -3299,6 +3299,17 @@ pub trait Backend {
         counts: Option<&mut Self::Buffer>,
         shape: MoeRouteShape,
     ) -> Result<()>;
+    /// Slots at the head of `bank`'s pool the backend wants as its staging memory for experts in
+    /// system RAM at prefill widths, instead of memory of its own (0: none). Asked once, before
+    /// any MoE op runs; the pool starts lent ([`Self::moe_lend_slots`]).
+    fn moe_lendable_slots(&self, _bank: &ExpertBank<'_, Self::Buffer>) -> Result<usize> {
+        Ok(0)
+    }
+    /// Hands the slots of [`Self::moe_lendable_slots`] to the backend (`lend`: no map may name
+    /// them any more) or takes them back for experts. Stream-ordered with the queued ops.
+    fn moe_lend_slots(&self, _lend: bool) -> Result<()> {
+        Ok(())
+    }
     /// f32 slots of `scratch` [`Self::moe_experts`] needs for `rows` rows of `k` experts (at
     /// least 1).
     fn moe_scratch_len(

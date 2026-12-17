@@ -1142,9 +1142,11 @@ const DFLASH: &str = "dflash::";
 
 /// [`import`], adding the DFlash2 drafter checkpoint in `dflash` (a `DFlash2DraftModel`
 /// conditioned on this target) as the `dflash2` component when given; `dflash_nvfp4` encodes
-/// its MLP as NVFP4 (drafts only steer speed, never results; quantising attention, the conv
-/// kernels or the selector too collapses acceptance). `proposal` (token ids) adds a draft
-/// vocabulary head: those rows of `lm_head`, as stored, bound as `proposal/head` with the ids as
+/// its MLP as NVFP4 and keeps attention, the conv kernels and the selector as stored (drafts only
+/// steer speed, never results). Those take NVFP4 too: on the dari-ai Qwen4 drafter (2026-12-16) a
+/// computer-use replay accepted 46.2% of drafts with everything NVFP4 against 45.8% with the MLP
+/// only, and general prompts 28.5% against 29.4%. `proposal` (token ids) adds a draft vocabulary
+/// head: those rows of `lm_head`, as stored, bound as `proposal/head` with the ids as
 /// `proposal/token_ids` (MTP then drafts over them only; verification keeps the full head).
 pub fn import_with(
     dir: &Path,
