@@ -96,6 +96,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn reserve_host(&self, bytes: usize) -> usize {
         self.inner.reserve_host(bytes)
     }
+    fn host_fits(&self, lens: &[usize]) -> bool {
+        self.inner.host_fits(lens)
+    }
     fn vm_chunk_len(&self) -> usize {
         self.inner.vm_chunk_len()
     }

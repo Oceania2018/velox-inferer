@@ -440,6 +440,7 @@ thread_local size_t g_region_off = 0;
 int prepare_slot(int slot) {
     GraphSlot& s = g_slots[slot];
     if (!s.host) {
+        VeloxSlow slow("graph region", 2 * kRegionBytes);
         if (cudaError_t e = cudaMallocHost(&s.host, kRegionBytes)) return static_cast<int>(e);
         std::memset(s.host, 0, kRegionBytes);
         if (cudaError_t e = cudaMalloc(&s.dev, kRegionBytes)) return static_cast<int>(e);
@@ -506,6 +507,7 @@ VELOX_API int velox_cuda_stage(const void* src, size_t bytes, void** dev_out) {
             }
         }
         if (!r.host) {
+            VeloxSlow slow("staging ring", 2 * kStageBytes);
             unsigned char* h = nullptr;
             unsigned char* d = nullptr;
             if (cudaError_t e = cudaMallocHost(&h, kStageBytes)) return static_cast<int>(e);
@@ -639,6 +641,7 @@ int launch_slot(int slot) {
         cudaEventCreate(&t0);
         cudaEventRecord(t0, cudaStreamPerThread);
     }
+    VeloxSlow slow("graph launch", 0);
     if (cudaError_t e = cudaGraphLaunch(s.exec, cudaStreamPerThread)) return static_cast<int>(e);
     if (g_gaps.on) {
         cudaEventCreate(&t1);
@@ -665,6 +668,7 @@ VELOX_API int velox_cuda_graph_end_launch(int slot) {
     cudaGraphExec_t& exec = g_slots[slot].exec;
     if (exec != nullptr) {
         cudaGraphExecUpdateResultInfo info;
+        VeloxSlow slow("graph update", 0);
         if (cudaGraphExecUpdate(exec, g, &info) != cudaSuccess) {
             (void)cudaGetLastError();
             if (getenv("VELOX_GRAPH_DEBUG"))
@@ -677,6 +681,7 @@ VELOX_API int velox_cuda_graph_end_launch(int slot) {
     if (exec == nullptr) {
         // Executable graphs take device memory the caller budgets (velox_cuda_graph_bytes): the
         // free-memory drop across instantiation is this graph's share (driver pages, so coarse).
+        VeloxSlow slow("graph instantiate", 0);
         GraphSlot& s = g_slots[slot];
         g_graph_bytes -= s.bytes;
         s.bytes = 0;
