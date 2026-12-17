@@ -1900,10 +1900,12 @@ impl CudaKernels for Rtx5090Kernels {
     }
 
     /// The prefill staging tier's two buffers of one record per expert, placed in the first slots
-    /// (rtx5090_moe_prefill.cu, "Staging tier"). `VELOX_MOE_LEND=0`: buffers of its own.
+    /// (rtx5090_moe_prefill.cu, "Staging tier"). Only with `VELOX_MOE_LEND=1`, otherwise buffers of
+    /// its own: on the laptop 5090 (6,792 slots against 6,280) decode gained about 1%, within noise,
+    /// and every request paid about 10 ms to refill the slots.
     fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
         let n = 2 * bank.experts;
-        if std::env::var("VELOX_MOE_LEND").is_ok_and(|v| v == "0")
+        if !std::env::var("VELOX_MOE_LEND").is_ok_and(|v| v == "1")
             || bank.slot_bytes != bank.record_bytes
             || bank.slot_count <= n
         {
