@@ -6643,6 +6643,18 @@ Click it.",
     }
 
     #[test]
+    fn the_largest_grid_holds_every_image() {
+        let max_px = 1280 * 1024;
+        let (gh, gw) = largest_grid(max_px);
+        assert_eq!(gh * gw, 5120);
+        for (h, w) in [(1000, 1000), (960, 1312), (1024, 1280), (1080, 1920), (3000, 1000), (40, 4000)] {
+            let (rh, rw) = smart_resize(h, w, 65_536, max_px).unwrap();
+            assert!(rh / PATCH * (rw / PATCH) <= gh * gw, "{h}x{w}");
+        }
+        assert_eq!(largest_grid(1), (MERGE, MERGE));
+    }
+
+    #[test]
     fn preamble_tokens_from_the_request() {
         assert_eq!(preamble_tokens(&json!({})), None);
         assert_eq!(preamble_tokens(&json!({"tool_preamble": false})), None);
