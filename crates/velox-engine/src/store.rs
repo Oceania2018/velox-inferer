@@ -53,7 +53,7 @@ struct EvictTimes {
 
 /// The state a new entry stores: copied, or owned (taken over when it already lives in system
 /// RAM, copied and handed back when it is on the device).
-enum Src<'a, B: Backend> {
+pub(crate) enum Src<'a, B: Backend> {
     Copy(&'a Checkpoint<B>),
     Own(Checkpoint<B>),
 }
@@ -86,8 +86,7 @@ pub(crate) struct Entry<B: Backend> {
     superseded: bool,
     /// When it was superseded (orders a chain's superseded points).
     superseded_at: u64,
-    last: u64,
-    crf: f64,
+    heat: Heat,
     /// Disk record being written from this entry's memory (which must stay put until then).
     writing: Option<u64>,
     /// [`ContextStore::persist`] tried it (not again if the disk drops it: a tier too small for
@@ -110,6 +109,74 @@ const MAX_FORKS: usize = 64;
 /// 10-20 minutes on a busy server (~60 requests a minute), short enough that a retired system
 /// prompt gives its memory back.
 const PIN_IDLE: u64 = 4096;
+
+/// Scoring prefixes remembered without being stored (see [`Sightings`]).
+const MAX_SIGHTINGS: usize = 256;
+
+/// LRFU standing of a prefix: its last reference and combined recency and frequency then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Heat {
+    last: u64,
+    crf: f64,
+}
+
+impl Heat {
+    fn new(now: u64) -> Self {
+        Heat { last: now, crf: 1.0 }
+    }
+
+    fn reference(&mut self, lambda: f64, now: u64) {
+        let decay = (-(lambda * (now - self.last) as f64)).exp2();
+        self.crf = 1.0 + self.crf * decay;
+        self.last = now;
+    }
+
+    fn demand(&self, lambda: f64) -> f64 {
+        if lambda == 0.0 {
+            self.last as f64
+        } else {
+            self.last as f64 + self.crf.log2() / lambda
+        }
+    }
+}
+
+/// The prefixes recent scoring requests offered, by hash: one is worth storing only when it comes
+/// back, and nearly all never do (they end in the text being judged).
+#[derive(Default)]
+struct Sightings(Vec<(u64, Heat)>);
+
+impl Sightings {
+    /// Counts a sighting of `keys` and returns its heat before this one; `None` the first time.
+    /// Without the request at hand: a prefix used this instant would outrank everything.
+    fn see(&mut self, lambda: f64, now: u64, keys: &[u32]) -> Option<Heat> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        keys.hash(&mut h);
+        let h = h.finish();
+        if let Some((_, heat)) = self.0.iter_mut().find(|(x, _)| *x == h) {
+            let before = *heat;
+            heat.reference(lambda, now);
+            return Some(before);
+        }
+        if self.0.len() >= MAX_SIGHTINGS {
+            let coldest = (0..self.0.len())
+                .min_by(|&a, &b| {
+                    let d = |i: usize| self.0[i].1.demand(lambda);
+                    d(a).total_cmp(&d(b))
+                })
+                .expect("not empty");
+            self.0.swap_remove(coldest);
+        }
+        self.0.push((h, Heat::new(now)));
+        None
+    }
+}
+
+/// Eviction order, first to go first: superseded entries, then the rest by demand, then the
+/// pinned roots by demand.
+fn evict_order(a: (bool, bool, f64), b: (bool, bool, f64)) -> std::cmp::Ordering {
+    let key = |(superseded, pinned, _): (bool, bool, f64)| (!superseded, pinned);
+    key(a).cmp(&key(b)).then(a.2.total_cmp(&b.2))
+}
 
 impl<B: Backend> Entry<B> {
     pub fn pos(&self) -> usize {
@@ -153,6 +220,7 @@ pub(crate) struct ContextStore<B: Backend> {
     /// memory must stay put).
     inflight: Vec<(u64, Entry<B>)>,
     entries: Vec<Entry<B>>,
+    seen: Sightings,
     /// Storage of evicted states and KV pages, reused for new ones: pinning memory costs about
     /// 0.4 ms per MB, ten times the copy. Counted in the budget with the entries (see
     /// [`Self::evict`]); beyond [`MAX_SPARE`] states, [`RESERVE_PAGES`] KV pages and
@@ -258,6 +326,7 @@ impl<B: Backend> ContextStore<B> {
             pin_roots,
             inflight: Vec::new(),
             entries: Vec::new(),
+            seen: Sightings::default(),
             spare: Vec::new(),
             pages: Vec::new(),
             draft_pages: Vec::new(),
@@ -502,13 +571,12 @@ impl<B: Backend> ContextStore<B> {
             adopted: 0,
             superseded: false,
             superseded_at: 0,
-            last: self.now,
-            crf: 1.0,
+            heat: Heat::new(self.now),
             writing: None,
             written: true,
             forks: Vec::new(),
         });
-        self.evict(b, id)?;
+        self.evict(b, Some(id))?;
         Ok(true)
     }
 
@@ -702,30 +770,54 @@ impl<B: Backend> ContextStore<B> {
             return HashSet::new();
         }
         let now = self.now;
-        self.most_common(self.pin_roots, |e| now - e.last <= PIN_IDLE)
+        self.most_common(self.pin_roots, |e| now - e.heat.last <= PIN_IDLE)
             .into_iter()
             .map(|i| self.entries[i].id)
             .collect()
     }
 
     fn demand(&self, e: &Entry<B>) -> f64 {
-        if self.lambda == 0.0 {
-            e.last as f64
-        } else {
-            e.last as f64 + e.crf.log2() / self.lambda
-        }
+        e.heat.demand(self.lambda)
     }
 
-    fn reference(lambda: f64, now: u64, e: &mut Entry<B>) {
-        let decay = (-(lambda * (now - e.last) as f64)).exp2();
-        e.crf = 1.0 + e.crf * decay;
-        e.last = now;
+    /// Where entry `e` stands in [`evict_order`].
+    fn standing(&self, pinned: &HashSet<u64>, e: &Entry<B>) -> (bool, bool, f64) {
+        (e.superseded, pinned.contains(&e.id), self.demand(e))
+    }
+
+    /// A scoring request offers `keys` as a prefix to keep. Returns the heat to store it with
+    /// (see [`Self::insert_seen`]) when an earlier request had it too, the store lacks it, and it
+    /// fits without evicting anything hotter.
+    pub fn offer(&mut self, b: &B, session: &Session<B>, keys: &[u32]) -> Option<Heat> {
+        let heat = self.seen.see(self.lambda, self.now, keys)?;
+        // Without a pinned state ready, storing it would pin memory on the request path.
+        if self.holds(keys) || !self.has_spare_state() {
+            return None;
+        }
+        let need = keys.len().div_ceil(KV_PAGE_ROWS) * session.kv_page_len() * 4;
+        if self.bytes(b) + self.pool_bytes(b) + need <= self.budget {
+            return Some(heat);
+        }
+        let pinned = self.pinned();
+        let me = (false, false, heat.demand(self.lambda));
+        self.entries
+            .iter()
+            .any(|e| evict_order(self.standing(&pinned, e), me).is_lt())
+            .then_some(heat)
     }
 
     /// A request over `keys` resumed at `start`: references every live entry on that prefix
     /// (ancestor references), counts an adoption of `adopted` (the entry it was restored from),
-    /// and returns the deepest such entry, the parent of what the request captures next.
-    pub fn resumed(&mut self, keys: &[u32], start: usize, adopted: Option<u64>) -> Option<u64> {
+    /// and returns the deepest such entry, the parent of what the request captures next. A
+    /// `scoring` request is no conversation: each one differs after the root, so counting them
+    /// would pin its root over those of chat (see [`Entry::common`]).
+    pub fn resumed(
+        &mut self,
+        keys: &[u32],
+        start: usize,
+        adopted: Option<u64>,
+        scoring: bool,
+    ) -> Option<u64> {
         // Resuming from a conversation's own history point (not a shared root) retires the private
         // end of the step that published it, when this request diverges from it after that point
         // (ninfer retires private endpoints beyond the divergence the same way).
@@ -753,8 +845,8 @@ impl<B: Backend> ContextStore<B> {
         let mut deepest: Option<(usize, u64)> = None;
         for e in &mut self.entries {
             if e.pos() <= start && e.prefix_of(keys) {
-                Self::reference(lambda, now, e);
-                if e.root {
+                e.heat.reference(lambda, now);
+                if e.root && !scoring {
                     e.fork(keys);
                 }
                 if Some(e.id) == adopted {
@@ -840,6 +932,7 @@ impl<B: Backend> ContextStore<B> {
             chain,
             drafter,
             &mut None,
+            None,
         )
     }
 
@@ -867,8 +960,25 @@ impl<B: Backend> ContextStore<B> {
             chain,
             drafter,
             &mut back,
+            None,
         )?;
         Ok((id, back))
+    }
+
+    /// Stores a root a scoring request offered, at the `heat` [`Self::offer`] gave: it takes part
+    /// in the eviction it causes, so it goes itself before anything hotter. Returns the
+    /// checkpoint when its storage was not taken over.
+    pub fn insert_seen(
+        &mut self,
+        b: &B,
+        session: &Session<B>,
+        keys: &[u32],
+        cp: Src<'_, B>,
+        heat: Heat,
+    ) -> Result<Option<Checkpoint<B>>, CoreError> {
+        let mut back = None;
+        self.insert_from(b, session, keys, cp, true, None, None, &mut back, Some(heat))?;
+        Ok(back)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,6 +992,7 @@ impl<B: Backend> ContextStore<B> {
         chain: Option<u64>,
         drafter: Option<(&DFlashModel<B>, &DFlashState<B>)>,
         back: &mut Option<Checkpoint<B>>,
+        seen: Option<Heat>,
     ) -> Result<u64, CoreError> {
         let pos = match &cp {
             Src::Copy(c) => c.pos,
@@ -890,7 +1001,7 @@ impl<B: Backend> ContextStore<B> {
         let keys = &keys[..pos];
         let (lambda, now) = (self.lambda, self.now);
         if let Some(e) = self.entries.iter_mut().find(|e| e.keys == keys) {
-            Self::reference(lambda, now, e);
+            e.heat.reference(lambda, now);
             e.root |= root;
             if let Src::Own(c) = cp {
                 *back = Some(c);
@@ -992,8 +1103,7 @@ impl<B: Backend> ContextStore<B> {
             adopted: 0,
             superseded: false,
             superseded_at: 0,
-            last: now,
-            crf: 1.0,
+            heat: seen.unwrap_or(Heat::new(now)),
             writing: None,
             written: false,
             forks: Vec::new(),
@@ -1001,9 +1111,8 @@ impl<B: Backend> ContextStore<B> {
         if !root {
             if let Some(p) = chain.and_then(|c| self.entries.iter_mut().find(|e| e.id == c)) {
                 // Head protection: continue the resumed point's reference history.
-                e.crf = p.crf;
-                e.last = p.last;
-                Self::reference(lambda, now, &mut e);
+                e.heat = p.heat;
+                e.heat.reference(lambda, now);
                 if !p.root && p.adopted <= 1 && !p.superseded {
                     p.superseded = true;
                     p.superseded_at = id;
@@ -1012,7 +1121,7 @@ impl<B: Backend> ContextStore<B> {
         }
         self.held.set(None);
         self.entries.push(e);
-        let ev = self.evict(b, id)?;
+        let ev = self.evict(b, seen.is_none().then_some(id))?;
         if debug {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             eprintln!(
@@ -1073,14 +1182,14 @@ impl<B: Backend> ContextStore<B> {
 
     /// Evicts superseded entries first, then the lowest demand, and the pinned common roots (see
     /// [`Self::pinned`]) only when nothing else is left, until the store fits its budget. `keep`
-    /// (the entry just stored) is never evicted.
+    /// (the entry just stored, unless a scoring request offered it) is never evicted.
     ///
     /// The budget covers the entries and the pools of reusable storage together: counting the
     /// entries alone let the pools grow without bound when the mix of entries changed (KV pages
     /// of evicted long prompts kept while short prompts' states needed new memory: 9 GiB over a
     /// 24 GiB budget after a day on an RTX 5090). Pool storage beyond its reserve goes first, then
     /// entries, whose storage joins the pools and is trimmed in turn.
-    fn evict(&mut self, b: &B, keep: u64) -> Result<EvictTimes, CoreError> {
+    fn evict(&mut self, b: &B, keep: Option<u64>) -> Result<EvictTimes, CoreError> {
         let mut synced = false;
         let mut pinned: Option<HashSet<u64>> = None;
         let mut t = EvictTimes::default();
@@ -1116,12 +1225,9 @@ impl<B: Backend> ContextStore<B> {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.id != keep)
+                .filter(|(_, e)| Some(e.id) != keep)
                 .min_by(|(_, x), (_, y)| {
-                    let (px, py) = (pinned.contains(&x.id), pinned.contains(&y.id));
-                    (!x.superseded, px, self.demand(x))
-                        .partial_cmp(&(!y.superseded, py, self.demand(y)))
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    evict_order(self.standing(pinned, x), self.standing(pinned, y))
                 })
                 .map(|(i, _)| i);
             t.select += lap(&mut mark);
@@ -1365,5 +1471,44 @@ mod tests {
         assert!(demand > t2 as f64);
         // ... and below a single reference 10 events later still (bounded bonus).
         assert!(demand < (t2 + 10) as f64);
+    }
+
+    #[test]
+    fn a_scoring_prefix_is_worth_storing_only_when_it_returns() {
+        let mut seen = super::Sightings::default();
+        let root = [1, 2, 3];
+        assert_eq!(seen.see(0.1, 10, &root), None);
+        // The judged text differs every time, so what includes it never returns.
+        assert_eq!(seen.see(0.1, 10, &[1, 2, 3, 4]), None);
+        assert_eq!(seen.see(0.1, 20, &root), Some(super::Heat::new(10)));
+        assert_eq!(seen.see(0.1, 20, &[1, 2, 3, 5]), None);
+        assert!(seen.see(0.1, 30, &root).unwrap().demand(0.1) > 20.0);
+    }
+
+    #[test]
+    fn one_off_scoring_prefixes_do_not_push_out_a_returning_one() {
+        let mut seen = super::Sightings::default();
+        let n = super::MAX_SIGHTINGS as u32;
+        for i in 0..4 * n {
+            let back = seen.see(0.1, i as u64, &[7]);
+            assert_eq!(back.is_some(), i > 0);
+            assert_eq!(seen.see(0.1, i as u64, &[8, i]), None);
+        }
+        assert_eq!(seen.0.len(), super::MAX_SIGHTINGS);
+    }
+
+    #[test]
+    fn a_scoring_prefix_goes_before_anything_hotter() {
+        use super::{evict_order, Heat};
+        // Seen at 50 and again now, at 100: it ranks by the earlier sighting.
+        let mut seen = super::Sightings::default();
+        seen.see(0.1, 50, &[1]);
+        let me = (false, false, seen.see(0.1, 100, &[1]).unwrap().demand(0.1));
+        let entry = |last: u64| (false, false, Heat::new(last).demand(0.1));
+        assert!(evict_order(me, entry(60)).is_lt());
+        assert!(evict_order(entry(40), me).is_lt());
+        // Pinned roots outlast it however old; superseded points never do.
+        assert!(evict_order(me, (false, true, 1.0)).is_lt());
+        assert!(evict_order((true, false, 99.0), me).is_lt());
     }
 }
