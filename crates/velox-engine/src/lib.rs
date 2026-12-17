@@ -1804,6 +1804,17 @@ impl<B: Backend> Drop for QwenEngine<B> {
     }
 }
 
+/// The patch grid, `(rows, columns)`, of the most patches an image of at most `max_px` pixels can
+/// have: all the merged tokens the budget allows, as near to square as their number divides. The
+/// largest square falls short (70 x 70 of 5120 patches), and the first wider image then replaced
+/// every buffer of the tower on a request.
+fn largest_grid(max_px: u64) -> (usize, usize) {
+    let side = PATCH * MERGE;
+    let tokens = (max_px as usize / (side * side)).max(1);
+    let rows = (1..=tokens.isqrt()).rev().find(|r| tokens.is_multiple_of(*r)).unwrap_or(1);
+    (rows * MERGE, tokens / rows * MERGE)
+}
+
 /// (window length, kept rows) pairs [`Core::warm_long`] verifies and commits: at long context
 /// every kept length of a full window, at short context every window length (the drafter adapts
 /// its block), all kept. Kept rows are never 0 on a request (the sampled token stays).
@@ -2371,17 +2382,11 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        if let (Some(v), Some((min_px, max_px))) = (&self.vision, self.fe.vision_pixels) {
-            // A square image at the pixel budget: the most patches the tower sees.
-            let side = ((max_px.min(1 << 26)) as f64).sqrt() as usize;
-            if let Ok((rh, rw)) = smart_resize(side, side, min_px, max_px) {
-                let (gh, gw) = (rh / PATCH, rw / PATCH);
-                if gh % MERGE == 0 && gw % MERGE == 0 {
-                    let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
-                    // The largest image: its buffers are the ones every later image reuses.
-                    v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
-                }
-            }
+        if let (Some(v), Some((_, max_px))) = (&self.vision, self.fe.vision_pixels) {
+            let (gh, gw) = largest_grid(max_px.min(1 << 26));
+            let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
+            // The largest image: its buffers are the ones every later image reuses.
+            v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
         }
         if let Some(c) = &self.clip {
             let t = Instant::now();
@@ -2653,7 +2658,11 @@ impl<B: Backend> Core<B> {
                         // Window features follow each other: sequence i's start at row i * m.
                         for (i, l) in lanes.iter_mut().take(n).enumerate() {
                             if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
-                                d.commit_rows(b, dm, dw, ws, i * m, pos[i], keep)?;
+                                // Any lane may come first or later in a batch, and rows past the
+                                // first are a recorded step of their own.
+                                for at in [i, (i + 1) % n] {
+                                    d.commit_rows(b, dm, dw, ws, at * m, pos[i], keep)?;
+                                }
                             }
                         }
                     }
