@@ -2487,31 +2487,23 @@ impl<B: Backend> Core<B> {
     /// allocation call) and once never returned; with every step recorded here (and
     /// `VELOX_GRAPH_REUSE` for other KV buckets), requests only update existing graphs.
     /// `warm_up` cannot do this: it aliases one set behind every lane, and the drafter's window
-    /// stays short. Skipped when the pool cannot back every lane at full length; best effort
+    /// stays short. A depth the pool cannot back for every lane is skipped; best effort
     /// otherwise (a failure is logged; lanes are reset either way).
     fn warm_long(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
         let limit = self.fe.public_vocab;
         let t0 = Instant::now();
-        let st_pool_free = st.pool.as_ref().map(|p| p.free_sets());
         let r = (|| -> Result<(), CoreError> {
             let Lanes {
-                ws, lanes, bw, dw, ..
+                ws,
+                lanes,
+                bw,
+                dw,
+                pool,
+                ..
             } = st;
             if lanes.iter().any(|l| l.drafter.is_none()) {
-                return Ok(());
-            }
-            // Only within the pool: lending past it would take device memory the budget left.
-            let need: usize = lanes
-                .iter()
-                .map(|l| l.session.kv_need(l.session.capacity))
-                .sum();
-            let free = st_pool_free.unwrap_or(0);
-            if free < need {
-                eprintln!(
-                    "warm-up: long-context steps skipped ({free} pool sets free, every lane full needs {need})"
-                );
                 return Ok(());
             }
             let (Some(dm), Some(dw)) = (self.dflash.as_ref(), dw.as_mut()) else {
@@ -2528,10 +2520,33 @@ impl<B: Backend> Core<B> {
                 (false, [chunk, chunk]),
                 (false, [WARM_SHORT.min(chunk), 0]),
             ] {
+                let rows = |cap: usize| {
+                    if long {
+                        cap
+                    } else {
+                        (fill[0] + fill[1] + 2 * VERIFY_MAX).min(cap)
+                    }
+                };
+                // Only within the pool: lending past it would take device memory the budget left.
+                // Each depth on its own: a pool too small for every lane at full length (another
+                // program held 0.5 GiB of the card at startup) still warms what requests start in,
+                // and longer buckets then reuse those graphs.
+                let need: usize = lanes
+                    .iter()
+                    .map(|l| l.session.kv_need(rows(l.session.capacity)))
+                    .sum();
+                let free = pool.as_ref().map_or(0, |p| p.free_sets());
+                if free < need {
+                    eprintln!(
+                        "warm-up: decode steps at {} context skipped ({free} pool sets free, every lane there needs {need})",
+                        if long { "full" } else { "short" }
+                    );
+                    continue;
+                }
                 for (j, lane) in lanes.iter_mut().enumerate() {
                     let t = Instant::now();
                     let cap = lane.session.capacity;
-                    lane.session.prepare_kv(b, 0, cap)?;
+                    lane.session.prepare_kv(b, 0, rows(cap))?;
                     let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
                         continue;
                     };
