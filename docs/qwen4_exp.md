@@ -117,6 +117,10 @@ exactly, since placement never changes selections. On 16 mixed prompts (5060 Ti,
 slots) the hit rate went from 63% (decay 0.9 and 64 moves per 16 tokens) to 84%; a popularity
 prior from other prompts and stronger hysteresis changed it by under 1%.
 
+A backend that copies system RAM experts to device buffers for prefill can ask for the pool's first
+slots as those buffers (`Backend::moe_lendable_slots`). `ExpertCache::lend` empties them before a step
+wider than 16 rows and takes them back after three decode steps, when the next update fills them.
+
 Measured on the RTX 5060 Ti (PCIe 5.0 x8, WSL2): 36 GB of pinned mapped memory allocates, kernels
 stream it at ~26 GB/s with 16-byte loads (one thread block per 1.5 MiB expert already saturates
 it), the same as `cudaMemcpyAsync`.

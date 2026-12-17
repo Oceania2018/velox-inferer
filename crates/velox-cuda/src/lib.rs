@@ -1794,6 +1794,16 @@ pub trait CudaKernels: Send + Sync {
         portable::moe_route(logits, ids, weights, counts, shape)
     }
 
+    /// See [`Backend::moe_lendable_slots`].
+    fn moe_lendable_slots(&self, _bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// See [`Backend::moe_lend_slots`].
+    fn moe_lend_slots(&self, _lend: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// See [`Backend::moe_scratch_len`]; an override must cover its own kernels' needs.
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
         portable::moe_scratch_len(bank, rows, k)
@@ -3650,6 +3660,14 @@ impl Backend for CudaBackend {
         self.timed("moe_route", || {
             self.kernels.moe_route(logits, ids, weights, counts, shape)
         })
+    }
+
+    fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
+        self.kernels.moe_lendable_slots(bank)
+    }
+
+    fn moe_lend_slots(&self, lend: bool) -> Result<()> {
+        self.kernels.moe_lend_slots(lend)
     }
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
