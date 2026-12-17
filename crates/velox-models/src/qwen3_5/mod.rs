@@ -1040,6 +1040,10 @@ pub struct ExpertPolicy {
 /// Rows of a step that counts as decode for [`ExpertPolicy::decode_only`] (DFlash verify blocks).
 pub const DECODE_ROWS: usize = 16;
 
+/// Decode-width steps in a row before the slots lent to prefill staging take experts again: a
+/// very short reply, or decode interleaved with another lane's prompt, does not refill them.
+pub const LEND_DECODE_RUN: usize = 3;
+
 /// Seconds between writes of the routing profile ([`Qwen35Text::expert_profile`]).
 pub const PROFILE_SAVE_SECS: u64 = 300;
 
@@ -1084,6 +1088,8 @@ struct Experts<B: Backend> {
     /// Tokens and forward steps run since the last update.
     pending: usize,
     steps: u64,
+    /// Decode-width steps since the last wider one.
+    decode_run: usize,
     /// Totals over every update.
     report: CacheReport,
     /// Where [`Qwen35Text::expert_profile`] keeps the routing profile, and when it last wrote it.
@@ -1152,6 +1158,10 @@ impl<B: Backend> Qwen35Text<B> {
         let mut cache = ExpertCache::new(b, main, m.experts, self.expert_slot_bytes().max(16), slots)?;
         cache.decay = policy.decay;
         cache.gain = policy.gain;
+        let lendable = cache.offer_slots(b, &self.w.experts[0])?;
+        if lendable > 0 {
+            eprintln!("expert cache: prefill staging shares the first {lendable} slots");
+        }
         let rest = ExpertCache::new(
             b,
             self.w.experts.len() - main,
@@ -1166,6 +1176,7 @@ impl<B: Backend> Qwen35Text<B> {
             policy,
             pending: 0,
             steps: 0,
+            decode_run: 0,
             report: CacheReport::default(),
             profile: None,
         }));
@@ -1257,13 +1268,26 @@ impl<B: Backend> Qwen35Text<B> {
             // Every expert is read in place (device-resident records): nothing to move.
             return Ok(());
         }
+        // Slots shared with the backend's prefill staging: a wide step needs them back, and a run
+        // of decode steps fills them with experts at once (interval 0 below).
+        let mut reclaimed = false;
+        if tokens > DECODE_ROWS {
+            e.decode_run = 0;
+            e.cache.lend(b, true)?;
+        } else {
+            e.decode_run += 1;
+            if e.decode_run >= LEND_DECODE_RUN && e.cache.lent() == Some(true) {
+                e.cache.lend(b, false)?;
+                reclaimed = true;
+            }
+        }
         // decode_only: prefill steps neither count selections (see moe_ffn) nor advance the
         // clock. Every expert starts in system RAM; the ones decode keeps reading move into
         // the slots, the hottest first.
         if e.policy.decode_only && tokens > DECODE_ROWS {
             return Ok(());
         }
-        if e.pending >= e.policy.interval {
+        if e.pending >= e.policy.interval || reclaimed {
             let moves = if e.policy.prompt > 0 && e.pending >= e.policy.prompt {
                 usize::MAX
             } else {
