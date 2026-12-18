@@ -1340,9 +1340,24 @@ impl Backend for CpuBackend {
                     (r / s.shard_rows as u64) as usize,
                     (r % s.shard_rows as u64) as usize,
                 );
-                let at = shard * s.shard_stride
-                    + (l / s.rows_per_page) * PleEmbedShape::PAGE
-                    + (l % s.rows_per_page) * s.row_bytes;
+                let at = if s.page_map_bytes > 0 {
+                    // Paged: the page's cache slot from the map at the start of the table.
+                    let page = shard * s.pages_per_shard() + l / s.rows_per_page;
+                    let slot = u32::from_le_bytes(
+                        bytes[4 * page..4 * page + 4].try_into().expect("4 bytes"),
+                    );
+                    if slot == PleEmbedShape::ABSENT || slot as usize >= s.cache_pages {
+                        dst.fill(0.0);
+                        continue;
+                    }
+                    s.page_map_bytes
+                        + slot as usize * PleEmbedShape::PAGE
+                        + (l % s.rows_per_page) * s.row_bytes
+                } else {
+                    shard * s.shard_stride
+                        + (l / s.rows_per_page) * PleEmbedShape::PAGE
+                        + (l % s.rows_per_page) * s.row_bytes
+                };
                 let row = &bytes[at..at + s.row_bytes];
                 for (i, v) in dst.iter_mut().enumerate() {
                     let code = (row[i / 2] >> (4 * (i % 2))) & 15;

@@ -34,6 +34,31 @@ kernel's module mid-request on a nearly full device stalled one step for 16 s.
   exactly, and verify/decode in f32.
 - **`fp8`**. The same format NInfer uses.
 
+### n-gram table in two tiers
+
+The PLE n-gram table is 11.7 GB (NF4, 128 shards of 4 KiB pages). By default only a page cache of
+it is in pinned system RAM:
+
+- `--ple-cache-mib <n>` (2048): the cache. 0, or at least the table, keeps the whole table in RAM.
+  Below 1024 it is raised to 1024 (a 4096-token chunk reads up to 65,536 pages).
+- `--ple-profile <file>`: the resident pages, most recently used first. Written every 5 minutes;
+  at start the cache is filled from it (2 GiB in 3.6 s on the laptop's NVMe). Without one the
+  cache fills as requests run. Keep it on a writable volume.
+- `VELOX_PLE_READERS` (64): reader threads for missing pages. `VELOX_PLE_CACHE_MIB` overrides
+  `--ple-cache-mib`.
+
+The device reads rows through a page map (a u32 slot per table page). Before each lookup is queued
+its pages are made resident: the n-gram context is read back from the device first, so no earlier
+lookup still reads the cache when a slot is reused. A prompt's pages are read in the background
+while the vision tower runs, and a long prompt's next chunk while the current one runs; that
+prefetch never evicts a page needed since the latest lookup was prepared. Verify windows cannot be
+read ahead: their drafts are known only just before.
+
+The log has one line a minute, `[ple-cache] ... % resident, ... read from disk in ... ms;
+... prefetched`. RTX 5090 Laptop 24 GB, against the whole table (2026-12-18): 9.5 GB less system
+RAM; computer-use replay prefill -1.6%, decode -2..-3%; general prompts decode -3..-5%, with
+60-75% of their pages resident. The table's files should be on an NVMe drive (random 4 KiB reads).
+
 `tool_choice: "required"` (or a named function) forces the `<tool_call>` tag. Without it the model
 writes preambles and text-only answers.
 

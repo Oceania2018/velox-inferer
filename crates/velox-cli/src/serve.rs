@@ -88,6 +88,7 @@ where
         "none" | "" => Vec::new(),
         list => list.split(',').map(|s| s.trim().to_string()).collect(),
     };
+    crate::generate::set_ple_tier(a)?;
     let w = TextWeights::load_opts(&b, art, &cfg, !use_dflash, &host, |line| {
         eprint!("\rloading {line}   ")
     })?;

@@ -102,6 +102,7 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
         list => list.split(',').map(|s| s.trim().to_string()).collect(),
     };
     let mtp = a.get("dflash").is_none();
+    set_ple_tier(a)?;
     let w = TextWeights::load_opts(b, &art, &cfg, mtp, &host, |line| {
         eprint!("\rloading {line}   ")
     })?;
@@ -765,6 +766,20 @@ fn dflash_generate<B: Backend>(
     );
     println!("ids       {out:?}");
     println!("text      {:?}", fe.decode(&out)?);
+    Ok(())
+}
+
+/// `--ple-cache-mib N` (default 2048; 0: the whole table) and `--ple-profile <file>`: how a
+/// Qwen4 load holds its n-gram table (a page cache in system RAM over the artifact's files).
+pub(crate) fn set_ple_tier(a: &Args) -> Result<()> {
+    let profile = a
+        .get("ple-profile")
+        .filter(|p| !p.is_empty() && *p != "none")
+        .map(std::path::PathBuf::from);
+    velox_models::qwen3_5::set_ple_tier_options(velox_models::qwen3_5::PleTierOptions {
+        cache_mib: a.parse("ple-cache-mib", velox_models::qwen3_5::DEFAULT_CACHE_MIB)?,
+        profile,
+    });
     Ok(())
 }
 
