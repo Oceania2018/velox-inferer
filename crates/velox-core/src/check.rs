@@ -1461,10 +1461,22 @@ pub fn ple_embed(
     if rows > 1 << 32 {
         return bad("more rows than the u32 row domain");
     }
-    let last = s.shard_rows - 1;
-    let table_bytes = product(&[s.shards - 1, s.shard_stride])?
-        + (last / s.rows_per_page) * PleEmbedShape::PAGE
-        + (last % s.rows_per_page + 1) * s.row_bytes;
+    let table_bytes = if s.page_map_bytes > 0 {
+        if s.page_map_bytes < s.table_pages() * 4
+            || !s.page_map_bytes.is_multiple_of(PleEmbedShape::PAGE)
+        {
+            return bad("page_map_bytes must hold an entry per page, in whole 4096-byte pages");
+        }
+        if s.cache_pages == 0 || s.cache_pages >= PleEmbedShape::ABSENT as usize {
+            return bad("a paged table needs 1..u32::MAX cache slots");
+        }
+        product(&[s.cache_pages, PleEmbedShape::PAGE])? + s.page_map_bytes
+    } else {
+        let last = s.shard_rows - 1;
+        product(&[s.shards - 1, s.shard_stride])?
+            + (last / s.rows_per_page) * PleEmbedShape::PAGE
+            + (last % s.rows_per_page + 1) * s.row_bytes
+    };
     need("ple_embed table", table, table_bytes.div_ceil(4))?;
     need("ple_embed lut", lut, product(&[s.shards, 127, 16])?)?;
     need("ple_embed ctl", ctl, (3 + 2 * s.heads()) * 2)?;
