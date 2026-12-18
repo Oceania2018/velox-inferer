@@ -88,6 +88,8 @@ mod ffi {
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
+        pub fn velox_cuda_pool_ahead(bytes: usize) -> i32;
+        pub fn velox_cuda_ring_ahead() -> i32;
     }
 }
 
@@ -340,6 +342,7 @@ const HOST_SLAB: usize = 256 << 20;
 /// Reuse by exact size alone stranded it: when a workload moved from long prompts to many short
 /// ones, KV-page pieces sat free while every new state was pinned outside the arena, with no
 /// bound (RTX 5090 under WSL: 7.7 GiB outside a 25.5 GiB arena after a day, then swapping).
+#[derive(Clone)]
 struct HostArena {
     /// Pinned slabs as (base, bytes, bytes carved), never freed: the process keeps them until
     /// it exits. Bytes past the carved mark are still zero from pinning.
@@ -423,6 +426,22 @@ impl HostArena {
         self.free_bytes -= len;
     }
 
+    /// Whether pieces of `sizes` bytes can all be taken, in that order.
+    fn fits(&self, sizes: impl Iterator<Item = usize> + Clone) -> bool {
+        // One slab with room for everything is the usual case until the arena is carved up.
+        let total: usize = sizes.clone().map(|n| n.next_multiple_of(HOST_ALIGN)).sum();
+        if self.slabs.iter().any(|(_, cap, used)| cap - used >= total) {
+            return true;
+        }
+        if self.free_bytes + self.room() < total {
+            return false;
+        }
+        let mut trial = self.clone();
+        sizes
+            .map(|n| n.next_multiple_of(HOST_ALIGN))
+            .all(|n| n == 0 || trial.take(n).is_some())
+    }
+
     /// Bytes pinned and not carved yet.
     fn room(&self) -> usize {
         self.slabs.iter().map(|(_, cap, used)| cap - used).sum()
@@ -444,7 +463,9 @@ impl CudaBuffer {
                 .ok_or_else(|| Error::Shape("allocation size overflows".into()))?;
             // SAFETY: out-pointers to live locals.
             status(
-                unsafe { ffi::velox_cuda_malloc_pooled(&mut ptr, bytes, &mut from_pool) },
+                timed_alloc("device", bytes, || unsafe {
+                    ffi::velox_cuda_malloc_pooled(&mut ptr, bytes, &mut from_pool)
+                }),
                 "cudaMalloc",
             )?;
             use std::sync::atomic::Ordering::Relaxed;
@@ -502,15 +523,21 @@ impl Drop for CudaBuffer {
                         a.give(self.ptr as usize, bytes);
                     }
                 } else if self.host {
-                    ffi::velox_cuda_free_host(self.ptr.cast());
+                    timed_alloc("pinned host free", self.len * 4, || {
+                        ffi::velox_cuda_free_host(self.ptr.cast())
+                    });
                     use std::sync::atomic::Ordering::Relaxed;
                     HOST_OUTSIDE_BYTES.fetch_sub(self.len * 4, Relaxed);
                     HOST_OUTSIDE_BUFFERS.fetch_sub(1, Relaxed);
                 } else if self.stream_pool {
-                    ffi::velox_cuda_free_pooled(self.ptr.cast());
+                    timed_alloc("pooled free", self.len * 4, || {
+                        ffi::velox_cuda_free_pooled(self.ptr.cast())
+                    });
                     BUFFER_BYTES.fetch_sub(self.len * 4, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    ffi::velox_cuda_free(self.ptr.cast());
+                    timed_alloc("device free", self.len * 4, || {
+                        ffi::velox_cuda_free(self.ptr.cast())
+                    });
                     BUFFER_BYTES.fetch_sub(self.len * 4, std::sync::atomic::Ordering::Relaxed);
                 }
             }
@@ -543,7 +570,9 @@ impl CudaBuffer {
                 None => {
                     // SAFETY: out-pointer to a live local.
                     status(
-                        unsafe { ffi::velox_cuda_host_alloc(&mut ptr, bytes) },
+                        timed_alloc("pinned host", bytes, || unsafe {
+                            ffi::velox_cuda_host_alloc(&mut ptr, bytes)
+                        }),
                         "cudaHostAlloc (mapped)",
                     )?;
                     use std::sync::atomic::Ordering::Relaxed;
@@ -4161,6 +4190,30 @@ impl Backend for CudaBackend {
         CudaBuffer::reserve_host(bytes)
     }
 
+    fn reserve_scratch(&self, bytes: usize) {
+        // SAFETY: plain value argument.
+        let code = unsafe { ffi::velox_cuda_scratch_reserve(bytes) };
+        if code != 0 {
+            eprintln!("cuda: {} MiB of kernel scratch not reserved (code {code})", bytes >> 20);
+        }
+    }
+
+    fn reserve_buffers(&self, bytes: usize) {
+        // SAFETY: plain value argument.
+        let pool = unsafe { ffi::velox_cuda_pool_ahead(bytes) };
+        // SAFETY: no arguments.
+        let ring = unsafe { ffi::velox_cuda_ring_ahead() };
+        if pool != 0 || ring != 0 {
+            eprintln!("cuda: {} MiB for request buffers not reserved (codes {pool}, {ring})", bytes >> 20);
+        }
+    }
+
+    fn host_fits(&self, lens: &[usize]) -> bool {
+        HOST_ARENA
+            .lock()
+            .map_or(true, |a| a.slabs.is_empty() || a.fits(lens.iter().map(|n| n * 4)))
+    }
+
     fn vm_chunk_len(&self) -> usize {
         vm_chunk_bytes() / 4
     }
@@ -4198,7 +4251,9 @@ impl Backend for CudaBackend {
         let mut handle = 0u64;
         // SAFETY: out-pointer to a live local.
         status(
-            unsafe { ffi::velox_vmm_create(&mut handle, chunk) },
+            timed_alloc("chunk", chunk, || unsafe {
+                ffi::velox_vmm_create(&mut handle, chunk)
+            }),
             "cuMemCreate",
         )?;
         CHUNK_BYTES.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
@@ -4224,7 +4279,9 @@ impl Backend for CudaBackend {
         // SAFETY: the address lies inside the reserved range (checked index); the handle is live.
         let va = unsafe { ptr.cast::<u8>().add(index * vm.chunk_bytes) };
         status(
-            unsafe { ffi::velox_vmm_map(va.cast(), vm.chunk_bytes, chunk.handle) },
+            timed_alloc("chunk map", vm.chunk_bytes, || unsafe {
+                ffi::velox_vmm_map(va.cast(), vm.chunk_bytes, chunk.handle)
+            }),
             "cuMemMap",
         )?;
         vm.mapped[index] = true;
@@ -4243,7 +4300,9 @@ impl Backend for CudaBackend {
         // SAFETY: a mapped chunk inside the reserved range; the caller synchronized its users.
         let va = unsafe { ptr.cast::<u8>().add(index * vm.chunk_bytes) };
         status(
-            unsafe { ffi::velox_vmm_unmap(va.cast(), vm.chunk_bytes) },
+            timed_alloc("chunk unmap", vm.chunk_bytes, || unsafe {
+                ffi::velox_vmm_unmap(va.cast(), vm.chunk_bytes)
+            }),
             "cuMemUnmap",
         )?;
         vm.mapped[index] = false;
@@ -5242,6 +5301,23 @@ mod host_arena_tests {
         assert_eq!(a.free_by_addr.len(), 2);
         assert_eq!(a.take(3 * P), None);
     }
+
+    #[test]
+    fn fits_only_what_take_could_serve() {
+        // Free: a 3-page hole; uncarved: 2 pages.
+        let mut a = arena(&[(0x10_0000, 8 * P)]);
+        let p = a.take(3 * P).unwrap().0;
+        a.take(3 * P).unwrap();
+        a.give(p, 3 * P);
+        assert!(a.fits([3 * P, 2 * P].into_iter()));
+        assert!(a.fits([P, 2 * P, 2 * P].into_iter()));
+        // Enough bytes in all, but no piece of 4 pages.
+        assert!(!a.fits([4 * P].into_iter()));
+        assert!(!a.fits([3 * P, 3 * P].into_iter()));
+        // Sizes round up to whole pages; asking takes nothing.
+        assert!(!a.fits([3 * P, 2 * P, 1].into_iter()));
+        assert_eq!((a.free_bytes, a.room()), (3 * P, 2 * P));
+    }
 }
 
 #[cfg(test)]
@@ -5327,6 +5403,11 @@ fn alloc_trace(len: usize) {
     if !*ON.get_or_init(|| std::env::var_os("VELOX_ALLOC_TRACE").is_some()) || len * 4 < (8 << 20) {
         return;
     }
+    eprintln!("alloc {:8.1} MiB  {}", (len * 4) as f64 / (1 << 20) as f64, velox_frames());
+}
+
+/// The innermost velox frames above the backend, for allocation logs.
+fn velox_frames() -> String {
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let frames: Vec<&str> = bt
         .lines()
@@ -5337,5 +5418,29 @@ fn alloc_trace(len: usize) {
         })
         .take(4)
         .collect();
-    eprintln!("alloc {:8.1} MiB  {}", (len * 4) as f64 / (1 << 20) as f64, frames.join(" <- "));
+    frames.join(" <- ")
+}
+
+/// Runs `f`, a driver call that may create or free an allocation, and logs it when it took at
+/// least `VELOX_SLOW_ALLOC_MS` (default 500): under WSL such a call waits for the Windows driver,
+/// for seconds at times, and the request it belongs to just looks slow.
+fn timed_alloc<T>(what: &str, bytes: usize, f: impl FnOnce() -> T) -> T {
+    static MIN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        std::env::var("VELOX_SLOW_ALLOC_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500)
+    });
+    let t = std::time::Instant::now();
+    let r = f();
+    let ms = t.elapsed().as_millis();
+    if ms >= min {
+        eprintln!(
+            "[slow alloc] {what} {:.1} MiB took {ms} ms: {}",
+            bytes as f64 / (1 << 20) as f64,
+            velox_frames()
+        );
+    }
+    r
 }

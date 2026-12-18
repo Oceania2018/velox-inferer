@@ -347,12 +347,18 @@ fn engine<B: Backend>(
         b.describe(),
         pool.bytes(&m.cfg) as f64 / 1e6
     );
+    {
+        let t = Instant::now();
+        let mut ws = m.decoder_workspace()?;
+        m.warm_steps(b, &mut pool, &mut ws, &mut bw)?;
+        eprintln!("decode steps recorded in {:.1?}", t.elapsed());
+    }
     let mut waiting: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Active> = Vec::new();
     let mut steps = 0u64;
-    // Warm-up before serving: kernels load lazily and each (batch size, KV bucket) records its
-    // graph on first use, which cost the first requests ~25%. Synthetic 10 s clips with staggered
-    // limits end one by one, so decode steps run at every batch size from WARM down to 1.
+    // Warm-up before serving: kernels load lazily, which cost the first requests ~25%. Synthetic
+    // 10 s clips with staggered limits end one by one, so admission and decoding run as they will
+    // on requests, at every batch size from WARM down to 1.
     let warm_n = max_batch.min(16);
     let (warm_tx, warm_rx) = mpsc::channel();
     {
