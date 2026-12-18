@@ -348,8 +348,8 @@ __device__ __forceinline__ void qsa_pool_sincos(long long pos, float theta, int 
 
 // One pooled block: block index i of the call, block b = block0 + i.
 template <bool BF16>
-__device__ __forceinline__ void qsa_pool_block(const void* __restrict__ raw, const float* __restrict__ w,
-                                               const float* __restrict__ positions, void* __restrict__ pooled, int i,
+__device__ __forceinline__ void qsa_pool_block(const void* raw, const float* __restrict__ w,
+                                               const float* __restrict__ positions, void* pooled, int i,
                                                int b, int ratio, int dim, int rotary, float theta, float eps,
                                                long long raw_off, long long raw_stride, long long pooled_off,
                                                long long pooled_stride, long long pos_delta, int axes, int blocks,
@@ -410,8 +410,8 @@ __device__ __forceinline__ void qsa_pool_block(const void* __restrict__ raw, con
 }
 
 template <bool BF16>
-__global__ void qsa_pool_kernel(const void* __restrict__ raw, const float* __restrict__ w,
-                                const float* __restrict__ positions, void* __restrict__ pooled, int block0,
+__global__ void qsa_pool_kernel(const void* raw, const float* __restrict__ w,
+                                const float* __restrict__ positions, void* pooled, int block0,
                                 int ratio, int dim, int rotary, float theta, float eps, long long raw_off,
                                 long long raw_stride, long long pooled_off, long long pooled_stride,
                                 long long pos_delta, int axes, int blocks, const long long* __restrict__ pp) {
