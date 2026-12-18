@@ -5,7 +5,9 @@ velox serves `Qwen4MoeForCausalLM` (Qwen4-35B-A3B) from NInfer's converted artif
 `qwen4.rs`). It carries the parts Qwen4 adds to that stack:
 
 - **Layers.** 40 layers: 30 Gated DeltaNet and 10 QSA sparse attention. The indexer picks up to
-  2,048 KV rows per query from a bf16 index cache, and attention reads only those rows.
+  2,048 KV rows per query from a bf16 index cache, and attention reads only those rows. Each
+  attention layer has one index cache: a block's pooled key overwrites the raw key on the block's
+  last row, since raw keys are read only to pool the open block.
 - **Hyper-connections.** 4 residual streams.
 - **PLE.** Per-layer embeddings, an NF4 lookup.
 - **MoE.** 256 experts, top-8, NVFP4, hidden 2048, expert width 512, one shared expert.
@@ -28,8 +30,8 @@ kernel's module mid-request on a nearly full device stalled one step for 16 s.
 
 `--kv-format`:
 
-- **`nvfp4`** (recommended). It halves the attention pool, so 2 lanes at 128K take 2.81 GiB
-  instead of 5.31 GiB. Sparse attention over NVFP4 has dedicated kernels: prefill on tensor cores,
+- **`nvfp4`** (recommended). It halves the attention pool, so 2 lanes at 128K take 2.11 GiB
+  instead of 3.98 GiB. Sparse attention over NVFP4 has dedicated kernels: prefill on tensor cores,
   with the query and softmax weights each carried as two f16 parts so the cache values are read
   exactly, and verify/decode in f32.
 - **`fp8`**. The same format NInfer uses.
