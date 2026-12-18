@@ -3461,6 +3461,12 @@ impl<B: Backend> Core<B> {
             let inserts = shift_inserts(&prefill_inserts(&pre.embeds, pre.start, p), pre.done);
             let ids = &p.ids[from..from + n];
             let positions = p.positions.as_ref().map(|v| &v[from..from + n]);
+            // The next round's chunk: its n-gram pages are read while this one runs.
+            let next = from + n;
+            if next < p.ids.len() && next >= 2 {
+                let n2 = prefill_chunk_len(p.ids.len() - next, ws.max_tokens(), self.model.balanced_chunks());
+                self.model.ple_hint(&p.ids[next - 2..next + n2]);
+            }
             let Lane {
                 session, drafter, ..
             } = &mut *lane;
@@ -4693,6 +4699,10 @@ impl<B: Backend> Core<B> {
         t0: Instant,
     ) -> Result<Prefill<B>, CoreError> {
         let dbg_ph = std::env::var_os("VELOX_DEBUG_PREFIX").is_some();
+        // A paged n-gram table reads the prompt's pages while the vision tower runs.
+        if start >= 2 && start < p.ids.len() {
+            self.model.ple_prefetch(&p.ids[start - 2..]);
+        }
         let tv = Instant::now();
         let mut embeds: Vec<(usize, B::Buffer)> = Vec::new();
         for (r, run) in p.runs.iter().enumerate() {
