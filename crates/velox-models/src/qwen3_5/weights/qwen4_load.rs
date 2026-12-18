@@ -5,7 +5,7 @@
 //! source parameters: every `1 + w` norm stores `w`, and the hyper-connection scales `1 / streams`
 //! are not folded. Both are folded here, exactly (powers of two on bf16 words and FP8 row scales).
 
-use velox_core::backend::Backend;
+use velox_core::backend::{Backend, PleEmbedShape};
 use velox_core::format::{align256, WeightFormat};
 use velox_core::{ActPolicy, Error, ExpertMatrix, Result};
 use velox_weights::{Artifact, ObjectKind};
@@ -294,6 +294,39 @@ impl<B: Backend> Loader<'_, B> {
             spans.push(obj.offset);
         }
         let total = shard_stride * spans.len();
+        // A page cache instead of the whole table when the options ask for less than the table
+        // (see `ple_tier`).
+        let opts = super::super::ple_tier::ple_tier_options();
+        let mut paging = PleEmbedShape {
+            tokens: 1,
+            heads_per_ngram: cfg.heads_per_ngram,
+            row_dim: cfg.row_dim,
+            eos: cfg.eos,
+            shards: cfg.shards,
+            shard_rows: cfg.shard_rows,
+            shard_stride,
+            rows_per_page,
+            row_bytes,
+            page_map_bytes: 0,
+            cache_pages: 0,
+        };
+        let cache_mib = if opts.cache_mib > 0 && opts.cache_mib < super::super::ple_tier::MIN_CACHE_MIB {
+            eprintln!(
+                "ple cache: {} MiB is below the {} MiB minimum; using the minimum",
+                opts.cache_mib,
+                super::super::ple_tier::MIN_CACHE_MIB
+            );
+            super::super::ple_tier::MIN_CACHE_MIB
+        } else {
+            opts.cache_mib
+        };
+        if cache_mib > 0 && (cache_mib << 20) < total {
+            paging.page_map_bytes = paging.page_map_bytes_for();
+            paging.cache_pages = (cache_mib << 20) / 4096;
+        }
+        if paging.page_map_bytes > 0 {
+            return self.ple_table_paged(cfg, &spans, pages, paging, opts.profile);
+        }
         let mut table = self.b.alloc_host(total.div_ceil(4))?;
         let mut divisors = Vec::with_capacity(spans.len());
         let art = self.art;
@@ -342,8 +375,96 @@ impl<B: Backend> Loader<'_, B> {
             }
         }
         self.host_bytes += total as u64;
+        let (lut, words) = self.ple_lut_ctl(cfg, &divisors)?;
+        let ctl: Vec<f32> = words
+            .iter()
+            .flat_map(|w| [f32::from_bits(*w as u32), f32::from_bits((*w >> 32) as u32)])
+            .collect();
+        self.bytes += 4 * (lut.len() + ctl.len()) as u64;
+        Ok(PleTable {
+            table,
+            lut: self.b.upload(&lut)?,
+            ctl: self.b.upload(&ctl)?,
+            shard_stride,
+            rows_per_page,
+            row_bytes,
+            tier: None,
+        })
+    }
+
+    /// The PLE table as a page cache in system RAM over the table in the artifact's files: the
+    /// page map, then `paging.cache_pages` slots (see `ple_tier`).
+    fn ple_table_paged(
+        &mut self,
+        cfg: &PleConfig,
+        spans: &[u64],
+        pages: usize,
+        paging: PleEmbedShape,
+        profile: Option<std::path::PathBuf>,
+    ) -> Result<PleTable<B>> {
+        use super::super::ple_tier::{PleHash, PleSource, PleTier};
+        let mut divisors = Vec::with_capacity(spans.len());
+        for &off in spans {
+            let mut d = [0u8; 4];
+            self.art.read_range(off + (pages * 4096) as u64, &mut d).map_err(werr)?;
+            divisors.push(f32::from_le_bytes(d));
+        }
+        let (lut, words) = self.ple_lut_ctl(cfg, &divisors)?;
+        let heads = cfg.heads();
+        let hash = PleHash {
+            m: [words[0], words[1], words[2]],
+            vocab: words[3..3 + heads].to_vec(),
+            offset: words[3 + heads..3 + 2 * heads].to_vec(),
+            heads_per_ngram: cfg.heads_per_ngram,
+            eos: cfg.eos,
+            rows: (cfg.shards * cfg.shard_rows) as u64,
+        };
+        let src = PleSource {
+            files: self.art.files.clone(),
+            shard_offsets: spans.to_vec(),
+            shard_rows: cfg.shard_rows,
+            rows_per_page: paging.rows_per_page,
+        };
+        let bytes = paging.page_map_bytes + paging.cache_pages * 4096;
+        let mut table = self.b.alloc_host(bytes.div_ceil(4))?;
+        let Some(host) = self.b.host_bytes_mut(&mut table) else {
+            return Err(Error::Unsupported(
+                "PLE page cache: the backend has no host memory the device reads".into(),
+            ));
+        };
+        // SAFETY: the buffer moves into the returned PleTable next to the tier, and pinned host
+        // memory never moves; the tier writes it only from its calls (it has no Drop that would).
+        let tier = unsafe {
+            PleTier::new(host, &paging, hash, src, profile, self.art.artifact_id)?
+        };
+        eprintln!(
+            "ple cache: {:.2} GiB of the {:.2} GiB n-gram table in system RAM ({} pages), the rest read from disk",
+            (paging.cache_pages * 4096) as f64 / (1u64 << 30) as f64,
+            (paging.table_pages() * 4096) as f64 / (1u64 << 30) as f64,
+            paging.cache_pages
+        );
+        self.host_bytes += bytes as u64;
+        let ctl: Vec<f32> = words
+            .iter()
+            .flat_map(|w| [f32::from_bits(*w as u32), f32::from_bits((*w >> 32) as u32)])
+            .collect();
+        self.bytes += 4 * (lut.len() + ctl.len()) as u64;
+        Ok(PleTable {
+            table,
+            lut: self.b.upload(&lut)?,
+            ctl: self.b.upload(&ctl)?,
+            shard_stride: paging.shard_stride,
+            rows_per_page: paging.rows_per_page,
+            row_bytes: paging.row_bytes,
+            tier: Some(tier),
+        })
+    }
+
+    /// Each shard's decode table (`[shards, 127, 16]`) and the hash controls as u64 words
+    /// (3 multipliers, then each head's vocabulary size, then its row offset).
+    fn ple_lut_ctl(&self, cfg: &PleConfig, divisors: &[f32]) -> Result<(Vec<f32>, Vec<u64>)> {
         let mut lut = Vec::with_capacity(divisors.len() * 127 * 16);
-        for d in &divisors {
+        for d in divisors {
             lut.extend(velox_core::format::nf4_lut(*d)?);
         }
         // ninfer's hash controls: 35 little-endian i64 = 3 multipliers, 16 vocabulary sizes and
@@ -373,19 +494,7 @@ impl<B: Backend> Loader<'_, B> {
                 cfg.shards * cfg.shard_rows
             )));
         }
-        let ctl: Vec<f32> = words
-            .iter()
-            .flat_map(|w| [f32::from_bits(*w as u32), f32::from_bits((*w >> 32) as u32)])
-            .collect();
-        self.bytes += 4 * (lut.len() + ctl.len()) as u64;
-        Ok(PleTable {
-            table,
-            lut: self.b.upload(&lut)?,
-            ctl: self.b.upload(&ctl)?,
-            shard_stride,
-            rows_per_page,
-            row_bytes,
-        })
+        Ok((lut, words))
     }
 }
 

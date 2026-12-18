@@ -133,6 +133,18 @@ pub struct PleTable<B: Backend> {
     pub shard_stride: usize,
     pub rows_per_page: usize,
     pub row_bytes: usize,
+    /// Set when `table` is a page cache over the table in the artifact's files rather than the
+    /// whole table (see `ple_tier`).
+    pub tier: Option<super::ple_tier::PleTier>,
+}
+
+impl<B: Backend> PleTable<B> {
+    /// `(page_map_bytes, cache_pages)` of `ple_embed`'s shape: zeros for the whole table.
+    pub fn paging(&self) -> (usize, usize) {
+        self.tier
+            .as_ref()
+            .map_or((0, 0), |t| (t.page_map_bytes, t.cache_pages))
+    }
 }
 
 /// Qwen4's per-layer additions: the mixers around the mixer and the FFN, and the PLE block.
