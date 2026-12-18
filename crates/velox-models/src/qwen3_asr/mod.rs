@@ -873,9 +873,9 @@ impl<B: Backend> Qwen3Asr<B> {
         Ok(())
     }
 
-    /// Records [`Self::step_batch_draft`] at every row count it can take (each twice: a graph's
-    /// first run is eager). Only the count is part of the recording, not how many sequences share
-    /// it, so one sequence with drafts stands for all.
+    /// Records [`Self::step_batch_draft`] at every row bucket ([`row_bucket`]) it can take (each
+    /// twice: a graph's first run is eager). Only the bucket is part of the recording, not how many
+    /// sequences share it, so one sequence with drafts stands for all.
     pub fn warm_steps(
         &self,
         b: &B,
@@ -884,7 +884,7 @@ impl<B: Backend> Qwen3Asr<B> {
         bw: &mut BatchWorkspace<B>,
     ) -> Result<()> {
         let drafts = [0u32; VERIFY_ROWS];
-        for rows in 1..=VERIFY_ROWS {
+        for rows in (0..).map(|i| 1 << i).take_while(|&r| r <= VERIFY_ROWS) {
             let Some(mut seq) = pool.alloc(2 * VERIFY_ROWS) else {
                 return Ok(());
             };
@@ -980,6 +980,22 @@ pub const PREFILL_CAP: usize = 1024;
 pub const VERIFY_ROWS: usize = 32;
 
 const GRAPH_DECODE_BATCH: u64 = 2 << 16;
+
+/// The row count a batched decode step of `rows` rows runs and records at: the next power of two,
+/// so 6 graphs cover 1..=[`VERIFY_ROWS`] (each graph is a whole decoder pass; recording all 32
+/// counts kept about 0.4 GiB of device memory on an RTX 5060 Ti).
+fn row_bucket(rows: usize) -> usize {
+    rows.next_power_of_two()
+}
+
+const _: () = assert!(VERIFY_ROWS.is_power_of_two());
+
+/// Pads `v` to `n` entries with copies of its last one.
+fn pad_last<T: Copy>(v: &mut Vec<T>, n: usize) {
+    if let Some(&last) = v.last() {
+        v.resize(n.max(v.len()), last);
+    }
+}
 
 /// One KV pool for all serving sequences: per layer `[rows, kv_heads]` K and V rows in format
 /// `kv` (see [`velox_core::kv`]), and first-fit ranges of rows handed to sequences.
@@ -1182,8 +1198,9 @@ impl<B: Backend> Qwen3Asr<B> {
     /// the end token). Positions advance over the verified rows only; KV written for rejected
     /// rows lies past `pos` and is overwritten by later steps.
     ///
-    /// All rows together must fit [`VERIFY_ROWS`]. The step is one static graph per total row
-    /// count, the same one a draft-free step of that many sequences records.
+    /// All rows together must fit [`VERIFY_ROWS`]. The step is one static graph per row bucket
+    /// ([`row_bucket`]), padded with copies of the last row, the same one a draft-free step of that
+    /// many sequences records.
     #[allow(clippy::too_many_arguments)]
     pub fn step_batch_draft(
         &self,
@@ -1237,10 +1254,17 @@ impl<B: Backend> Qwen3Asr<B> {
                 ranges.push((s.base as u32, (p + 1) as u32));
             }
         }
+        // Padding rows repeat the last real row (id, position, pool row, range): they compute and
+        // store exactly what it does, so they change no other row and no output read below.
+        let padded = row_bucket(rows);
+        pad_last(&mut row_ids, padded);
+        pad_last(&mut positions, padded);
+        pad_last(&mut dst, padded);
+        pad_last(&mut ranges, padded);
         let kv = ranges.iter().map(|r| r.1 as usize).max().unwrap_or(1);
         let key = GRAPH_DECODE_BATCH
             | GRAPH_STATIC
-            | (rows as u64) << 8
+            | (padded as u64) << 8
             | ((kv.div_ceil(GRAPH_KV_BUCKET) as u64) & 0xffff) << 24;
         b.graph(key, &mut || {
             self.batch_pass(
@@ -1561,6 +1585,18 @@ mod tests {
         // The end token stops the sequence even when the draft has it too.
         assert_eq!(accepted(&[5, IM_END, 7], &[5, IM_END, 7, 8]), 1);
         assert_eq!(accepted(&[5, ENDOFTEXT, 7], &[5, ENDOFTEXT, 7, 8]), 1);
+    }
+
+    #[test]
+    fn rows_pad_to_six_buckets() {
+        let buckets: std::collections::BTreeSet<usize> = (1..=VERIFY_ROWS).map(row_bucket).collect();
+        assert_eq!(buckets.into_iter().collect::<Vec<_>>(), [1, 2, 4, 8, 16, 32]);
+        assert!((1..=VERIFY_ROWS).all(|r| (r..=VERIFY_ROWS).contains(&row_bucket(r))));
+        let mut v = vec![(3u32, 7u32), (3, 8)];
+        pad_last(&mut v, 4);
+        assert_eq!(v, [(3, 7), (3, 8), (3, 8), (3, 8)]);
+        pad_last(&mut v, 2);
+        assert_eq!(v.len(), 4);
     }
 
     #[test]
