@@ -3517,26 +3517,32 @@ pub fn moe_experts(
 }
 
 pub fn qsa_pool(
-    raw: &CudaBuffer,
+    raw: Option<&CudaBuffer>,
     weight: &CudaBuffer,
     positions: Option<&CudaBuffer>,
     pooled: &mut CudaBuffer,
     s: QsaPoolShape,
 ) -> Result<()> {
     check::qsa_pool(
-        raw.len(),
+        raw.map_or(pooled.len(), CudaBuffer::len),
         weight.len(),
         positions.map(CudaBuffer::len),
         pooled.len(),
         &s,
     )?;
+    if raw.is_none() {
+        check::qsa_pool_in_place(&s)?;
+    }
+    // In place (`raw: None`) the kernel reads and writes the same cache: each thread reads its
+    // column of the block's rows before writing that column of the block's last row.
+    let raw_ptr = raw.map_or(pooled.as_ptr(), CudaBuffer::as_ptr);
     to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
     let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
     // Graph steps stage the first block, the block count (0 included: one recording serves steps
     // that complete a block and steps that do not), the caches and the positions.
     let Some(params) = graph_params(&[
         s.block0 as i64,
-        raw.as_ptr() as i64,
+        raw_ptr as i64,
         pooled.as_ptr() as i64,
         s.pos_delta,
         pos as i64,
@@ -3549,7 +3555,7 @@ pub fn qsa_pool(
     status(
         unsafe {
             velox_portable_qsa_pool(
-                raw.as_ptr().cast(),
+                raw_ptr.cast(),
                 weight.as_ptr(),
                 pos,
                 pooled.as_mut_ptr().cast(),
