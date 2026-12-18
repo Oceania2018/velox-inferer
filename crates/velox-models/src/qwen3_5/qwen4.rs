@@ -1287,7 +1287,10 @@ impl<B: Backend> Qwen35Text<B> {
         } else if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS {
             let rows = (shape.pos0 + t) * c.kv_dim();
             if ws.kv_f32.as_ref().is_none_or(|(k, _)| b.len(k) < rows) {
-                let cap = rows.next_power_of_two();
+                // As long as dense attention ever gets, at once: growing with the prompts put a
+                // device allocation on a request, 67 s under WSL with the card nearly full.
+                let qsa = self.q4().qsa;
+                let cap = rows.max((qsa.budget + qsa.ratio) * c.kv_dim());
                 ws.kv_f32 = Some((b.alloc(cap)?, b.alloc(cap)?));
             }
             let (kf, vf) = ws.kv_f32.as_mut().expect("allocated above");
