@@ -9,6 +9,7 @@ pub mod gguf_qwen4;
 pub mod hf;
 mod mtp;
 mod paging;
+mod ple_tier;
 mod qwen4;
 mod vision;
 mod weights;
@@ -37,6 +38,7 @@ pub use dflash::{
 };
 pub use mtp::{MtpNext, MtpRope, MtpSession, MtpWorkspace};
 pub use paging::{KvChunkSet, KvPool, KvShare};
+pub use ple_tier::{set_ple_tier_options, PleTier, PleTierOptions, DEFAULT_CACHE_MIB, MIN_CACHE_MIB};
 pub use vision::{Qwen35Vision, VisionConfig};
 pub use weights::{DenseFfn, Ffn, Layer, Mixer, MoeFfn, Runs, TextWeights, WDesc};
 pub(crate) use vision::alloc_over as vision_alloc_over;
@@ -1717,9 +1719,13 @@ impl<B: Backend> Qwen35Text<B> {
         for cp in snaps.iter_mut().filter(|cp| cp.pos == s.pos) {
             s.snapshot_into(b, cp)?;
         }
-        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+        let chunks = prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks());
+        for (i, &(base, len)) in chunks.iter().enumerate() {
             let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
+            if let Some(&(next, n)) = chunks.get(i + 1).filter(|c| c.0 >= 2) {
+                self.ple_hint(&ids[next - 2..next + n]);
+            }
             self.chunk(b, s, ws, Ids::Host(chunk), base, pos, inserts, snaps)?;
             ws.last_row = chunk.len() - 1;
         }
@@ -2624,9 +2630,13 @@ impl<B: Backend> Qwen35Text<B> {
         self.expert_tick(b, ids.len())?;
         ws.keep_rows = true;
         let mut r = Ok(());
-        for (base, len) in prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks()) {
+        let chunks = prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks());
+        for (i, &(base, len)) in chunks.iter().enumerate() {
             let chunk = &ids[base..base + len];
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
+            if let Some(&(next, n)) = chunks.get(i + 1).filter(|c| c.0 >= 2) {
+                self.ple_hint(&ids[next - 2..next + n]);
+            }
             r = self
                 .advance_snap(b, s, ws, chunk, pos, &shift_inserts(inserts, base), snaps)
                 .and_then(|()| on_chunk(ws, base, chunk.len()));
@@ -4231,6 +4241,24 @@ impl<B: Backend> Qwen35Text<B> {
     /// at 4K.
     pub fn balanced_chunks(&self) -> bool {
         self.cfg.qwen4.is_some()
+    }
+
+    /// The next prompt chunk (`seq`: its two tokens of n-gram context, then its ids): with a
+    /// paged n-gram table its pages are read in the background once the current chunk's are
+    /// resident. Nothing otherwise.
+    pub fn ple_hint(&self, seq: &[u32]) {
+        if let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) {
+            tier.hint(seq);
+        }
+    }
+
+    /// A prompt about to be fed (`seq`: its two tokens of n-gram context, then the ids past the
+    /// restored state): with a paged n-gram table its pages start loading in the background now.
+    /// Nothing otherwise.
+    pub fn ple_prefetch(&self, seq: &[u32]) {
+        if let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) {
+            tier.prefetch(seq);
+        }
     }
 }
 

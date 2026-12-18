@@ -94,6 +94,10 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     s.ple_embed(37, 128, 3, 200, 4, true)?;
     s.ple_embed(9, 160, 2, 130, 3, true)?;
     s.ple_embed(300, 128, 4, 1000, 8, true)?;
+    // Paged tables (the n-gram cache in system RAM): 72-byte rows, and 90-byte rows (byte path).
+    s.ple_embed_paged(37, 128, 3, 200, 5)?;
+    s.ple_embed_paged(300, 128, 4, 1000, 0)?;
+    s.ple_embed_paged(9, 160, 2, 130, 2)?;
     s.qsa_graph_replay()?;
     // Fused hyper-connection pre-mix: the Qwen4-35B-A3B shape (4 streams of 2048, rank 256, FP8
     // down / up, bf16 inject) at decode and verify widths; odd shapes and formats on views inside
@@ -811,6 +815,8 @@ impl<B: Backend> Suite<'_, B> {
             shard_stride: 0,
             rows_per_page,
             row_bytes,
+            page_map_bytes: 0,
+            cache_pages: 0,
         };
         // Each shard's divisor sits right after its last page, then `stride_pad` bytes.
         shape.shard_stride = shape.shard_page_bytes() + stride_pad;
@@ -939,6 +945,121 @@ impl<B: Backend> Suite<'_, B> {
             format!("{name} ({zeros} +0 values)"),
             Some(Op::PleEmbed),
             &g,
+            &w,
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// `ple_embed` on a paged table (a page map and a cache of shuffled slots, in pinned host
+    /// memory): with every page resident, bit for bit the flat table's oracle; with some pages
+    /// absent, the CPU's paged lookup (their rows read as +0).
+    pub(crate) fn ple_embed_paged(
+        &mut self,
+        tokens: usize,
+        row_dim: usize,
+        shards: usize,
+        shard_rows: usize,
+        spare_slots: usize,
+    ) -> Result<()> {
+        let f = self.ple_fixture(tokens, row_dim, shards, shard_rows, 8)?;
+        let flat = f.shape;
+        let eos = flat.eos;
+        let ids: Vec<u32> = (0..tokens)
+            .map(|_| {
+                let r = self.rng.next_u64();
+                if r.is_multiple_of(7) {
+                    eos
+                } else {
+                    (r >> 8) as u32 % 50_000
+                }
+            })
+            .collect();
+        let ids = id_slots(&ids);
+        let hist = id_slots(&[self.rng.next_u64() as u32 % 1000, 3]);
+        let width = tokens * flat.width();
+        let mut want = vec![0.0; width];
+        let mut want_hist = vec![0.0; 2];
+        CpuBackend.ple_embed(
+            &velox_core::backend::bytes_slots(&f.table),
+            &f.lut,
+            &f.ctl,
+            &ids,
+            0,
+            &hist,
+            &mut want_hist,
+            &mut want,
+            flat,
+        )?;
+        // Every page in a shuffled slot (Fisher-Yates), the spare slots filled with noise.
+        let pages = flat.table_pages();
+        let cache_pages = pages + spare_slots;
+        let mut slots: Vec<usize> = (0..cache_pages).collect();
+        for i in (1..cache_pages).rev() {
+            slots.swap(i, (self.rng.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let paged = PleEmbedShape {
+            page_map_bytes: flat.page_map_bytes_for(),
+            cache_pages,
+            ..flat
+        };
+        let mut bytes: Vec<u8> = (0..paged.page_map_bytes + cache_pages * PleEmbedShape::PAGE)
+            .map(|_| self.rng.next_u64() as u8)
+            .collect();
+        let pps = flat.pages_per_shard();
+        for p in 0..pages {
+            let src = (p / pps) * flat.shard_stride + (p % pps) * PleEmbedShape::PAGE;
+            let n = PleEmbedShape::PAGE.min(f.table.len() - src);
+            let dst = paged.page_map_bytes + slots[p] * PleEmbedShape::PAGE;
+            bytes[dst..dst + n].copy_from_slice(&f.table[src..src + n]);
+            bytes[4 * p..4 * p + 4].copy_from_slice(&(slots[p] as u32).to_le_bytes());
+        }
+        let b = self.b;
+        let run = |bytes: &[u8]| -> Result<_> {
+            let td = b.upload_bytes_host(bytes)?;
+            let (ld, cd, id, hd) = (
+                b.upload(&f.lut)?,
+                b.upload(&f.ctl)?,
+                b.upload(&ids)?,
+                b.upload(&hist)?,
+            );
+            let mut hod = b.alloc(2)?;
+            let mut od = b.alloc(width)?;
+            b.ple_embed(&td, &ld, &cd, &id, 0, &hd, &mut hod, &mut od, paged)?;
+            let mut got = fetch(b, &od, width)?;
+            got.extend(fetch(b, &hod, 2)?);
+            Ok(halves(&got))
+        };
+        let got = run(&bytes)?;
+        let mut w = halves(&want);
+        w.extend(halves(&want_hist));
+        let name = format!("ple_embed paged t={tokens} row_dim={row_dim} shards={shards}x{shard_rows}");
+        self.record(format!("{name}, all resident"), Some(Op::PleEmbed), &got, &w, 0.0);
+        // Every third page absent: the CPU's paged lookup is the oracle.
+        for p in (0..pages).step_by(3) {
+            bytes[4 * p..4 * p + 4].copy_from_slice(&PleEmbedShape::ABSENT.to_le_bytes());
+        }
+        let mut want = vec![0.0; width];
+        let mut want_hist = vec![0.0; 2];
+        CpuBackend.ple_embed(
+            &velox_core::backend::bytes_slots(&bytes),
+            &f.lut,
+            &f.ctl,
+            &ids,
+            0,
+            &hist,
+            &mut want_hist,
+            &mut want,
+            paged,
+        )?;
+        let zeros = want.iter().filter(|v| v.to_bits() == 0).count();
+        let got = run(&bytes)?;
+        let mut w = halves(&want);
+        w.extend(halves(&want_hist));
+        self.record(
+            format!("{name}, a third absent ({zeros} +0 values)"),
+            Some(Op::PleEmbed),
+            &got,
             &w,
             0.0,
         );

@@ -2917,6 +2917,8 @@ extern "C" {
         shard_stride: i64,
         rows_per_page: i32,
         row_bytes: i32,
+        page_map_bytes: i64,
+        cache_pages: i64,
         params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -2938,6 +2940,8 @@ extern "C" {
         shard_stride: i64,
         rows_per_page: i32,
         row_bytes: i32,
+        page_map_bytes: i64,
+        cache_pages: i64,
     ) -> i32;
     fn velox_portable_ple_join() -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -3649,6 +3653,8 @@ pub fn ple_embed(
                 s.shard_stride as i64,
                 to_i32("rows_per_page", s.rows_per_page)?,
                 to_i32("row_bytes", s.row_bytes)?,
+                s.page_map_bytes as i64,
+                s.cache_pages as i64,
                 params,
             )
         },
@@ -3704,6 +3710,8 @@ pub fn ple_embed_ahead(
                 s.shard_stride as i64,
                 to_i32("rows_per_page", s.rows_per_page)?,
                 to_i32("row_bytes", s.row_bytes)?,
+                s.page_map_bytes as i64,
+                s.cache_pages as i64,
             )
         },
         "portable ple_embed_ahead",
