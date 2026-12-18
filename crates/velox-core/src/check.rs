@@ -1414,6 +1414,23 @@ pub fn qsa_pool(
     }
 }
 
+/// `qsa_pool` reading its raw rows from the pooled buffer: block `b`'s pooled key must land on its
+/// own last raw row (`raw_offset + (b·ratio + ratio − 1)·raw_stride`), so no block overwrites raw
+/// rows another block reads, and a block reads its rows before it writes (one column per thread).
+pub fn qsa_pool_in_place(s: &QsaPoolShape) -> Result<()> {
+    let last_row = s
+        .ratio
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(s.raw_stride))
+        .and_then(|o| o.checked_add(s.raw_offset));
+    if s.pooled_stride != s.ratio.saturating_mul(s.raw_stride) || Some(s.pooled_offset) != last_row {
+        return Err(Error::Shape(format!(
+            "qsa_pool in place needs each pooled key on its block's last raw row: {s:?}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn store_rows_bf16(src: usize, dst: usize, s: &StoreRowsShape) -> Result<()> {
     if s.rows == 0 || s.dim == 0 {
         return Err(Error::Shape(format!(

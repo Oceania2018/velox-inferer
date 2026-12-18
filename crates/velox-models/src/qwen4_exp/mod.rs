@@ -875,7 +875,7 @@ impl<B: Backend> Qwen4Exp<B> {
         let (b0, b1) = (pos0 / c.qsa_ratio, (pos0 + t) / c.qsa_ratio);
         if b1 > b0 {
             b.qsa_pool(
-                raw,
+                Some(&*raw),
                 &qw.index_k_norm,
                 None,
                 pooled,

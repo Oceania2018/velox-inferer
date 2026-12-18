@@ -3571,10 +3571,13 @@ pub trait Backend {
         ))
     }
     /// QSA pooled keys of completed blocks; see [`QsaPoolShape`] (cache addressing, positions).
-    /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits).
+    /// `weight` is `[dim]`; `positions`, when given, is `[axes, blocks]` (i32 bits). `raw: None`
+    /// reads the raw rows from `pooled` itself, which then holds each pooled key on its block's
+    /// last raw row ([`crate::check::qsa_pool_in_place`]): Qwen4's index cache keeps both in one
+    /// buffer, as raw keys are only needed until their block is pooled.
     fn qsa_pool(
         &self,
-        raw: &Self::Buffer,
+        raw: Option<&Self::Buffer>,
         weight: &Self::Buffer,
         positions: Option<&Self::Buffer>,
         pooled: &mut Self::Buffer,
