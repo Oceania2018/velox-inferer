@@ -146,6 +146,9 @@ pub(super) struct Q4Session {
     /// The open QSA block (the one the next position belongs to) and the rotary position of its
     /// first token, when that token came with explicit (MRoPE) positions.
     pub(super) open_rope: Option<(usize, [u32; 3])>,
+    /// `(pos, tokens)` of the chunk whose n-gram pages were made resident ([`Qwen35Text::ple_prepare`]),
+    /// for a paged n-gram table; the chunk takes it.
+    pub(super) ple_ready: Option<(usize, usize)>,
 }
 
 impl<B: Backend> Qwen35Text<B> {
@@ -423,6 +426,20 @@ impl<B: Backend> Qwen35Text<B> {
         // A lookup an earlier chunk queued ahead and never joined (it failed in between) must not
         // overlap this chunk's writes to its buffers.
         b.ple_join()?;
+        // A paged n-gram table: the chunk's pages resident before its lookup is queued. Recorded
+        // steps prepare before recording (outside it, the context read waits for the device).
+        if q.ple.is_some() && self.w.ple_table.as_ref().is_some_and(|tb| tb.tier.is_some()) {
+            let prepared = s.q4.ple_ready.take() == Some((pos0, t));
+            if !prepared {
+                if ws.q4.as_ref().is_some_and(|q4| q4.graph_step) {
+                    return Err(Error::Config(
+                        "PLE cache: a recorded step's n-gram pages were not prepared".into(),
+                    ));
+                }
+                self.ple_prepare(b, s, ws, ids)?;
+                s.q4.ple_ready = None;
+            }
+        }
         match ids {
             Ids::Host(ids) => b.embed(ids, &w.view(&w.embed), &mut ws.x)?,
             Ids::Slot(n) => b.embed_from(&ws.next_id, 0, n, &w.view(&w.embed), &mut ws.x)?,
@@ -727,6 +744,31 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
+    /// For a paged n-gram table, makes the pages of the next chunk's lookup resident and marks the
+    /// session ready for that chunk (`Q4Session::ple_ready`). Reads the session's n-gram context
+    /// (and a device-slot step's ids) back, which waits for the device: no lookup queued earlier
+    /// still reads the cache while slots are reused.
+    pub(super) fn ple_prepare(&self, b: &B, s: &mut Session<B>, ws: &Workspace<B>, ids: Ids<'_>) -> Result<()> {
+        let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) else {
+            return Ok(());
+        };
+        let n_gdn = s.ssm.len();
+        let mut ctx = [0f32; 2];
+        b.download(&s.conv[n_gdn + 1], &mut ctx)?;
+        let mut seq: Vec<u32> = ctx.iter().map(|v| v.to_bits()).collect();
+        match ids {
+            Ids::Host(ids) => seq.extend_from_slice(ids),
+            Ids::Slot(n) => {
+                let mut v = vec![0f32; n];
+                b.download(&ws.next_id, &mut v)?;
+                seq.extend(v.iter().map(|x| x.to_bits()));
+            }
+        }
+        tier.ensure(&seq)?;
+        s.q4.ple_ready = Some((s.pos, ids.len()));
+        Ok(())
+    }
+
     /// The PLE n-gram rows of the chunk's ids into `ple_e` (and the n-gram context after them into
     /// `hist`), in order or queued `ahead` ([`Backend::ple_embed_ahead`]).
     #[allow(clippy::too_many_arguments)]
@@ -758,6 +800,8 @@ impl<B: Backend> Qwen35Text<B> {
             shard_stride: table.shard_stride,
             rows_per_page: table.rows_per_page,
             row_bytes: table.row_bytes,
+            page_map_bytes: table.paging().0,
+            cache_pages: table.paging().1,
         };
         let hist_in = &s.conv[n_gdn + 1];
         let (tb, lut, ctl) = (&table.table, &table.lut, &table.ctl);
@@ -1335,6 +1379,7 @@ impl<B: Backend> Qwen35Text<B> {
             return b.linear(&ws.hidden, &self.w.view(&self.w.head), &mut ws.logits_rows, t);
         }
         self.verify_prep_qwen4(b, s, ws, ids)?;
+        self.ple_prepare(b, s, ws, Ids::Host(ids))?;
         let qsa = self.q4().qsa;
         let dense = (s.pos + t) / qsa.ratio <= qsa.budget / qsa.ratio;
         let shape = t as u64 | u64::from(!ws.capture.is_empty()) << 9 | u64::from(dense) << 10;
@@ -1604,6 +1649,12 @@ impl<B: Backend> Qwen35Text<B> {
             seg_ids.extend_from_slice(&ctx[..2]);
             seg_ids.extend(win.iter().map(|&i| f32::from_bits(i)));
         }
+        if let Some(tier) = &table.tier {
+            // The download above waited for the device; the lookup reads the session's context,
+            // then every window's segment.
+            let seq: Vec<u32> = ctx[..2].iter().chain(&seg_ids).map(|v| v.to_bits()).collect();
+            tier.ensure(&seq)?;
+        }
         let embed = pc.embed_dim();
         let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         b.write_at(&mut q4.ids, 0, &seg_ids)?;
@@ -1618,6 +1669,8 @@ impl<B: Backend> Qwen35Text<B> {
             shard_stride: table.shard_stride,
             rows_per_page: table.rows_per_page,
             row_bytes: table.row_bytes,
+            page_map_bytes: table.paging().0,
+            cache_pages: table.paging().1,
         };
         let e = sized(b, &mut sb.ple_seg, nwin * seg * embed)?;
         let hist = sized(b, &mut sb.hist, 2)?;

@@ -205,6 +205,9 @@ COMMANDS:
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
       --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
       --ple-artifact <.vi>      binding pack (extract) overlaid on --artifact: Qwen4's n-gram table as its own file
+      --ple-cache-mib <n>       Qwen4's n-gram table: this much of it (its most used pages) in system RAM, the
+                                rest read from disk on demand (2048; 0: the whole table, 11.7 GB)
+      --ple-profile <file>      pages to load into that cache at start; rewritten every 5 minutes (writable volume)
       --vision-artifact <.vi>   vision tower from its own file (vision-requant), in place of the artifact's
       --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
       --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;

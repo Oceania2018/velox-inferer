@@ -1188,6 +1188,12 @@ pub struct StoreRowsShape {
 /// of a row in shard `s` is `lut[(s·127 + scale[i/16])·16 + code_i]`
 /// ([`crate::format::nf4_lut`] per shard). Head `h` fills columns `h·row_dim ..` of the token's
 /// `[2·heads_per_ngram·row_dim]` output row.
+///
+/// Paged (`page_map_bytes > 0`): `table` holds a page cache instead of the whole table. Its first
+/// `page_map_bytes` are a u32 per table page (page `s·pages_per_shard() + l / rows_per_page`): the
+/// cache slot holding that page, or [`PleEmbedShape::ABSENT`]. Slot `k` is the 4096 bytes at
+/// `page_map_bytes + k·4096`; the row sits at the same offset inside it as inside its page. A row
+/// whose page is absent reads as +0: callers make every page a lookup reads resident first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PleEmbedShape {
     pub tokens: usize,
@@ -1200,6 +1206,11 @@ pub struct PleEmbedShape {
     pub shard_stride: usize,
     pub rows_per_page: usize,
     pub row_bytes: usize,
+    /// Bytes of the page map at the start of a paged table; 0: the whole table, laid out by
+    /// `shard_stride`.
+    pub page_map_bytes: usize,
+    /// Cache slots after the page map of a paged table.
+    pub cache_pages: usize,
 }
 
 impl PleEmbedShape {
@@ -1224,7 +1235,26 @@ impl PleEmbedShape {
 
     /// Bytes one shard's pages take (`shard_rows` rows, whole pages).
     pub fn shard_page_bytes(&self) -> usize {
-        self.shard_rows.div_ceil(self.rows_per_page.max(1)) * Self::PAGE
+        self.pages_per_shard() * Self::PAGE
+    }
+
+    /// Pages of one shard.
+    pub fn pages_per_shard(&self) -> usize {
+        self.shard_rows.div_ceil(self.rows_per_page.max(1))
+    }
+
+    /// Pages of the whole table (entries of a paged table's map).
+    pub fn table_pages(&self) -> usize {
+        self.shards * self.pages_per_shard()
+    }
+
+    /// Map entry of a page no cache slot holds.
+    pub const ABSENT: u32 = u32::MAX;
+
+    /// Bytes of the page map of a paged table over these pages, rounded up to whole 4096-byte
+    /// pages so the cache slots stay page-aligned.
+    pub fn page_map_bytes_for(&self) -> usize {
+        (self.table_pages() * 4).next_multiple_of(Self::PAGE)
     }
 }
 
