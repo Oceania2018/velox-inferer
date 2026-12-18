@@ -687,6 +687,11 @@ impl<B: Backend> DFlashModel<B> {
         2 * self.cfg.layers * DRAFT_PAGE_ROWS * self.ring_row_slots()
     }
 
+    /// Pages ([`Self::context_page_len`]) that context rows `lo..hi` take.
+    pub fn context_pages(&self, lo: usize, hi: usize) -> usize {
+        hi.saturating_sub(lo).div_ceil(DRAFT_PAGE_ROWS)
+    }
+
     /// The live context rows of `st` below `hi` as `(lo, hi)`, if any.
     pub fn context_rows(&self, st: &DFlashState<B>, hi: usize) -> Option<(usize, usize)> {
         let lo = st.lo.max(st.end.saturating_sub(self.cfg.window));
