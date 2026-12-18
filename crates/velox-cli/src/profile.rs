@@ -1482,7 +1482,7 @@ impl<B: Backend> Backend for Profiled<B> {
     }
     fn qsa_pool(
         &self,
-        raw: &B::Buffer,
+        raw: Option<&B::Buffer>,
         weight: &B::Buffer,
         positions: Option<&B::Buffer>,
         pooled: &mut B::Buffer,
