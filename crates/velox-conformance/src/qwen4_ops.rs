@@ -74,6 +74,17 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         ] {
             s.qsa_pool_cache(block0, blocks, 128, 64, bf16, layout, pos)?;
         }
+        // In place, as Qwen4's index cache: raw rows of 144 bf16 (an NVFP4 K/V row's width), the
+        // pooled key on each block's last row; offsets, MRoPE positions and a lone block.
+        for (block0, blocks, raw, pos) in [
+            (0, 1, (0, 128), PoolPos::Delta(0)),
+            (5, 70, (0, 144), PoolPos::Delta(0)),
+            (12, 40, (8, 136), PoolPos::Delta(-37)),
+            (9, 33, (0, 144), PoolPos::Axes(3)),
+            (2000, 3, (0, 272), PoolPos::Delta(1234)),
+        ] {
+            s.qsa_pool_in_place(block0, blocks, 128, 64, bf16, raw, pos)?;
+        }
     }
     for (rows, dim, row0, stride, offset) in [
         (1, 128, 77, 136, 4),
@@ -285,6 +296,33 @@ fn id_slots(ids: &[u32]) -> Vec<f32> {
 }
 
 /// Elements of a strided cache of `rows` rows (plus one element of slack).
+/// `qsa_pool`'s explicit positions for `pos`: MRoPE coordinates of each block's first token (t
+/// grows, h and w stay in a grid), or `None` for 1-D positions.
+fn pool_positions(
+    rng: &mut velox_core::rng::Rng,
+    pos: PoolPos,
+    block0: usize,
+    blocks: usize,
+) -> Option<Vec<f32>> {
+    match pos {
+        PoolPos::Delta(_) => None,
+        PoolPos::Axes(a) => {
+            let mut p = vec![0.0; a * blocks];
+            for i in 0..blocks {
+                for ax in 0..a {
+                    let v = if ax == 0 {
+                        (block0 + i) as u32 * 4 + 1000
+                    } else {
+                        (rng.next_u64() % 64) as u32
+                    };
+                    p[ax * blocks + i] = f32::from_bits(v);
+                }
+            }
+            Some(p)
+        }
+    }
+}
+
 fn strided_elems(rows: usize, dim: usize, offset: usize, stride: usize) -> usize {
     offset + (rows - 1) * stride + dim + 1
 }
@@ -1140,30 +1178,13 @@ impl<B: Backend> Suite<'_, B> {
             )
         };
         let w = self.rng.vec(dim, 1.5);
-        // MRoPE coordinates of each block's first token: t grows, h and w stay in a grid.
-        let positions: Option<Vec<f32>> = match pos {
-            PoolPos::Delta(_) => None,
-            PoolPos::Axes(a) => {
-                let mut p = vec![0.0; a * blocks];
-                for i in 0..blocks {
-                    for ax in 0..a {
-                        let v = if ax == 0 {
-                            (block0 + i) as u32 * 4 + 1000
-                        } else {
-                            (self.rng.next_u64() % 64) as u32
-                        };
-                        p[ax * blocks + i] = f32::from_bits(v);
-                    }
-                }
-                Some(p)
-            }
-        };
+        let positions = pool_positions(&mut self.rng, pos, block0, blocks);
         let mut want = pooled0.clone();
-        CpuBackend.qsa_pool(&raw, &w, positions.as_ref(), &mut want, s)?;
+        CpuBackend.qsa_pool(Some(&raw), &w, positions.as_ref(), &mut want, s)?;
         let (rd, wd) = (self.b.upload(&raw)?, self.b.upload(&w)?);
         let pd_pos = positions.as_ref().map(|p| self.b.upload(p)).transpose()?;
         let mut pd = self.b.upload(&pooled0)?;
-        self.b.qsa_pool(&rd, &wd, pd_pos.as_ref(), &mut pd, s)?;
+        self.b.qsa_pool(Some(&rd), &wd, pd_pos.as_ref(), &mut pd, s)?;
         let got = fetch(self.b, &pd, pooled0.len())?;
         let name = format!(
             "qsa_pool {} blocks {block0}+{blocks} dim={dim} rot={rot} layout={layout:?} {pos:?}",
@@ -1171,6 +1192,115 @@ impl<B: Backend> Suite<'_, B> {
         );
         if bf16 {
             // One-ulp bf16 flips (rsqrtf, __sincosf, sum order) are allowed, but must be rare.
+            let mism = bf16_mismatch(&got, &want);
+            self.record(
+                name.clone(),
+                Some(Op::QsaPool),
+                &unpack_bf16(&got),
+                &unpack_bf16(&want),
+                8e-3,
+            );
+            self.record(
+                format!("{name}, bf16 words differing"),
+                Some(Op::QsaPool),
+                &[mism],
+                &[0.0],
+                0.02,
+            );
+        } else {
+            self.record(name, Some(Op::QsaPool), &got, &want, 5e-5);
+        }
+        Ok(())
+    }
+
+    /// `qsa_pool` in place (`raw: None`): one cache of raw rows (ratio 4) whose pooled keys land on
+    /// each block's last row, as Qwen4's index cache holds them. The reference pools a copy of the
+    /// rows into the cache through separate buffers; the device must match it, change nothing
+    /// outside the pooled rows, and the CPU's own in-place path must match it exactly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_pool_in_place(
+        &mut self,
+        block0: usize,
+        blocks: usize,
+        dim: usize,
+        rot: usize,
+        bf16: bool,
+        (raw_offset, raw_stride): (usize, usize),
+        pos: PoolPos,
+    ) -> Result<()> {
+        let ratio = 4;
+        let end = block0 + blocks;
+        let (pos_delta, axes) = match pos {
+            PoolPos::Delta(d) => (d, 1),
+            PoolPos::Axes(a) => (0, a),
+        };
+        let s = QsaPoolShape {
+            block0,
+            blocks,
+            ratio,
+            dim,
+            rotary_dim: rot,
+            theta: 1e7,
+            eps: 1e-6,
+            raw_offset,
+            raw_stride,
+            pooled_offset: raw_offset + (ratio - 1) * raw_stride,
+            pooled_stride: ratio * raw_stride,
+            bf16,
+            pos_delta,
+            axes,
+        };
+        let elems = strided_elems(end * ratio, dim, raw_offset, raw_stride);
+        let cache = if bf16 {
+            bf16_slots(&mut self.rng, elems, 2.0)
+        } else {
+            self.rng.vec(elems, 2.0)
+        };
+        let w = self.rng.vec(dim, 1.5);
+        let positions = pool_positions(&mut self.rng, pos, block0, blocks);
+        let mut want = cache.clone();
+        CpuBackend.qsa_pool(Some(&cache), &w, positions.as_ref(), &mut want, s)?;
+        let mut cpu = cache.clone();
+        CpuBackend.qsa_pool(None, &w, positions.as_ref(), &mut cpu, s)?;
+        let wd = self.b.upload(&w)?;
+        let pd_pos = positions.as_ref().map(|p| self.b.upload(p)).transpose()?;
+        let mut cd = self.b.upload(&cache)?;
+        self.b.qsa_pool(None, &wd, pd_pos.as_ref(), &mut cd, s)?;
+        let got = fetch(self.b, &cd, cache.len())?;
+        // Slots holding part of a pooled row; every other slot must come back bit for bit.
+        let per = if bf16 { 2 } else { 1 };
+        let mut pooled_slot = vec![false; cache.len()];
+        for b in block0..end {
+            let at = s.pooled_offset + b * s.pooled_stride;
+            for e in at..at + dim {
+                pooled_slot[e / per] = true;
+            }
+        }
+        let changed = (0..cache.len())
+            .filter(|&i| !pooled_slot[i] && got[i].to_bits() != cache[i].to_bits())
+            .count();
+        let cpu_diff = (0..cache.len())
+            .filter(|&i| cpu[i].to_bits() != want[i].to_bits())
+            .count();
+        let name = format!(
+            "qsa_pool in place {} blocks {block0}+{blocks} dim={dim} rot={rot} raw=({raw_offset},{raw_stride}) {pos:?}",
+            if bf16 { "bf16" } else { "f32" }
+        );
+        self.record(
+            format!("{name}, raw rows changed"),
+            Some(Op::QsaPool),
+            &[changed as f32],
+            &[0.0],
+            0.0,
+        );
+        self.record(
+            format!("{name}, cpu in place vs copy"),
+            Some(Op::QsaPool),
+            &[cpu_diff as f32],
+            &[0.0],
+            0.0,
+        );
+        if bf16 {
             let mism = bf16_mismatch(&got, &want);
             self.record(
                 name.clone(),
@@ -1386,7 +1516,7 @@ impl<B: Backend> Suite<'_, B> {
             let s = &mut sess[si];
             b.graph(key, &mut || {
                 b.store_rows_bf16(&ikd, &mut s.raw, store_shape(pos0))?;
-                b.qsa_pool(&s.raw, &wd, None, &mut s.pooled, pool_shape(pos0))?;
+                b.qsa_pool(Some(&s.raw), &wd, None, &mut s.pooled, pool_shape(pos0))?;
                 b.qsa_select(&iqd, &s.pooled, &mut sel, &mut scratch, sel_shape(pos0))?;
                 b.attention_sparse(&qd, &s.k, &s.v, &sel, sel_len, &mut att, attn(pos0))?;
                 b.ple_embed(
@@ -1407,7 +1537,7 @@ impl<B: Backend> Suite<'_, B> {
         let (mut raw_w, mut pooled_w) = (raw0.clone(), pooled0.clone());
         for pos0 in [97, 103, 106, 111] {
             cpu.store_rows_bf16(&ik, &mut raw_w, store_shape(pos0))?;
-            cpu.qsa_pool(&raw_w, &w, None, &mut pooled_w, pool_shape(pos0))?;
+            cpu.qsa_pool(Some(&raw_w), &w, None, &mut pooled_w, pool_shape(pos0))?;
         }
         let s0 = &sess[0];
         let raw_g = fetch(b, &s0.raw, raw0.len())?;

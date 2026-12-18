@@ -2022,7 +2022,7 @@ pub trait CudaKernels: Send + Sync {
 
     fn qsa_pool(
         &self,
-        raw: &CudaBuffer,
+        raw: Option<&CudaBuffer>,
         weight: &CudaBuffer,
         positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
@@ -4001,19 +4001,22 @@ impl Backend for CudaBackend {
 
     fn qsa_pool(
         &self,
-        raw: &CudaBuffer,
+        raw: Option<&CudaBuffer>,
         weight: &CudaBuffer,
         positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
         shape: QsaPoolShape,
     ) -> Result<()> {
         check::qsa_pool(
-            raw.len,
+            raw.map_or(pooled.len, |r| r.len),
             weight.len,
             positions.map(|p| p.len),
             pooled.len,
             &shape,
         )?;
+        if raw.is_none() {
+            check::qsa_pool_in_place(&shape)?;
+        }
         // Stages its first block, caches and positions for graph steps: runs (to stage) in
         // replays too.
         self.staged("qsa_pool", || {

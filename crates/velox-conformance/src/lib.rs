@@ -3512,10 +3512,10 @@ impl<B: Backend> Suite<'_, B> {
         let w = self.rng.vec(dim, 1.5);
         let pooled0 = self.rng.vec(end * dim, 1.0);
         let mut want = pooled0.clone();
-        CpuBackend.qsa_pool(&raw, &w, None, &mut want, s)?;
+        CpuBackend.qsa_pool(Some(&raw), &w, None, &mut want, s)?;
         let (rd, wd) = (self.b.upload(&raw)?, self.b.upload(&w)?);
         let mut pd = self.b.upload(&pooled0)?;
-        self.b.qsa_pool(&rd, &wd, None, &mut pd, s)?;
+        self.b.qsa_pool(Some(&rd), &wd, None, &mut pd, s)?;
         let got = fetch(self.b, &pd, end * dim)?;
         let name =
             format!("qsa_pool blocks {block0}+{blocks} ratio={ratio} dim={dim} rot={rotary_dim}");
