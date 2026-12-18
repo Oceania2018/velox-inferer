@@ -1186,19 +1186,30 @@ impl Backend for CpuBackend {
 
     fn qsa_pool(
         &self,
-        raw: &Vec<f32>,
+        raw: Option<&Vec<f32>>,
         weight: &Vec<f32>,
         positions: Option<&Vec<f32>>,
         pooled: &mut Vec<f32>,
         s: QsaPoolShape,
     ) -> Result<()> {
         check::qsa_pool(
-            raw.len(),
+            raw.map_or(pooled.len(), Vec::len),
             weight.len(),
             positions.map(Vec::len),
             pooled.len(),
             &s,
         )?;
+        // In place: blocks read only their own rows and write their own last row
+        // (check::qsa_pool_in_place), so reading a copy taken up front gives the same result.
+        let snapshot;
+        let raw = match raw {
+            Some(r) => r,
+            None => {
+                check::qsa_pool_in_place(&s)?;
+                snapshot = pooled.clone();
+                &snapshot
+            }
+        };
         let (d, half) = (s.dim, s.rotary_dim / 2);
         for (i, b) in (s.block0..s.block0 + s.blocks).enumerate() {
             // Position of pair j's axis.
