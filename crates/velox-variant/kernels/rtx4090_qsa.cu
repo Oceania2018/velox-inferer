@@ -629,8 +629,8 @@ __global__ void qsa_pool_freq_kernel(float theta, int half) {
         g_qsa_pool_freq[j] = pow(static_cast<double>(theta), -static_cast<double>(j) / static_cast<double>(half));
 }
 
-__global__ void qsa_pool_bf16_kernel(const unsigned short* __restrict__ raw, const float* __restrict__ w,
-                                     const float* __restrict__ positions, unsigned short* __restrict__ pooled,
+__global__ void qsa_pool_bf16_kernel(const unsigned short* raw, const float* __restrict__ w,
+                                     const float* __restrict__ positions, unsigned short* pooled,
                                      int block0, int ratio, int dim, int rotary, float eps, long long raw_off,
                                      long long raw_stride, long long pooled_off, long long pooled_stride,
                                      long long pos_delta, int axes, int blocks, const long long* __restrict__ pp) {
