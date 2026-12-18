@@ -473,7 +473,7 @@ ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restric
                  const float* __restrict__ ids, long long ids_offset, const float* __restrict__ hist_in,
                  float* __restrict__ hist_out, float* __restrict__ out, int tokens, int hpn, int row_dim,
                  unsigned eos, long long rows, long long shard_rows, long long shard_stride, int rows_per_page,
-                 int row_bytes, const long long* __restrict__ pp) {
+                 int row_bytes, long long page_map_bytes, long long cache_pages, const long long* __restrict__ pp) {
     __shared__ unsigned long long rowbuf[kPleWarps][kPleRowWords / 2];
     if (pp != nullptr) {
         ids_offset = pp[0];
@@ -506,7 +506,19 @@ ple_embed_kernel(const unsigned char* __restrict__ table, const float* __restric
         continue;
     }
     const long long shard = static_cast<long long>(r / shard_rows), l = static_cast<long long>(r % shard_rows);
-    const unsigned char* src = table + shard * shard_stride + (l / rows_per_page) * 4096 + (l % rows_per_page) * row_bytes;
+    const unsigned char* src;
+    if (page_map_bytes > 0) {
+        // Paged table: the page's cache slot from the map at the table's start (absent: +0).
+        const long long page = shard * ((shard_rows + rows_per_page - 1) / rows_per_page) + l / rows_per_page;
+        const unsigned slot = reinterpret_cast<const unsigned*>(table)[page];
+        if (slot == 0xffffffffu || static_cast<long long>(slot) >= cache_pages) {
+            for (int i = lane; i < row_dim; i += VELOX_WARP) dst[i] = 0.0f;
+            continue;
+        }
+        src = table + page_map_bytes + static_cast<long long>(slot) * 4096 + (l % rows_per_page) * row_bytes;
+    } else {
+        src = table + shard * shard_stride + (l / rows_per_page) * 4096 + (l % rows_per_page) * row_bytes;
+    }
     unsigned char* rb = reinterpret_cast<unsigned char*>(rowbuf[warp]);
     const unsigned long long a = reinterpret_cast<unsigned long long>(src) | static_cast<unsigned long long>(row_bytes);
     if ((a & 7) == 0) {
@@ -1448,14 +1460,14 @@ VELOX_API int velox_portable_ple_embed(const void* table, const float* lut, cons
                                        long long ids_offset, const float* hist_in, float* hist_out, float* out,
                                        int tokens, int hpn, int row_dim, unsigned eos, long long rows,
                                        long long shard_rows, long long shard_stride, int rows_per_page, int row_bytes,
-                                       const long long* params) {
+                                       long long page_map_bytes, long long cache_pages, const long long* params) {
     if (row_bytes > 4 * kPleRowWords) return VELOX_ERR_UNSUPPORTED;
     const long long items = static_cast<long long>(tokens) * 2 * hpn;
     const long long grid = (items + kPleWarps - 1) / kPleWarps;
     if (grid > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
     ple_embed_kernel<<<static_cast<unsigned>(grid), kPleWarps * VELOX_WARP>>>(
         static_cast<const unsigned char*>(table), lut, ctl, ids, ids_offset, hist_in, hist_out, out, tokens, hpn,
-        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, params);
+        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, page_map_bytes, cache_pages, params);
     return velox_launch_status();
 }
 
@@ -1483,7 +1495,7 @@ VELOX_API int velox_portable_ple_embed_ahead(const void* table, const float* lut
                                              long long ids_offset, const float* hist_in, float* hist_out, float* out,
                                              int tokens, int hpn, int row_dim, unsigned eos, long long rows,
                                              long long shard_rows, long long shard_stride, int rows_per_page,
-                                             int row_bytes) {
+                                             int row_bytes, long long page_map_bytes, long long cache_pages) {
     if (row_bytes > 4 * kPleRowWords) return VELOX_ERR_UNSUPPORTED;
     const long long items = static_cast<long long>(tokens) * 2 * hpn;
     const long long grid = (items + kPleWarps - 1) / kPleWarps;
@@ -1505,7 +1517,7 @@ VELOX_API int velox_portable_ple_embed_ahead(const void* table, const float* lut
     if (cudaError_t e = cudaStreamWaitEvent(s.stream, s.queued, 0)) return static_cast<int>(e);
     ple_embed_kernel<<<static_cast<unsigned>(grid < cap ? grid : cap), kPleWarps * VELOX_WARP, 0, s.stream>>>(
         static_cast<const unsigned char*>(table), lut, ctl, ids, ids_offset, hist_in, hist_out, out, tokens, hpn,
-        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, nullptr);
+        row_dim, eos, rows, shard_rows, shard_stride, rows_per_page, row_bytes, page_map_bytes, cache_pages, nullptr);
     if (cudaError_t e = cudaGetLastError()) return static_cast<int>(e);
     if (cudaError_t e = cudaEventRecord(s.done, s.stream)) return static_cast<int>(e);
     s.pending = true;
