@@ -8,6 +8,10 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 #define VELOX_API extern "C"
 #define VELOX_WARP 32
 
@@ -55,6 +59,23 @@ static inline unsigned velox_grid_1d(long long n, int block) {
 // startup, or null (no arena, or exhausted). Defined in shim.cu.
 VELOX_API void* velox_cuda_scratch_take(size_t bytes);
 
+// Logs a driver call that may allocate when it takes VELOX_SLOW_ALLOC_MS (default 500) or more, like
+// timed_alloc in lib.rs.
+struct VeloxSlow {
+    const char* what;
+    size_t bytes;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    VeloxSlow(const char* w, size_t n) : what(w), bytes(n) {}
+    ~VeloxSlow() {
+        static const double min = [] {
+            const char* v = std::getenv("VELOX_SLOW_ALLOC_MS");
+            return v ? std::atof(v) : 500.0;
+        }();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms >= min) std::fprintf(stderr, "[slow alloc] %s %.1f MiB took %.0f ms\n", what, bytes / 1048576.0, ms);
+    }
+};
+
 // Grow-only device scratch for one kernel family, one buffer per calling thread: each engine
 // thread queues on its own (per-thread default) stream, so two engines in one process (`serve
 // --asr-gguf`: the chat model and Qwen3-ASR) running the same kernel family at once must not share
@@ -75,6 +96,7 @@ struct VeloxScratch {
             size_t n = m.cap * 2 > bytes ? m.cap * 2 : bytes;
             if (n < (1u << 20)) n = 1u << 20;
             void* p = velox_cuda_scratch_take(n);
+            VeloxSlow slow("kernel scratch", p ? 0 : n);
             if (p == nullptr && cudaMalloc(&p, n) != cudaSuccess) return nullptr;
             m.ptr = p;
             m.cap = n;

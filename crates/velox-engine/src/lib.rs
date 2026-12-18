@@ -419,6 +419,18 @@ const KV_TRIM_SLACK: usize = 4096;
 /// buffers sized by the largest call so far; a 6-way stress run went ~0.2 GB past warm-up).
 const SCRATCH_RESERVE: usize = 256 << 20;
 
+/// Of [`SCRATCH_RESERVE`], allocated before serving: under WSL a 40 MiB growth on a request took
+/// 8 s once the device was nearly full.
+const SCRATCH_AHEAD: usize = 128 << 20;
+
+/// Also of [`SCRATCH_RESERVE`]: kept free for buffers that live for part of a request (the vision
+/// tower of one image, a scoring pass).
+const BUFFERS_AHEAD: usize = 64 << 20;
+
+/// Prompt length of [`Core::warm_long`]'s short pass: short enough that a model with sparse
+/// attention (Qwen4's QSA) still attends densely.
+const WARM_SHORT: usize = 64;
+
 /// Prefill snapshots by storage: a device checkpoint, a pinned state the store had ready, or
 /// one pinned on the request path (logged with device memory).
 static SNAPS_DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -1733,7 +1745,9 @@ where
         }
         core.budget_memory(&mut state)?;
         if std::env::var("VELOX_WARM_LONG").is_ok_and(|v| !v.is_empty() && v != "0") {
+            core.b.reserve_scratch(SCRATCH_AHEAD);
             core.warm_long(&mut state)?;
+            core.b.reserve_buffers(BUFFERS_AHEAD);
         }
         let queue = Arc::new(JobQueue {
             jobs: Mutex::new(VecDeque::new()),
@@ -1788,6 +1802,17 @@ impl<B: Backend> Drop for QwenEngine<B> {
             let _ = s.join();
         }
     }
+}
+
+/// The patch grid, `(rows, columns)`, of the most patches an image of at most `max_px` pixels can
+/// have: all the merged tokens the budget allows, as near to square as their number divides. The
+/// largest square falls short (70 x 70 of 5120 patches), and the first wider image then replaced
+/// every buffer of the tower on a request.
+fn largest_grid(max_px: u64) -> (usize, usize) {
+    let side = PATCH * MERGE;
+    let tokens = (max_px as usize / (side * side)).max(1);
+    let rows = (1..=tokens.isqrt()).rev().find(|r| tokens.is_multiple_of(*r)).unwrap_or(1);
+    (rows * MERGE, tokens / rows * MERGE)
 }
 
 /// (window length, kept rows) pairs [`Core::warm_long`] verifies and commits: at long context
@@ -2357,17 +2382,11 @@ impl<B: Backend> Core<B> {
                 }
             }
         }
-        if let (Some(v), Some((min_px, max_px))) = (&self.vision, self.fe.vision_pixels) {
-            // A square image at the pixel budget: the most patches the tower sees.
-            let side = ((max_px.min(1 << 26)) as f64).sqrt() as usize;
-            if let Ok((rh, rw)) = smart_resize(side, side, min_px, max_px) {
-                let (gh, gw) = (rh / PATCH, rw / PATCH);
-                if gh % MERGE == 0 && gw % MERGE == 0 {
-                    let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
-                    // The largest image: its buffers are the ones every later image reuses.
-                    v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
-                }
-            }
+        if let (Some(v), Some((_, max_px))) = (&self.vision, self.fe.vision_pixels) {
+            let (gh, gw) = largest_grid(max_px.min(1 << 26));
+            let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
+            // The largest image: its buffers are the ones every later image reuses.
+            v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
         }
         if let Some(c) = &self.clip {
             let t = Instant::now();
@@ -2472,67 +2491,87 @@ impl<B: Backend> Core<B> {
     /// backs its whole capacity from the pool, prefills two chunks at its end (filling the
     /// drafter's window) and runs every decode step a request runs there: verify and commit (with
     /// the drafter's context rows) for each kept length, both draft blocks, then the same batched
-    /// across lanes; then again two chunks from position 0, verifying every window length — each
-    /// step twice (the eager first run, then the recording). On the RTX 5090 Laptop under WSL a
+    /// across lanes; then again two chunks from position 0 and after a short prompt, verifying
+    /// every window length — each step twice (the eager first run, then the recording). On the RTX 5090 Laptop under WSL a
     /// graph a request recorded for the first time spent 0.1–83 s in cudaGraphInstantiate (a WDDM
     /// allocation call) and once never returned; with every step recorded here (and
     /// `VELOX_GRAPH_REUSE` for other KV buckets), requests only update existing graphs.
     /// `warm_up` cannot do this: it aliases one set behind every lane, and the drafter's window
-    /// stays short. Skipped when the pool cannot back every lane at full length; best effort
+    /// stays short. A depth the pool cannot back for every lane is skipped; best effort
     /// otherwise (a failure is logged; lanes are reset either way).
     fn warm_long(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
         let limit = self.fe.public_vocab;
         let t0 = Instant::now();
-        let st_pool_free = st.pool.as_ref().map(|p| p.free_sets());
         let r = (|| -> Result<(), CoreError> {
             let Lanes {
-                ws, lanes, bw, dw, ..
+                ws,
+                lanes,
+                bw,
+                dw,
+                pool,
+                ..
             } = st;
             if lanes.iter().any(|l| l.drafter.is_none()) {
-                return Ok(());
-            }
-            // Only within the pool: lending past it would take device memory the budget left.
-            let need: usize = lanes
-                .iter()
-                .map(|l| l.session.kv_need(l.session.capacity))
-                .sum();
-            let free = st_pool_free.unwrap_or(0);
-            if free < need {
-                eprintln!(
-                    "warm-up: long-context steps skipped ({free} pool sets free, every lane full needs {need})"
-                );
                 return Ok(());
             }
             let (Some(dm), Some(dw)) = (self.dflash.as_ref(), dw.as_mut()) else {
                 return Ok(());
             };
             let chunk = self.cfg.chunk;
-            // Twice over: at the end of every lane's capacity (the long buckets), then at its
-            // start (the short buckets most requests decode in). There, every step a request
+            // At the end of every lane's capacity (the long buckets), then after two chunks from
+            // its start, then after a short prompt, where Qwen4 attends densely: those are
+            // graphs of their own, and most requests start in them. There, every step a request
             // runs, each twice (the eager first run, then the recording), so none records for
             // the first time on a request.
-            for long in [true, false] {
+            for (long, fill) in [
+                (true, [chunk, chunk]),
+                (false, [chunk, chunk]),
+                (false, [WARM_SHORT.min(chunk), 0]),
+            ] {
+                let rows = |cap: usize| {
+                    if long {
+                        cap
+                    } else {
+                        (fill[0] + fill[1] + 2 * VERIFY_MAX).min(cap)
+                    }
+                };
+                // Only within the pool: lending past it would take device memory the budget left.
+                // Each depth on its own: a pool too small for every lane at full length (another
+                // program held 0.5 GiB of the card at startup) still warms what requests start in,
+                // and longer buckets then reuse those graphs.
+                let need: usize = lanes
+                    .iter()
+                    .map(|l| l.session.kv_need(rows(l.session.capacity)))
+                    .sum();
+                let free = pool.as_ref().map_or(0, |p| p.free_sets());
+                if free < need {
+                    eprintln!(
+                        "warm-up: decode steps at {} context skipped ({free} pool sets free, every lane there needs {need})",
+                        if long { "full" } else { "short" }
+                    );
+                    continue;
+                }
                 for (j, lane) in lanes.iter_mut().enumerate() {
                     let t = Instant::now();
                     let cap = lane.session.capacity;
-                    lane.session.prepare_kv(b, 0, cap)?;
+                    lane.session.prepare_kv(b, 0, rows(cap))?;
                     let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
                         continue;
                     };
                     d.forget(dm, 0);
                     d.reset();
-                    // Two prompt chunks fill the drafter's window, as after a real prefill.
+                    // Two whole chunks fill the drafter's window, as after a real prefill.
                     let start = if long {
                         cap.saturating_sub(2 * chunk + VERIFY_MAX + 1)
                     } else {
                         0
                     };
                     lane.session.pos = start;
-                    for c in 0..2 {
-                        let ids = vec![0u32; chunk];
-                        let base0 = start + c * chunk;
+                    for n in fill.into_iter().filter(|&n| n > 0) {
+                        let ids = vec![0u32; n];
+                        let base0 = lane.session.pos;
                         model.advance_rows(
                             b,
                             &mut lane.session,
@@ -2619,7 +2658,11 @@ impl<B: Backend> Core<B> {
                         // Window features follow each other: sequence i's start at row i * m.
                         for (i, l) in lanes.iter_mut().take(n).enumerate() {
                             if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
-                                d.commit_rows(b, dm, dw, ws, i * m, pos[i], keep)?;
+                                // Any lane may come first or later in a batch, and rows past the
+                                // first are a recorded step of their own.
+                                for at in [i, (i + 1) % n] {
+                                    d.commit_rows(b, dm, dw, ws, at * m, pos[i], keep)?;
+                                }
                             }
                         }
                     }
@@ -2634,7 +2677,9 @@ impl<B: Backend> Core<B> {
                         .min()
                         .unwrap_or(1)
                         .min(m_max.saturating_sub(1).max(1));
-                    for _ in 0..2 {
+                    // Every width up to the short block: the block shrinks near the end of an
+                    // answer, and each width is a recorded step of its own.
+                    for drafts in (1..=drafts).flat_map(|d| [d, d]) {
                         for (l, &p) in lanes.iter_mut().take(n).zip(&pos) {
                             l.session.pos = p;
                             if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
@@ -6605,6 +6650,18 @@ Click it.",
         assert!(tool_choice_forces(&json!({
             "tool_choice": {"type": "function", "function": {"name": "click"}}
         })));
+    }
+
+    #[test]
+    fn the_largest_grid_holds_every_image() {
+        let max_px = 1280 * 1024;
+        let (gh, gw) = largest_grid(max_px);
+        assert_eq!(gh * gw, 5120);
+        for (h, w) in [(1000, 1000), (960, 1312), (1024, 1280), (1080, 1920), (3000, 1000), (40, 4000)] {
+            let (rh, rw) = smart_resize(h, w, 65_536, max_px).unwrap();
+            assert!(rh / PATCH * (rw / PATCH) <= gh * gw, "{h}x{w}");
+        }
+        assert_eq!(largest_grid(1), (MERGE, MERGE));
     }
 
     #[test]
