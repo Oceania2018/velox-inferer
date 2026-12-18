@@ -494,6 +494,19 @@ impl<B: Backend> ContextStore<B> {
             r.draft,
         );
         let pos = rkeys.len();
+        // The record is read whole, pages other entries hold included.
+        let draft_pages = match (draft_rows, dm) {
+            (Some((lo, hi)), Some(dm)) => dm.context_pages(lo, hi),
+            _ => 0,
+        };
+        let draft_len = dm.map_or(0, |dm| dm.context_page_len());
+        let pages = segs.len();
+        if !self.make_room(b, session, None, None, |_| (pages, true), (draft_pages, draft_len))? {
+            return Ok(false);
+        }
+        let Some(disk) = self.disk.as_mut() else {
+            return Ok(false);
+        };
         let mut state = match self.spare.pop() {
             Some(s) => s,
             None => session.blank_checkpoint_as(b, pos, true, self.format)?,
@@ -603,18 +616,30 @@ impl<B: Backend> ContextStore<B> {
         if pinned >= self.budget {
             return Ok(false);
         }
+        // Only from the reservation: pinning more memory can stall for seconds even when idle, and
+        // the next request waits for it.
+        let fits = |len: usize, n: usize| b.host_fits(&vec![len; n]);
         if self.spare.len() < RESERVE_STATES {
+            if !b.host_fits(&session.state_lens(b, self.format)) {
+                return Ok(false);
+            }
             self.spare
                 .push(session.blank_checkpoint_as(b, 0, true, self.format)?);
             return Ok(true);
         }
         if self.pages.len() < RESERVE_PAGES {
+            if !fits(page_len, 4) {
+                return Ok(false);
+            }
             for _ in 0..4 {
                 self.pages.push(b.alloc_host(page_len)?);
             }
             return Ok(true);
         }
         if let Some((_, len)) = draft.filter(|&(n, _)| self.draft_pages.len() < n) {
+            if !fits(len, 1) {
+                return Ok(false);
+            }
             self.draft_pages.push(b.alloc_host(len)?);
             return Ok(true);
         }
@@ -1012,6 +1037,37 @@ impl<B: Backend> ContextStore<B> {
         let t0 = std::time::Instant::now();
         let (mut fresh, mut pinned) = (0usize, 0usize);
         let hashes = page_hashes(keys);
+        let own = matches!(&cp, Src::Own(c) if c.on_host() && c.format() == self.format);
+        let (draft_pages, draft_len) = drafter.map_or((0, 0), |(dm, st)| {
+            let pages = match dm.context_rows(st, pos) {
+                Some((lo, hi)) if hi == pos => dm.context_pages(lo, hi),
+                _ => 0,
+            };
+            (pages, dm.context_page_len())
+        });
+        let missing = |s: &Self| {
+            let held = |h: &u64| s.shared.get(h).is_some_and(|w| w.strong_count() > 0);
+            (
+                pos.div_ceil(KV_PAGE_ROWS) - hashes.iter().filter(|h| held(h)).count(),
+                !own,
+            )
+        };
+        let room = self.make_room(
+            b,
+            session,
+            chain,
+            seen,
+            missing,
+            (draft_pages, draft_len),
+        )?;
+        // A scoring prefix goes before anything hotter: without room it is not stored.
+        if !room && seen.is_some() {
+            if let Src::Own(c) = cp {
+                *back = Some(c);
+            }
+            return Ok(0);
+        }
+        let t_room = t0.elapsed();
         let mut kv = Vec::with_capacity(pos.div_ceil(KV_PAGE_ROWS));
         // Segments this insert writes (the others are shared, written before).
         let mut written = Vec::new();
@@ -1063,7 +1119,7 @@ impl<B: Backend> ContextStore<B> {
             Src::Own(c) if c.on_host() && c.format() == self.format => c,
             cp => {
                 how = if self.spare.is_empty() {
-                    "pinned"
+                    "new"
                 } else {
                     "reused"
                 };
@@ -1125,8 +1181,10 @@ impl<B: Backend> ContextStore<B> {
         if debug {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             eprintln!(
-                "[store] insert {pos}: kv {:.1} ms ({fresh} pages, {pinned} pinned), draft {:.1}, state {:.1} ({how}, {}), evict {:.1} ms",
-                ms(t_kv),
+                "[store] insert {pos}: room {:.1} ms{}, kv {:.1} ms ({fresh} pages, {pinned} not pooled), draft {:.1}, state {:.1} ({how}, {}), evict {:.1} ms",
+                ms(t_room),
+                if room { "" } else { " (none: pins memory)" },
+                ms(t_kv - t_room),
                 ms(t_draft - t_kv),
                 ms(t_state - t_draft),
                 self.format,
@@ -1246,6 +1304,74 @@ impl<B: Backend> ContextStore<B> {
         self.shared.retain(|_, w| w.strong_count() > 0);
         t.retain += lap(&mut mark);
         Ok(t)
+    }
+
+    /// Makes room in the backend's reservation ([`Backend::reserve_host`]) for an entry about to be
+    /// stored, so storing it pins no memory: `missing` gives the KV pages it needs beyond shared
+    /// ones and whether it needs a state, `draft` its drafter pages `(count, page length)`. Pool
+    /// surplus goes first, then entries in eviction order, except `keep`, and only colder than
+    /// `heat` when given. Evicting after storing, as [`Self::evict`] does for the budget, let a
+    /// long prompt's pages overflow the reservation: pinning then took 5-230 s with a WSL VM
+    /// short of memory. False when nothing more may go and it still does not fit.
+    fn make_room(
+        &mut self,
+        b: &B,
+        session: &Session<B>,
+        keep: Option<u64>,
+        heat: Option<Heat>,
+        missing: impl Fn(&Self) -> (usize, bool),
+        draft: (usize, usize),
+    ) -> Result<bool, CoreError> {
+        let page_len = session.kv_page_len();
+        let me = heat.map(|h| (false, false, h.demand(self.lambda)));
+        let (mut synced, mut pinned) = (false, None);
+        let mut evicted = false;
+        let fits = loop {
+            let (pages, state) = missing(self);
+            let mut lens = vec![page_len; pages.saturating_sub(self.pages.len())];
+            lens.resize(
+                lens.len() + draft.0.saturating_sub(self.draft_pages.len()),
+                draft.1,
+            );
+            if state && self.spare.is_empty() {
+                lens.extend(session.state_lens(b, self.format));
+            }
+            if lens.is_empty() || b.host_fits(&lens) {
+                break true;
+            }
+            // Pooled storage of another kind is in the way; what this entry takes stays.
+            let spare_pages = self.pages.len().saturating_sub(pages.max(RESERVE_PAGES));
+            let spare_draft = self
+                .draft_pages
+                .len()
+                .saturating_sub(draft.0.max(self.draft_reserve));
+            if spare_pages + spare_draft > 0 {
+                self.pages.truncate(self.pages.len() - spare_pages);
+                self.draft_pages
+                    .truncate(self.draft_pages.len() - spare_draft);
+                continue;
+            }
+            let pinned = pinned.get_or_insert_with(|| self.pinned());
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| Some(e.id) != keep)
+                .map(|(i, e)| (i, self.standing(pinned, e)))
+                .filter(|(_, s)| me.is_none_or(|me| evict_order(*s, me).is_lt()))
+                .min_by(|(_, x), (_, y)| evict_order(*x, *y))
+                .map(|(i, _)| i);
+            let Some(i) = victim else { break false };
+            let e = self.entries.swap_remove(i);
+            self.held.set(None);
+            evicted = true;
+            self.settle(b, &mut synced)?;
+            self.retire(e)?;
+        };
+        if evicted {
+            self.shared.retain(|_, w| w.strong_count() > 0);
+        }
+        Ok(fits)
     }
 
     /// Bytes of reusable storage in the pools: spare states, KV pages and drafter pages.
