@@ -873,6 +873,31 @@ impl<B: Backend> Qwen3Asr<B> {
         Ok(())
     }
 
+    /// Records [`Self::step_batch_draft`] at every row count it can take (each twice: a graph's
+    /// first run is eager). Only the count is part of the recording, not how many sequences share
+    /// it, so one sequence with drafts stands for all.
+    pub fn warm_steps(
+        &self,
+        b: &B,
+        pool: &mut KvPool<B>,
+        ws: &mut DecWorkspace<B>,
+        bw: &mut BatchWorkspace<B>,
+    ) -> Result<()> {
+        let drafts = [0u32; VERIFY_ROWS];
+        for rows in 1..=VERIFY_ROWS {
+            let Some(mut seq) = pool.alloc(2 * VERIFY_ROWS) else {
+                return Ok(());
+            };
+            let r = (0..2).try_for_each(|_| {
+                self.step_batch_draft(b, pool, &mut [&mut seq], &[0], &[&drafts[1..rows]], ws, bw)
+                    .map(|_| ())
+            });
+            pool.release(seq);
+            r?;
+        }
+        Ok(())
+    }
+
     /// One greedy decode step from the id in `ws.next_id`, recorded as a static graph (one
     /// recording per KV bucket serves every session and position).
     pub fn step(&self, b: &B, s: &mut Session<B>, ws: &mut DecWorkspace<B>) -> Result<()> {
