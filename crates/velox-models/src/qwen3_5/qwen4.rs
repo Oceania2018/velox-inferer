@@ -8,9 +8,12 @@
 //! `ws.h` and writing `ws.y`.
 //!
 //! Session state beyond Qwen3.5's lives where checkpoints, paging and the context store already
-//! look: the QSA index caches are one more (raw, pooled) KV pair per attention layer, appended to
-//! `Session::kv` (bf16 rows, the pooled key of block `b` at row `4b + 3`), and the PLE convolution
-//! history and n-gram context are two more entries of `Session::conv`.
+//! look: the QSA index caches, one bf16 cache per attention layer, two layers to a KV pair appended
+//! to `Session::kv`, and the PLE convolution history and n-gram context, two more entries of
+//! `Session::conv`. An index cache row holds the raw index key of its token until the token's
+//! block is complete; then the block's pooled key replaces the raw key on its last row (`4b + 3`).
+//! Only the open block's raw keys are ever read again, so rows `4b .. 4b + 2` keep theirs and
+//! every row still depends on its own and earlier tokens only (paging and prefix sharing).
 
 use velox_core::backend::{
     DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, NormRopePart, NormRopeShape,
@@ -151,6 +154,20 @@ pub(super) struct Q4Session {
     pub(super) ple_ready: Option<(usize, usize)>,
 }
 
+/// Attention layer `ai`'s QSA index cache among `n_attn` attention layers: layers `2j` and
+/// `2j + 1` share KV pair `n_attn + j` of `Session::kv` (first and second cache), which keeps every
+/// paged cache the K/V caches' length and row layout.
+fn q4_index<T>(kv: &[(T, T)], n_attn: usize, ai: usize) -> &T {
+    let (a, z) = &kv[n_attn + ai / 2];
+    if ai.is_multiple_of(2) { a } else { z }
+}
+
+/// [`q4_index`], mutable.
+fn q4_index_mut<T>(kv: &mut [(T, T)], n_attn: usize, ai: usize) -> &mut T {
+    let (a, z) = &mut kv[n_attn + ai / 2];
+    if ai.is_multiple_of(2) { a } else { z }
+}
+
 impl<B: Backend> Qwen35Text<B> {
     fn q4(&self) -> &super::config::Qwen4Ext {
         self.cfg.qwen4.as_ref().expect("Qwen4 model")
@@ -198,9 +215,9 @@ impl<B: Backend> Qwen35Text<B> {
         }))
     }
 
-    /// The Qwen4 session state: one more KV pair per attention layer (the QSA index caches, as
-    /// long as the K/V caches, paged with them) and two more `conv` entries (the PLE convolution
-    /// history, then the n-gram context: two ids, `eos` for none).
+    /// The Qwen4 session state: the QSA index caches, two attention layers to one more KV pair
+    /// (as long as the K/V caches, paged with them; see [`q4_index`]), and two more `conv` entries
+    /// (the PLE convolution history, then the n-gram context: two ids, `eos` for none).
     pub(super) fn q4_session_state(
         &self,
         b: &B,
@@ -212,7 +229,7 @@ impl<B: Backend> Qwen35Text<B> {
         let Some(q) = &self.cfg.qwen4 else {
             return Ok(());
         };
-        for _ in 0..self.cfg.attention_layers() {
+        for _ in 0..self.cfg.attention_layers().div_ceil(2) {
             kv.push(if paged {
                 (b.alloc_virtual(kv_len)?, b.alloc_virtual(kv_len)?)
             } else {
@@ -1136,14 +1153,15 @@ impl<B: Backend> Qwen35Text<B> {
                 },
             )?;
         }
-        // Index caches: raw keys at every row, pooled keys of completed blocks at row 4b + 3.
+        // Index cache: raw keys at every row; a completed block's pooled key replaces its last
+        // row's (4b + 3), pooled in place.
         let (raw_stride, ratio) = (2 * kv_row, q.qsa.ratio);
         let (pooled_off, pooled_stride) = ((ratio - 1) * raw_stride, ratio * raw_stride);
         {
-            let (raw, pooled) = &mut s.kv[n_attn + ai];
+            let idx = q4_index_mut(&mut s.kv, n_attn, ai);
             b.store_rows_bf16(
                 &q4.ik,
-                raw,
+                idx,
                 StoreRowsShape {
                     rows: t,
                     dim: q.qsa.dim,
@@ -1172,7 +1190,7 @@ impl<B: Backend> Qwen35Text<B> {
                     pos_delta: s.rope_delta,
                     axes: 3,
                 };
-                b.qsa_pool(raw, w.param(qw.index_key_norm), None, pooled, shape)?;
+                b.qsa_pool(None, w.param(qw.index_key_norm), None, idx, shape)?;
             } else if b1 > b0 {
                 let blocks = b1 - b0;
                 // Each block rotates at its first token's position: explicit ones (MRoPE) when the
@@ -1217,9 +1235,9 @@ impl<B: Backend> Qwen35Text<B> {
                     }
                     b.write_at(&mut q4.block_pos, 0, &tri)?;
                     shape.pos_delta = 0;
-                    b.qsa_pool(raw, w.param(qw.index_key_norm), Some(&q4.block_pos), pooled, shape)?;
+                    b.qsa_pool(None, w.param(qw.index_key_norm), Some(&q4.block_pos), idx, shape)?;
                 } else {
-                    b.qsa_pool(raw, w.param(qw.index_key_norm), None, pooled, shape)?;
+                    b.qsa_pool(None, w.param(qw.index_key_norm), None, idx, shape)?;
                 }
             }
         }
@@ -1259,7 +1277,7 @@ impl<B: Backend> Qwen35Text<B> {
                 }
                 q4.scratch.as_mut().expect("allocated above")
             };
-            let (_, pooled) = &s.kv[n_attn + ai];
+            let pooled = q4_index(&s.kv, n_attn, ai);
             b.qsa_select(&q4.iqn, pooled, &mut q4.sel, scratch, sel)?;
             let (kc, vc) = &s.kv[ai];
             b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
@@ -1913,10 +1931,10 @@ impl<B: Backend> Qwen35Text<B> {
             tri.extend(firsts.iter().map(|f| f32::from_bits(f[a])));
         }
         {
-            let (raw, pooled) = &mut s.kv[n_attn + ai];
+            let idx = q4_index_mut(&mut s.kv, n_attn, ai);
             b.store_rows_bf16(
                 got(&sb.ik),
-                raw,
+                idx,
                 StoreRowsShape {
                     rows: stored,
                     dim: id,
@@ -1929,7 +1947,7 @@ impl<B: Backend> Qwen35Text<B> {
                 // Windows 1.. start their first block with the prompt's open-block index keys
                 // (window 0 has them in place): copies doubled in scratch, then one strided copy.
                 let n = rt * kv_row;
-                b.copy(raw, b0 * ratio * kv_row, sized(b, &mut sb.tail_a, (nwin - 1) * n)?, 0, n)?;
+                b.copy(idx, b0 * ratio * kv_row, sized(b, &mut sb.tail_a, (nwin - 1) * n)?, 0, n)?;
                 sized(b, &mut sb.tail_b, (nwin - 1) * n)?;
                 let mut have = 1;
                 while have < nwin - 1 {
@@ -1942,7 +1960,7 @@ impl<B: Backend> Qwen35Text<B> {
                 }
                 b.copy2d(
                     got(&sb.tail_a),
-                    raw,
+                    idx,
                     Copy2dShape {
                         rows: nwin - 1,
                         cols: n,
@@ -1971,7 +1989,7 @@ impl<B: Backend> Qwen35Text<B> {
                 pos_delta: 0,
                 axes: 3,
             };
-            b.qsa_pool(raw, w.param(qw.index_key_norm), Some(got(&sb.block_pos)), pooled, shape)?;
+            b.qsa_pool(None, w.param(qw.index_key_norm), Some(got(&sb.block_pos)), idx, shape)?;
         }
         let sel = QsaSelectShape {
             tokens: t,
@@ -1986,7 +2004,7 @@ impl<B: Backend> Qwen35Text<B> {
         };
         let scratch = sized(b, &mut sb.sel_scratch, t * ((pos0 + len) / ratio).max(1))?;
         let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
-        let (_, pooled) = &s.kv[n_attn + ai];
+        let pooled = q4_index(&s.kv, n_attn, ai);
         b.qsa_select_windows(&q4.iqn, pooled, &mut q4.sel, scratch, sel, len, seg)?;
         let (kc, vc) = &s.kv[ai];
         // Window w's queries reach row pos0 + w * seg + j; a first position of end - t keeps
@@ -2447,7 +2465,8 @@ impl<B: Backend> Qwen35Text<B> {
             capacity,
             rope_delta: 0,
             kv_format,
-            // The attention layer's K/V, then its (raw, pooled) index caches (`n_attn` = 1).
+            // The attention layer's K/V, then its index cache ([`q4_index`], `n_attn` = 1: the
+            // pair's second cache would be a second attention layer's and stays unused).
             kv: vec![
                 (b.alloc(kv_len)?, b.alloc(kv_len)?),
                 (b.alloc(kv_len)?, b.alloc(kv_len)?),

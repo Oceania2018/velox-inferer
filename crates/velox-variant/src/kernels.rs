@@ -3382,7 +3382,7 @@ impl CudaKernels for Rtx5090Kernels {
 
     fn qsa_pool(
         &self,
-        raw: &CudaBuffer,
+        raw: Option<&CudaBuffer>,
         weight: &CudaBuffer,
         positions: Option<&CudaBuffer>,
         pooled: &mut CudaBuffer,
@@ -3392,13 +3392,16 @@ impl CudaKernels for Rtx5090Kernels {
         if !s.bf16 || s.dim > 1024 || s.rotary_dim / 2 > 512 {
             return portable::qsa_pool(raw, weight, positions, pooled, s);
         }
+        // In place (`raw: None`, checked by CudaBackend): each thread reads its column of the
+        // block's rows before writing that column of the block's last row.
+        let raw_ptr = raw.map_or(pooled.as_ptr(), CudaBuffer::as_ptr);
         to_i32("pooled positions", (s.block0 + s.blocks) * s.ratio)?;
         let pos = positions.map_or(std::ptr::null(), CudaBuffer::as_ptr);
         // Graph steps stage what the portable kernel stages: the first block, the block count (0
         // included), the caches and the positions.
         let Some(params) = portable::graph_params(&[
             s.block0 as i64,
-            raw.as_ptr() as i64,
+            raw_ptr as i64,
             pooled.as_ptr() as i64,
             s.pos_delta,
             pos as i64,
@@ -3411,7 +3414,7 @@ impl CudaKernels for Rtx5090Kernels {
         status(
             unsafe {
                 velox_5090_qsa_pool(
-                    raw.as_ptr(),
+                    raw_ptr,
                     weight.as_ptr(),
                     pos,
                     pooled.as_mut_ptr(),
