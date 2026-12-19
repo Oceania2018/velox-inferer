@@ -1436,11 +1436,12 @@ impl<B: Backend> Qwen35Text<B> {
     /// `paging::KvStream`): rows further behind move to pinned host memory. Before the session
     /// writes any row. False when it does not apply (not Qwen4, not paged, or the window
     /// covers the capacity): nothing changes.
-    pub fn stream_kv(&self, b: &B, s: &mut Session<B>, window: usize) -> Result<bool> {
+    /// `chunk`: the most rows one step writes (the prefill chunk).
+    pub fn stream_kv(&self, b: &B, s: &mut Session<B>, window: usize, chunk: usize) -> Result<bool> {
         if self.cfg.qwen4.is_none() {
             return Ok(false);
         }
-        s.stream_enable(b, window, self.cfg.attention_layers())
+        s.stream_enable(b, window, chunk, self.cfg.attention_layers())
     }
 
     /// [`Self::session_with`] whose attention caches are paged when the backend has virtual

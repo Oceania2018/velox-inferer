@@ -1569,7 +1569,7 @@ where
                 model.session_with(&b, cfg.capacity, cfg.kv_format)?
             };
             if let Some(window) = cfg.kv_resident.filter(|_| cfg.kv_paging) {
-                if model.stream_kv(&b, &mut session, window)? && i == 0 {
+                if model.stream_kv(&b, &mut session, window, cfg.chunk)? && i == 0 {
                     eprintln!(
                         "attention caches: K/V rows more than {window} behind move to host memory \
                          ({:.2} GiB pinned per lane)",

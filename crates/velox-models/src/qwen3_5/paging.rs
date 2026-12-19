@@ -140,6 +140,9 @@ impl<B: Backend> KvPaging<B> {
 /// least `window` rows behind the next step's first row.
 pub(super) struct KvStream<B: Backend> {
     window: usize,
+    /// Rows a step may write past its first one (the prefill chunk): an index stays whole on the
+    /// device until the step after the one that leaves it behind, so sizing counts these too.
+    lag: usize,
     /// Attention layers: the K/V pairs are the session's first `attn` cache pairs.
     attn: usize,
     /// Per attention layer, K and V of rows `0 .. split` (whole rows), at the caches' offsets.
@@ -275,7 +278,7 @@ impl<B: Backend> Session<B> {
         let Some(pg) = self.paging.as_ref() else {
             return 0;
         };
-        let moved = self.stream_indices(rows);
+        let moved = self.stream_settled(rows);
         let per_set = 2 * self.kv.len();
         let chunks: usize = pg.sets[..end]
             .iter()
@@ -291,9 +294,12 @@ impl<B: Backend> Session<B> {
     /// their index caches. What the attention pool is sized in.
     pub fn kv_set_equiv(&self, rows: usize) -> usize {
         let end = self.kv_sets_for(rows);
-        let moved = self.stream_indices(rows).min(end);
+        let moved = self.stream_settled(rows).min(end);
         let per_set = 2 * self.kv.len();
-        (moved * self.index_chunks() + (end - moved) * per_set).div_ceil(per_set.max(1))
+        let sets = (moved * self.index_chunks() + (end - moved) * per_set).div_ceil(per_set.max(1));
+        // A set of slack: the indices held whole shift with the step boundaries, and a chunk
+        // past the pool is a driver allocation, which a full card under WDDM stalls for seconds.
+        sets + usize::from(moved > 0)
     }
 
     /// Chunks of an index-only set: the caches after the attention layers' K/V.
@@ -304,6 +310,13 @@ impl<B: Backend> Session<B> {
             .and_then(|pg| pg.stream.as_ref())
             .map_or(self.kv.len(), |st| st.attn);
         2 * (self.kv.len() - attn)
+    }
+
+    /// Chunk indices a streamed session surely holds in host memory while it reaches row `rows`
+    /// (those behind the window by a step's rows too): what sizing counts as index-only.
+    fn stream_settled(&self, rows: usize) -> usize {
+        let lag = self.stream().map_or(0, |st| st.lag + BACK_MARGIN_ROWS);
+        self.stream_indices(rows.saturating_sub(lag))
     }
 
     /// Chunk indices a streamed session holds in host memory once its next step starts at row
@@ -323,6 +336,12 @@ impl<B: Backend> Session<B> {
 
     /// Backs rows `0..rows` (with the margin) now, from the pool when there is one.
     pub fn reserve_kv(&mut self, b: &B, rows: usize) -> Result<()> {
+        // Streamed: only what the next steps hold whole; earlier indices back themselves as the
+        // prompt reaches them, with the chunks the moved ones return.
+        let rows = match self.stream() {
+            Some(st) => rows.min(self.pos + st.window + st.lag),
+            None => rows,
+        };
         let end = self.kv_sets_for(rows);
         self.back_chunks(b, 0, end)
     }
@@ -595,7 +614,13 @@ impl<B: Backend> Session<B> {
     /// `window` rows behind (see [`KvStream`]): allocates their host copy (whole caches, pinned)
     /// and the staging chunks. Before any row is written. False (nothing changes) when the caches
     /// are not paged or the window covers the capacity.
-    pub(super) fn stream_enable(&mut self, b: &B, window: usize, attn: usize) -> Result<bool> {
+    pub(super) fn stream_enable(
+        &mut self,
+        b: &B,
+        window: usize,
+        lag: usize,
+        attn: usize,
+    ) -> Result<bool> {
         if self.paging.is_none() || window >= self.capacity || attn == 0 || attn > self.kv.len() {
             return Ok(false);
         }
@@ -617,6 +642,7 @@ impl<B: Backend> Session<B> {
             .collect::<Result<Vec<_>>>()?;
         self.paging.as_mut().expect("paged").stream = Some(KvStream {
             window,
+            lag,
             attn,
             far,
             spilled: 0,
