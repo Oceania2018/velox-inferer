@@ -10,6 +10,13 @@
 //!
 //! With a [`KvPool`] the physical chunks are created once, at startup, and sets go back to the
 //! pool when their last holder unmaps them: requests allocate no device memory for their caches.
+//!
+//! Streamed caches ([`KvStream`], Qwen4 at long contexts): once every row of a chunk index lies
+//! more than the resident window behind the sequence, its K/V rows move to pinned host memory
+//! (the QSA index rows stay) and its K/V chunks go back to the pool. Decode and verify steps
+//! gather the selected rows from there (`Backend::kv_gather`); a wider step first uploads one
+//! layer's host rows into staging chunks mapped at the moved indices of every layer's caches, so
+//! its kernels read the whole cache in place.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -26,7 +33,10 @@ const BACK_MARGIN_ROWS: usize = 256;
 
 /// Physical chunks backing one chunk index of every cache of a session (layer-major, K then V).
 pub struct KvChunkSet<B: Backend> {
+    /// Every cache's chunk, or (`index_only`) only those of the caches after the attention
+    /// layers' K/V (Qwen4's index caches), whose K/V rows moved to host memory.
     chunks: Vec<B::Chunk>,
+    index_only: bool,
     /// The key it is published under in a [`KvShare`] (0: unpublished). Cleared when its only
     /// holder writes into it.
     key: AtomicU64,
@@ -42,11 +52,13 @@ impl<B: Backend> Drop for KvChunkSet<B> {
     }
 }
 
-/// Chunk sets for the paged caches of every session, created at startup and sized from the
-/// device memory left after weights, workspaces and the graph budget (see the engine). A set is
-/// one chunk per cache (2 x attention layers); sessions take and return whole sets.
+/// Chunks for the paged caches of every session, created at startup and sized from the device
+/// memory left after weights, workspaces and the graph budget (see the engine), counted in sets
+/// of one chunk per cache (2 x attention layers). Sessions take a whole set per chunk index, or
+/// the index caches' part of one when the index's K/V rows are streamed.
 pub struct KvPool<B: Backend> {
-    free: Mutex<Vec<Vec<B::Chunk>>>,
+    free: Mutex<Vec<B::Chunk>>,
+    per_set: usize,
     sets: usize,
     /// Sets created outside the pool because it was empty (freed, not pooled, when dropped).
     overflow: AtomicUsize,
@@ -55,16 +67,12 @@ pub struct KvPool<B: Backend> {
 impl<B: Backend> KvPool<B> {
     /// Creates `sets` sets of `per_set` chunks.
     pub fn new(b: &B, sets: usize, per_set: usize) -> Result<Arc<Self>> {
-        let mut free = Vec::with_capacity(sets);
-        for _ in 0..sets {
-            free.push(
-                (0..per_set)
-                    .map(|_| b.alloc_chunk())
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
+        let free = (0..sets * per_set)
+            .map(|_| b.alloc_chunk())
+            .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(KvPool {
             free: Mutex::new(free),
+            per_set,
             sets,
             overflow: AtomicUsize::new(0),
         }))
@@ -75,9 +83,11 @@ impl<B: Backend> KvPool<B> {
         self.sets
     }
 
-    /// Sets not held by any session.
+    /// Whole sets' worth of chunks not held by any session.
     pub fn free_sets(&self) -> usize {
-        self.free.lock().map_or(0, |f| f.len())
+        self.free
+            .lock()
+            .map_or(0, |f| f.len() / self.per_set.max(1))
     }
 
     /// Sets ever created outside the pool because it was empty.
@@ -85,13 +95,15 @@ impl<B: Backend> KvPool<B> {
         self.overflow.load(Ordering::Relaxed)
     }
 
-    fn take(&self) -> Option<Vec<B::Chunk>> {
-        self.free.lock().ok()?.pop()
+    fn take(&self, n: usize) -> Option<Vec<B::Chunk>> {
+        let mut f = self.free.lock().ok()?;
+        let len = f.len();
+        (len >= n).then(|| f.split_off(len - n))
     }
 
     fn give(&self, chunks: Vec<B::Chunk>) {
         if let Ok(mut f) = self.free.lock() {
-            f.push(chunks);
+            f.extend(chunks);
         }
     }
 }
@@ -106,6 +118,8 @@ pub(super) struct KvPaging<B: Backend> {
     scratch: Option<B::Buffer>,
     /// Where new sets come from (none: created and freed on demand).
     pool: Option<Arc<KvPool<B>>>,
+    /// Streamed K/V (see [`KvStream`]); `None`: every row on the device.
+    stream: Option<KvStream<B>>,
 }
 
 impl<B: Backend> KvPaging<B> {
@@ -115,32 +129,62 @@ impl<B: Backend> KvPaging<B> {
             sets: (0..chunks).map(|_| None).collect(),
             scratch: None,
             pool: None,
+            stream: None,
         }
     }
+}
+
+/// Streamed K/V of a session's attention layers: chunk indices `0 .. spilled` hold their K/V
+/// rows in `far` (pinned host memory, the caches' byte layout), their index-cache rows on the
+/// device. An index moves once all its rows (with the one it shares with the next index) lie at
+/// least `window` rows behind the next step's first row.
+pub(super) struct KvStream<B: Backend> {
+    window: usize,
+    /// Attention layers: the K/V pairs are the session's first `attn` cache pairs.
+    attn: usize,
+    /// Per attention layer, K and V of rows `0 .. split` (whole rows), at the caches' offsets.
+    pub(super) far: Vec<(B::Buffer, B::Buffer)>,
+    spilled: usize,
+    pub(super) split: usize,
+    /// One K and one V chunk per index that may move, mapped at that index of every attention
+    /// layer's K (V) cache once it has: a wide step uploads one layer's far rows into them.
+    stage: Vec<(B::Chunk, B::Chunk)>,
 }
 
 impl<B: Backend> KvPaging<B> {
     /// A private, unpublished set of `n` chunks: from the pool, or created when there is none
     /// (or it is empty, which [`KvPool::overflow`] counts).
     fn new_set(&self, b: &B, n: usize) -> Result<Arc<KvChunkSet<B>>> {
-        let (chunks, pool) = match self.pool.as_ref().map(|p| (p.take(), p)) {
-            Some((Some(c), p)) => (c, Some(p.clone())),
-            other => {
-                if let Some((_, p)) = other {
-                    p.overflow.fetch_add(1, Ordering::Relaxed);
-                }
-                let c = (0..n)
-                    .map(|_| b.alloc_chunk())
-                    .collect::<Result<Vec<_>>>()?;
-                (c, None)
-            }
-        };
+        let (chunks, pool) = take_chunks(&self.pool, b, n)?;
         Ok(Arc::new(KvChunkSet {
             chunks,
+            index_only: false,
             key: AtomicU64::new(0),
             pool,
         }))
     }
+}
+
+/// `n` chunks from `pool`, or created when there is none (or it has too few, which
+/// [`KvPool::overflow`] counts); the pool they go back to.
+#[allow(clippy::type_complexity)]
+fn take_chunks<B: Backend>(
+    pool: &Option<Arc<KvPool<B>>>,
+    b: &B,
+    n: usize,
+) -> Result<(Vec<B::Chunk>, Option<Arc<KvPool<B>>>)> {
+    Ok(match pool.as_ref().map(|p| (p.take(n), p)) {
+        Some((Some(c), p)) => (c, Some(p.clone())),
+        other => {
+            if let Some((_, p)) = other {
+                p.overflow.fetch_add(1, Ordering::Relaxed);
+            }
+            let c = (0..n)
+                .map(|_| b.alloc_chunk())
+                .collect::<Result<Vec<_>>>()?;
+            (c, None)
+        }
+    })
 }
 
 /// Published prefix chunk sets, by prefix key: sessions on the same prefix map one copy.
@@ -191,7 +235,7 @@ impl<B: Backend> Session<B> {
     /// Bytes of device memory backing this session's caches (paged), or their full size.
     pub fn kv_bytes(&self, b: &B) -> usize {
         match &self.paging {
-            Some(pg) => pg.sets.iter().flatten().count() * pg.chunk * 4 * 2 * self.kv.len(),
+            Some(pg) => pg.sets.iter().flatten().map(|s| s.chunks.len()).sum::<usize>() * pg.chunk * 4,
             None => self.kv.iter().map(|(k, v)| (b.len(k) + b.len(v)) * 4).sum(),
         }
     }
@@ -224,15 +268,57 @@ impl<B: Backend> Session<B> {
     }
 
     /// New sets backing rows `0..rows` may take: unbacked indices, plus shared ones a write may
-    /// copy (an upper bound).
+    /// copy (an upper bound). Streamed: an index the window leaves behind at `rows` takes only
+    /// its index caches' chunks (counted in whole sets, rounded up).
     pub fn kv_need(&self, rows: usize) -> usize {
         let end = self.kv_sets_for(rows);
-        self.paging.as_ref().map_or(0, |pg| {
-            pg.sets[..end]
-                .iter()
-                .filter(|s| s.as_ref().is_none_or(|s| Arc::strong_count(s) > 1))
-                .count()
-        })
+        let Some(pg) = self.paging.as_ref() else {
+            return 0;
+        };
+        let moved = self.stream_indices(rows);
+        let per_set = 2 * self.kv.len();
+        let chunks: usize = pg.sets[..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.as_ref().is_none_or(|s| Arc::strong_count(s) > 1))
+            .map(|(i, _)| if i < moved { self.index_chunks() } else { per_set })
+            .sum();
+        chunks.div_ceil(per_set.max(1))
+    }
+
+    /// Whole sets' worth of chunks a session needs for rows `0..rows` on its own: as
+    /// [`Self::kv_sets_for`] unless streamed, when the indices the window leaves behind hold only
+    /// their index caches. What the attention pool is sized in.
+    pub fn kv_set_equiv(&self, rows: usize) -> usize {
+        let end = self.kv_sets_for(rows);
+        let moved = self.stream_indices(rows).min(end);
+        let per_set = 2 * self.kv.len();
+        (moved * self.index_chunks() + (end - moved) * per_set).div_ceil(per_set.max(1))
+    }
+
+    /// Chunks of an index-only set: the caches after the attention layers' K/V.
+    fn index_chunks(&self) -> usize {
+        let attn = self
+            .paging
+            .as_ref()
+            .and_then(|pg| pg.stream.as_ref())
+            .map_or(self.kv.len(), |st| st.attn);
+        2 * (self.kv.len() - attn)
+    }
+
+    /// Chunk indices a streamed session holds in host memory once its next step starts at row
+    /// `pos` (0 when not streamed).
+    fn stream_indices(&self, pos: usize) -> usize {
+        let Some(pg) = self.paging.as_ref() else {
+            return 0;
+        };
+        let Some(st) = pg.stream.as_ref() else {
+            return 0;
+        };
+        let rows = pos.saturating_sub(st.window);
+        (0..st.stage.len())
+            .take_while(|&i| self.chunk_rows(pg.chunk, i).1 <= rows)
+            .count()
     }
 
     /// Backs rows `0..rows` (with the margin) now, from the pool when there is one.
@@ -300,6 +386,7 @@ impl<B: Backend> Session<B> {
     /// row below) and makes every chunk the write touches
     /// private, copying shared ones. Cheap when nothing changes.
     pub fn prepare_kv(&mut self, b: &B, lo: usize, hi: usize) -> Result<()> {
+        self.stream_to(b, lo)?;
         let Some(pg) = self.paging.as_ref() else {
             return Ok(());
         };
@@ -387,8 +474,11 @@ impl<B: Backend> Session<B> {
             return Ok(());
         };
         let chunk = pg.chunk;
+        // Moved indices hold this session's own rows below the prefix it keeps
+        // ([`Self::stream_keep`] ran first): nothing to copy, and their K/V is not on the device.
+        let moved = pg.stream.as_ref().map_or(0, |st| st.spilled);
         let mut copy = Vec::new();
-        for (i, s) in pg.sets.iter().enumerate() {
+        for (i, s) in pg.sets.iter().enumerate().skip(moved) {
             let Some(s) = s.as_ref().filter(|s| Arc::strong_count(s) > 1) else {
                 continue;
             };
@@ -453,7 +543,9 @@ impl<B: Backend> Session<B> {
             if hi > rows {
                 break;
             }
-            let Some(s) = s else { continue };
+            let Some(s) = s.as_ref().filter(|s| !s.index_only) else {
+                continue;
+            };
             let key = chunk_key(&keys[..hi], i);
             if s.key.load(Ordering::Relaxed) == key || share.get(key).is_some() {
                 continue;
@@ -484,7 +576,253 @@ impl<B: Backend> Session<B> {
             }
             self.paging.as_mut().expect("paged").sets[i] = None;
         }
+        // Moved indices dropped: the host rows past the first one no longer count.
+        let pg = self.paging.as_mut().expect("paged");
+        let chunk = pg.chunk;
+        let moved = pg.stream.as_ref().map_or(0, |st| st.spilled.min(from));
+        let split = match moved {
+            0 => 0,
+            m => self.chunk_rows(chunk, m - 1).1,
+        };
+        if let Some(st) = self.paging.as_mut().and_then(|pg| pg.stream.as_mut()) {
+            st.spilled = moved;
+            st.split = split;
+        }
         Ok(drop.len())
+    }
+
+    /// Streams the K/V rows of the first `attn` cache pairs (the attention layers) once they lie
+    /// `window` rows behind (see [`KvStream`]): allocates their host copy (whole caches, pinned)
+    /// and the staging chunks. Before any row is written. False (nothing changes) when the caches
+    /// are not paged or the window covers the capacity.
+    pub(super) fn stream_enable(&mut self, b: &B, window: usize, attn: usize) -> Result<bool> {
+        if self.paging.is_none() || window >= self.capacity || attn == 0 || attn > self.kv.len() {
+            return Ok(false);
+        }
+        let chunk = self.paging.as_ref().expect("paged").chunk;
+        let indices = self.paging.as_ref().expect("paged").sets.len();
+        let rows = self.capacity - window;
+        let movable = (0..indices)
+            .take_while(|&i| self.chunk_rows(chunk, i).1 <= rows)
+            .count();
+        if movable == 0 {
+            return Ok(false);
+        }
+        let mut far = Vec::with_capacity(attn);
+        for (k, v) in &self.kv[..attn] {
+            far.push((b.alloc_host(b.len(k))?, b.alloc_host(b.len(v))?));
+        }
+        let stage = (0..movable)
+            .map(|_| Ok((b.alloc_chunk()?, b.alloc_chunk()?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.paging.as_mut().expect("paged").stream = Some(KvStream {
+            window,
+            attn,
+            far,
+            spilled: 0,
+            split: 0,
+            stage,
+        });
+        Ok(true)
+    }
+
+    /// Pinned host bytes of the streamed K/V copy (0: not streamed).
+    pub fn kv_far_bytes(&self, b: &B) -> usize {
+        self.stream()
+            .map_or(0, |st| st.far.iter().map(|(k, v)| (b.len(k) + b.len(v)) * 4).sum())
+    }
+
+    /// Whether some K/V rows are in host memory now (steps then gather or upload them).
+    pub fn kv_streamed(&self) -> bool {
+        self.stream().is_some_and(|st| st.spilled > 0)
+    }
+
+    pub(super) fn stream(&self) -> Option<&KvStream<B>> {
+        self.paging.as_ref().and_then(|pg| pg.stream.as_ref())
+    }
+
+    /// Before a step whose first row is `pos`: moves the K/V rows of every index the window
+    /// leaves behind to host memory, returning its chunks. Unbacked such indices (warm-up, a
+    /// restore) get index-cache chunks only. Synchronizes when it copies anything.
+    pub fn stream_to(&mut self, b: &B, pos: usize) -> Result<()> {
+        let target = self.stream_indices(pos);
+        let Some(pg) = self.paging.as_mut() else {
+            return Ok(());
+        };
+        let Some(st) = pg.stream.as_mut() else {
+            return Ok(());
+        };
+        let first = st.spilled;
+        if target <= first {
+            return Ok(());
+        }
+        let (chunk, row, attn) = (pg.chunk, self.kv_row, st.attn);
+        // Copy out the K/V of backed indices, each with the tail of the row it shares with the
+        // next index (rows below the window's edge are final).
+        let mut copied = false;
+        for i in first..target {
+            if pg.sets[i].is_none() {
+                continue;
+            }
+            let start = i * chunk;
+            let end = (((i + 1) * chunk).div_ceil(row) * row).min(b.len(&self.kv[0].0));
+            for (l, (k, v)) in self.kv[..attn].iter().enumerate() {
+                let (fk, fv) = &mut st.far[l];
+                b.copy(k, start, fk, start, end - start)?;
+                b.copy(v, start, fv, start, end - start)?;
+            }
+            copied = true;
+        }
+        if copied {
+            // The copies, and every queued step reading these chunks, finish before they go.
+            b.synchronize()?;
+        }
+        let n_idx = 2 * (self.kv.len() - attn);
+        for i in first..target {
+            let set = match pg.sets[i].take() {
+                Some(set) => {
+                    for (k, v) in self.kv[..attn].iter_mut() {
+                        b.unmap_chunk(k, i)?;
+                        b.unmap_chunk(v, i)?;
+                    }
+                    if Arc::strong_count(&set) == 1 && !set.index_only {
+                        // Private: keep the index caches' chunks, return the K/V ones.
+                        match Arc::try_unwrap(set) {
+                            Ok(mut whole) => {
+                                let mut chunks = std::mem::take(&mut whole.chunks);
+                                let index = chunks.split_off(2 * attn);
+                                let pool = whole.pool.clone();
+                                if let Some(p) = &pool {
+                                    p.give(chunks);
+                                }
+                                Arc::new(KvChunkSet {
+                                    chunks: index,
+                                    index_only: true,
+                                    key: AtomicU64::new(0),
+                                    pool,
+                                })
+                            }
+                            Err(set) => set,
+                        }
+                    } else {
+                        // Shared: its holders keep its K/V; this session reads the host copy.
+                        set
+                    }
+                }
+                None => {
+                    let (chunks, pool) = take_chunks(&pg.pool, b, n_idx)?;
+                    let set = Arc::new(KvChunkSet {
+                        chunks,
+                        index_only: true,
+                        key: AtomicU64::new(0),
+                        pool,
+                    });
+                    for (c, (k, v)) in self.kv[attn..].iter_mut().enumerate() {
+                        b.map_chunk(k, i, &set.chunks[2 * c])?;
+                        b.map_chunk(v, i, &set.chunks[2 * c + 1])?;
+                    }
+                    set
+                }
+            };
+            for (k, v) in self.kv[..attn].iter_mut() {
+                b.map_chunk(k, i, &st.stage[i].0)?;
+                b.map_chunk(v, i, &st.stage[i].1)?;
+            }
+            pg.sets[i] = Some(set);
+        }
+        st.spilled = target;
+        st.split = (target * chunk).div_ceil(row).min(self.capacity);
+        Ok(())
+    }
+
+    /// Before rows from `keep` on are rewritten (a request resuming at `keep`): moved indices
+    /// holding any of them come back to the device, from the host copy (rows below `keep` are
+    /// this session's and stay valid).
+    pub fn stream_keep(&mut self, b: &B, keep: usize) -> Result<()> {
+        let Some(pg) = self.paging.as_ref() else {
+            return Ok(());
+        };
+        let Some(st) = pg.stream.as_ref() else {
+            return Ok(());
+        };
+        let chunk = pg.chunk;
+        let back = (0..st.spilled)
+            .find(|&i| self.chunk_rows(chunk, i).1 > keep)
+            .unwrap_or(st.spilled);
+        let moved = st.spilled;
+        if back == moved {
+            return Ok(());
+        }
+        let attn = st.attn;
+        let n_kv = 2 * attn;
+        // The steps still queued read the staging mappings.
+        b.synchronize()?;
+        let len = b.len(&self.kv[0].0);
+        let pg = self.paging.as_mut().expect("paged");
+        let st = pg.stream.as_mut().expect("streamed");
+        for i in back..moved {
+            let set = pg.sets[i].take().expect("moved indices are backed");
+            for (k, v) in self.kv[..attn].iter_mut() {
+                b.unmap_chunk(k, i)?;
+                b.unmap_chunk(v, i)?;
+            }
+            let set = if set.index_only {
+                let (mut chunks, pool) = take_chunks(&pg.pool, b, n_kv)?;
+                for (l, (k, v)) in self.kv[..attn].iter_mut().enumerate() {
+                    b.map_chunk(k, i, &chunks[2 * l])?;
+                    b.map_chunk(v, i, &chunks[2 * l + 1])?;
+                    let (fk, fv) = &st.far[l];
+                    let n = chunk.min(len - i * chunk);
+                    b.copy(fk, i * chunk, k, i * chunk, n)?;
+                    b.copy(fv, i * chunk, v, i * chunk, n)?;
+                }
+                let mut index = match Arc::try_unwrap(set) {
+                    Ok(mut only) => std::mem::take(&mut only.chunks),
+                    Err(_) => {
+                        return Err(Error::Config(
+                            "streamed KV: an index-only chunk set is shared".into(),
+                        ))
+                    }
+                };
+                chunks.append(&mut index);
+                Arc::new(KvChunkSet {
+                    chunks,
+                    index_only: false,
+                    key: AtomicU64::new(0),
+                    pool,
+                })
+            } else {
+                for (l, (k, v)) in self.kv[..attn].iter_mut().enumerate() {
+                    b.map_chunk(k, i, &set.chunks[2 * l])?;
+                    b.map_chunk(v, i, &set.chunks[2 * l + 1])?;
+                }
+                set
+            };
+            pg.sets[i] = Some(set);
+        }
+        st.spilled = back;
+        st.split = (back * chunk).div_ceil(self.kv_row).min(self.capacity);
+        if back == 0 {
+            st.split = 0;
+        }
+        Ok(())
+    }
+
+    /// Before a wide step reads attention layer `l`'s cache in place: its host rows into the
+    /// staging chunks mapped at the moved indices (which the previous layer's step has read).
+    pub(super) fn stream_upload(&mut self, b: &B, l: usize) -> Result<()> {
+        let Some(st) = self.paging.as_ref().and_then(|pg| pg.stream.as_ref()) else {
+            return Ok(());
+        };
+        if st.spilled == 0 {
+            return Ok(());
+        }
+        let chunk = self.paging.as_ref().expect("paged").chunk;
+        let n = (st.spilled * chunk).min(b.len(&self.kv[l].0));
+        let (fk, fv) = &st.far[l];
+        let (k, v) = &mut self.kv[l];
+        b.copy(fk, 0, k, 0, n)?;
+        b.copy(fv, 0, v, 0, n)
     }
 
     /// Writes the rows of `seg` at or after `from` back into the caches, skipping slots of shared
@@ -498,6 +836,14 @@ impl<B: Backend> Session<B> {
         if lo_row >= seg.hi {
             return Ok(());
         }
+        // Streamed: rows the window leaves behind at the segment's end go to host memory.
+        self.stream_keep(b, lo_row)?;
+        self.stream_to(b, seg.hi)?;
+        let (attn, split) = self
+            .paging
+            .as_ref()
+            .and_then(|pg| pg.stream.as_ref())
+            .map_or((0, 0), |st| (st.attn, st.split));
         // Back the rows written (shared sets stay as they are).
         if let Some(pg) = self.paging.as_ref() {
             let (first, end) = (lo_row * row / pg.chunk, (seg.hi * row).div_ceil(pg.chunk));
@@ -536,20 +882,45 @@ impl<B: Backend> Session<B> {
             for (s0, s1) in subtract((a * row, r1 * row), &skip) {
                 for l in 0..self.kv.len() {
                     for side in 0..2 {
-                        ops.push(CopySpec {
-                            src: buf,
-                            src_offset: (2 * l + side) * KV_PAGE_ROWS * row + s0 - r0 * row,
-                            dst: 2 * l + side,
-                            dst_offset: s0,
-                            len: s1 - s0,
-                        });
+                        let src_offset = (2 * l + side) * KV_PAGE_ROWS * row;
+                        // K/V of moved rows: the host copy (destinations after the caches').
+                        for (x0, x1, far) in split_at((s0, s1), if l < attn { split * row } else { 0 }) {
+                            ops.push(CopySpec {
+                                src: buf,
+                                src_offset: src_offset + x0 - r0 * row,
+                                dst: if far { 2 * self.kv.len() + 2 * l + side } else { 2 * l + side },
+                                dst_offset: x0,
+                                len: x1 - x0,
+                            });
+                        }
                     }
                 }
             }
         }
+        let far = self
+            .paging
+            .as_mut()
+            .and_then(|pg| pg.stream.as_mut())
+            .map(|st| &mut st.far);
         let mut dsts: Vec<&mut B::Buffer> = self.kv.iter_mut().flat_map(|(k, v)| [k, v]).collect();
+        if let Some(far) = far {
+            dsts.extend(far.iter_mut().flat_map(|(k, v)| [k, v]));
+        }
         b.copy_batch(&mut dsts, &ops)
     }
+}
+
+/// `range` cut at `at`: the part below (`true`: moved rows) and the part at or above.
+fn split_at(range: (usize, usize), at: usize) -> Vec<(usize, usize, bool)> {
+    let (lo, hi) = range;
+    let mut out = Vec::with_capacity(2);
+    if lo < at.min(hi) {
+        out.push((lo, at.min(hi), true));
+    }
+    if lo.max(at) < hi {
+        out.push((lo.max(at), hi, false));
+    }
+    out
 }
 
 /// `range` minus the sorted, disjoint `holes`.

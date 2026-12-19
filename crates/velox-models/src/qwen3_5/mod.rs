@@ -286,8 +286,15 @@ const STATIC_MAX_TOKENS: usize = 15;
 /// layers the rest is one segment: 12 layers of GPU time cover its submission.
 const GRAPH_SEGMENT_STARTS: [usize; 3] = [1, 4, 16];
 
+/// Kind bit of a step whose session has K/V rows in host memory: its QSA layers gather them, so
+/// it records apart from the steps before (one path per recording).
+const GRAPH_STREAMED: u64 = 1 << 23;
+
 fn graph_key(kind: u64, shape: u64, s: &Session<impl Backend>, kv_len: Option<usize>) -> u64 {
     let mut key = kind | shape | (s.id & 0xffff) << 40;
+    if s.kv_streamed() {
+        key |= GRAPH_STREAMED;
+    }
     if let Some(kv) = kv_len {
         key |= GRAPH_STATIC | velox_core::graph_kv_index(kv) << 24;
     }
@@ -654,20 +661,32 @@ impl<B: Backend> Session<B> {
     ) -> Result<KvSegment<B>> {
         let mut seg = self.blank_kv(b, lo, hi, page)?;
         let row = self.kv_row;
+        // Streamed: K/V rows below the split come from the host copy.
+        let far = self.stream().filter(|st| st.split > 0);
         // One submission: every layer's K and V rows of every page.
         let mut ops = Vec::with_capacity(seg.pages.len() * 2 * self.kv.len());
         for p in 0..seg.pages.len() {
             let r0 = lo + p * KV_PAGE_ROWS;
-            let n = (hi - r0).min(KV_PAGE_ROWS) * row;
+            let r1 = (hi - r0).min(KV_PAGE_ROWS) + r0;
             for (l, (kc, vc)) in self.kv.iter().enumerate() {
+                let host = far.and_then(|st| st.far.get(l).map(|f| (f, st.split)));
                 for (side, src) in [kc, vc].into_iter().enumerate() {
-                    ops.push(CopySpec {
-                        src,
-                        src_offset: r0 * row,
-                        dst: p,
-                        dst_offset: (2 * l + side) * KV_PAGE_ROWS * row,
-                        len: n,
-                    });
+                    let dst_offset = (2 * l + side) * KV_PAGE_ROWS * row;
+                    let (mid, src_far) = match host {
+                        Some(((fk, fv), split)) => (split.clamp(r0, r1), if side == 0 { fk } else { fv }),
+                        None => (r0, src),
+                    };
+                    for (a, z, from) in [(r0, mid, src_far), (mid, r1, src)] {
+                        if a < z {
+                            ops.push(CopySpec {
+                                src: from,
+                                src_offset: a * row,
+                                dst: p,
+                                dst_offset: dst_offset + (a - r0) * row,
+                                len: (z - a) * row,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1411,6 +1430,17 @@ impl<B: Backend> Qwen35Text<B> {
     /// A session whose attention KV caches store rows in `kv_format`.
     pub fn session_with(&self, b: &B, capacity: usize, kv_format: KvFormat) -> Result<Session<B>> {
         self.session_in(b, capacity, kv_format, false)
+    }
+
+    /// Streams the attention K/V of a paged Qwen4 session past `window` resident rows (see
+    /// `paging::KvStream`): rows further behind move to pinned host memory. Before the session
+    /// writes any row. False when it does not apply (not Qwen4, not paged, or the window
+    /// covers the capacity): nothing changes.
+    pub fn stream_kv(&self, b: &B, s: &mut Session<B>, window: usize) -> Result<bool> {
+        if self.cfg.qwen4.is_none() {
+            return Ok(false);
+        }
+        s.stream_enable(b, window, self.cfg.attention_layers())
     }
 
     /// [`Self::session_with`] whose attention caches are paged when the backend has virtual
