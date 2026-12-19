@@ -190,7 +190,7 @@ fn q4_index_mut<T>(kv: &mut [(T, T)], n_attn: usize, ai: usize) -> &mut T {
 }
 
 impl<B: Backend> Qwen35Text<B> {
-    fn q4(&self) -> &super::config::Qwen4Ext {
+    pub(super) fn q4(&self) -> &super::config::Qwen4Ext {
         self.cfg.qwen4.as_ref().expect("Qwen4 model")
     }
 
@@ -472,6 +472,12 @@ impl<B: Backend> Qwen35Text<B> {
         let q = *self.q4();
         let t = ids.len();
         let pos0 = s.pos;
+        // A chunk that is not a verify moves the session past the DSpine2 taps.
+        if !s.spec.as_ref().is_some_and(|sp| sp.recording) {
+            if let Some(c) = s.dsp2.as_mut() {
+                c.invalidate();
+            }
+        }
         let (hd, wide) = (c.hidden, c.wide());
         let mut cuts: Vec<usize> = snaps
             .iter()
@@ -584,6 +590,11 @@ impl<B: Backend> Qwen35Text<B> {
                 let Workspace { q4, h, y, .. } = &mut *ws;
                 let q4 = q4.as_mut().expect("Qwen4 workspace");
                 self.hc_pre(b, &hc.attn, q4, h, y, false, pending, t)?;
+            }
+            if s.spec.as_ref().is_some_and(|sp| sp.recording) {
+                if let Some(c) = s.dsp2.as_mut() {
+                    c.capture_input(b, &ws.h, li, t)?;
+                }
             }
             if li > 0 {
                 self.capture_features_from_h(b, ws, li - 1, t)?;
@@ -737,6 +748,13 @@ impl<B: Backend> Qwen35Text<B> {
                         None => Rope::At(rope_pos0),
                     };
                     self.qsa_mixer(b, s, ws, &l.mixer, ai, n_attn, (t, pos0), rope, positions, None)?;
+                    if s.spec.as_ref().is_some_and(|sp| sp.recording) {
+                        if let Some(c) = s.dsp2.as_mut() {
+                            let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
+                            let dense = (pos0 + t) / q.qsa.ratio <= q.qsa.budget / q.qsa.ratio;
+                            c.capture_sel(b, (!dense).then_some(&q4.sel), li, t)?;
+                        }
+                    }
                     ai += 1;
                 }
             }
@@ -2297,7 +2315,11 @@ impl<B: Backend> Qwen35Text<B> {
         if self.w.mtp.is_some() {
             b.copy(&q4.r, 0, resid, 0, t * self.cfg.wide())?;
         }
-        self.q4_final_rows(b, q4, hidden, t)
+        self.q4_final_rows(b, q4, hidden, t)?;
+        if let Some(c) = s.dsp2.as_mut() {
+            c.capture_hidden(b, hidden, t)?;
+        }
+        Ok(())
     }
 
     /// [`Self::commit`] of a Qwen4 model: replays the kept prefix's GDN rows and moves the PLE
@@ -2377,6 +2399,10 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         *pos = sp.pos0 + keep;
+        let end = *pos;
+        if let Some(c) = s.dsp2.as_mut() {
+            c.commit(b, keep, end)?;
+        }
         Ok(())
     }
 
@@ -2520,6 +2546,7 @@ impl<B: Backend> Qwen35Text<B> {
             layers: None,
             q4: Q4Session::default(),
             q4_spec: None,
+            dsp2: None,
             paging: None,
         })
     }
