@@ -28,6 +28,25 @@ request: cold step 1 takes 4.3 s, against 2.0 s with them.
 `serve` defaults `CUDA_MODULE_LOADING=EAGER` (an explicit value wins). Under WSL, lazy loading a
 kernel's module mid-request on a nearly full device stalled one step for 16 s.
 
+### Prefill chunk and the elastic workspace
+
+The prefill workspace holds every wide buffer at the chunk's rows (`--prefill-chunk`), but decode
+and verify use a few rows of them. With experts in system RAM, those buffers keep only their
+first `VELOX_ELASTIC_HEAD_ROWS` rows (512) of their own. A wider step maps the rows it needs, in
+steps of 512, to physical chunks lent by the expert slots' tail, and after 3 decode steps they go
+back to the slots. Only mappings change, so requests allocate nothing from the driver.
+`VELOX_ELASTIC_WS=0` keeps whole buffers.
+
+A large chunk then costs the slots only while a long prompt prefills. On an RTX 5060 Ti 16 GB
+(1 lane at 48K, in-process Qwen3-ASR, ~28.6K-token prompts):
+
+| Chunk | Elastic | Expert slots | Prefill | Decode |
+|---|---|---|---|---|
+| 4096 | no | 2,787 | 5,094 tok/s | 79.9 tok/s |
+| 8192 | no | 1,606 | 5,916 tok/s | 66.4 tok/s |
+| 4096 | yes | 3,202 | 5,186 tok/s | 85.9 tok/s |
+| 8192 | yes | 3,004 | 5,866 tok/s | 84.2 tok/s |
+
 `--kv-format`:
 
 - **`nvfp4`** (recommended). It halves the attention pool, so 2 lanes at 128K take 2.11 GiB
