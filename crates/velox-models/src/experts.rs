@@ -9,7 +9,7 @@
 //! speed, never results.
 
 use velox_core::backend::{Fence, QueuePoint};
-use velox_core::{ActPolicy, Backend, CopySpec, ExpertBank, ExpertMatrix, Result};
+use velox_core::{ActPolicy, Backend, CopySpec, Error, ExpertBank, ExpertMatrix, Result};
 
 const PROFILE_MAGIC: &[u8; 8] = b"VXEXPRF1";
 /// The score [`ExpertCache::load_profile`] gives the most selected expert of a profile (the rest
@@ -101,6 +101,13 @@ pub struct ExpertCache<B: Backend> {
     /// and whether it has them now (no expert lives there then).
     lendable: usize,
     lent: bool,
+    /// Chunks of the pool's tail lent out ([`Self::lend_tail_chunks`]): their slots hold no
+    /// experts until they come back.
+    tail_out: usize,
+    /// Bytes of one chunk of `slots` (0 without virtual memory).
+    chunk_bytes: usize,
+    /// Slots [`Self::shrink`] keeps past the lendable ones, so the tail can still be lent.
+    pub reserve: usize,
 }
 
 impl<B: Backend> ExpertCache<B> {
@@ -150,6 +157,9 @@ impl<B: Backend> ExpertCache<B> {
             chunks,
             lendable: 0,
             lent: false,
+            tail_out: 0,
+            chunk_bytes: vm * 4,
+            reserve: 0,
         })
     }
 
@@ -190,6 +200,83 @@ impl<B: Backend> ExpertCache<B> {
         }
         b.moe_lend_slots(lend)?;
         self.lent = lend;
+        Ok(())
+    }
+
+    /// Slots experts may use now: all but those in lent tail chunks.
+    fn usable(&self) -> usize {
+        if self.tail_out == 0 {
+            return self.capacity;
+        }
+        (self.chunks.len() * self.chunk_bytes / self.slot_bytes).min(self.capacity)
+    }
+
+    /// Whether [`Self::lend_tail_chunks`] can lend: the slots live in virtual memory.
+    pub fn can_lend_tail(&self) -> bool {
+        !self.chunks.is_empty() && self.chunk_bytes > 0
+    }
+
+    /// Chunks of the tail lent out now.
+    pub fn tail_out(&self) -> usize {
+        self.tail_out
+    }
+
+    /// Lends `n` more chunks of physical memory from the end of the pool (their experts go back
+    /// to system RAM; scores stay, so the hot ones return first). Errors, lending nothing, when
+    /// the slots left would not cover the lendable ones.
+    pub fn lend_tail_chunks(&mut self, b: &B, n: usize) -> Result<Vec<B::Chunk>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let left = self.chunks.len().saturating_sub(n);
+        let usable = (left * self.chunk_bytes / self.slot_bytes.max(1)).min(self.capacity);
+        if self.chunks.is_empty() || n > self.chunks.len() || usable < self.lendable {
+            return Err(Error::Shape(format!(
+                "expert cache: cannot lend {n} of {} chunks ({usable} slots left, {} lendable)",
+                self.chunks.len(),
+                self.lendable
+            )));
+        }
+        let mut dirty = vec![false; self.maps.len()];
+        for o in &mut self.owner[usable..] {
+            if let Some((l, e)) = o.take() {
+                self.host_map[l][e] = UNMAPPED;
+                dirty[l] = true;
+            }
+        }
+        for (l, d) in dirty.iter().enumerate() {
+            if *d {
+                self.write_map(b, l)?;
+            }
+        }
+        // Nothing queued may read a chunk once it is gone.
+        b.synchronize()?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let i = self.chunks.len() - 1;
+            b.unmap_chunk(&mut self.slots, i)?;
+            out.push(self.chunks.pop().expect("checked above"));
+        }
+        self.tail_out += n;
+        Ok(out)
+    }
+
+    /// Takes back chunks [`Self::lend_tail_chunks`] lent (any of them, in any order): their slots
+    /// are free again.
+    pub fn return_tail_chunks(&mut self, b: &B, chunks: Vec<B::Chunk>) -> Result<()> {
+        if chunks.len() > self.tail_out {
+            return Err(Error::Shape(format!(
+                "expert cache: {} chunks returned, {} lent",
+                chunks.len(),
+                self.tail_out
+            )));
+        }
+        for c in chunks {
+            let i = self.chunks.len();
+            b.map_chunk(&mut self.slots, i, &c)?;
+            self.chunks.push(c);
+            self.tail_out -= 1;
+        }
         Ok(())
     }
 
@@ -337,9 +424,12 @@ impl<B: Backend> ExpertCache<B> {
     /// bytes released; 0 when the slots are not virtual memory or `keep` keeps them all.
     pub fn shrink(&mut self, b: &B, keep: usize) -> Result<usize> {
         // The lendable slots stay: the backend's staging lives there.
-        let keep = keep.max(self.lendable);
+        let keep = keep.max(self.lendable + self.reserve);
         if keep >= self.capacity || self.chunks.is_empty() {
             return Ok(0);
+        }
+        if self.tail_out > 0 {
+            return Err(Error::Shape("expert cache: shrink with tail chunks lent".into()));
         }
         let mut dirty = vec![false; self.maps.len()];
         for i in keep..self.capacity {
@@ -649,11 +739,12 @@ impl<B: Backend> ExpertCache<B> {
         }
         wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
         let first = self.first_slot();
-        let mut free: Vec<usize> = (first..self.capacity)
+        let usable = self.usable();
+        let mut free: Vec<usize> = (first..usable)
             .rev()
             .filter(|&i| self.owner[i].is_none())
             .collect();
-        let mut residents: Vec<(f32, usize)> = (first..self.capacity)
+        let mut residents: Vec<(f32, usize)> = (first..usable)
             .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
             .collect();
         residents.sort_by(|a, b| b.0.total_cmp(&a.0));
