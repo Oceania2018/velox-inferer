@@ -282,8 +282,16 @@ where
     // The engine's sessions and workspaces are allocated after this: a larger default margin
     // (1.5 GiB at 1024-token prefill chunks peaks at 15.5 of 16 GB on the Qwen3.6-35B-A3B CUA
     // replay; 1 GiB left 0.4 GB), growing with the chunk (about 0.55 GiB per 1024 tokens).
+    // With the elastic workspace (see `velox_engine::elastic_head_rows`) the wide buffers' rows
+    // past the head borrow these slots instead, and the margin keeps the rest that grows with the
+    // chunk (kernel and MoE scratch, about a quarter). The memory budget trims the slots if it
+    // falls short.
     let chunk = engine_cfg.chunk.max(1024);
-    let margin = 1536 + (chunk - 1024) * 9 / 16;
+    let per_1024 = match velox_engine::elastic_head_rows() {
+        h if h > 0 && h < chunk => 9.0 / 64.0,
+        _ => 9.0 / 16.0,
+    };
+    let margin = 1536 + ((chunk - 1024) as f64 * per_1024) as usize;
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
     // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One prefilter.
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
