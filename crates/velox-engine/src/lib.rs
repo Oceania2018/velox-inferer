@@ -430,7 +430,7 @@ const BUFFERS_AHEAD: usize = 64 << 20;
 /// Rows of the prefill workspace's wide buffers kept mapped for decode and short prompts
 /// (`VELOX_ELASTIC_HEAD_ROWS`, default 512); rows past them borrow the expert slots' tail for
 /// wide steps. `VELOX_ELASTIC_WS=0`: whole buffers, as before.
-fn elastic_head_rows() -> usize {
+pub fn elastic_head_rows() -> usize {
     if std::env::var("VELOX_ELASTIC_WS").is_ok_and(|v| v == "0") {
         return 0;
     }
