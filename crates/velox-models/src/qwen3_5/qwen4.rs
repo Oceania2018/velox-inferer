@@ -72,6 +72,27 @@ pub(super) struct Q4Bufs<B: Backend> {
     score: ScoreBufs<B>,
 }
 
+impl<B: Backend> Q4Bufs<B> {
+    /// The buffers [`Qwen35Text::q4_bufs`] allocates through `wide`, in that order.
+    pub(super) fn elastic_bufs<'a>(&'a mut self, out: &mut Vec<&'a mut B::Buffer>) {
+        let Q4Bufs {
+            r,
+            rb,
+            xn,
+            gate,
+            ple_e,
+            ple_val,
+            ple_gv,
+            ik,
+            iq,
+            iqn,
+            sel,
+            ..
+        } = self;
+        out.extend([r, rb, xn, gate, ple_e, ple_val, ple_gv, ik, iq, iqn, sel]);
+    }
+}
+
 /// Rows of `[history, window]` segments one PLE convolution call of a scoring pass takes.
 const SCORE_SEG_ROWS: usize = 1024;
 
@@ -174,38 +195,58 @@ impl<B: Backend> Qwen35Text<B> {
     }
 
     /// The Qwen4 workspace buffers for `t` rows (None for Qwen3.5).
-    pub(super) fn q4_bufs(&self, b: &B, t: usize) -> Result<Option<Q4Bufs<B>>> {
+    /// `wide` allocates a buffer of `t` rows of the given f32 slots: the order of its calls is
+    /// [`Q4Bufs::elastic_bufs`]'s.
+    pub(super) fn q4_bufs(
+        &self,
+        b: &B,
+        t: usize,
+        wide: &mut impl FnMut(&B, usize) -> Result<B::Buffer>,
+    ) -> Result<Option<Q4Bufs<B>>> {
         let Some(q) = &self.cfg.qwen4 else {
             return Ok(None);
         };
-        let (c, wide) = (&self.cfg, self.cfg.wide());
+        let c = &self.cfg;
         let a = |n: usize| b.alloc(n.max(1));
         let (embed, hist) = match &q.ple {
             Some(p) => (p.embed_dim(), p.history()),
             None => (1, 1),
         };
         let sel_len = q.qsa.budget + q.qsa.ratio - 1;
+        let (r, rb, xn, gate) = (
+            wide(b, c.wide())?,
+            wide(b, c.wide().div_ceil(2))?,
+            wide(b, c.wide())?,
+            wide(b, c.wide())?,
+        );
+        let (ple_e, ple_val, ple_gv) = (wide(b, embed)?, wide(b, c.hidden)?, wide(b, c.wide())?);
+        let (ik, iq, iqn, sel) = (
+            wide(b, q.qsa.dim)?,
+            wide(b, q.qsa.heads * q.qsa.dim)?,
+            wide(b, q.qsa.heads * q.qsa.dim)?,
+            wide(b, sel_len)?,
+        );
         Ok(Some(Q4Bufs {
-            r: a(t * wide)?,
-            rb: a((t * wide).div_ceil(2))?,
+            r,
+            rb,
             rb_mode: false,
             r_live: true,
             ple_ahead: false,
-            xn: a(t * wide)?,
-            gate: a(t * wide)?,
+            xn,
+            gate,
             lo: a(t * q.hc_rank)?,
             inj: a(t * q.streams)?,
             inj_ffn: a(t * q.streams)?,
             ids: a(t)?,
             hist: a(2)?,
-            ple_e: a(t * embed)?,
-            ple_val: a(t * c.hidden)?,
-            ple_gv: a(t * wide)?,
-            ple_prev: a(hist * wide)?,
-            ik: a(t * q.qsa.dim)?,
-            iq: a(t * q.qsa.heads * q.qsa.dim)?,
-            iqn: a(t * q.qsa.heads * q.qsa.dim)?,
-            sel: a(t * sel_len)?,
+            ple_e,
+            ple_val,
+            ple_gv,
+            ple_prev: a(hist * c.wide())?,
+            ik,
+            iq,
+            iqn,
+            sel,
             scratch: None,
             vscratch: None,
             graph_step: false,
@@ -1491,7 +1532,7 @@ impl<B: Backend> Qwen35Text<B> {
             ids.resize(ids.len() + len - win.len(), win[win.len() - 1]);
         }
         s.prepare_kv(b, pos0, pos0 + len)?;
-        self.expert_tick(b, t)?;
+        self.expert_tick(b, ws, t)?;
         b.ple_join()?;
         b.embed(&ids, &w.view(&w.embed), &mut ws.x)?;
         // Every row's rotary position: a window with an image takes its MRoPE positions, a text
