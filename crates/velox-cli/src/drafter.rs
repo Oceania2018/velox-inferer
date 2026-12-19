@@ -63,6 +63,15 @@ impl DraftSource {
         self.art.as_ref().unwrap_or(main)
     }
 
+    /// The `--draft-artifact` when it holds a DSpine2 drafter (`velox import-dspine2`): it drafts
+    /// in place of DFlash2 and MTP.
+    pub fn dspine2(&self) -> Option<String> {
+        self.art
+            .as_ref()
+            .filter(|a| a.components().contains_key("dspine2"))
+            .map(|a| a.path.display().to_string())
+    }
+
     /// Whether the drafter's component is there; an error when it was asked for and is not.
     pub fn available(&self, main: &Artifact) -> Result<bool> {
         let has = self
