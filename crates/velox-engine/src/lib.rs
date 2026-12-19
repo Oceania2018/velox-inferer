@@ -427,6 +427,19 @@ const SCRATCH_AHEAD: usize = 128 << 20;
 /// tower of one image, a scoring pass).
 const BUFFERS_AHEAD: usize = 64 << 20;
 
+/// Rows of the prefill workspace's wide buffers kept mapped for decode and short prompts
+/// (`VELOX_ELASTIC_HEAD_ROWS`, default 512); rows past them borrow the expert slots' tail for
+/// wide steps. `VELOX_ELASTIC_WS=0`: whole buffers, as before.
+fn elastic_head_rows() -> usize {
+    if std::env::var("VELOX_ELASTIC_WS").is_ok_and(|v| v == "0") {
+        return 0;
+    }
+    std::env::var("VELOX_ELASTIC_HEAD_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+}
+
 /// Prompt length of [`Core::warm_long`]'s short pass: short enough that a model with sparse
 /// attention (Qwen4's QSA) still attends densely.
 const WARM_SHORT: usize = 64;
@@ -1539,7 +1552,7 @@ where
         let SideModels { clip, embed, rerank, text_rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting.
-        let mut ws = model.workspace_with(&b, cfg.chunk, dflash.is_none())?;
+        let mut ws = model.workspace_elastic(&b, cfg.chunk, dflash.is_none(), elastic_head_rows())?;
         if let Some(dm) = &dflash {
             model.enable_capture(&b, &mut ws, &dm.cfg.target_layers)?;
         }
@@ -1749,6 +1762,9 @@ where
             core.warm_long(&mut state)?;
             core.b.reserve_buffers(BUFFERS_AHEAD);
         }
+        // Warm-up's prefill chunks borrowed the workspace's wide rows: the slots get them back
+        // until the first prompt.
+        core.model.release_workspace_rows(&core.b, &mut state.ws)?;
         let queue = Arc::new(JobQueue {
             jobs: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -1839,6 +1855,8 @@ impl<B: Backend> Core<B> {
     /// for caches, so VRAM stays flat instead of creeping into WDDM's system-memory spill.
     fn budget_memory(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
         let cfg = &self.cfg;
+        // Lent workspace rows back first: the slots are measured and trimmed whole.
+        self.model.release_workspace_rows(&self.b, &mut st.ws)?;
         // The device checkpoints there will ever be, before the measurement below counts them.
         // One lane needs its head and one more for the next prefill's deepest snapshot.
         let lanes = st.lanes.len();

@@ -25,6 +25,7 @@ use velox_core::{
     GRAPH_STATIC,
 };
 
+use crate::elastic::Elastic;
 use crate::experts::ExpertCache;
 
 pub use crate::experts::CacheReport;
@@ -406,6 +407,50 @@ struct PrefillRows<'a, B: Backend> {
 }
 
 impl<B: Backend> Workspace<B> {
+    /// The elastic buffers (in declaration order, see [`Qwen35Text::workspace_in`]) and their
+    /// mapping state; `None` for whole buffers.
+    fn elastic_parts(&mut self) -> Option<(&mut Elastic<B>, Vec<&mut B::Buffer>)> {
+        let Workspace {
+            qkv,
+            conv_out,
+            z,
+            ab,
+            o,
+            q,
+            g,
+            k,
+            v,
+            qn,
+            kn,
+            attn,
+            mg,
+            mu,
+            x,
+            h,
+            y,
+            twins,
+            moe,
+            q4,
+            elastic,
+            ..
+        } = self;
+        let el = elastic.as_mut()?;
+        let mut bufs: Vec<&mut B::Buffer> =
+            vec![qkv, conv_out, z, ab, o, q, g, k, v, qn, kn, attn, mg, mu, x, h, y];
+        if let Some(t) = twins {
+            bufs.push(&mut t.z);
+            bufs.push(&mut t.attn);
+        }
+        if let Some(m) = moe {
+            bufs.push(&mut m.logits);
+            bufs.push(&mut m.routed);
+        }
+        if let Some(q) = q4 {
+            q.elastic_bufs(&mut bufs);
+        }
+        Some((el, bufs))
+    }
+
     /// Most rows (tokens) one forward pass takes.
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
@@ -947,6 +992,9 @@ pub struct Workspace<B: Backend> {
     rows: bool,
     /// Qwen4's residual streams, PLE and QSA buffers.
     q4: Option<qwen4::Q4Bufs<B>>,
+    /// The wide buffers' rows past a short head, mapped only for wide steps (see
+    /// [`crate::elastic`]); `None`: whole buffers.
+    elastic: Option<Elastic<B>>,
     /// Physical memory the per-phase buffers share (see [`overlay`]); empty without virtual
     /// memory. Declared last, so the buffers mapping it drop first.
     backing: Vec<B::Chunk>,
@@ -1229,6 +1277,21 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(placed)
     }
 
+    /// Unmaps the workspace's borrowed rows and gives their chunks back to the expert slots (before
+    /// the memory budget, and when a server goes idle). Nothing when none are borrowed.
+    pub fn release_workspace_rows(&self, b: &B, ws: &mut Workspace<B>) -> Result<()> {
+        let (Some(e), Some((el, mut bufs))) = (&self.experts, ws.elastic_parts()) else {
+            return Ok(());
+        };
+        if el.rows() <= el.head_rows() {
+            return Ok(());
+        }
+        let mut e = e.lock().expect("expert cache lock");
+        b.synchronize()?;
+        let cache = &mut e.cache;
+        el.release(b, &mut bufs, |c| cache.return_tail_chunks(b, c))
+    }
+
     /// Gives at least `bytes` of the expert slots' device memory back ([`ExpertCache::shrink`]),
     /// the coldest slots first (`bytes` 0: nothing). Returns the bytes released, the slots left,
     /// their bytes, and the experts the slots cache.
@@ -1260,7 +1323,7 @@ impl<B: Backend> Qwen35Text<B> {
 
     /// Before a step of `tokens`: updates the expert cache when the policy says so. Runs outside
     /// any graph recording (it waits for the device).
-    fn expert_tick(&self, b: &B, tokens: usize) -> Result<()> {
+    fn expert_tick(&self, b: &B, ws: &mut Workspace<B>, tokens: usize) -> Result<()> {
         let Some(e) = &self.experts else {
             return Ok(());
         };
@@ -1280,6 +1343,19 @@ impl<B: Backend> Qwen35Text<B> {
             e.decode_run += 1;
             if e.decode_run >= LEND_DECODE_RUN && e.cache.lent() == Some(true) {
                 e.cache.lend(b, false)?;
+                reclaimed = true;
+            }
+        }
+        // The workspace's rows past its head: borrowed from the tail for a wide step, given back
+        // with the staging slots.
+        if let Some((el, mut bufs)) = ws.elastic_parts() {
+            let cache = &mut e.cache;
+            if tokens > el.head_rows() {
+                el.back_rows(b, &mut bufs, tokens, |n| cache.lend_tail_chunks(b, n))?;
+            } else if e.decode_run >= LEND_DECODE_RUN && el.rows() > el.head_rows() {
+                // Nothing queued may still read the rows.
+                b.synchronize()?;
+                el.release(b, &mut bufs, |c| cache.return_tail_chunks(b, c))?;
                 reclaimed = true;
             }
         }
@@ -1431,8 +1507,55 @@ impl<B: Backend> Qwen35Text<B> {
     /// [`Self::workspace`]; `rows`: whether chunks can keep their embeddings and final hidden rows
     /// (`Workspace::keep_rows`, which MTP drafting needs and DFlash does not).
     pub fn workspace_with(&self, b: &B, max_tokens: usize, rows: bool) -> Result<Workspace<B>> {
+        self.workspace_in(b, max_tokens, rows, 0)
+    }
+
+    /// [`Self::workspace_with`] whose wide buffers keep only `head_rows` rows of their own: wide
+    /// steps map the rest to chunks the expert cache's tail lends ([`Self::expert_tick`]), and
+    /// decode gives them back. Whole buffers when the model has no expert slots in virtual memory.
+    pub fn workspace_elastic(
+        &self,
+        b: &B,
+        max_tokens: usize,
+        rows: bool,
+        head_rows: usize,
+    ) -> Result<Workspace<B>> {
+        let ws = self.workspace_in(b, max_tokens, rows, head_rows)?;
+        if let (Some(el), Some(e)) = (&ws.elastic, &self.experts) {
+            let mut e = e.lock().expect("expert cache lock");
+            let c = &mut e.cache;
+            // Slots the shrink at the memory budget keeps, so the tail can still be lent.
+            c.reserve = (el.max_lent() * b.vm_chunk_len() * 4).div_ceil(c.slot_bytes.max(1)) + 1;
+            eprintln!(
+                "workspace: rows past {} of {} borrow up to {} MiB from the expert slots",
+                el.head_rows(),
+                max_tokens,
+                el.max_lent() * b.vm_chunk_len() * 4 >> 20
+            );
+        }
+        Ok(ws)
+    }
+
+    /// Whether the expert cache can lend chunks of its tail.
+    fn can_lend_tail(&self) -> bool {
+        self.experts
+            .as_ref()
+            .is_some_and(|e| e.lock().expect("expert cache lock").cache.can_lend_tail())
+    }
+
+    fn workspace_in(
+        &self,
+        b: &B,
+        max_tokens: usize,
+        rows: bool,
+        head_rows: usize,
+    ) -> Result<Workspace<B>> {
         let c = &self.cfg;
         let t = max_tokens;
+        let mut el = match head_rows > 0 && self.can_lend_tail() {
+            true => Elastic::new(b, t, head_rows)?,
+            false => None,
+        };
         // Fused projections and the fused MLP gate|up only run up to FUSE_MAX_TOKENS rows.
         let tf = t.min(FUSE_MAX_TOKENS);
         let q8_slots = self.int8_twin_slots(b, t);
@@ -1458,7 +1581,22 @@ impl<B: Backend> Qwen35Text<B> {
             t * c.q_dim(),
         ];
         let mlp = [t * c.mlp_width(), t * c.mlp_width()];
-        let (bufs, backing) = match overlay(b, &[&gdn, &attn, &mlp])? {
+        let elastic_groups = match el.as_mut() {
+            // The phases overlay as with `overlay`, rows past the head borrowed.
+            Some(e) => {
+                let mut out = Vec::with_capacity(3);
+                for (i, g) in [&gdn[..], &attn[..], &mlp[..]].into_iter().enumerate() {
+                    if i > 0 {
+                        e.group();
+                    }
+                    out.push(g.iter().map(|&l| e.buf(b, l / t)).collect::<Result<Vec<_>>>()?);
+                }
+                e.region();
+                Some((out, Vec::new()))
+            }
+            None => overlay(b, &[&gdn, &attn, &mlp])?,
+        };
+        let (bufs, backing) = match elastic_groups {
             Some(o) => o,
             None => (
                 [&gdn[..], &attn[..], &mlp[..]]
@@ -1472,11 +1610,35 @@ impl<B: Backend> Qwen35Text<B> {
         let mut next = || bufs.next().expect("three groups").into_iter();
         let (mut g_gdn, mut g_attn, mut g_mlp) = (next(), next(), next());
         let take = |g: &mut std::vec::IntoIter<B::Buffer>| g.next().expect("group sized above");
+        // The other wide buffers, in [`Workspace::elastic_parts`] order.
+        let mut wide = |b: &B, row_slots: usize| match el.as_mut() {
+            Some(e) => e.buf(b, row_slots),
+            None => b.alloc(t * row_slots),
+        };
+        let (x, h, y) = (wide(b, c.hidden)?, wide(b, c.hidden)?, wide(b, c.hidden)?);
+        let twins = match b.bf16_twins() {
+            true => Some(Twins {
+                z: wide(b, c.gdn_v())?,
+                attn: wide(b, c.q_dim())?,
+                h: b.alloc(tf * c.hidden)?,
+                mg: b.alloc(tf * c.mlp_width())?,
+                hq: match q8_slots {
+                    0 => None,
+                    n => Some(b.alloc(n)?),
+                },
+            }),
+            false => None,
+        };
+        let moe = self.moe_bufs(b, t, &mut wide)?;
+        let q4 = self.q4_bufs(b, t, &mut wide)?;
+        if let Some(e) = el.as_mut() {
+            e.finish();
+        }
         Ok(Workspace {
             max_tokens,
-            x: b.alloc(t * c.hidden)?,
-            h: b.alloc(t * c.hidden)?,
-            y: b.alloc(t * c.hidden)?,
+            x,
+            h,
+            y,
             qkv: take(&mut g_gdn),
             conv_out: take(&mut g_gdn),
             z: take(&mut g_gdn),
@@ -1495,19 +1657,7 @@ impl<B: Backend> Qwen35Text<B> {
             gu: b.alloc(tf * 2 * c.mlp_width())?,
             // z and attn at every width (their output projections take bf16 at prefill widths
             // too); h and mg only at the fused widths that consume them.
-            twins: match b.bf16_twins() {
-                true => Some(Twins {
-                    h: b.alloc(tf * c.hidden)?,
-                    z: b.alloc(t * c.gdn_v())?,
-                    attn: b.alloc(t * c.q_dim())?,
-                    mg: b.alloc(tf * c.mlp_width())?,
-                    hq: match q8_slots {
-                        0 => None,
-                        n => Some(b.alloc(n)?),
-                    },
-                }),
-                false => None,
-            },
+            twins,
             last: b.alloc(c.hidden)?,
             last_n: b.alloc(c.hidden)?,
             next_id: b.alloc(1)?,
@@ -1525,17 +1675,24 @@ impl<B: Backend> Qwen35Text<B> {
             capture: Vec::new(),
             kv_f32: None,
             features: None,
-            moe: self.moe_bufs(b, t)?,
+            moe,
             spec_rows: None,
             spec_state: None,
             rows,
-            q4: self.q4_bufs(b, t)?,
+            q4,
+            elastic: el,
             backing,
         })
     }
 
     /// MoE buffers for `t` rows (None for a dense model).
-    fn moe_bufs(&self, b: &B, t: usize) -> Result<Option<MoeBufs<B>>> {
+    /// `wide` allocates a buffer of `t` rows of the given f32 slots (see [`Self::workspace_in`]).
+    fn moe_bufs(
+        &self,
+        b: &B,
+        t: usize,
+        wide: &mut impl FnMut(&B, usize) -> Result<B::Buffer>,
+    ) -> Result<Option<MoeBufs<B>>> {
         let FfnConfig::Moe(mc) = self.cfg.ffn else {
             return Ok(None);
         };
@@ -1546,13 +1703,15 @@ impl<B: Backend> Qwen35Text<B> {
             .map(|i| b.moe_scratch_len(&probe.bank(i, &self.w.experts[i]), t, k))
             .max()
             .unwrap_or(1);
+        let logits = wide(b, e + 1)?;
+        let routed = wide(b, self.cfg.hidden)?;
         Ok(Some(MoeBufs {
-            logits: b.alloc(t * (e + 1))?,
+            logits,
             score: b.alloc(t)?,
             ids: b.alloc(t * k)?,
             wts: b.alloc(t * k)?,
             scratch: b.alloc(scratch.max(1))?,
-            routed: b.alloc(t * self.cfg.hidden)?,
+            routed,
         }))
     }
 
@@ -1613,7 +1772,7 @@ impl<B: Backend> Qwen35Text<B> {
     /// a host round trip. Its graph recording (one per session, like a decode step's) embeds
     /// from that slot every run.
     pub fn advance_from(&self, b: &B, s: &mut Session<B>, ws: &mut Workspace<B>) -> Result<()> {
-        self.expert_tick(b, 1)?;
+        self.expert_tick(b, ws, 1)?;
         if s.pos >= s.capacity {
             return Err(Error::Config(format!(
                 "{} + 1 tokens exceed session capacity {}",
@@ -1674,7 +1833,7 @@ impl<B: Backend> Qwen35Text<B> {
         inserts: &[EmbedInsert<'_, B::Buffer>],
         snaps: &mut [Checkpoint<B>],
     ) -> Result<()> {
-        self.expert_tick(b, ids.len())?;
+        self.expert_tick(b, ws, ids.len())?;
         if positions.is_some_and(|p| p.len() != ids.len()) {
             return Err(Error::Shape(
                 "one position triple per token is required".into(),
@@ -2627,7 +2786,7 @@ impl<B: Backend> Qwen35Text<B> {
         snaps: &mut [Checkpoint<B>],
         on_chunk: &mut dyn FnMut(&Workspace<B>, usize, usize) -> Result<()>,
     ) -> Result<()> {
-        self.expert_tick(b, ids.len())?;
+        self.expert_tick(b, ws, ids.len())?;
         ws.keep_rows = true;
         let mut r = Ok(());
         let chunks = prefill_chunks(ids.len(), ws.max_tokens, self.balanced_chunks());
@@ -2662,7 +2821,7 @@ impl<B: Backend> Qwen35Text<B> {
         k: usize,
         limit: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.expert_tick(b, ids.len())?;
+        self.expert_tick(b, ws, ids.len())?;
         if self.cfg.qwen4.is_some() {
             return self.verify_qwen4(b, s, ws, ids, k, limit);
         }
@@ -2911,7 +3070,7 @@ impl<B: Backend> Qwen35Text<B> {
         k: usize,
         limit: usize,
     ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
-        self.expert_tick(b, windows.iter().map(|w| w.len()).sum())?;
+        self.expert_tick(b, ws, windows.iter().map(|w| w.len()).sum())?;
         if self.cfg.qwen4.is_some() {
             return self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, 0);
         }
@@ -3221,7 +3380,7 @@ impl<B: Backend> Qwen35Text<B> {
             let base = s.pos as i64 + s.rope_delta;
             let (inserts, positions) = window_layout(windows, media, group, longest, 0, base)?;
             sw.win_positions = positions;
-            self.expert_tick(b, ids.len())?;
+            self.expert_tick(b, ws, ids.len())?;
             // Eager: a pass is a few launches per layer (the windows batched in each op).
             let ran = self.chunk_batch(b, None, &[], &inserts, &mut [&mut *s], ws, sw, &ids, &rows);
             sw.win_positions = None;
@@ -3367,7 +3526,7 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let longest = windows.iter().map(|w| w.len()).max().unwrap_or(0);
         let n = windows.len();
-        self.expert_tick(b, tp + n * longest)?;
+        self.expert_tick(b, ws, tp + n * longest)?;
         for cp in snaps.iter_mut().filter(|cp| cp.pos == s.pos) {
             s.snapshot_into(b, cp)?;
         }
@@ -3438,6 +3597,7 @@ impl<B: Backend> Qwen35Text<B> {
     ) -> Result<(Option<Vec<(u32, f32)>>, Vec<Vec<Vec<(u32, f32)>>>)> {
         self.expert_tick(
             b,
+            ws,
             prefill.ids.len() + windows.iter().map(|w| w.len()).sum::<usize>(),
         )?;
         if self.cfg.qwen4.is_some() {
