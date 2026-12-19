@@ -15,7 +15,7 @@ use velox_core::backend::{
     ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape, HcPreShape, Im2colShape,
-    KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
     PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
     RowGateShape, StoreRowsShape, WeightView, GRAPH_STATIC,
 };
@@ -2041,6 +2041,22 @@ pub trait CudaKernels: Send + Sync {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        k_far: &CudaBuffer,
+        v_far: &CudaBuffer,
+        sel: &CudaBuffer,
+        k_out: &mut CudaBuffer,
+        v_out: &mut CudaBuffer,
+        sel_out: &mut CudaBuffer,
+        shape: KvGatherShape,
+    ) -> Result<()> {
+        portable::kv_gather(k, v, k_far, v_far, sel, k_out, v_out, sel_out, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ple_embed(
         &self,
         table: &CudaBuffer,
@@ -4033,6 +4049,37 @@ impl Backend for CudaBackend {
         check::store_rows_bf16(src.len, dst.len, &shape)?;
         self.staged("store_rows_bf16", || {
             self.kernels.store_rows_bf16(src, dst, shape)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        k_far: &CudaBuffer,
+        v_far: &CudaBuffer,
+        sel: &CudaBuffer,
+        k_out: &mut CudaBuffer,
+        v_out: &mut CudaBuffer,
+        sel_out: &mut CudaBuffer,
+        shape: KvGatherShape,
+    ) -> Result<()> {
+        check::kv_gather(
+            k.len,
+            v.len,
+            k_far.len,
+            v_far.len,
+            sel.len,
+            k_out.len,
+            v_out.len,
+            sel_out.len,
+            &shape,
+        )?;
+        // Stages its caches, far pair and split for graph steps: runs (to stage) in replays too.
+        self.staged("kv_gather", || {
+            self.kernels
+                .kv_gather(k, v, k_far, v_far, sel, k_out, v_out, sel_out, shape)
         })
     }
 
