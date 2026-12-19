@@ -9,6 +9,8 @@ pub mod gguf_qwen4;
 pub mod hf;
 mod mtp;
 mod paging;
+mod dspine2;
+pub use dspine2::{Dsp2Model, Dsp2Ws, DRAFTS as DSPINE2_DRAFTS};
 mod ple_tier;
 mod qwen4;
 mod vision;
@@ -73,6 +75,8 @@ pub struct Session<B: Backend> {
     q4: qwen4::Q4Session,
     /// Qwen4's speculative-verify record (allocated with the first verify).
     q4_spec: Option<Box<qwen4::Q4Spec<B>>>,
+    /// DSpine2 conditioning (taps of the last committed row), when a DSpine2 drafter serves it.
+    dsp2: Option<Box<dspine2::Cond<B>>>,
 }
 
 /// Up to this many tokens (decode, verify) adjacent projections run as one fused linear; larger
@@ -1470,6 +1474,7 @@ impl<B: Backend> Qwen35Text<B> {
             layers: None,
             q4: qwen4::Q4Session::default(),
             q4_spec: None,
+            dsp2: None,
             paging: paged.then(|| {
                 let chunk = b.vm_chunk_len();
                 paging::KvPaging::new(chunk, kv_len.div_ceil(chunk))

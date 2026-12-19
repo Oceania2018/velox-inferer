@@ -1250,6 +1250,10 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.conv1d_dilated_silu_add(x, weight, state, r, gv, conv, s)
         })
     }
+    fn dspine2(&self, op: velox_core::dspine2::Dsp2Op<'_, Self::Buffer>) -> Result<()> {
+        self.time("dspine2", || self.inner.dspine2(op))
+    }
+
     fn prev_gate(
         &self,
         packed: &Self::Buffer,

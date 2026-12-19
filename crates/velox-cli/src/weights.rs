@@ -297,6 +297,28 @@ pub fn import_dspine(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn import_dspine2(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let quant = a.get("nvfp4").unwrap_or("true") != "false";
+    let t0 = std::time::Instant::now();
+    let r = velox_models::qwen3_5::hf::import_dspine2(dir, output, quant, &mut |line| {
+        eprintln!("[import] {line}")
+    })?;
+    for (format, objects, bytes) in &r.formats {
+        println!("  {format:<22} {objects:>6} objects {:>7.2} GB", gb(*bytes));
+    }
+    println!(
+        "wrote {} ({:.2} GB; {} objects, {} bindings) in {:.1}s; structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.objects,
+        r.bindings,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn import_fgclip2(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "dir")?);
     let output = Path::new(required(a, "output")?);
