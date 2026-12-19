@@ -5,7 +5,7 @@
 
 use velox_core::backend::{
     ple_hash_ctl, ActQuant, AttnShape, Backend, ConvShape, GdnShape, HcCombineIn, HcCombineShape,
-    HcPreShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView,
+    HcPreShape, KvGatherShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape, WeightView,
     GRAPH_STATIC,
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, nf4_lut};
@@ -110,6 +110,27 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     s.ple_embed_paged(300, 128, 4, 1000, 0)?;
     s.ple_embed_paged(9, 160, 2, 130, 2)?;
     s.qsa_graph_replay()?;
+    // Streamed KV: selected rows gathered into a compact pair, rows below the split from a far
+    // pair in pinned host memory (or on the device). Qwen4-35B-A3B NVFP4 rows (72 slots: 16-byte
+    // words) at decode and verify widths, with the split below, inside and above the selection;
+    // an odd row (4-byte words); then a graph step replayed on another session and split.
+    for (tokens, sel_len, row_slots, rows, split, host) in [
+        (1, 2051, 72, 30000, 0, true),
+        (1, 2051, 72, 30000, 21000, true),
+        (8, 2051, 72, 30000, 30000, true),
+        (16, 131, 72, 900, 450, true),
+        (3, 67, 72, 500, 250, false),
+        (5, 33, 13, 300, 120, true),
+    ] {
+        s.kv_gather(KvGatherShape {
+            tokens,
+            sel_len,
+            row_slots,
+            rows,
+            split,
+        }, host)?;
+    }
+    s.kv_gather_graph_replay()?;
     // Fused hyper-connection pre-mix: the Qwen4-35B-A3B shape (4 streams of 2048, rank 256, FP8
     // down / up, bf16 inject) at decode and verify widths; odd shapes and formats on views inside
     // larger parents (ragged row groups, 5 streams, no inject); a dim (48) and a width (20 rows)
@@ -1124,6 +1145,158 @@ impl<B: Backend> Suite<'_, B> {
             Some(Op::StoreRowsBf16),
             &halves(&got),
             &halves(&want),
+            0.0,
+        );
+        Ok(())
+    }
+
+    /// A selection of `s.out_rows()` entries over `s.rows` rows: random rows (repeats included),
+    /// every seventh entry skipped (-1).
+    fn gather_sel(&mut self, s: &KvGatherShape) -> Vec<u32> {
+        (0..s.out_rows())
+            .map(|i| {
+                if i % 7 == 3 {
+                    u32::MAX
+                } else {
+                    (self.rng.next_u64() % s.rows as u64) as u32
+                }
+            })
+            .collect()
+    }
+
+    /// Far pair of `s.split` rows: host memory or device.
+    fn gather_far(&self, rows: &[f32], host: bool) -> Result<B::Buffer> {
+        let data = if rows.is_empty() { &[0.0][..] } else { rows };
+        if host {
+            let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.b.upload_bytes_host(&bytes)
+        } else {
+            self.b.upload(data)
+        }
+    }
+
+    /// `kv_gather`, bit for bit: the outputs (rows of skipped entries untouched) and the rewritten
+    /// selection.
+    pub(crate) fn kv_gather(&mut self, s: KvGatherShape, host: bool) -> Result<()> {
+        let w = s.row_slots;
+        let k = self.rng.vec(s.rows * w, 2.0);
+        let v = self.rng.vec(s.rows * w, 2.0);
+        let kf = self.rng.vec(s.split * w, 2.0);
+        let vf = self.rng.vec(s.split * w, 2.0);
+        let sel = id_slots(&self.gather_sel(&s));
+        let n = s.out_rows();
+        let out0 = self.rng.vec(n * w, 1.0);
+        let sel0 = id_slots(&vec![7; n]);
+        let (mut kw, mut vw, mut sw) = (out0.clone(), out0.clone(), sel0.clone());
+        CpuBackend.kv_gather(&k, &v, &kf, &vf, &sel, &mut kw, &mut vw, &mut sw, s)?;
+        let b = self.b;
+        let (kd, vd, sd) = (b.upload(&k)?, b.upload(&v)?, b.upload(&sel)?);
+        let (kfd, vfd) = (self.gather_far(&kf, host)?, self.gather_far(&vf, host)?);
+        let (mut kod, mut vod, mut sod) = (b.upload(&out0)?, b.upload(&out0)?, b.upload(&sel0)?);
+        b.kv_gather(&kd, &vd, &kfd, &vfd, &sd, &mut kod, &mut vod, &mut sod, s)?;
+        let mut got = halves(&fetch(b, &kod, n * w)?);
+        got.extend(halves(&fetch(b, &vod, n * w)?));
+        got.extend(halves(&fetch(b, &sod, n)?));
+        let mut want = halves(&kw);
+        want.extend(halves(&vw));
+        want.extend(halves(&sw));
+        let name = format!(
+            "kv_gather tokens={} sel_len={} row_slots={} rows={} split={}{}",
+            s.tokens,
+            s.sel_len,
+            s.row_slots,
+            s.rows,
+            s.split,
+            if host { " host" } else { "" }
+        );
+        self.record(name, Some(Op::KvGather), &got, &want, 0.0);
+        Ok(())
+    }
+
+    /// `kv_gather` recorded in a graph step on one session's caches and split, then replayed on
+    /// another's (its own caches, far pair and split staged).
+    pub(crate) fn kv_gather_graph_replay(&mut self) -> Result<()> {
+        let (tokens, sel_len, w, rows) = (2, 61, 72, 400);
+        let b = self.b;
+        struct Sess<Buf> {
+            k: Vec<f32>,
+            v: Vec<f32>,
+            kf: Vec<f32>,
+            vf: Vec<f32>,
+            split: usize,
+            bufs: [Buf; 4],
+        }
+        let mut sess = Vec::new();
+        for split in [100usize, 333] {
+            let (k, v) = (self.rng.vec(rows * w, 2.0), self.rng.vec(rows * w, 2.0));
+            let (kf, vf) = (self.rng.vec(split * w, 2.0), self.rng.vec(split * w, 2.0));
+            let bufs = [
+                b.upload(&k)?,
+                b.upload(&v)?,
+                self.gather_far(&kf, true)?,
+                self.gather_far(&vf, true)?,
+            ];
+            sess.push(Sess {
+                k,
+                v,
+                kf,
+                vf,
+                split,
+                bufs,
+            });
+        }
+        let shape = |split| KvGatherShape {
+            tokens,
+            sel_len,
+            row_slots: w,
+            rows,
+            split,
+        };
+        let n = tokens * sel_len;
+        let mut sel_d = b.alloc(n)?;
+        let (mut kod, mut vod, mut sod) = (b.alloc(n * w)?, b.alloc(n * w)?, b.alloc(n)?);
+        let key = GRAPH_STATIC | 0x52 << 8 | graph_kv_index(512) << 24;
+        let mut last = Vec::new();
+        // Eager (session 0), recorded (session 0), replayed (session 1, new selection).
+        for si in [0usize, 0, 1] {
+            let sel = id_slots(&self.gather_sel(&shape(rows)));
+            b.write_at(&mut sel_d, 0, &sel)?;
+            let s = &sess[si];
+            let [kd, vd, kfd, vfd] = &s.bufs;
+            b.graph(key, &mut || {
+                b.kv_gather(kd, vd, kfd, vfd, &sel_d, &mut kod, &mut vod, &mut sod, shape(s.split))
+            })?;
+            last = sel;
+        }
+        let s1 = &sess[1];
+        let (mut kw, mut vw, mut sw) = (vec![0.0; n * w], vec![0.0; n * w], vec![0.0; n]);
+        CpuBackend.kv_gather(
+            &s1.k,
+            &s1.v,
+            &s1.kf,
+            &s1.vf,
+            &last,
+            &mut kw,
+            &mut vw,
+            &mut sw,
+            shape(s1.split),
+        )?;
+        let (kg, vg, sg) = (fetch(b, &kod, n * w)?, fetch(b, &vod, n * w)?, fetch(b, &sod, n)?);
+        // Rows of skipped entries hold whatever earlier steps left: compare the written ones.
+        let (mut got, mut want) = (halves(&sg), halves(&sw));
+        for i in 0..n {
+            if (sw[i].to_bits() as i32) >= 0 {
+                got.extend(halves(&kg[i * w..][..w]));
+                got.extend(halves(&vg[i * w..][..w]));
+                want.extend(halves(&kw[i * w..][..w]));
+                want.extend(halves(&vw[i * w..][..w]));
+            }
+        }
+        self.record(
+            "graph replay kv_gather (split 100 recorded, 333 replayed)".into(),
+            Some(Op::KvGather),
+            &got,
+            &want,
             0.0,
         );
         Ok(())
