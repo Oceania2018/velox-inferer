@@ -735,9 +735,11 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
-    /// Before rows from `keep` on are rewritten (a request resuming at `keep`): moved indices
-    /// holding any of them come back to the device, from the host copy (rows below `keep` are
-    /// this session's and stay valid).
+    /// Before rows from `keep` on are rewritten (a request resuming at `keep`): the moved index
+    /// holding row `keep` and rows below it comes back to the device from the host copy (those
+    /// rows are this session's and stay valid); moved indices wholly at or past `keep` are
+    /// dropped, their chunks back to the pool (nothing there is kept, and bringing them back
+    /// could take more chunks than the pool holds).
     pub fn stream_keep(&mut self, b: &B, keep: usize) -> Result<()> {
         let Some(pg) = self.paging.as_ref() else {
             return Ok(());
@@ -760,8 +762,18 @@ impl<B: Backend> Session<B> {
         let len = b.len(&self.kv[0].0);
         let pg = self.paging.as_mut().expect("paged");
         let st = pg.stream.as_mut().expect("streamed");
-        for i in back..moved {
+        // Last first: the dropped indices' chunks are back in the pool before the kept one
+        // takes its K/V chunks.
+        for i in (back..moved).rev() {
             let set = pg.sets[i].take().expect("moved indices are backed");
+            if i * chunk / self.kv_row >= keep {
+                for (k, v) in self.kv.iter_mut() {
+                    b.unmap_chunk(k, i)?;
+                    b.unmap_chunk(v, i)?;
+                }
+                drop(set);
+                continue;
+            }
             for (k, v) in self.kv[..attn].iter_mut() {
                 b.unmap_chunk(k, i)?;
                 b.unmap_chunk(v, i)?;
