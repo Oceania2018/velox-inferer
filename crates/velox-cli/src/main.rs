@@ -119,6 +119,9 @@ COMMANDS:
   import-dspine          DSpine drafter checkpoint (HF DFlashDraftModel with a code bridge) -> a
                           standalone .vi with the dspine component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 none|mlp|all] (NVFP4 matrices; default mlp)
+  import-dspine2         DSpine2 drafter checkpoint (Qwen4 DSpine2) -> a standalone .vi with the
+                          dspine2 component (serve --draft-artifact)
+      --dir <dir> --output <.vi> [--nvfp4 true|false] (NVFP4 matrices; default true)
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
                           fgclip2 component (serve --clip-artifact: System One prefilter)
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
@@ -203,7 +206,8 @@ COMMANDS:
       --dflash-drafts <n>   block-drafter drafts per block when it is there (7; 0: use MTP)
       --dflash-short <n>    short block requests start with (7); = --dflash-drafts: no adaptation
       --drafter dflash2|dspine  block drafter (dflash2); dspine needs a dspine component
-      --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact)
+      --draft-artifact <.vi>    the drafter's artifact (e.g. from import-dspine; default --artifact); one
+                                with a dspine2 component (import-dspine2, Qwen4) drafts with DSpine2
       --ple-artifact <.vi>      binding pack (extract) overlaid on --artifact: Qwen4's n-gram table as its own file
       --ple-cache-mib <n>       Qwen4's n-gram table: this much of it (its most used pages) in system RAM, the
                                 rest read from disk on demand (2048; 0: the whole table, 11.7 GB)
@@ -315,6 +319,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-hf") => weights::import_hf(a),
         Some("import-dflash") => weights::import_dflash(a),
         Some("import-dspine") => weights::import_dspine(a),
+        Some("import-dspine2") => weights::import_dspine2(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("clip-check") => clip::run(a),
         Some("vision-check") => vision_check::run(a),

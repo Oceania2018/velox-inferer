@@ -518,6 +518,43 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A computed `[n, k]` matrix `x` (row-major) as object `hf/{binding}` bound whole to
+    /// `binding`: NVFP4 when `q` and the shape allows, else BF16 (round to nearest even).
+    fn matrix_f32(&mut self, binding: &str, n: usize, k: usize, x: &[f32], q: bool) -> Result<()> {
+        if x.len() != n * k {
+            return Err(Error::Config(format!("{binding}: {} values for [{n}, {k}]", x.len())));
+        }
+        let (entry, payload) = if q && n.is_multiple_of(128) && k.is_multiple_of(64) {
+            (
+                tensor_entry(json!([n, k]), "nvfp4", "block_scale_k16_m128x4_v1"),
+                encode_nvfp4(x, n, k),
+            )
+        } else {
+            let mut p = Vec::with_capacity(x.len() * 2);
+            for &v in x {
+                p.extend_from_slice(&velox_core::format::f32_to_bf16(v).to_le_bytes());
+            }
+            (tensor_entry(json!([n, k]), "bf16", "contiguous_le_v1"), p)
+        };
+        let id = self.push(format!("hf/{binding}"), entry, vec![Piece::Data(payload)]);
+        self.bind(&id, (n as u64, k as u64), (binding, 0, n as u64), &Policy::A16);
+        Ok(())
+    }
+
+    /// Computed values as a flat `fp32` vector bound to `binding`.
+    fn vector_f32(&mut self, binding: &str, x: &[f32]) {
+        let mut p = Vec::with_capacity(x.len() * 4);
+        for &v in x {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        let id = self.push(
+            format!("hf/{binding}"),
+            tensor_entry(json!([x.len()]), "fp32", "contiguous_le_v1"),
+            vec![Piece::Data(p)],
+        );
+        self.bindings.insert(binding.into(), json!({ "object": id }));
+    }
+
     /// A GDN `conv1d.weight` `[channels, 1, width]` as velox's `[width, channels]`.
     fn conv(&mut self, binding: &str, name: &str, channels: usize, width: usize) -> Result<()> {
         let t = self.get(name)?;
@@ -1564,6 +1601,7 @@ fn read_piece(
 }
 
 mod dspine;
+pub(crate) mod dspine2;
 mod fgclip2;
 mod qwen3_embed;
 mod qwen3_vl_rerank;
@@ -1572,6 +1610,7 @@ pub(crate) use fgclip2::encode_fp8_rows;
 mod tests;
 
 pub use dspine::{import_dspine, DSpineQuant};
+pub use dspine2::import_dspine2;
 pub use fgclip2::{import_fgclip2, ClipQuant};
 pub use qwen3_embed::import_qwen3_embedding;
 pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
