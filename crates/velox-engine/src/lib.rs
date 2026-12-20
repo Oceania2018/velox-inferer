@@ -4327,6 +4327,17 @@ impl<B: Backend> Core<B> {
         lane: &mut Lane<B>,
         a: &Active<B>,
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
+        let start = self.dspine2_start(lane, a).map_err(core)?;
+        self.dspine2_finish(lane, a, start)
+    }
+
+    /// A window's first half: a lookup copy (`Some`), or else the drafter's step queued (`None`;
+    /// it may have had nothing to draft).
+    fn dspine2_start(
+        &self,
+        lane: &mut Lane<B>,
+        a: &Active<B>,
+    ) -> velox_core::Result<Option<Vec<u32>>> {
         let limit = self.fe.public_vocab;
         let Lane {
             session,
@@ -4337,25 +4348,40 @@ impl<B: Backend> Core<B> {
         let Some(Drafter::DSpine2(d)) = drafter.as_mut() else {
             unreachable!("caller checked");
         };
-        let d = &mut **d;
         let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
             .min(a.job.max_tokens.saturating_sub(a.out.len()))
             .min(session.capacity.saturating_sub(session.pos + 1));
         let copied = (room > 0)
             .then(|| lookup_draft(keys, a.c, lookup_min(), room, limit))
             .flatten();
+        if copied.is_none() {
+            d.launched = d
+                .model
+                .launch(&self.b, &self.model, session, &mut d.ws, a.c)?;
+        }
+        Ok(copied)
+    }
+
+    /// A window's second half: the drafts `dspine2_start` copied or queued.
+    fn dspine2_finish(
+        &self,
+        lane: &mut Lane<B>,
+        a: &Active<B>,
+        copied: Option<Vec<u32>>,
+    ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
+        let Some(Drafter::DSpine2(d)) = lane.drafter.as_mut() else {
+            unreachable!("caller checked");
+        };
         let lookup = copied.is_some();
         let (drafts, qs) = match copied {
             Some(drafts) => {
                 let qs = drafts.iter().map(|&t| vec![(t, 1.0)]).collect();
                 (drafts, Some(qs))
             }
-            None => (
-                d.model
-                    .draft(&self.b, &self.model, session, &mut d.ws, a.c)
-                    .map_err(core)?,
-                None,
-            ),
+            None if std::mem::take(&mut d.launched) => {
+                (d.model.read(&self.b, &d.ws).map_err(core)?, None)
+            }
+            None => (Vec::new(), None),
         };
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(a.job.max_tokens - a.out.len()));
@@ -4440,10 +4466,22 @@ impl<B: Backend> Core<B> {
     ) -> Result<(), ApiError> {
         let Lanes { ws, lanes, .. } = st;
         let t0 = std::time::Instant::now();
+        // The lanes' draft steps are independent: queued as one group, they run at once.
+        let mut starts = Vec::with_capacity(idx.len());
+        self.b
+            .graph_group(&mut || {
+                starts.clear();
+                for &i in idx {
+                    let a = &active[i];
+                    starts.push(self.dspine2_start(&mut lanes[a.lane], a)?);
+                }
+                Ok(())
+            })
+            .map_err(core)?;
         let mut windows = Vec::with_capacity(idx.len());
-        for &i in idx {
+        for (&i, copied) in idx.iter().zip(starts) {
             let a = &active[i];
-            windows.push(self.dspine2_window(&mut lanes[a.lane], a)?);
+            windows.push(self.dspine2_finish(&mut lanes[a.lane], a, copied)?);
         }
         let t1 = t0.elapsed().as_secs_f64() * 1e3;
         let rows = {
