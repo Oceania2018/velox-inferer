@@ -481,7 +481,7 @@ impl<B: Backend> DFlashDrafter<B> {
 }
 
 /// Leading entries of `conf` whose product stays at least `tau`; at least one.
-fn confident_len(conf: &[f32], tau: f32) -> usize {
+pub(crate) fn confident_len(conf: &[f32], tau: f32) -> usize {
     let mut p = 1.0f32;
     let mut n = 0;
     for &c in conf {
