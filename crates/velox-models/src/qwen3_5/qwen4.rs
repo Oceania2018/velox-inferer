@@ -17,7 +17,7 @@
 
 use velox_core::backend::{
     DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, NormRopePart, NormRopeShape,
-    PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    KvGatherShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
 };
 
 use super::weights::{HcWeights, PleWeights, QsaWeights};
@@ -70,7 +70,14 @@ pub(super) struct Q4Bufs<B: Backend> {
     feat_tmp: Option<B::Buffer>,
     /// Scratch of the batched scoring pass (`score_pass_qwen4`).
     score: ScoreBufs<B>,
+    /// Streamed KV: the compact K/V pair and selection `kv_gather` fills for steps of up to
+    /// [`GATHER_TOKENS`] queries (allocated with the first such step, which runs eagerly).
+    gather: Option<[B::Buffer; 3]>,
 }
+
+/// Streamed KV: steps of up to this many queries (decode, speculative verify; every recorded
+/// step) gather their selected rows; wider ones (prefill) upload each layer's host rows.
+const GATHER_TOKENS: usize = 16;
 
 impl<B: Backend> Q4Bufs<B> {
     /// The buffers [`Qwen35Text::q4_bufs`] allocates through `wide`, in that order.
@@ -183,6 +190,53 @@ fn q4_index<T>(kv: &[(T, T)], n_attn: usize, ai: usize) -> &T {
     if ai.is_multiple_of(2) { a } else { z }
 }
 
+/// `attention_sparse` of attention layer `ai` over `q4.sel` (`shape.tokens` rows of `sel_len`).
+/// With K/V rows in host memory (streamed), a step of up to [`GATHER_TOKENS`] queries gathers its
+/// selected rows into `q4.gather` and attends those; a wider one first uploads the layer's host
+/// rows into the staging chunks its cache maps there.
+#[allow(clippy::too_many_arguments)]
+fn q4_attend_selected<B: Backend>(
+    b: &B,
+    s: &mut Session<B>,
+    qn: &B::Buffer,
+    out: &mut B::Buffer,
+    q4: &mut Q4Bufs<B>,
+    ai: usize,
+    sel_len: usize,
+    shape: AttnShape,
+) -> Result<()> {
+    let t = shape.tokens;
+    if s.kv_streamed() {
+        if t <= GATHER_TOKENS {
+            if q4.gather.is_none() {
+                let n = GATHER_TOKENS * sel_len;
+                q4.gather = Some([b.alloc(n * s.kv_row)?, b.alloc(n * s.kv_row)?, b.alloc(n)?]);
+            }
+            let st = s.stream().expect("streamed");
+            let (fk, fv) = &st.far[ai];
+            let (kc, vc) = &s.kv[ai];
+            let [kg, vg, sg] = q4.gather.as_mut().expect("allocated above");
+            let gs = KvGatherShape {
+                tokens: t,
+                sel_len,
+                row_slots: s.kv_row,
+                rows: s.capacity,
+                split: st.split,
+            };
+            b.kv_gather(kc, vc, fk, fv, &q4.sel, kg, vg, sg, gs)?;
+            // The compact pair's rows are the entries: every query may see all of them.
+            let compact = AttnShape {
+                pos0: gs.out_rows() - t,
+                ..shape
+            };
+            return b.attention_sparse(qn, kg, vg, sg, sel_len, out, compact);
+        }
+        s.stream_upload(b, ai)?;
+    }
+    let (kc, vc) = &s.kv[ai];
+    b.attention_sparse(qn, kc, vc, &q4.sel, sel_len, out, shape)
+}
+
 /// [`q4_index`], mutable.
 fn q4_index_mut<T>(kv: &mut [(T, T)], n_attn: usize, ai: usize) -> &mut T {
     let (a, z) = &mut kv[n_attn + ai / 2];
@@ -253,6 +307,7 @@ impl<B: Backend> Qwen35Text<B> {
             block_pos: a(3 * t.div_ceil(q.qsa.ratio) + 3)?,
             feat_tmp: None,
             score: ScoreBufs::default(),
+            gather: None,
         }))
     }
 
@@ -1338,8 +1393,7 @@ impl<B: Backend> Qwen35Text<B> {
             };
             let pooled = q4_index(&s.kv, n_attn, ai);
             b.qsa_select(&q4.iqn, pooled, &mut q4.sel, scratch, sel)?;
-            let (kc, vc) = &s.kv[ai];
-            b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
+            q4_attend_selected(b, s, &ws.qn, &mut ws.attn, q4, ai, sel.sel_len(), shape)?;
         }
         Ok(())
     }
@@ -2065,7 +2119,6 @@ impl<B: Backend> Qwen35Text<B> {
         let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         let pooled = q4_index(&s.kv, n_attn, ai);
         b.qsa_select_windows(&q4.iqn, pooled, &mut q4.sel, scratch, sel, len, seg)?;
-        let (kc, vc) = &s.kv[ai];
         // Window w's queries reach row pos0 + w * seg + j; a first position of end - t keeps
         // every one of them inside what its row may see, and the rows read inside the cache.
         let shape = AttnShape {
@@ -2076,7 +2129,7 @@ impl<B: Backend> Qwen35Text<B> {
             pos0: end - t,
             kv: kv_format,
         };
-        b.attention_sparse(&ws.qn, kc, vc, &q4.sel, sel.sel_len(), &mut ws.attn, shape)?;
+        q4_attend_selected(b, s, &ws.qn, &mut ws.attn, q4, ai, sel.sel_len(), shape)?;
         Ok(true)
     }
 

@@ -141,6 +141,10 @@ pub struct EngineConfig {
     /// Paged caches: tokens of attention cache in the startup pool every lane draws from (`None`:
     /// what device memory allows after everything else, minus `vram_headroom`).
     pub kv_capacity: Option<usize>,
+    /// Paged Qwen4 caches: attention K/V rows this far behind the sequence move to pinned host
+    /// memory (decode gathers the selected ones, prefill uploads them a layer at a time), so the
+    /// pool holds the window's K/V and every row's QSA index (`None`: all on the device).
+    pub kv_resident: Option<usize>,
     /// Device memory left unallocated at startup (paged caches; WDDM spills to system memory
     /// when the card fills, slowing every step several times).
     pub vram_headroom: usize,
@@ -1581,6 +1585,22 @@ where
             } else {
                 model.session_with(&b, cfg.capacity, cfg.kv_format)?
             };
+            if let Some(window) = cfg.kv_resident.filter(|_| cfg.kv_paging) {
+                let on = model.stream_kv(&b, &mut session, window, cfg.chunk)?;
+                if i == 0 && on {
+                    eprintln!(
+                        "attention caches: K/V rows more than {window} behind move to host memory \
+                         ({:.2} GiB pinned per lane)",
+                        session.kv_far_bytes(&b) as f64 / (1u64 << 30) as f64
+                    );
+                } else if i == 0 {
+                    eprintln!(
+                        "attention caches: a {window}-token resident window saves nothing at \
+                         {} tokens; K/V stays on the device",
+                        cfg.capacity
+                    );
+                }
+            }
             if dflash.is_some() || cfg.mtp_drafts > 0 {
                 model.reserve_verify(&b, &mut session, &mut ws)?;
             }
@@ -1900,7 +1920,7 @@ impl<B: Backend> Core<B> {
             return Ok(());
         };
         let set_bytes = per_set * self.b.vm_chunk_len() * 4;
-        let full = st.lanes.len() * st.lanes[0].session.kv_sets_for(cfg.capacity);
+        let full = st.lanes.len() * st.lanes[0].session.kv_set_equiv(cfg.capacity);
         // Side models parked in system RAM (ASR, rerankers) take this back on their next use: it
         // stays free, like the headroom, so an unpark does not fill the card.
         let parked = velox_core::parked::bytes() as usize;
@@ -1910,7 +1930,7 @@ impl<B: Backend> Core<B> {
         if cfg.expert_kv_contexts > 0 && cfg.kv_capacity.is_none() && cfg.vram_budget.is_none() {
             if let Some((free, _)) = self.b.mem_info() {
                 let target =
-                    (cfg.expert_kv_contexts * st.lanes[0].session.kv_sets_for(cfg.capacity)).min(full);
+                    (cfg.expert_kv_contexts * st.lanes[0].session.kv_set_equiv(cfg.capacity)).min(full);
                 let to_come = cfg.graph_budget.saturating_sub(self.b.graph_stats().1);
                 let room = |free: usize| free.saturating_sub(headroom + to_come) / set_bytes.max(1);
                 // Measure again after each release: under WDDM a card filled past its size
@@ -1959,7 +1979,7 @@ impl<B: Backend> Core<B> {
                 let room = budget.saturating_sub(used + graphs_to_come + SCRATCH_RESERVE + parked)
                     / set_bytes.max(1);
                 // One full-length request must always fit.
-                let floor = st.lanes[0].session.kv_sets_for(cfg.capacity);
+                let floor = st.lanes[0].session.kv_set_equiv(cfg.capacity);
                 if room < floor {
                     eprintln!(
                         "memory budget: {:.2} GiB in use and {:.2} GiB of graph budget leave \
@@ -2598,6 +2618,9 @@ impl<B: Backend> Core<B> {
                 for (j, lane) in lanes.iter_mut().enumerate() {
                     let t = Instant::now();
                     let cap = lane.session.capacity;
+                    // Streamed: the indices the window leaves behind there get their index
+                    // caches only (as kv_need counted), before the rest is backed.
+                    lane.session.stream_to(b, rows(cap))?;
                     lane.session.prepare_kv(b, 0, rows(cap))?;
                     let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
                         continue;
@@ -4636,6 +4659,9 @@ impl<B: Backend> Core<B> {
         // it can come from a state.
         let limit = keys.len() - usize::from(!whole);
         let shared = common_prefix(&lane.keys, keys);
+        // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
+        // rest goes back to the pool, before anything resumes or restores there.
+        lane.session.stream_resume(&self.b, shared)?;
         let target = shared.min(limit);
         let live = lane.session.pos == lane.keys.len() && lane.keys.len() <= target;
         let best = lane

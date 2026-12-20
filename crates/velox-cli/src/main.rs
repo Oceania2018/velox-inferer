@@ -170,6 +170,8 @@ COMMANDS:
                             Qwen4-Exp (Qwen3.8-Flash-Next) GGUFs; routed experts stay in system
                             RAM with a device cache; tokenizer and chat template from <dir>
       [--vram-margin-mib 768] (device memory left free after the expert slots)
+      [--kv-resident <tokens>] (paged Qwen4 caches: attention K/V further behind moves to
+                            pinned host memory; env VELOX_KV_RESIDENT_TOKENS; default: all on device)
       [--expert-slots <n>|auto] (auto: serve gives slots every byte the attention pool's
                             --kv-contexts 2 full contexts leave after warm-up) [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
                             (decode cache updates: tokens between, evictions, score kept)
