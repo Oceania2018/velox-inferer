@@ -132,6 +132,13 @@ pub struct EngineConfig {
     /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
     /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
     pub draft_tau: f32,
+    /// When several DSpine2 lanes verify together, each verifies only its leading drafts whose
+    /// confidences multiply to at least this (see `Dsp2Model::read`); 0 verifies all 7. A lone
+    /// lane always verifies all: its verify costs the same for 1 or 8 rows. RTX 5090 Laptop,
+    /// 2 clients: general prompts 153.9 -> 173.4 tok/s at 0.5 (172.6 at 0.3; rows per window
+    /// 7.9 -> 4.1, verify 27.6 -> 21.9 ms), CUA replay decode unchanged (86.2 -> 85.9 tok/s;
+    /// 0.3: 84.4).
+    pub dspine2_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -4328,7 +4335,7 @@ impl<B: Backend> Core<B> {
         a: &Active<B>,
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
         let start = self.dspine2_start(lane, a).map_err(core)?;
-        self.dspine2_finish(lane, a, start)
+        self.dspine2_finish(lane, a, start, false)
     }
 
     /// A window's first half: a lookup copy (`Some`), or else the drafter's step queued (`None`;
@@ -4368,6 +4375,7 @@ impl<B: Backend> Core<B> {
         lane: &mut Lane<B>,
         a: &Active<B>,
         copied: Option<Vec<u32>>,
+        batched: bool,
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
         let Some(Drafter::DSpine2(d)) = lane.drafter.as_mut() else {
             unreachable!("caller checked");
@@ -4379,7 +4387,14 @@ impl<B: Backend> Core<B> {
                 (drafts, Some(qs))
             }
             None if std::mem::take(&mut d.launched) => {
-                (d.model.read(&self.b, &d.ws).map_err(core)?, None)
+                let (mut drafts, conf) = d.model.read(&self.b, &d.ws).map_err(core)?;
+                // Verifying with other lanes, a lane's rows cost (see `dspine2_tau`): only the
+                // drafts it is sure of go.
+                let tau = self.cfg.dspine2_tau;
+                if batched && tau > 0.0 {
+                    drafts.truncate(spec::confident_len(&conf, tau));
+                }
+                (drafts, None)
             }
             None => (Vec::new(), None),
         };
@@ -4481,7 +4496,7 @@ impl<B: Backend> Core<B> {
         let mut windows = Vec::with_capacity(idx.len());
         for (&i, copied) in idx.iter().zip(starts) {
             let a = &active[i];
-            windows.push(self.dspine2_finish(&mut lanes[a.lane], a, copied)?);
+            windows.push(self.dspine2_finish(&mut lanes[a.lane], a, copied, idx.len() > 1)?);
         }
         let t1 = t0.elapsed().as_secs_f64() * 1e3;
         let rows = {
