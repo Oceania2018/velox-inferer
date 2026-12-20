@@ -2918,9 +2918,17 @@ impl<B: Backend> Core<B> {
                 }
                 let t = Instant::now();
                 let (full, short) = (longest, DSPINE2_BATCH_SHORT + 1);
-                let mut pairs = vec![(full, full), (1, full), (full, 1)];
+                // Both orders: a pair verifies in the order of its sessions' ids, which may be
+                // either lane's window first.
+                let mut pairs = vec![(full, full), (1, full), (full, 1), (1, 1)];
                 if self.cfg.dspine2_tau > 0.0 {
-                    pairs.extend([(short, full), (full, short), (short, short)]);
+                    pairs.extend([
+                        (short, full),
+                        (full, short),
+                        (short, short),
+                        (short, 1),
+                        (1, short),
+                    ]);
                 }
                 let pos = [lanes[0].session.pos, lanes[1].session.pos];
                 let window = [0u32; VERIFY_MAX];
