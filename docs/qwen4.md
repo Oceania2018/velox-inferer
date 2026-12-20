@@ -111,9 +111,22 @@ What moved it:
 - **`--draft-tau 0.3`.** Verifies only the drafts the drafter is confident of. It is off by default:
   on Qwen3.8-27B with DSpine it cost one CUA session 37% of its decode rate.
 - **`--dspine2-tau 0.5`** (default). With DSpine2, lanes that verify together each verify only
-  the leading drafts whose confidences multiply to at least 0.5; a lone lane verifies all 7 (its
-  verify costs the same for 1 or 8 rows). RTX 5090 Laptop, 2 clients: general prompts 154 -> 173
-  tok/s, CUA decode unchanged. `0` turns it off.
+  the leading drafts whose confidences multiply to at least 0.5; a lone lane verifies all 7
+  unless `--dspine2-solo-tau` is set. RTX 5090 Laptop, 2 clients: general prompts 154 -> 173
+  tok/s, CUA decode unchanged. `0` turns it off. The cut keeps 3 or 7 drafts, so a pair of lanes
+  verifies in one of a few recorded shapes.
+- **`--dspine2-solo-tau T`** (default 0, off). The same cut for a lane verifying alone. With the
+  experts on the device each verify row brings its own experts, so rows are not free: RTX 5090
+  32 GB at 0.3, CUA replay 41.4 -> 39.7 s (decode 499 -> 530 tok/s), general prompts flat to +17%.
+
+With DSpine2, `VELOX_WARM_LONG` records every verify window length (1 to 8 rows: copies from the
+context stop at 7 drafts too), the drafter's step and two lanes verifying together, at the warm-up
+depths. Other KV buckets, lanes and pairs of lanes then take those graphs over
+(`VELOX_GRAPH_REUSE`: a step of another session that has been idle for 256 graph runs is updated
+in place). Before, each new shape instantiated a graph on a request, 0.5-16 s under WSL. RTX 5090
+32 GB, one 95-step CUA replay: wall 50 -> 41 s; JSONL 464 -> 730 tok/s; two CUA replays at once
+259 -> 62 s each (decode 45 -> 280 tok/s), with no graph instantiated on a request. A fused pair is verified in its sessions' id order, so
+lanes (1, 2) and (2, 1) share one graph; this helps DFlash2 too: two CUA replays at once 75 -> 58 s.
 
 ## Accuracy
 
