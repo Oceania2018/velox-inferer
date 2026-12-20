@@ -22,7 +22,7 @@ use disk::DiskTier;
 use slots::Reservations;
 use store::{ContextStore, Heat, Pinner, Src};
 
-use spec::{DFlashDrafter, Drafter, MtpDrafter};
+use spec::{DFlashDrafter, DSpine2Drafter, Drafter, MtpDrafter};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -121,6 +121,9 @@ pub struct EngineConfig {
     /// DFlash2 drafts per block on the main lane when the engine has a DFlash2 model (0: use MTP
     /// instead).
     pub dflash_drafts: usize,
+    /// A DSpine2 drafter artifact (`--draft-artifact` holding a `dspine2` component, Qwen4
+    /// targets): every lane drafts with it in place of DFlash2 and MTP.
+    pub dspine2: Option<String>,
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
@@ -1556,6 +1559,20 @@ where
         if let Some(dm) = &dflash {
             model.enable_capture(&b, &mut ws, &dm.cfg.target_layers)?;
         }
+        // DSpine2's weights, shared by every lane.
+        let dsp2 = match cfg.dspine2.as_deref() {
+            Some(p) => {
+                let t = Instant::now();
+                let m = velox_models::qwen3_5::Dsp2Model::open(&b, p, &model)?;
+                eprintln!(
+                    "dspine2 drafter loaded ({:.2} GB) in {:.1}s",
+                    m.bytes as f64 / 1e9,
+                    t.elapsed().as_secs_f64()
+                );
+                Some(std::sync::Arc::new(m))
+            }
+            None => None,
+        };
         let n_lanes = cfg.lanes.max(1);
         let mut lanes = Vec::with_capacity(n_lanes);
         for i in 0..n_lanes {
@@ -1575,7 +1592,14 @@ where
                     cfg.dflash_drafts,
                     cfg.dflash_short,
                 )?)),
-                // MTP and plain decoding run one request at a time (see `Core::batchable`).
+                // DSpine2 (`EngineConfig::dspine2`), MTP and plain decoding run one request at a time
+                // (see `Core::batchable`).
+                None if dsp2.is_some() => Some(Drafter::DSpine2(Box::new(DSpine2Drafter::new(
+                    &b,
+                    &model,
+                    &mut session,
+                    dsp2.clone().expect("checked"),
+                )?))),
                 None if i == 0 && cfg.mtp_drafts > 0 && model.has_mtp() => Some(Drafter::Mtp(
                     MtpDrafter::new(&b, &model, cfg.capacity, cfg.chunk, cfg.mtp_drafts)?,
                 )),
@@ -3204,6 +3228,7 @@ impl<B: Backend> Core<B> {
         match lane.drafter.as_mut() {
             Some(Drafter::Mtp(m)) => m.reset(),
             Some(Drafter::DFlash(d)) => d.reset(),
+            Some(Drafter::DSpine2(_)) => self.model.dspine2_reset(&mut lane.session),
             None => {}
         }
         // Admission phase timings for the debug log.
@@ -3563,6 +3588,7 @@ impl<B: Backend> Core<B> {
                                     row0 + base,
                                     t,
                                 ),
+                                Drafter::DSpine2(_) => Ok(()),
                             }
                         },
                     )?;
@@ -3817,6 +3843,7 @@ impl<B: Backend> Core<B> {
         for &i in live.iter().filter(|i| !dflash.contains(i)) {
             match st.lanes[active[i].lane].drafter {
                 Some(Drafter::Mtp(_)) => self.mtp_round(st, &mut active[i])?,
+                Some(Drafter::DSpine2(_)) => self.dspine2_round(st, &mut active[i])?,
                 _ => self.plain_step(st, &mut active[i])?,
             }
         }
@@ -4239,6 +4266,83 @@ impl<B: Backend> Core<B> {
         if let Some((pi, cands)) = done_prefill {
             self.finish_prefill(st, &mut active[pi], cands)
                 .map_err(core)?;
+        }
+        Ok(())
+    }
+
+    /// A DSpine2 request's round (one request at a time; see `batchable`): drafts 7 tokens after
+    /// the pending one when the session holds the taps of its last row (else verifies it alone,
+    /// which captures them), verifies, commits.
+    fn dspine2_round(&self, st: &mut Lanes<B>, a: &mut Active<B>) -> Result<(), ApiError> {
+        let Lanes { ws, lanes, .. } = st;
+        let lane = &mut lanes[a.lane];
+        let limit = self.fe.public_vocab;
+        let (b, model) = (&self.b, &self.model);
+        let Lane {
+            session,
+            keys,
+            drafter,
+            spec_stats,
+            lookup_stats: lane_lookup,
+            ..
+        } = lane;
+        let Some(Drafter::DSpine2(d)) = drafter.as_mut() else {
+            unreachable!("caller checked");
+        };
+        let d = &mut **d;
+        // `VELOX_DSPINE2_TIMING`: each round logs its draft and verify times (synchronizes).
+        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let timing = *TIMING.get_or_init(|| std::env::var_os("VELOX_DSPINE2_TIMING").is_some());
+        let t0 = std::time::Instant::now();
+        // As DFlash's round: a long enough suffix match verifies the context's own continuation
+        // (one-hot proposals: exact speculative sampling), else DSpine2 drafts.
+        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
+            .min(a.job.max_tokens.saturating_sub(a.out.len()))
+            .min(session.capacity.saturating_sub(session.pos + 1));
+        let copied = (room > 0)
+            .then(|| lookup_draft(keys, a.c, lookup_min(), room, limit))
+            .flatten();
+        let lookup = copied.is_some();
+        let (drafts, qs): (Vec<u32>, Option<Vec<Vec<(u32, f32)>>>) = match copied {
+            Some(drafts) => {
+                let qs = drafts.iter().map(|&t| vec![(t, 1.0)]).collect();
+                (drafts, Some(qs))
+            }
+            None => (
+                d.model.draft(b, model, session, &mut d.ws, a.c).map_err(core)?,
+                None,
+            ),
+        };
+        let t1 = t0.elapsed().as_secs_f64() * 1e3;
+        let mut window = vec![a.c];
+        window.extend(drafts.into_iter().take(a.job.max_tokens - a.out.len()));
+        let rows = model
+            .verify(b, session, ws, &window, CANDIDATES, limit)
+            .map_err(core)?;
+        let (keep, next) = self.accept(a, &window, &rows, qs.as_ref());
+        if window.len() > 1 {
+            spec_stats.0 += 1;
+            spec_stats.1 += window.len() - 1;
+            spec_stats.2 += keep - 1;
+            if lookup {
+                lane_lookup.0 += 1;
+                lane_lookup.1 += window.len() - 1;
+                lane_lookup.2 += keep - 1;
+            }
+        }
+        model.commit(b, session, ws, keep).map_err(core)?;
+        keys.extend_from_slice(&window[..keep]);
+        if a.finish.is_none() {
+            a.c = next.expect("a window ends with a sampled token");
+        }
+        if timing {
+            b.synchronize().map_err(core)?;
+            let t2 = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[dspine2] draft {t1:.2} ms, verify+commit {:.2} ms, window {}, keep {keep}, lookup {lookup}",
+                t2 - t1,
+                window.len()
+            );
         }
         Ok(())
     }
