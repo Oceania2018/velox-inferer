@@ -1415,14 +1415,15 @@ impl<B: Backend> Cond<B> {
         &mut self,
         b: &B,
         h: &B::Buffer,
+        r0: usize,
         li: usize,
         t: usize,
     ) -> Result<()> {
         if let Some(j) = AUX_LI.iter().position(|&x| x == li) {
-            b.copy(h, 0, &mut self.cap_aux[j], 0, t * H)?;
+            b.copy(h, r0 * H, &mut self.cap_aux[j], 0, t * H)?;
         }
         if let Some(j) = BND_LI.iter().position(|&x| x == li) {
-            b.copy(h, 0, &mut self.cap_bnd[j], 0, t * H)?;
+            b.copy(h, r0 * H, &mut self.cap_bnd[j], 0, t * H)?;
         }
         Ok(())
     }
@@ -1432,13 +1433,14 @@ impl<B: Backend> Cond<B> {
         &mut self,
         b: &B,
         sel: Option<&B::Buffer>,
+        r0: usize,
         li: usize,
         t: usize,
     ) -> Result<()> {
         if let Some(j) = QSA_LI.iter().position(|&x| x == li) {
             match sel {
                 Some(s) => {
-                    b.copy(s, 0, &mut self.cap_sel[j], 0, t * self.sel_len)?;
+                    b.copy(s, r0 * self.sel_len, &mut self.cap_sel[j], 0, t * self.sel_len)?;
                     self.cap_dense = false;
                 }
                 None => self.cap_dense = true,
@@ -1448,9 +1450,9 @@ impl<B: Backend> Cond<B> {
     }
 
     /// Inside a verify: the window's final hidden rows.
-    pub(super) fn capture_hidden(&mut self, b: &B, hidden: &B::Buffer, t: usize) -> Result<()> {
+    pub(super) fn capture_hidden(&mut self, b: &B, hidden: &B::Buffer, r0: usize, t: usize) -> Result<()> {
         self.cap_rows = t;
-        b.copy(hidden, 0, &mut self.cap_hidden, 0, t * H)
+        b.copy(hidden, r0 * H, &mut self.cap_hidden, 0, t * H)
     }
 
     /// After a commit of `keep` rows of the window that ended at position `pos`.
