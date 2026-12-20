@@ -38,9 +38,11 @@ const CLUSTERS: usize = 1024;
 const CAP: usize = 256;
 const BRIDGE_COLS: usize = CORE + 2 * CAP;
 const CAND: usize = 1024;
-const META: usize = 16;
+const META: usize = 24;
 /// Slot of the anchor in `meta`; drafts follow it.
 const TOKS: usize = 8;
+/// Slots of the drafts' confidences in `meta` (each pick's probability over its candidates).
+const CONF: usize = 16;
 const EPS: f32 = 1e-6;
 /// The routed clusters' rows come over PCIe on small cards: tokens below this probability are
 /// left out (1e-3 measured no acceptance loss, -0.9 ms a draft on the laptop).
@@ -612,7 +614,7 @@ impl<B: Backend> Dsp2Model<B> {
         if !self.launch(b, target, s, ws, anchor)? {
             return Ok(Vec::new());
         }
-        self.read(b, ws)
+        Ok(self.read(b, ws)?.0)
     }
 
     /// Queues the drafting of [`Self::draft`] without reading it back ([`Self::read`]); false
@@ -658,14 +660,16 @@ impl<B: Backend> Dsp2Model<B> {
         Ok(true)
     }
 
-    /// The drafts [`Self::launch`] queued.
-    pub fn read(&self, b: &B, ws: &Dsp2Ws<B>) -> Result<Vec<u32>> {
+    /// The drafts [`Self::launch`] queued, with each one's confidence (its pick's probability
+    /// over the step's candidates).
+    pub fn read(&self, b: &B, ws: &Dsp2Ws<B>) -> Result<(Vec<u32>, Vec<f32>)> {
         let mut out = vec![0f32; META];
         b.download(&ws.meta, &mut out)?;
-        Ok(out[TOKS + 1..TOKS + 1 + DRAFTS]
+        let drafts = out[TOKS + 1..TOKS + 1 + DRAFTS]
             .iter()
             .map(|v| v.to_bits())
-            .collect())
+            .collect();
+        Ok((drafts, out[CONF..CONF + DRAFTS].to_vec()))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1243,6 +1247,7 @@ impl<B: Backend> Dsp2Model<B> {
                 n: CAND,
                 out: &mut ws.meta,
                 out_off: TOKS + 1 + st,
+                p_off: Some(CONF + st),
             })?;
         }
         Ok(())
