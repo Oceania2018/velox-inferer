@@ -25,6 +25,7 @@ use velox_core::{
 };
 
 pub mod portable;
+mod dspine2;
 mod timing;
 
 mod ffi {
@@ -3659,6 +3660,10 @@ impl Backend for CudaBackend {
             }
             r => r,
         }
+    }
+
+    fn dspine2(&self, op: velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        self.timed(dspine2::name(&op), || dspine2::run(op))
     }
 
     fn prev_gate(

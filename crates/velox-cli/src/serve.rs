@@ -79,7 +79,9 @@ where
     // production that proposed more drafts without accepting more (4.03 vs ninfer 4.06 per round).
     let dflash_drafts: usize = a.parse("dflash-drafts", 7)?;
     let draft = crate::drafter::DraftSource::from_args(a)?;
-    let use_dflash = dflash_drafts > 0 && draft.available(art)?;
+    // A DSpine2 --draft-artifact drafts in place of DFlash2 and MTP.
+    let dspine2 = draft.dspine2();
+    let use_dflash = dflash_drafts > 0 && dspine2.is_none() && draft.available(art)?;
     let t0 = Instant::now();
     // With DFlash2 the MTP predictor is never used: skip its weights.
     // Matrices kept in system RAM (ninfer NINFER_HOST_MAPPED_WEIGHTS): the token embedding is
@@ -89,7 +91,8 @@ where
         list => list.split(',').map(|s| s.trim().to_string()).collect(),
     };
     crate::generate::set_ple_tier(a)?;
-    let w = TextWeights::load_opts(&b, art, &cfg, !use_dflash, &host, |line| {
+    // With DSpine2 the MTP layer is not loaded either.
+    let w = TextWeights::load_opts(&b, art, &cfg, !use_dflash && dspine2.is_none(), &host, |line| {
         eprint!("\rloading {line}   ")
     })?;
     eprintln!(
@@ -213,6 +216,7 @@ where
         lanes: a.parse("max-concurrency", 6)?,
         mtp_drafts: a.parse("mtp-drafts", 7)?,
         dflash_drafts,
+        dspine2,
         // --dflash-short N (default 7): drafts of the short block requests start with; set to
         // --dflash-drafts to draft that many every round (no adaptation).
         dflash_short: a.parse("dflash-short", velox_engine::spec::ADAPT_LOW)?,

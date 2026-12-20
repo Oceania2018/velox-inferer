@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod check;
+pub mod dspine2;
 pub mod error;
 pub mod format;
 pub mod ggml;
