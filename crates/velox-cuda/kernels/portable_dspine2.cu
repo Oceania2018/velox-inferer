@@ -766,11 +766,13 @@ __global__ void d2_add_rms_kernel(float* __restrict__ acc, const float* __restri
     }
 }
 
-// ---- argmax_id: out[ooff] = cand[argmax scores] (ties to the lower index) ----
+// ---- argmax_id: out[ooff] = cand[argmax scores] (ties to the lower index); with poff >= 0 also
+// out[poff] = the pick's softmax probability over scores[..n] (masked -inf scores count 0) ----
 __global__ void d2_argmax_id_kernel(const float* __restrict__ scores, const float* __restrict__ cand, int n,
-                                    float* __restrict__ out, int ooff) {
+                                    float* __restrict__ out, int ooff, int poff) {
     __shared__ float rv[VELOX_WARP];
     __shared__ int ri[VELOX_WARP];
+    __shared__ float top;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
     for (int c = threadIdx.x; c < n; c += blockDim.x) {
@@ -805,6 +807,21 @@ __global__ void d2_argmax_id_kernel(const float* __restrict__ scores, const floa
         int id = ix < n ? d2_bits(cand[ix]) : 0;
         if (id < 0) id = 0;
         out[ooff] = d2_from_bits(id);
+        top = v;
+    }
+    if (poff < 0) return;  // uniform across the block
+    __syncthreads();
+    const float m = top;
+    float z = 0.0f;
+    if (m > -INFINITY)
+        for (int c = threadIdx.x; c < n; c += blockDim.x) z += expf(scores[c] - m);
+    for (int o = VELOX_WARP / 2; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (lane == 0) rv[warp] = z;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < static_cast<int>(blockDim.x / VELOX_WARP); ++w) s += rv[w];
+        out[poff] = s > 0.0f ? 1.0f / s : 0.0f;
     }
 }
 
@@ -977,7 +994,7 @@ VELOX_API int velox_dspine2_add_rms(float* acc, const float* base, int bld, int 
     return velox_launch_status();
 }
 
-VELOX_API int velox_dspine2_argmax_id(const float* scores, const float* cand, int n, float* out, int ooff) {
-    d2_argmax_id_kernel<<<1, 1024>>>(scores, cand, n, out, ooff);
+VELOX_API int velox_dspine2_argmax_id(const float* scores, const float* cand, int n, float* out, int ooff, int poff) {
+    d2_argmax_id_kernel<<<1, 1024>>>(scores, cand, n, out, ooff, poff);
     return velox_launch_status();
 }
