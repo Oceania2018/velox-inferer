@@ -8,7 +8,7 @@ use velox_core::backend::ProbePoolShape;
 use velox_core::backend::{
     log_softmax_gather_row, top_k_row, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnShape,
-    GeluKind, HcCombineShape, KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape,
+    GeluKind, HcCombineShape, KvGatherShape, KvStoreShape, MoeRouteShape, NormKind, PleEmbedShape, PrevGateShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape, RowGateShape,
     StoreRowsShape, WeightView,
 };
@@ -1293,6 +1293,52 @@ impl Backend for CpuBackend {
             for c in 0..s.dim {
                 set_bf16(dst, at + c, src[t * s.dim + c]);
             }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        k: &Vec<f32>,
+        v: &Vec<f32>,
+        k_far: &Vec<f32>,
+        v_far: &Vec<f32>,
+        sel: &Vec<f32>,
+        k_out: &mut Vec<f32>,
+        v_out: &mut Vec<f32>,
+        sel_out: &mut Vec<f32>,
+        s: KvGatherShape,
+    ) -> Result<()> {
+        check::kv_gather(
+            k.len(),
+            v.len(),
+            k_far.len(),
+            v_far.len(),
+            sel.len(),
+            k_out.len(),
+            v_out.len(),
+            sel_out.len(),
+            &s,
+        )?;
+        let w = s.row_slots;
+        for i in 0..s.out_rows() {
+            let p = sel[i].to_bits() as i32;
+            if p < 0 {
+                sel_out[i] = sel[i];
+                continue;
+            }
+            let p = p as usize;
+            if p >= s.rows {
+                return Err(velox_core::Error::Shape(format!(
+                    "kv_gather: entry {i} names row {p} of {}",
+                    s.rows
+                )));
+            }
+            let (ks, vs, r) = if p < s.split { (k_far, v_far, p) } else { (k, v, p) };
+            k_out[i * w..][..w].copy_from_slice(&ks[r * w..][..w]);
+            v_out[i * w..][..w].copy_from_slice(&vs[r * w..][..w]);
+            sel_out[i] = f32::from_bits(i as u32);
         }
         Ok(())
     }
