@@ -12,7 +12,7 @@ use velox_core::backend::Backend;
 use velox_core::rng::Rng;
 use velox_core::Result;
 use velox_models::qwen3_5::{
-    DFlashModel, DFlashState, DFlashWorkspace, DraftContext, MtpNext, MtpRope, MtpSession,
+    DFlashModel, DFlashState, DFlashWorkspace, DraftContext, Dsp2Model, Dsp2Ws, MtpNext, MtpRope, MtpSession,
     MtpWorkspace, Qwen35Text, Session, Workspace,
 };
 
@@ -516,6 +516,28 @@ fn pick_probability(scored: &[(u32, f32)], q: &[(u32, f32)]) -> f32 {
 pub enum Drafter<B: Backend> {
     Mtp(MtpDrafter<B>),
     DFlash(DFlashDrafter<B>),
+    DSpine2(Box<DSpine2Drafter<B>>),
+}
+
+/// The DSpine2 drafter (`--draft-artifact` with a `dspine2` component, Qwen4 targets): one greedy step proposes 7 tokens
+/// from the target's taps of its last committed row (see `velox_models::qwen3_5::Dsp2Model`).
+pub struct DSpine2Drafter<B: Backend> {
+    pub model: std::sync::Arc<Dsp2Model<B>>,
+    pub ws: Dsp2Ws<B>,
+}
+
+impl<B: Backend> DSpine2Drafter<B> {
+    /// A lane's drafter over the shared `model`; gives `s` its conditioning state.
+    pub fn new(
+        b: &B,
+        target: &Qwen35Text<B>,
+        s: &mut Session<B>,
+        model: std::sync::Arc<Dsp2Model<B>>,
+    ) -> Result<Self> {
+        let ws = model.workspace(b, target)?;
+        target.dspine2_attach(b, s)?;
+        Ok(DSpine2Drafter { model, ws })
+    }
 }
 
 #[cfg(test)]

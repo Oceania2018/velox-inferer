@@ -1684,3 +1684,81 @@ VELOX_API int velox_portable_kv_gather(const void* k, const void* v, const void*
                                        params);
     return kv_gather_launch<float>(k, v, k_far, v_far, sel, k_out, v_out, sel_out, n, row_slots, split, params);
 }
+
+// ---- DSpine2's prefix read: sparse attention over a position list, with its log-sum-exp ----
+// The grouped sparse kernel's split partials ([m, l, acc] per (token, head, split)) merged into the
+// output (back through the Hadamard transform when V rows are rotated) and lse = m + log(l) of the
+// scaled scores (-1e30 when no key was visible).
+
+namespace {
+template <int FMT, int PER>
+__global__ void dsp2_prefix_merge_kernel(const float* __restrict__ part, float* __restrict__ out,
+                                         float* __restrict__ lse, int rows, int head_dim, int splits, float norm) {
+    const int r = blockIdx.x * (blockDim.x / VELOX_WARP) + threadIdx.x / VELOX_WARP;
+    const int lane = threadIdx.x % VELOX_WARP;
+    if (r >= rows) return;
+    const float* src = part + static_cast<size_t>(r) * splits * (2 + head_dim);
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, src[s * (2 + head_dim)]);
+    float acc[PER], l = 0.0f;
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = 0.0f;
+    if (mx != -INFINITY) {
+        for (int s = 0; s < splits; ++s) {
+            const float* ps = src + s * (2 + head_dim);
+            if (ps[0] == -INFINITY) continue;
+            const float w = expf(ps[0] - mx);
+            l += w * ps[1];
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                const int d = lane + p * VELOX_WARP;
+                if (d < head_dim) acc[p] += w * ps[2 + d];
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < PER; ++p) acc[p] = l > 0.0f ? acc[p] / l : 0.0f;
+    if (KvRot<FMT>::v) kv_hadamard<PER>(acc, lane, norm);
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int d = lane + p * VELOX_WARP;
+        if (d < head_dim) out[static_cast<size_t>(r) * head_dim + d] = acc[p];
+    }
+    if (lane == 0) lse[r] = l > 0.0f ? mx + logf(l) : -1e30f;
+}
+
+template <int FMT>
+int dsp2_prefix(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
+                float* out, float* lse, float* part, int splits, int tokens, int heads, int kv_heads, float scale,
+                float norm) {
+    constexpr int PER = 8, D = 256;
+    const int group = heads / kv_heads;
+    if (group != 8 || splits < 2) return VELOX_ERR_UNSUPPORTED;
+    const size_t smem2 =
+        (static_cast<size_t>(kV2Keys) * (2 * D + 4) + static_cast<size_t>(group) * (D + kV2Keys)) * sizeof(float);
+    const dim3 grid(kv_heads, tokens, splits);
+    kvq_sparse_v2_launch<FMT, PER, 8>(grid, smem2, q, k, v, sel, sel_len, out, part, heads, kv_heads, scale, norm,
+                                      splits, nullptr);
+    if (const int e = velox_launch_status()) return e;
+    const int rows = tokens * heads;
+    dsp2_prefix_merge_kernel<FMT, PER><<<(rows + 3) / 4, 4 * VELOX_WARP>>>(part, out, lse, rows, D, splits, norm);
+    return velox_launch_status();
+}
+}  // namespace
+
+VELOX_API int velox_dspine2_prefix(const float* q, const unsigned char* k, const unsigned char* v, const float* sel,
+                                   int sel_len, float* out, float* lse, float* part, int splits, int tokens,
+                                   int heads, int kv_heads, int head_dim, float scale, int format, float norm) {
+    if (head_dim != 256) return VELOX_ERR_UNSUPPORTED;
+    switch (format) {
+        case VELOX_KV_F32:
+            return dsp2_prefix<VELOX_KV_F32>(q, k, v, sel, sel_len, out, lse, part, splits, tokens, heads, kv_heads, scale, norm);
+        case VELOX_KV_BF16:
+            return dsp2_prefix<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, lse, part, splits, tokens, heads, kv_heads, scale, norm);
+        case VELOX_KV_FP8:
+            return dsp2_prefix<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, lse, part, splits, tokens, heads, kv_heads, scale, norm);
+        case VELOX_KV_NVFP4:
+            return dsp2_prefix<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, lse, part, splits, tokens, heads, kv_heads, scale, norm);
+        default: return VELOX_ERR_UNSUPPORTED;
+    }
+}
