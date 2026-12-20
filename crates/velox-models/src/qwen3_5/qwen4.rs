@@ -23,6 +23,8 @@ use velox_core::backend::{
 use super::weights::{HcWeights, PleWeights, QsaWeights};
 use super::*;
 
+mod fused;
+
 /// Workspace buffers of the Qwen4 additions (rows up to the workspace's `max_tokens`).
 pub(super) struct Q4Bufs<B: Backend> {
     /// The residual streams `[t, wide]`.
@@ -73,6 +75,8 @@ pub(super) struct Q4Bufs<B: Backend> {
     /// Streamed KV: the compact K/V pair and selection `kv_gather` fills for steps of up to
     /// [`GATHER_TOKENS`] queries (allocated with the first such step, which runs eagerly).
     gather: Option<[B::Buffer; 3]>,
+    /// Staging rows of a fused multi-sequence verify (allocated with the first).
+    fused: Option<fused::FusedBufs<B>>,
 }
 
 /// Streamed KV: steps of up to this many queries (decode, speculative verify; every recorded
@@ -308,6 +312,7 @@ impl<B: Backend> Qwen35Text<B> {
             feat_tmp: None,
             score: ScoreBufs::default(),
             gather: None,
+            fused: None,
         }))
     }
 
@@ -648,7 +653,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
             if s.spec.as_ref().is_some_and(|sp| sp.recording) {
                 if let Some(c) = s.dsp2.as_mut() {
-                    c.capture_input(b, &ws.h, li, t)?;
+                    c.capture_input(b, &ws.h, 0, li, t)?;
                 }
             }
             if li > 0 {
@@ -807,7 +812,7 @@ impl<B: Backend> Qwen35Text<B> {
                         if let Some(c) = s.dsp2.as_mut() {
                             let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
                             let dense = (pos0 + t) / q.qsa.ratio <= q.qsa.budget / q.qsa.ratio;
-                            c.capture_sel(b, (!dense).then_some(&q4.sel), li, t)?;
+                            c.capture_sel(b, (!dense).then_some(&q4.sel), 0, li, t)?;
                         }
                     }
                     ai += 1;
@@ -1090,6 +1095,34 @@ impl<B: Backend> Qwen35Text<B> {
         positions: Option<&[[u32; 3]]>,
         windows: Option<(usize, usize, &[[u32; 3]])>,
     ) -> Result<()> {
+        let qw = self.qsa_project(b, ws, mixer, t, rope)?;
+        match windows {
+            None => self.qsa_attend(b, s, ws, qw, ai, n_attn, (t, pos0), positions)?,
+            Some((n, len, pos)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len, pos)?,
+        }
+        self.qsa_out(b, ws, mixer, t)
+    }
+
+    /// The output of [`Self::qsa_mixer`] once `ws.attn` holds every row's attention: gated by
+    /// `ws.g` and projected into `ws.y`.
+    fn qsa_out(&self, b: &B, ws: &mut Workspace<B>, mixer: &Mixer, t: usize) -> Result<()> {
+        let Mixer::Attention { output, .. } = mixer else {
+            return Err(Error::Config("qsa_out on a GDN layer".into()));
+        };
+        b.sigmoid_mul(&mut ws.attn, &ws.g, t * self.cfg.q_dim())?;
+        b.linear(&ws.attn, &self.w.view(output), &mut ws.y, t)
+    }
+
+    /// The row-wise part of [`Self::qsa_mixer`]: q, gate, k, v and the index key and query of
+    /// `ws.h`'s `t` rows, normed and rotated (`ws.qn`, `ws.g`, `ws.kn`, `ws.v`, `q4.ik`, `q4.iqn`).
+    fn qsa_project<'m>(
+        &self,
+        b: &B,
+        ws: &mut Workspace<B>,
+        mixer: &'m Mixer,
+        t: usize,
+        rope: Rope<'_>,
+    ) -> Result<&'m QsaWeights> {
         let (c, w) = (&self.cfg, &self.w);
         let q = *self.q4();
         let Mixer::Attention {
@@ -1097,7 +1130,6 @@ impl<B: Backend> Qwen35Text<B> {
             gate,
             key,
             value,
-            output,
             q_norm,
             k_norm,
             qsa,
@@ -1223,12 +1255,7 @@ impl<B: Backend> Qwen35Text<B> {
                 )?;
             }
         }
-        match windows {
-            None => self.qsa_attend(b, s, ws, qw, ai, n_attn, (t, pos0), positions)?,
-            Some((n, len, pos)) => self.qsa_attend_windows(b, s, ws, qw, ai, n_attn, n, len, pos)?,
-        }
-        b.sigmoid_mul(&mut ws.attn, &ws.g, t * c.q_dim())?;
-        b.linear(&ws.attn, &w.view(output), &mut ws.y, t)
+        Ok(qw)
     }
 
     /// The part of [`Self::qsa_mixer`] after the projections: stores rows `0 .. t` of `ws.kn`,
@@ -2370,7 +2397,7 @@ impl<B: Backend> Qwen35Text<B> {
         }
         self.q4_final_rows(b, q4, hidden, t)?;
         if let Some(c) = s.dsp2.as_mut() {
-            c.capture_hidden(b, hidden, t)?;
+            c.capture_hidden(b, hidden, 0, t)?;
         }
         Ok(())
     }
@@ -2459,8 +2486,10 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
-    /// [`Self::verify_batch`] of a Qwen4 model: one verify per session (each keeps its own
-    /// record), the DFlash features of window `i` moved to rows `feat0 + (earlier windows)`.
+    /// [`Self::verify_batch`] of a Qwen4 model: consecutive windows that fit
+    /// [`fused::FUSED_ROWS`] together share one forward pass ([`Self::verify_fused_qwen4`]), a
+    /// window that fits with no other runs alone (each session keeps its own record either way);
+    /// the DFlash features of window `i` moved to rows `feat0 + (earlier windows)`.
     pub(super) fn verify_batch_qwen4(
         &self,
         b: &B,
@@ -2486,14 +2515,27 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let mut out = Vec::with_capacity(windows.len());
         let mut row = feat0;
-        for (s, w) in sessions.iter_mut().zip(windows) {
-            out.push(self.verify_qwen4(b, s, ws, w, k, limit)?);
+        let mut i = 0;
+        while i < windows.len() {
+            // The longest run of windows from `i` that fits one fused pass.
+            let (mut j, mut n) = (i, 0);
+            while fused::fused_on() && j < windows.len() && n + windows[j].len() <= fused::FUSED_ROWS {
+                n += windows[j].len();
+                j += 1;
+            }
+            if j - i >= 2 {
+                out.extend(self.verify_fused_qwen4(b, &mut sessions[i..j], ws, &windows[i..j], k, limit)?);
+            } else {
+                (j, n) = (i + 1, windows[i].len());
+                out.push(self.verify_qwen4(b, sessions[i], ws, windows[i], k, limit)?);
+            }
             if cols > 0 {
                 let Workspace { features, q4, .. } = &mut *ws;
                 let tmp = q4.as_mut().expect("Qwen4").feat_tmp.as_mut().expect("above");
-                b.copy(features.as_ref().expect("capture"), 0, tmp, row * cols, w.len() * cols)?;
+                b.copy(features.as_ref().expect("capture"), 0, tmp, row * cols, n * cols)?;
             }
-            row += w.len();
+            row += n;
+            i = j;
         }
         if cols > 0 {
             let Workspace { features, q4, .. } = &mut *ws;
