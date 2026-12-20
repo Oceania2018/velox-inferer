@@ -2759,6 +2759,18 @@ pub trait Backend {
     fn graph_break(&self) -> Result<()> {
         Ok(())
     }
+    /// Runs `f`, whose [`Self::graph`] steps are independent of one another: none reads or writes
+    /// a buffer another writes, and each ran its ops under a scratch lane of its own
+    /// ([`Self::scratch_lane`]). A backend may run their replays at once; their results are in
+    /// stream order with later work when this returns, as if they had run one by one.
+    fn graph_group(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        f()
+    }
+    /// Sets the scratch lane (0..16, 0 by default) of the ops this thread issues from now on:
+    /// kernels' internal scratch is per lane, so steps recorded under distinct lanes may run at
+    /// once (see [`Self::graph_group`]). A step's recording keeps the lane it was recorded under;
+    /// run a static step under the same lane every time. A no-op on backends without such scratch.
+    fn scratch_lane(&self, _lane: usize) {}
     /// Caps the device memory recorded graphs hold: past `bytes`, the least recently run steps'
     /// graphs are released (they record again when next run). A no-op without graphs.
     fn set_graph_budget(&self, _bytes: usize) {}
