@@ -153,6 +153,23 @@ where
             None | Some("auto") => None,
             Some(_) => Some(a.parse("kv-capacity", 0)?),
         },
+        // --kv-resident N (env VELOX_KV_RESIDENT_TOKENS; default off): paged Qwen4 caches keep
+        // the attention K/V of the last N rows on the device and move older rows to pinned host
+        // memory; 0 or a window covering the capacity keeps everything on the device.
+        kv_resident: match a
+            .get("kv-resident")
+            .map(str::to_string)
+            .or_else(|| std::env::var("VELOX_KV_RESIDENT_TOKENS").ok())
+        {
+            None => None,
+            Some(v) => match v.trim().parse::<usize>() {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(_) => {
+                    return Err(Error::Config(format!("--kv-resident: not a token count: {v}")));
+                }
+            },
+        },
         // --vram-headroom-mib N (default 1024, as ninfer): device memory left free at startup.
         vram_headroom: a.parse::<usize>("vram-headroom-mib", 1024)? << 20,
         // --vram-budget-mib N: device memory in use (every process, as nvidia-smi counts) once
