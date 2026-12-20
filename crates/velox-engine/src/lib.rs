@@ -564,6 +564,8 @@ struct Core<B: Backend> {
     window_images: Mutex<WindowImageCache<B::Buffer>>,
     /// DFlash2 block drafter weights, when loaded.
     dflash: Option<DFlashModel<B>>,
+    /// Every lane drafts with DSpine2 (`EngineConfig::dspine2`).
+    dspine2: bool,
     clip: Option<Clip<B>>,
     embed: Option<Embedder<B>>,
     rerank: Option<Reranker<B>>,
@@ -1554,8 +1556,9 @@ where
     ) -> Result<Self, CoreError> {
         let SideModels { clip, embed, rerank, text_rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
-        // Chunks keep their rows only for MTP drafting.
-        let mut ws = model.workspace_elastic(&b, cfg.chunk, dflash.is_none(), elastic_head_rows())?;
+        // Chunks keep their rows only for MTP drafting (DSpine2 captures its own taps).
+        let mtp_rows = dflash.is_none() && cfg.dspine2.is_none();
+        let mut ws = model.workspace_elastic(&b, cfg.chunk, mtp_rows, elastic_head_rows())?;
         if let Some(dm) = &dflash {
             model.enable_capture(&b, &mut ws, &dm.cfg.target_layers)?;
         }
@@ -1592,8 +1595,8 @@ where
                     cfg.dflash_drafts,
                     cfg.dflash_short,
                 )?)),
-                // DSpine2 (`EngineConfig::dspine2`), MTP and plain decoding run one request at a time
-                // (see `Core::batchable`).
+                // DSpine2 (`EngineConfig::dspine2`) requests take turns; MTP and plain decoding run
+                // one request at a time (see `Core::batchable`).
                 None if dsp2.is_some() => Some(Drafter::DSpine2(Box::new(DSpine2Drafter::new(
                     &b,
                     &model,
@@ -1755,6 +1758,7 @@ where
             vision,
             window_images: Mutex::new(WindowImageCache::default()),
             dflash,
+            dspine2: dsp2.is_some(),
             clip,
             embed,
             rerank,
@@ -2772,9 +2776,11 @@ impl<B: Backend> Core<B> {
     }
 
     /// MTP and plain decoding keep per-step rows in the shared workspace between rounds, so only
-    /// DFlash requests decode side by side.
+    /// DFlash and DSpine2 requests decode side by side. DSpine2 keeps its taps in each session and
+    /// its verify commits from the session's own record: its requests take turns, one round each,
+    /// with the prompts' chunks between rounds.
     fn batchable(&self) -> bool {
-        self.dflash.is_some()
+        self.dflash.is_some() || self.dspine2
     }
 
     /// The worker: admits queued requests to free lanes (prefilling them) and runs speculative
@@ -4270,7 +4276,7 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    /// A DSpine2 request's round (one request at a time; see `batchable`): drafts 7 tokens after
+    /// A DSpine2 request's round (requests take turns; see `batchable`): drafts 7 tokens after
     /// the pending one when the session holds the taps of its last row (else verifies it alone,
     /// which captures them), verifies, commits.
     fn dspine2_round(&self, st: &mut Lanes<B>, a: &mut Active<B>) -> Result<(), ApiError> {
