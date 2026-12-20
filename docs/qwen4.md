@@ -110,6 +110,10 @@ What moved it:
 - **Graphs.** Power-of-two KV buckets: one recording per 16-32K of context.
 - **`--draft-tau 0.3`.** Verifies only the drafts the drafter is confident of. It is off by default:
   on Qwen3.8-27B with DSpine it cost one CUA session 37% of its decode rate.
+- **`--dspine2-tau 0.5`** (default). With DSpine2, lanes that verify together each verify only
+  the leading drafts whose confidences multiply to at least 0.5; a lone lane verifies all 7 (its
+  verify costs the same for 1 or 8 rows). RTX 5090 Laptop, 2 clients: general prompts 154 -> 173
+  tok/s, CUA decode unchanged. `0` turns it off.
 
 ## Accuracy
 
