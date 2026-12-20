@@ -75,6 +75,7 @@ pub enum Op {
     SnakeBeta,
     SampleTo,
     RepetitionPenaltyIds,
+    KvGather,
 }
 
 impl Op {
@@ -147,6 +148,7 @@ impl Op {
         Op::SnakeBeta,
         Op::SampleTo,
         Op::RepetitionPenaltyIds,
+        Op::KvGather,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -219,6 +221,7 @@ impl Op {
             Op::SnakeBeta => "snake_beta",
             Op::SampleTo => "sample_to",
             Op::RepetitionPenaltyIds => "repetition_penalty_ids",
+            Op::KvGather => "kv_gather",
         }
     }
 }
