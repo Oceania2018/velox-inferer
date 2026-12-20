@@ -58,6 +58,8 @@ static inline unsigned velox_grid_1d(long long n, int block) {
 // A bump allocation of `bytes` from the scratch arena velox_cuda_scratch_reserve set aside at
 // startup, or null (no arena, or exhausted). Defined in shim.cu.
 VELOX_API void* velox_cuda_scratch_take(size_t bytes);
+// The calling thread's scratch bank (velox_cuda_set_scratch_bank), 0 by default. Defined in shim.cu.
+VELOX_API int velox_cuda_scratch_bank();
 
 // Logs a driver call that may allocate when it takes VELOX_SLOW_ALLOC_MS (default 500) or more, like
 // timed_alloc in lib.rs.
@@ -79,7 +81,9 @@ struct VeloxSlow {
 // Grow-only device scratch for one kernel family, one buffer per calling thread: each engine
 // thread queues on its own (per-thread default) stream, so two engines in one process (`serve
 // --asr-gguf`: the chat model and Qwen3-ASR) running the same kernel family at once must not share
-// it; within a thread engine work is serialized. Old buffers are never freed: a recorded CUDA
+// it; within a thread engine work is serialized, except graphs recorded under different scratch
+// banks (velox_cuda_set_scratch_bank), which may run at once on side streams
+// (velox_cuda_graph_launch_deferred): each bank has buffers of its own. Old buffers are never freed: a recorded CUDA
 // graph may still reference them, and geometric growth bounds the total. Growth draws on the
 // startup arena first: a cudaMalloc once the device is nearly full (the attention pool allocated)
 // took up to 11 s under WSL, mid-request.
@@ -89,9 +93,11 @@ struct VeloxScratch {
             void* ptr = nullptr;
             size_t cap = 0;
         };
-        // Keyed by the scratch object: every kernel family's static VeloxScratch has its own.
-        thread_local std::unordered_map<const VeloxScratch*, Mine> mine;
-        Mine& m = mine[this];
+        // Keyed by the scratch object (every kernel family's static VeloxScratch has its own) and
+        // the bank (below 16).
+        thread_local std::unordered_map<unsigned long long, Mine> mine;
+        Mine& m = mine[reinterpret_cast<unsigned long long>(this) * 16ull +
+                       static_cast<unsigned long long>(velox_cuda_scratch_bank() & 15)];
         if (bytes > m.cap) {
             size_t n = m.cap * 2 > bytes ? m.cap * 2 : bytes;
             if (n < (1u << 20)) n = 1u << 20;

@@ -521,6 +521,15 @@ VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
     return nullptr;
 }
 
+namespace {
+thread_local int g_scratch_bank = 0;
+}  // namespace
+
+// The calling thread's VeloxScratch bank (0..15): kernels launched (or recorded) under bank b use
+// buffers of their own, so graphs recorded under different banks may run concurrently.
+VELOX_API void velox_cuda_set_scratch_bank(int bank) { g_scratch_bank = bank & 15; }
+VELOX_API int velox_cuda_scratch_bank() { return g_scratch_bank; }
+
 // One staging ring ready for the next thread that stages (the engine worker starts after warm-up,
 // with a ring of its own).
 VELOX_API int velox_cuda_ring_ahead() {
@@ -767,6 +776,65 @@ VELOX_API int velox_cuda_graph_replay_launch(int slot) {
     std::lock_guard<std::mutex> lock(g_stage.mu);
     g_region = -1;
     return launch_slot(slot);
+}
+
+namespace {
+// Replays held for velox_cuda_graph_launch_deferred, and the side streams they run on.
+thread_local std::vector<int> g_deferred;
+thread_local std::vector<cudaStream_t> g_side;
+thread_local cudaEvent_t g_fork = nullptr;
+}  // namespace
+
+// Ends a replay of slot `slot` like velox_cuda_graph_replay_launch, but holds its launch for
+// velox_cuda_graph_launch_deferred.
+VELOX_API int velox_cuda_graph_replay_defer(int slot) {
+    if (slot < 0 || slot >= kGraphSlots || g_slots[slot].exec == nullptr) return VELOX_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> lock(g_stage.mu);
+    g_region = -1;
+    g_deferred.push_back(slot);
+    return 0;
+}
+
+// Launches the held replays. One runs on the default stream as usual; several run each on a side
+// stream of its own, at once: forked after all work queued so far and joined back before any later
+// work. The caller guarantees they are independent (disjoint buffers, distinct scratch banks).
+VELOX_API int velox_cuda_graph_launch_deferred() {
+    std::lock_guard<std::mutex> lock(g_stage.mu);
+    std::vector<int> slots;
+    slots.swap(g_deferred);
+    if (slots.empty()) return 0;
+    if (slots.size() == 1) return launch_slot(slots[0]);
+    if (g_fork == nullptr)
+        if (cudaError_t e = cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming)) return static_cast<int>(e);
+    while (g_side.size() < slots.size()) {
+        cudaStream_t st = nullptr;
+        if (cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) return static_cast<int>(e);
+        g_side.push_back(st);
+    }
+    if (cudaError_t e = cudaEventRecord(g_fork, cudaStreamPerThread)) return static_cast<int>(e);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        GraphSlot& s = g_slots[slots[i]];
+        if (s.exec == nullptr) return VELOX_ERR_UNSUPPORTED;
+        if (cudaError_t e = cudaStreamWaitEvent(g_side[i], g_fork, 0)) return static_cast<int>(e);
+        VeloxSlow slow("graph launch", 0);
+        if (cudaError_t e = cudaGraphLaunch(s.exec, g_side[i])) return static_cast<int>(e);
+        s.launched = true;
+        if (cudaError_t e = cudaEventRecord(s.done, g_side[i])) return static_cast<int>(e);
+    }
+    for (int slot : slots)
+        if (cudaError_t e = cudaStreamWaitEvent(cudaStreamPerThread, g_slots[slot].done, 0)) return static_cast<int>(e);
+    // WDDM batches submissions until something flushes them (see launch_slot).
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const cudaError_t q = cudaStreamQuery(g_side[i]);
+        if (q != cudaSuccess && q != cudaErrorNotReady) return static_cast<int>(q);
+    }
+    return 0;
+}
+
+// Forgets held replays without launching them (their host code failed).
+VELOX_API void velox_cuda_graph_drop_deferred() {
+    std::lock_guard<std::mutex> lock(g_stage.mu);
+    g_deferred.clear();
 }
 
 // Releases slot `slot`'s executable graph (after its last launch completes); its staging region
