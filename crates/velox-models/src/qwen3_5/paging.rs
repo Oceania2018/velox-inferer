@@ -615,7 +615,7 @@ impl<B: Backend> Session<B> {
     /// Streams the K/V rows of the first `attn` cache pairs (the attention layers) once they lie
     /// `window` rows behind (see [`KvStream`]): allocates their host copy (whole caches, pinned)
     /// and the staging chunks. Before any row is written. False (nothing changes) when the caches
-    /// are not paged or the window covers the capacity.
+    /// are not paged, or streaming would not shrink the pool a full-length context needs.
     pub(super) fn stream_enable(
         &mut self,
         b: &B,
@@ -633,6 +633,21 @@ impl<B: Backend> Session<B> {
             .take_while(|&i| self.chunk_rows(chunk, i).1 <= rows)
             .count();
         if movable == 0 {
+            return Ok(false);
+        }
+        // Only when it saves pool sets at full capacity (as kv_set_equiv counts them: indices
+        // settled behind window and step, plus a set of slack).
+        let per_set = 2 * self.kv.len();
+        let end = self.kv_sets_for(self.capacity);
+        let edge = rows.saturating_sub(lag + BACK_MARGIN_ROWS);
+        let settled = (0..movable)
+            .take_while(|&i| self.chunk_rows(chunk, i).1 <= edge)
+            .count()
+            .min(end);
+        let streamed = (settled * 2 * (self.kv.len() - attn) + (end - settled) * per_set)
+            .div_ceil(per_set)
+            + 1;
+        if settled == 0 || streamed >= end {
             return Ok(false);
         }
         let mut far = Vec::with_capacity(attn);
