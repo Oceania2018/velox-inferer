@@ -29,7 +29,7 @@ pub use backend::{
     HcCombineShape, HcPreShape, Im2colShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape,
     NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PoolShape, PrevGateShape, QkvRopeShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
-    RowGateShape, StoreRowsShape, VitLayer, VitRope, VitShape, WeightView, GRAPH_KV_BUCKET,
+    RowGateShape, KvGatherShape, StoreRowsShape, VitLayer, VitRope, VitShape, WeightView, GRAPH_KV_BUCKET,
     GRAPH_STATIC,
 };
 pub use error::{device_lost, mark_device_lost, Error, Result};

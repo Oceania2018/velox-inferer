@@ -1617,6 +1617,74 @@ VELOX_API int velox_portable_attention_ranges_kvq(const float* q, const unsigned
     }
 }
 
+// ---- kv_gather: the rows a QSA selection names, copied into a compact K/V pair ----
+
+namespace {
+
+// One warp per selection entry: its K row then its V row as `words` words each (16-byte words
+// when the row width and every base allow, else 4-byte ones). Rows below `split` come from the far
+// pair (streamed KV: pinned host memory, PCIe reads); the 32 lanes keep a whole row's words in
+// flight at once.
+template <typename W>
+__global__ void kv_gather_kernel(const W* __restrict__ k, const W* __restrict__ v, const W* __restrict__ kf,
+                                 const W* __restrict__ vf, const int* __restrict__ sel, W* __restrict__ ko,
+                                 W* __restrict__ vo, int* __restrict__ so, long long n, int words, long long split,
+                                 const long long* __restrict__ pp) {
+    if (pp != nullptr) {
+        k = reinterpret_cast<const W*>(pp[0]);
+        v = reinterpret_cast<const W*>(pp[1]);
+        kf = reinterpret_cast<const W*>(pp[2]);
+        vf = reinterpret_cast<const W*>(pp[3]);
+        split = pp[4];
+    }
+    const long long i = static_cast<long long>(blockIdx.x) * (blockDim.x / VELOX_WARP) + threadIdx.x / VELOX_WARP;
+    if (i >= n) return;
+    const int lane = threadIdx.x % VELOX_WARP;
+    const int p = sel[i];
+    if (lane == 0) so[i] = p < 0 ? p : static_cast<int>(i);
+    if (p < 0) return;
+    const bool far = p < split;
+    const W* ks = (far ? kf : k) + static_cast<long long>(p) * words;
+    const W* vs = (far ? vf : v) + static_cast<long long>(p) * words;
+    W* kd = ko + i * words;
+    W* vd = vo + i * words;
+    for (int w = lane; w < 2 * words; w += VELOX_WARP) {
+        if (w < words)
+            kd[w] = ks[w];
+        else
+            vd[w - words] = vs[w - words];
+    }
+}
+
+constexpr int kGatherWarps = 8;
+
+template <typename W>
+int kv_gather_launch(const void* k, const void* v, const void* kf, const void* vf, const float* sel, void* ko,
+                     void* vo, float* so, long long n, int words, long long split, const long long* params) {
+    const long long grid = (n + kGatherWarps - 1) / kGatherWarps;
+    if (grid > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
+    kv_gather_kernel<W><<<static_cast<unsigned>(grid), kGatherWarps * VELOX_WARP>>>(
+        static_cast<const W*>(k), static_cast<const W*>(v), static_cast<const W*>(kf), static_cast<const W*>(vf),
+        reinterpret_cast<const int*>(sel), static_cast<W*>(ko), static_cast<W*>(vo), reinterpret_cast<int*>(so), n,
+        words, split, params);
+    return velox_launch_status();
+}
+
+}  // namespace
+
+// Rows of `row_slots` f32 slots. params: null, or device [k, v, k_far, v_far, split] staged by a
+// graph step. `wide`: the caller checked every base (here and in each replay) is 16-byte aligned
+// and row_slots a multiple of 4.
+VELOX_API int velox_portable_kv_gather(const void* k, const void* v, const void* k_far, const void* v_far,
+                                       const float* sel, void* k_out, void* v_out, float* sel_out, long long n,
+                                       int row_slots, long long split, int wide, const long long* params) {
+    if (n <= 0) return 0;
+    if (wide)
+        return kv_gather_launch<uint4>(k, v, k_far, v_far, sel, k_out, v_out, sel_out, n, row_slots / 4, split,
+                                       params);
+    return kv_gather_launch<float>(k, v, k_far, v_far, sel, k_out, v_out, sel_out, n, row_slots, split, params);
+}
+
 // ---- DSpine2's prefix read: sparse attention over a position list, with its log-sum-exp ----
 // The grouped sparse kernel's split partials ([m, l, acc] per (token, head, split)) merged into the
 // output (back through the Hadamard transform when V rows are rotated) and lse = m + log(l) of the
