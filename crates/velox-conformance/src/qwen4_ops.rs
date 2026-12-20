@@ -113,7 +113,9 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
     // Streamed KV: selected rows gathered into a compact pair, rows below the split from a far
     // pair in pinned host memory (or on the device). Qwen4-35B-A3B NVFP4 rows (72 slots: 16-byte
     // words) at decode and verify widths, with the split below, inside and above the selection;
-    // an odd row (4-byte words); then a graph step replayed on another session and split.
+    // an odd row (4-byte words); then a graph step replayed on another session and split. On
+    // their own seed, so the cases after them keep their data.
+    let rng = std::mem::replace(&mut s.rng, velox_core::rng::Rng::new(0x6a7e));
     for (tokens, sel_len, row_slots, rows, split, host) in [
         (1, 2051, 72, 30000, 0, true),
         (1, 2051, 72, 30000, 21000, true),
@@ -131,6 +133,7 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
         }, host)?;
     }
     s.kv_gather_graph_replay()?;
+    s.rng = rng;
     // Fused hyper-connection pre-mix: the Qwen4-35B-A3B shape (4 streams of 2048, rank 256, FP8
     // down / up, bf16 inject) at decode and verify widths; odd shapes and formats on views inside
     // larger parents (ragged row groups, 5 streams, no inject); a dim (48) and a width (20 rows)
