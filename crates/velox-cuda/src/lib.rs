@@ -86,6 +86,10 @@ mod ffi {
         pub fn velox_cuda_graph_replay_begin(slot: i32) -> i32;
         pub fn velox_cuda_graph_replay_launch(slot: i32) -> i32;
         pub fn velox_cuda_graph_abort() -> i32;
+        pub fn velox_cuda_graph_replay_defer(slot: i32) -> i32;
+        pub fn velox_cuda_graph_launch_deferred() -> i32;
+        pub fn velox_cuda_graph_drop_deferred();
+        pub fn velox_cuda_set_scratch_bank(bank: i32);
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
@@ -2385,6 +2389,8 @@ thread_local! {
     static GRAPH_MODE: std::cell::Cell<GraphMode> = const { std::cell::Cell::new(GraphMode::None) };
     /// The step being recorded or replayed: its key, current segment and that segment's slot.
     static GRAPH_SEG: std::cell::Cell<(u64, u64, i32)> = const { std::cell::Cell::new((0, 0, -1)) };
+    /// Inside `graph_group`: replays are held and launched together at its end.
+    static GRAPH_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn graph_mode() -> GraphMode {
@@ -2938,6 +2944,19 @@ impl Backend for CudaBackend {
             // Nested steps run inside the enclosing recording.
             return f();
         }
+        let defer = GRAPH_DEFER.with(std::cell::Cell::get);
+        if defer {
+            // Only replays are held: anything else (an eager run, a recording, which may release
+            // slots) first launches what is held.
+            let held_ok = graphs
+                .lock()
+                .map_err(|_| Error::Backend("graph keys poisoned".into()))
+                .map(|g| g.recorded.contains(&key) && g.slots.contains_key(&key))?;
+            if !held_ok {
+                // SAFETY: plain launch of held replays on this thread.
+                status(unsafe { ffi::velox_cuda_graph_launch_deferred() }, "graph launch")?;
+            }
+        }
         // The first run of a key is eager: lazy allocations and caches settle outside capture.
         let (slot, replay) = {
             let mut g = graphs
@@ -2990,7 +3009,11 @@ impl Backend for CudaBackend {
         let slot = GRAPH_SEG.with(std::cell::Cell::get).2;
         // SAFETY: slot is in the shim's range and its graph was begun above.
         let launched = unsafe {
-            if replay {
+            if replay && defer {
+                // Earlier segments (if any) went out on the stream already; the held one forks
+                // after them.
+                ffi::velox_cuda_graph_replay_defer(slot)
+            } else if replay {
                 ffi::velox_cuda_graph_replay_launch(slot)
             } else {
                 ffi::velox_cuda_graph_end_launch(slot)
@@ -3048,6 +3071,27 @@ impl Backend for CudaBackend {
         };
         GRAPH_SEG.with(|c| c.set((key, seg + 1, next)));
         r
+    }
+
+    fn graph_group(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        if self.graphs.is_none() || graph_mode() != GraphMode::None || GRAPH_DEFER.with(std::cell::Cell::get) {
+            return f();
+        }
+        GRAPH_DEFER.with(|c| c.set(true));
+        let r = f();
+        GRAPH_DEFER.with(|c| c.set(false));
+        if let Err(e) = r {
+            // SAFETY: clears this thread's held replays.
+            unsafe { ffi::velox_cuda_graph_drop_deferred() };
+            return Err(e);
+        }
+        // SAFETY: launches this thread's held replays (each on a side stream when several).
+        status(unsafe { ffi::velox_cuda_graph_launch_deferred() }, "graph launch")
+    }
+
+    fn scratch_lane(&self, lane: usize) {
+        // SAFETY: sets a thread-local index.
+        unsafe { ffi::velox_cuda_set_scratch_bank((lane & 15) as i32) };
     }
 
     fn set_graph_budget(&self, bytes: usize) {

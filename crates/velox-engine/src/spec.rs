@@ -524,6 +524,8 @@ pub enum Drafter<B: Backend> {
 pub struct DSpine2Drafter<B: Backend> {
     pub model: std::sync::Arc<Dsp2Model<B>>,
     pub ws: Dsp2Ws<B>,
+    /// A step queued by `Dsp2Model::launch` and not yet read back.
+    pub launched: bool,
 }
 
 impl<B: Backend> DSpine2Drafter<B> {
@@ -536,7 +538,11 @@ impl<B: Backend> DSpine2Drafter<B> {
     ) -> Result<Self> {
         let ws = model.workspace(b, target)?;
         target.dspine2_attach(b, s)?;
-        Ok(DSpine2Drafter { model, ws })
+        Ok(DSpine2Drafter {
+            model,
+            ws,
+            launched: false,
+        })
     }
 }
 
