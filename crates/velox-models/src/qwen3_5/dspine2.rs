@@ -609,11 +609,29 @@ impl<B: Backend> Dsp2Model<B> {
         ws: &mut Dsp2Ws<B>,
         anchor: u32,
     ) -> Result<Vec<u32>> {
-        let Some(c) = s.dsp2.as_deref() else {
+        if !self.launch(b, target, s, ws, anchor)? {
             return Ok(Vec::new());
+        }
+        self.read(b, ws)
+    }
+
+    /// Queues the drafting of [`Self::draft`] without reading it back ([`Self::read`]); false
+    /// when there is nothing to draft. Sessions' drafts touch only their own state and `ws`, and
+    /// each records under a scratch lane of its own (by session id), so several may run in one
+    /// [`Backend::graph_group`].
+    pub fn launch(
+        &self,
+        b: &B,
+        target: &Qwen35Text<B>,
+        s: &Session<B>,
+        ws: &mut Dsp2Ws<B>,
+        anchor: u32,
+    ) -> Result<bool> {
+        let Some(c) = s.dsp2.as_deref() else {
+            return Ok(false);
         };
         if c.ready != Some(s.pos) || s.pos == 0 {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let mut meta = [0f32; META];
         meta[0] = bits((s.pos as i64 + s.rope_delta) as i32);
@@ -628,10 +646,20 @@ impl<B: Backend> Dsp2Model<B> {
             // The prefix read gathers host rows: a path of its own.
             key |= GRAPH_STREAMED;
         }
-        b.graph(key, &mut || {
+        // Lanes 1..16 by session id (lane 0 is everything else's): sessions are few and their ids
+        // small, so the drafts of one group get distinct lanes.
+        b.scratch_lane(1 + (s.id as usize) % 15);
+        let r = b.graph(key, &mut || {
             b.write_at(&mut ws.meta, 0, &meta)?;
             self.step(b, target, s, c, ws)
-        })?;
+        });
+        b.scratch_lane(0);
+        r?;
+        Ok(true)
+    }
+
+    /// The drafts [`Self::launch`] queued.
+    pub fn read(&self, b: &B, ws: &Dsp2Ws<B>) -> Result<Vec<u32>> {
         let mut out = vec![0f32; META];
         b.download(&ws.meta, &mut out)?;
         Ok(out[TOKS + 1..TOKS + 1 + DRAFTS]
