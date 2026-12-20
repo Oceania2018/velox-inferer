@@ -463,6 +463,10 @@ pub fn elastic_head_rows() -> usize {
 /// attention (Qwen4's QSA) still attends densely.
 const WARM_SHORT: usize = 64;
 
+/// Drafts a DSpine2 lane verifying with others keeps when its confidence cut leaves this many or
+/// fewer (else all `DSPINE2_DRAFTS`).
+const DSPINE2_BATCH_SHORT: usize = 3;
+
 /// Prefill snapshots by storage: a device checkpoint, a pinned state the store had ready, or
 /// one pinned on the request path (logged with device memory).
 static SNAPS_DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -2906,6 +2910,46 @@ impl<B: Backend> Core<B> {
                         t.elapsed().as_secs_f64()
                     );
                 }
+                // Two lanes verifying together: one pass per pair of window lengths (a lane's
+                // first round has no drafts; the cut leaves 3 or 7). Other pairs of lanes take
+                // these graphs over when they first verify together (`VELOX_GRAPH_REUSE`).
+                if lanes.len() < 2 {
+                    continue;
+                }
+                let t = Instant::now();
+                let (full, short) = (longest, DSPINE2_BATCH_SHORT + 1);
+                let mut pairs = vec![(full, full), (1, full), (full, 1)];
+                if self.cfg.dspine2_tau > 0.0 {
+                    pairs.extend([(short, full), (full, short), (short, short)]);
+                }
+                let pos = [lanes[0].session.pos, lanes[1].session.pos];
+                let window = [0u32; VERIFY_MAX];
+                for (m0, m1) in pairs {
+                    for _ in 0..2 {
+                        let (first, rest) = lanes.split_at_mut(1);
+                        let (s0, s1) = (&mut first[0].session, &mut rest[0].session);
+                        s0.pos = pos[0];
+                        s1.pos = pos[1];
+                        let mut sessions = [s0, s1];
+                        model.verify_sessions(
+                            b,
+                            &mut sessions,
+                            ws,
+                            &[&window[..m0], &window[..m1]],
+                            CANDIDATES,
+                            limit,
+                        )?;
+                        let [s0, s1] = sessions;
+                        model.commit(b, s0, ws, m0)?;
+                        model.commit(b, s1, ws, m1)?;
+                    }
+                }
+                b.synchronize()?;
+                eprintln!(
+                    "warm-up: DSpine2 lanes 0 and 1 together at {} over the pool in {:.1} s",
+                    pos[0],
+                    t.elapsed().as_secs_f64()
+                );
             }
             Ok(())
         })();
@@ -4521,7 +4565,17 @@ impl<B: Backend> Core<B> {
                     self.cfg.dspine2_solo_tau
                 };
                 if tau > 0.0 {
-                    drafts.truncate(spec::confident_len(&conf, tau));
+                    let mut n = spec::confident_len(&conf, tau);
+                    if batched {
+                        // Two widths only: a pair of lanes then verifies in one of 4 recorded
+                        // shapes (`warm_dspine2`), where any cut length made up to 64.
+                        n = if n <= DSPINE2_BATCH_SHORT {
+                            DSPINE2_BATCH_SHORT
+                        } else {
+                            DSPINE2_DRAFTS
+                        };
+                    }
+                    drafts.truncate(n);
                 }
                 (drafts, None)
             }
