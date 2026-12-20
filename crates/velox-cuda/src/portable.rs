@@ -9,7 +9,7 @@ use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
-    Im2colShape, KvStoreShape, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
+    Im2colShape, KvGatherShape, KvStoreShape, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
     PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape,
     RopeShape, RowGateShape, StoreRowsShape, WeightView,
 };
@@ -2888,6 +2888,22 @@ extern "C" {
         params: *const i64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn velox_portable_kv_gather(
+        k: *const c_void,
+        v: *const c_void,
+        k_far: *const c_void,
+        v_far: *const c_void,
+        sel: *const f32,
+        k_out: *mut c_void,
+        v_out: *mut c_void,
+        sel_out: *mut f32,
+        n: i64,
+        row_slots: i32,
+        split: i64,
+        wide: i32,
+        params: *const i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn velox_portable_store_rows_bf16(
         src: *const f32,
         dst: *mut c_void,
@@ -3602,6 +3618,85 @@ pub fn store_rows_bf16(src: &CudaBuffer, dst: &mut CudaBuffer, s: StoreRowsShape
             )
         },
         "portable store_rows_bf16",
+    )
+}
+
+/// See `Backend::kv_gather`. Rows a multiple of 16 bytes move as 16-byte words, which needs every
+/// base 16-byte aligned (allocations are; a misaligned one is refused rather than read slowly).
+#[allow(clippy::too_many_arguments)]
+pub fn kv_gather(
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    k_far: &CudaBuffer,
+    v_far: &CudaBuffer,
+    sel: &CudaBuffer,
+    k_out: &mut CudaBuffer,
+    v_out: &mut CudaBuffer,
+    sel_out: &mut CudaBuffer,
+    s: KvGatherShape,
+) -> Result<()> {
+    check::kv_gather(
+        k.len(),
+        v.len(),
+        k_far.len(),
+        v_far.len(),
+        sel.len(),
+        k_out.len(),
+        v_out.len(),
+        sel_out.len(),
+        &s,
+    )?;
+    to_i32("kv_gather rows", s.rows)?;
+    let row_slots = to_i32("kv_gather row_slots", s.row_slots)?;
+    let wide = s.row_slots.is_multiple_of(4);
+    if wide {
+        let bases = [
+            k.as_ptr() as usize,
+            v.as_ptr() as usize,
+            k_far.as_ptr() as usize,
+            v_far.as_ptr() as usize,
+            k_out.as_ptr() as usize,
+            v_out.as_ptr() as usize,
+        ];
+        if bases.iter().any(|p| !p.is_multiple_of(16)) {
+            return Err(Error::Unsupported(
+                "kv_gather: a buffer is not 16-byte aligned".into(),
+            ));
+        }
+    }
+    // Graph steps stage the caches, the far pair and the split: a recording serves any session
+    // and position.
+    let Some(params) = graph_params(&[
+        k.as_ptr() as i64,
+        v.as_ptr() as i64,
+        k_far.as_ptr() as i64,
+        v_far.as_ptr() as i64,
+        s.split as i64,
+    ])?
+    else {
+        return Ok(());
+    };
+    // SAFETY: extents validated above; selected rows lie below `rows` (the caller's contract, as
+    // for attention_sparse), and rows below `split` within the far pair.
+    status(
+        unsafe {
+            velox_portable_kv_gather(
+                k.as_ptr().cast(),
+                v.as_ptr().cast(),
+                k_far.as_ptr().cast(),
+                v_far.as_ptr().cast(),
+                sel.as_ptr(),
+                k_out.as_mut_ptr().cast(),
+                v_out.as_mut_ptr().cast(),
+                sel_out.as_mut_ptr(),
+                s.out_rows() as i64,
+                row_slots,
+                s.split as i64,
+                wide as i32,
+                params,
+            )
+        },
+        "portable kv_gather",
     )
 }
 
