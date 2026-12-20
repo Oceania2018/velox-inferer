@@ -18,12 +18,12 @@
 
 use velox_core::backend::Copy2dShape;
 use velox_core::dspine2::{Dsp2Op, Ew, Rows};
-use velox_core::{Backend, Error, NormKind, Result, WeightView};
+use velox_core::{Backend, Error, KvGatherShape, NormKind, Result, WeightView};
 use velox_weights::Artifact;
 
 use super::hf::dspine2::{GDN_INBLOCK, H, HOPS, LAYERS};
 use super::weights::Loader;
-use super::{Mixer, Qwen35Text, Session, WDesc, VERIFY_MAX};
+use super::{Mixer, Qwen35Text, Session, WDesc, GRAPH_STREAMED, VERIFY_MAX};
 
 /// Proposals per step (the anchor is row 0 of the 8-token window).
 pub const DRAFTS: usize = 7;
@@ -217,6 +217,9 @@ pub struct Dsp2Ws<B: Backend> {
     kn: B::Buffer,
     sel: B::Buffer,
     sel_len: usize,
+    /// Streamed target K/V: the selected rows gathered into a compact pair, the entries' new
+    /// indices, and those replicated per row (allocated on the first streamed step).
+    gather: Option<[B::Buffer; 4]>,
     o_pre: B::Buffer,
     lse: B::Buffer,
     part: B::Buffer,
@@ -529,6 +532,7 @@ impl<B: Backend> Dsp2Model<B> {
             kn: a(ROWS * 2 * 256)?,
             sel: a(ROWS * sel_len)?,
             sel_len,
+            gather: None,
             o_pre: a(ROWS * 16 * 256)?,
             lse: a(ROWS * 16)?,
             part: a(ROWS * 16 * SPLITS * 258)?,
@@ -619,7 +623,11 @@ impl<B: Backend> Dsp2Model<B> {
         meta[TOKS] = f32::from_bits(anchor);
         // Static: every value that changes between steps comes through `meta` (staged by
         // `write_at`); the caches and states bound are the session's own (its id is in the key).
-        let key = velox_core::GRAPH_STATIC | GRAPH_DSPINE2 | (s.id & 0xffff) << 40;
+        let mut key = velox_core::GRAPH_STATIC | GRAPH_DSPINE2 | (s.id & 0xffff) << 40;
+        if s.kv_streamed() {
+            // The prefix read gathers host rows: a path of its own.
+            key |= GRAPH_STREAMED;
+        }
         b.graph(key, &mut || {
             b.write_at(&mut ws.meta, 0, &meta)?;
             self.step(b, target, s, c, ws)
@@ -855,12 +863,40 @@ impl<B: Backend> Dsp2Model<B> {
                 rows: r,
                 local: LOCAL,
             })?;
-            let (kc, vc) = &s.kv[attn[li]];
+            let (mut kc, mut vc) = (&s.kv[attn[li]].0, &s.kv[attn[li]].1);
+            let mut sel = &ws.sel;
+            if let Some(st) = s.stream().filter(|_| s.kv_streamed()) {
+                // Rows below the split live in host memory (the device range holds staging): one
+                // gather (every row reads the same positions), its indices copied to each row.
+                let len = ws.sel_len;
+                if ws.gather.is_none() {
+                    ws.gather = Some([
+                        b.alloc(len * s.kv_row)?,
+                        b.alloc(len * s.kv_row)?,
+                        b.alloc(len)?,
+                        b.alloc(ROWS * len)?,
+                    ]);
+                }
+                let (fk, fv) = &st.far[attn[li]];
+                let [kg, vg, sg, sr] = ws.gather.as_mut().expect("allocated above");
+                let shape = KvGatherShape {
+                    tokens: 1,
+                    sel_len: len,
+                    row_slots: s.kv_row,
+                    rows: s.capacity,
+                    split: st.split,
+                };
+                b.kv_gather(kc, vc, fk, fv, &ws.sel, kg, vg, sg, shape)?;
+                for row in 0..r {
+                    b.copy(sg, 0, sr, row * len, len)?;
+                }
+                (kc, vc, sel) = (&*kg, &*vg, &*sr);
+            }
             ops(Dsp2Op::Prefix {
                 q: &ws.qn,
                 k: kc,
                 v: vc,
-                sel: &ws.sel,
+                sel,
                 sel_len: ws.sel_len,
                 out: &mut ws.o_pre,
                 lse: &mut ws.lse,
