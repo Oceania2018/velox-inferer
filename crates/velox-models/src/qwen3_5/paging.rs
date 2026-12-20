@@ -181,6 +181,8 @@ fn take_chunks<B: Backend>(
         other => {
             if let Some((_, p)) = other {
                 p.overflow.fetch_add(1, Ordering::Relaxed);
+                let free = p.free.lock().map_or(0, |f| f.len());
+                eprintln!("[kv] attention pool short: {n} chunks wanted, {free} free; allocating");
             }
             let c = (0..n)
                 .map(|_| b.alloc_chunk())
@@ -843,6 +845,19 @@ impl<B: Backend> Session<B> {
         if back == 0 {
             st.split = 0;
         }
+        Ok(())
+    }
+
+    /// A request resumes this session at row `keep` (rows from there on are rewritten): for a
+    /// streamed session, [`Self::stream_keep`] and every chunk wholly past `keep` back to the
+    /// pool, as the pool holds the window's K/V, not the last request's rows as well. Nothing
+    /// for other sessions (their rows past the prompt are trimmed later, as before).
+    pub fn stream_resume(&mut self, b: &B, keep: usize) -> Result<()> {
+        if self.stream().is_none() {
+            return Ok(());
+        }
+        self.stream_keep(b, keep)?;
+        self.trim_kv(b, keep)?;
         Ok(())
     }
 

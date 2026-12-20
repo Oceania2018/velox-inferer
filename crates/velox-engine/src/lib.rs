@@ -4548,9 +4548,9 @@ impl<B: Backend> Core<B> {
         // it can come from a state.
         let limit = keys.len() - usize::from(!whole);
         let shared = common_prefix(&lane.keys, keys);
-        // Streamed caches: K/V rows past the shared prefix come back from host memory before
-        // anything resumes or restores there.
-        lane.session.stream_keep(&self.b, shared)?;
+        // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
+        // rest goes back to the pool, before anything resumes or restores there.
+        lane.session.stream_resume(&self.b, shared)?;
         let target = shared.min(limit);
         let live = lane.session.pos == lane.keys.len() && lane.keys.len() <= target;
         let best = lane
