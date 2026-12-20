@@ -303,7 +303,8 @@ pub enum Dsp2Op<'a, Buf> {
         dim: usize,
         eps: f32,
     },
-    /// `out[off] = cand[cand_off + argmax(scores[..n])]` (id bits).
+    /// `out[off] = cand[cand_off + argmax(scores[..n])]` (id bits); with `p_off`, also
+    /// `out[p_off]` = the pick's softmax probability over `scores[..n]` (its confidence).
     ArgmaxId {
         scores: &'a Buf,
         cand: &'a Buf,
@@ -311,5 +312,6 @@ pub enum Dsp2Op<'a, Buf> {
         n: usize,
         out: &'a mut Buf,
         out_off: usize,
+        p_off: Option<usize>,
     },
 }

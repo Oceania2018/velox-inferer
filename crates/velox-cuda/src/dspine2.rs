@@ -276,6 +276,7 @@ extern "C" {
         n: i32,
         out: *mut f32,
         ooff: i32,
+        poff: i32,
     ) -> i32;
 }
 
@@ -979,8 +980,12 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             n,
             out,
             out_off,
+            p_off,
         } => {
             need(out, out_off + 1, "argmax_id out")?;
+            if let Some(p) = p_off {
+                need(out, p + 1, "argmax_id p")?;
+            }
             need(cand, cand_off + n, "argmax_id cand")?;
             let code = unsafe {
                 velox_dspine2_argmax_id(
@@ -989,6 +994,7 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
                     i(n),
                     out.as_mut_ptr(),
                     i(out_off),
+                    p_off.map_or(-1, i),
                 )
             };
             (code, "argmax_id")
