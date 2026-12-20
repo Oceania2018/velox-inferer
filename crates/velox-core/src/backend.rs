@@ -3703,6 +3703,12 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: BlockAttnShape,
     ) -> Result<()>;
+    /// One of the DSpine2 drafter's fused pieces; see [`crate::dspine2::Dsp2Op`]. Device backends
+    /// only.
+    fn dspine2(&self, op: crate::dspine2::Dsp2Op<'_, Self::Buffer>) -> Result<()> {
+        let _ = op;
+        Err(Error::Unsupported("dspine2".into()))
+    }
     /// DSpine's gated message from each row's predecessor; see [`PrevGateShape`].
     fn prev_gate(
         &self,
