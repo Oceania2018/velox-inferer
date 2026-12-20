@@ -118,12 +118,12 @@ pub struct FileEntry {
 
 /// Components an artifact may hold without a `text` component: block drafters loaded next to
 /// their target's artifact.
-pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine"];
+pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2"];
 
 /// Components served next to a chat model from an artifact of their own (`velox import-dspine`,
 /// `velox import-fgclip2`, `velox import-qwen3-embedding`, `velox import-qwen3-vl-reranker`): an
 /// artifact holding only these needs no `text` component.
-pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "fgclip2", "qwen3_embed", "qwen3_vl_rerank"];
+pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2", "fgclip2", "qwen3_embed", "qwen3_vl_rerank"];
 
 pub struct Artifact {
     pub path: PathBuf,
