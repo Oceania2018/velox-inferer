@@ -3197,6 +3197,27 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(out)
     }
 
+    /// [`Self::verify_batch`] of a Qwen4 model, which needs no batch workspace (every session
+    /// keeps its own verify record): windows that fit one pass together share it. Each session is
+    /// then committed with [`Self::commit`].
+    pub fn verify_sessions(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
+        if self.cfg.qwen4.is_none() || sessions.len() != windows.len() {
+            return Err(Error::Unsupported(
+                "verify_sessions: Qwen4 models, one window per session".into(),
+            ));
+        }
+        self.expert_tick(b, ws, windows.iter().map(|w| w.len()).sum())?;
+        self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, 0)
+    }
+
     /// [`Self::commit`] for a session verified in a batch (replaying from `bw`).
     pub fn commit_batched(
         &self,

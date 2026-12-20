@@ -2800,8 +2800,8 @@ impl<B: Backend> Core<B> {
 
     /// MTP and plain decoding keep per-step rows in the shared workspace between rounds, so only
     /// DFlash and DSpine2 requests decode side by side. DSpine2 keeps its taps in each session and
-    /// its verify commits from the session's own record: its requests take turns, one round each,
-    /// with the prompts' chunks between rounds.
+    /// its verify commits from the session's own record: its requests draft one by one and verify
+    /// together (`dspine2_batch_round`), with the prompts' chunks between rounds.
     fn batchable(&self) -> bool {
         self.dflash.is_some() || self.dspine2
     }
@@ -3869,7 +3869,19 @@ impl<B: Backend> Core<B> {
         } else if let Some(&i) = dflash.first() {
             self.dflash_round(st, &mut active[i])?;
         }
-        for &i in live.iter().filter(|i| !dflash.contains(i)) {
+        // DSpine2 requests verify together: one forward pass for the windows that fit it.
+        let dspine2: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&i| matches!(st.lanes[active[i].lane].drafter, Some(Drafter::DSpine2(_))))
+            .collect();
+        if dspine2.len() > 1 {
+            self.dspine2_batch_round(st, active, &dspine2)?;
+        }
+        for &i in live
+            .iter()
+            .filter(|i| !dflash.contains(i) && !(dspine2.len() > 1 && dspine2.contains(i)))
+        {
             match st.lanes[active[i].lane].drafter {
                 Some(Drafter::Mtp(_)) => self.mtp_round(st, &mut active[i])?,
                 Some(Drafter::DSpine2(_)) => self.dspine2_round(st, &mut active[i])?,
@@ -4299,32 +4311,33 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    /// A DSpine2 request's round (requests take turns; see `batchable`): drafts 7 tokens after
-    /// the pending one when the session holds the taps of its last row (else verifies it alone,
-    /// which captures them), verifies, commits.
-    fn dspine2_round(&self, st: &mut Lanes<B>, a: &mut Active<B>) -> Result<(), ApiError> {
-        let Lanes { ws, lanes, .. } = st;
-        let lane = &mut lanes[a.lane];
+    /// `VELOX_DSPINE2_TIMING`: DSpine2 rounds log their draft and verify times (synchronizes).
+    fn dspine2_timing() -> bool {
+        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TIMING.get_or_init(|| std::env::var_os("VELOX_DSPINE2_TIMING").is_some())
+    }
+
+    /// The window a DSpine2 request verifies next: the pending token, then (as DFlash's round)
+    /// the context's own continuation when a long enough suffix matches (one-hot proposals: exact
+    /// speculative sampling), else 7 DSpine2 drafts. Returns it with the proposals (lookups only)
+    /// and whether it was a lookup.
+    #[allow(clippy::type_complexity)]
+    fn dspine2_window(
+        &self,
+        lane: &mut Lane<B>,
+        a: &Active<B>,
+    ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
         let limit = self.fe.public_vocab;
-        let (b, model) = (&self.b, &self.model);
         let Lane {
             session,
             keys,
             drafter,
-            spec_stats,
-            lookup_stats: lane_lookup,
             ..
         } = lane;
         let Some(Drafter::DSpine2(d)) = drafter.as_mut() else {
             unreachable!("caller checked");
         };
         let d = &mut **d;
-        // `VELOX_DSPINE2_TIMING`: each round logs its draft and verify times (synchronizes).
-        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let timing = *TIMING.get_or_init(|| std::env::var_os("VELOX_DSPINE2_TIMING").is_some());
-        let t0 = std::time::Instant::now();
-        // As DFlash's round: a long enough suffix match verifies the context's own continuation
-        // (one-hot proposals: exact speculative sampling), else DSpine2 drafts.
         let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
             .min(a.job.max_tokens.saturating_sub(a.out.len()))
             .min(session.capacity.saturating_sub(session.pos + 1));
@@ -4332,45 +4345,147 @@ impl<B: Backend> Core<B> {
             .then(|| lookup_draft(keys, a.c, lookup_min(), room, limit))
             .flatten();
         let lookup = copied.is_some();
-        let (drafts, qs): (Vec<u32>, Option<Vec<Vec<(u32, f32)>>>) = match copied {
+        let (drafts, qs) = match copied {
             Some(drafts) => {
                 let qs = drafts.iter().map(|&t| vec![(t, 1.0)]).collect();
                 (drafts, Some(qs))
             }
             None => (
-                d.model.draft(b, model, session, &mut d.ws, a.c).map_err(core)?,
+                d.model
+                    .draft(&self.b, &self.model, session, &mut d.ws, a.c)
+                    .map_err(core)?,
                 None,
             ),
         };
-        let t1 = t0.elapsed().as_secs_f64() * 1e3;
         let mut window = vec![a.c];
         window.extend(drafts.into_iter().take(a.job.max_tokens - a.out.len()));
-        let rows = model
-            .verify(b, session, ws, &window, CANDIDATES, limit)
-            .map_err(core)?;
-        let (keep, next) = self.accept(a, &window, &rows, qs.as_ref());
+        Ok((window, qs, lookup))
+    }
+
+    /// Accepts a verified DSpine2 window, counts it and commits the kept prefix (which moves the
+    /// session's taps to its last row). Returns the kept length.
+    #[allow(clippy::too_many_arguments)]
+    fn dspine2_commit(
+        &self,
+        lane: &mut Lane<B>,
+        ws: &mut Workspace<B>,
+        a: &mut Active<B>,
+        window: &[u32],
+        rows: &[Vec<(u32, f32)>],
+        qs: Option<&Vec<Vec<(u32, f32)>>>,
+        lookup: bool,
+    ) -> Result<usize, ApiError> {
+        let (keep, next) = self.accept(a, window, rows, qs);
         if window.len() > 1 {
-            spec_stats.0 += 1;
-            spec_stats.1 += window.len() - 1;
-            spec_stats.2 += keep - 1;
+            lane.spec_stats.0 += 1;
+            lane.spec_stats.1 += window.len() - 1;
+            lane.spec_stats.2 += keep - 1;
             if lookup {
-                lane_lookup.0 += 1;
-                lane_lookup.1 += window.len() - 1;
-                lane_lookup.2 += keep - 1;
+                lane.lookup_stats.0 += 1;
+                lane.lookup_stats.1 += window.len() - 1;
+                lane.lookup_stats.2 += keep - 1;
             }
         }
-        model.commit(b, session, ws, keep).map_err(core)?;
-        keys.extend_from_slice(&window[..keep]);
+        self.model
+            .commit(&self.b, &mut lane.session, ws, keep)
+            .map_err(core)?;
+        lane.keys.extend_from_slice(&window[..keep]);
         if a.finish.is_none() {
             a.c = next.expect("a window ends with a sampled token");
         }
-        if timing {
-            b.synchronize().map_err(core)?;
+        Ok(keep)
+    }
+
+    /// A DSpine2 request's round on its own: drafts 7 tokens after the pending one when the
+    /// session holds the taps of its last row (else verifies it alone, which captures them),
+    /// verifies, commits.
+    fn dspine2_round(&self, st: &mut Lanes<B>, a: &mut Active<B>) -> Result<(), ApiError> {
+        let Lanes { ws, lanes, .. } = st;
+        let lane = &mut lanes[a.lane];
+        let t0 = std::time::Instant::now();
+        let (window, qs, lookup) = self.dspine2_window(lane, a)?;
+        let t1 = t0.elapsed().as_secs_f64() * 1e3;
+        let rows = self
+            .model
+            .verify(
+                &self.b,
+                &mut lane.session,
+                ws,
+                &window,
+                CANDIDATES,
+                self.fe.public_vocab,
+            )
+            .map_err(core)?;
+        let keep = self.dspine2_commit(lane, ws, a, &window, &rows, qs.as_ref(), lookup)?;
+        if Self::dspine2_timing() {
+            self.b.synchronize().map_err(core)?;
             let t2 = t0.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "[dspine2] draft {t1:.2} ms, verify+commit {:.2} ms, window {}, keep {keep}, lookup {lookup}",
                 t2 - t1,
                 window.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// The round of several DSpine2 requests (`idx`): each drafts, then their windows verify
+    /// together (`verify_sessions`: the windows that fit one forward pass share it, so the
+    /// weights are read once for all of them), then each commits.
+    fn dspine2_batch_round(
+        &self,
+        st: &mut Lanes<B>,
+        active: &mut [Active<B>],
+        idx: &[usize],
+    ) -> Result<(), ApiError> {
+        let Lanes { ws, lanes, .. } = st;
+        let t0 = std::time::Instant::now();
+        let mut windows = Vec::with_capacity(idx.len());
+        for &i in idx {
+            let a = &active[i];
+            windows.push(self.dspine2_window(&mut lanes[a.lane], a)?);
+        }
+        let t1 = t0.elapsed().as_secs_f64() * 1e3;
+        let rows = {
+            let mut slots: Vec<Option<&mut Lane<B>>> = lanes.iter_mut().map(Some).collect();
+            let mut sessions: Vec<&mut Session<B>> = idx
+                .iter()
+                .map(|&i| {
+                    &mut slots[active[i].lane]
+                        .take()
+                        .expect("one request per lane")
+                        .session
+                })
+                .collect();
+            let ids: Vec<&[u32]> = windows.iter().map(|(w, _, _)| &w[..]).collect();
+            self.model
+                .verify_sessions(
+                    &self.b,
+                    &mut sessions,
+                    ws,
+                    &ids,
+                    CANDIDATES,
+                    self.fe.public_vocab,
+                )
+                .map_err(core)?
+        };
+        let t2 = t0.elapsed().as_secs_f64() * 1e3;
+        let mut kept = Vec::with_capacity(idx.len());
+        for (j, &i) in idx.iter().enumerate() {
+            let a = &mut active[i];
+            let (window, qs, lookup) = &windows[j];
+            let lane = &mut lanes[a.lane];
+            kept.push(self.dspine2_commit(lane, ws, a, window, &rows[j], qs.as_ref(), *lookup)?);
+        }
+        if Self::dspine2_timing() {
+            self.b.synchronize().map_err(core)?;
+            let t3 = t0.elapsed().as_secs_f64() * 1e3;
+            let lens: Vec<usize> = windows.iter().map(|(w, _, _)| w.len()).collect();
+            eprintln!(
+                "[dspine2] {} seqs: draft {t1:.2} ms, verify {:.2} ms, commit {:.2} ms, windows {lens:?}, keep {kept:?}",
+                idx.len(),
+                t2 - t1,
+                t3 - t2
             );
         }
         Ok(())
