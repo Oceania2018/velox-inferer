@@ -5,7 +5,7 @@ use crate::backend::{
     AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
     FullAttnShape, GdnShape, HcCombineShape, HcPreShape, KvStoreShape, MoeRouteShape, NormRopePart,
     NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape,
-    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView,
+    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, VitShape, WeightView, KvGatherShape,
 };
 use crate::error::{Error, Result};
 use crate::kv::KvFormat;
@@ -1444,6 +1444,35 @@ pub fn store_rows_bf16(src: usize, dst: usize, s: &StoreRowsShape) -> Result<()>
         .ok_or_else(|| Error::Shape(format!("store_rows_bf16 rows overflow: {s:?}")))?;
     let slots = strided_slots("store_rows_bf16 dst", rows, s.dim, s.offset, s.stride, true)?;
     need("store_rows_bf16 dst", dst, slots)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_gather(
+    k: usize,
+    v: usize,
+    k_far: usize,
+    v_far: usize,
+    sel: usize,
+    k_out: usize,
+    v_out: usize,
+    sel_out: usize,
+    s: &KvGatherShape,
+) -> Result<()> {
+    if s.tokens == 0 || s.sel_len == 0 || s.row_slots == 0 || s.split > s.rows {
+        return Err(Error::Shape(format!("kv_gather: {s:?}")));
+    }
+    let cache = product(&[s.rows, s.row_slots])?;
+    need("kv_gather k", k, cache)?;
+    need("kv_gather v", v, cache)?;
+    let far = product(&[s.split, s.row_slots])?;
+    need("kv_gather k_far", k_far, far)?;
+    need("kv_gather v_far", v_far, far)?;
+    let n = product(&[s.tokens, s.sel_len])?;
+    need("kv_gather sel", sel, n)?;
+    need("kv_gather sel_out", sel_out, n)?;
+    let out = product(&[n, s.row_slots])?;
+    need("kv_gather k_out", k_out, out)?;
+    need("kv_gather v_out", v_out, out)
 }
 
 #[allow(clippy::too_many_arguments)]

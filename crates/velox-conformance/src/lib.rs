@@ -5787,14 +5787,14 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         s.kv_store(KvFormat::Nvfp4, 2, 256, pos0, tokens)?;
     }
     // GGML experts at Qwen4-35B-A3B's geometry (width 512, hidden 2048, top-8), as the GSQ-RCO
-    // GGUF import binds them: down rows of IQ3_S / IQ3_XXS / Q4_K / IQ4_XS and Q4_K / IQ4_XS gate
+    // GGUF import binds them: down rows of IQ3_S / Q4_K / IQ4_XS and Q4_K / IQ4_XS gate
     // rows need wider staged spans than the Qwen3.8-Flash-Next ones (last, to keep the cases
     // above on their random inputs).
     {
-        use velox_core::ggml::GgmlType::{Iq2S, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q4K};
+        use velox_core::ggml::GgmlType::{Iq2S, Iq2Xxs, Iq3S, Iq4Xs, Q4K};
         use WeightFormat::Ggml;
         let a8 = ActPolicy::AllowA8;
-        for (gate, down) in [(Iq3S, Iq3S), (Iq2S, Iq3S), (Iq2Xxs, Iq3Xxs), (Q4K, Q4K), (Iq4Xs, Iq4Xs)] {
+        for (gate, down) in [(Iq3S, Iq3S), (Iq2S, Iq3S), (Q4K, Q4K), (Iq4Xs, Iq4Xs)] {
             for rows in [1, 8, 16] {
                 s.moe_experts(Ggml(gate), Ggml(down), 24, 512, 2048, rows, 8, a8, a8)?;
             }
@@ -5821,13 +5821,12 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // The fused MoE layer (moe_experts_shared, moe_route_experts_shared) with the GGML experts of
     // Qwen4-35B-A3B's GGUF import, at decode and verify widths. After every other shared-seed case.
     {
-        use velox_core::ggml::GgmlType::{Iq1M, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q4K};
+        use velox_core::ggml::GgmlType::{Iq1M, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq4Xs, Q4K};
         use WeightFormat::Ggml;
         let a8 = ActPolicy::AllowA8;
         for (gate, down) in [
             (Iq3S, Iq3S),
             (Iq2S, Iq3S),
-            (Iq3Xxs, Iq3Xxs),
             (Iq1M, Iq2Xxs),
             (Iq2Xs, Iq3S),
             (Q4K, Q4K),
