@@ -11,7 +11,7 @@ use velox_core::backend::{
     DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape, GdnShape, GeluKind, HcCombineShape,
     HcPreShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape,
     PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape,
-    RopeShape, RowGateShape, StoreRowsShape, WeightView,
+    RopeShape, RowGateShape, StoreRowsShape, WeightView, KvGatherShape,
 };
 use velox_core::{DeviceProfile, Op, Result, StateFormat};
 
@@ -1504,6 +1504,24 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("store_rows_bf16", || {
             self.inner.store_rows_bf16(src, dst, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        k_far: &B::Buffer,
+        v_far: &B::Buffer,
+        sel: &B::Buffer,
+        k_out: &mut B::Buffer,
+        v_out: &mut B::Buffer,
+        sel_out: &mut B::Buffer,
+        s: KvGatherShape,
+    ) -> Result<()> {
+        self.time("kv_gather", || {
+            self.inner
+                .kv_gather(k, v, k_far, v_far, sel, k_out, v_out, sel_out, s)
         })
     }
     #[allow(clippy::too_many_arguments)]

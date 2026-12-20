@@ -1174,6 +1174,33 @@ pub struct StoreRowsShape {
     pub offset: usize,
 }
 
+/// Selected cache rows copied into a compact pair for [`Backend::attention_sparse`]
+/// ([`Backend::kv_gather`]), when the older rows of a K/V cache pair live elsewhere (streamed KV:
+/// in host memory, rows `0 .. split`).
+///
+/// The selection holds `tokens · sel_len` entries (i32 bits in f32 slots). Entry `i = t·sel_len +
+/// j` naming row `p >= 0` copies that row (`row_slots` f32 slots, bit for bit) to row `i` of the
+/// outputs: from the far pair when `p < split`, else from the cache pair (row `p` of each, both
+/// numbered from 0), and sets `sel_out[i] = i`. A negative entry copies nothing and is passed on
+/// unchanged. Selected rows lie below `rows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvGatherShape {
+    pub tokens: usize,
+    pub sel_len: usize,
+    pub row_slots: usize,
+    /// Rows of the cache pair.
+    pub rows: usize,
+    /// Rows `0 .. split` are read from the far pair.
+    pub split: usize,
+}
+
+impl KvGatherShape {
+    /// Rows (and selection entries) of the outputs.
+    pub fn out_rows(&self) -> usize {
+        self.tokens * self.sel_len
+    }
+}
+
 /// Qwen4 per-layer-embedding lookup ([`Backend::ple_embed`]): n-gram hashes of the token ids
 /// (ngram 3) select one NF4 row per head of a sharded, row-paged table.
 ///
@@ -3682,6 +3709,27 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: AttnShape,
     ) -> Result<()>;
+    /// Copies the rows a QSA selection names into a compact K/V pair and rewrites the selection to
+    /// index it; see [`KvGatherShape`]. `k_far` / `v_far` hold rows `0 .. split` (usually
+    /// [`Self::alloc_host`] memory the device reads directly), `k` / `v` the rest at their cache
+    /// rows. [`Self::attention_sparse`] over `k_out`, `v_out` and `sel_out` (with `pos0 + tokens =
+    /// out_rows`) then equals it over the caches and `sel`. Backends without it say Unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_gather(
+        &self,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        k_far: &Self::Buffer,
+        v_far: &Self::Buffer,
+        sel: &Self::Buffer,
+        k_out: &mut Self::Buffer,
+        v_out: &mut Self::Buffer,
+        sel_out: &mut Self::Buffer,
+        shape: KvGatherShape,
+    ) -> Result<()> {
+        let _ = (k, v, k_far, v_far, sel, k_out, v_out, sel_out, shape);
+        Err(Error::Unsupported("kv_gather".into()))
+    }
     /// DFlash2 dynamic grouped convolution; see [`DynConvShape`]. `out` must not alias `x`.
     fn dyn_conv(
         &self,
