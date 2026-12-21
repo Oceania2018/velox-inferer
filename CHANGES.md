@@ -17,6 +17,15 @@ request-level `prefilter` (`top_k` 1..64) lets the embedding model judge only th
 closest to the query; the rest answer `skipped`. Everything else (each_image prefilter, FG-CLIP,
 the VL reranker routes, choice / noul / score on the chat model) is unchanged.
 
+## 2026-12-21 · #316 · perf: elastic workspace rows stay borrowed across short replies
+With experts in system RAM, the elastic workspace (#264) mapped prefill rows onto the expert
+slots' tail and unmapped them after 3 decode steps. That costs about 95 ms per request on WSL. The
+rows now go back after 256 decode steps in a row (`VELOX_ELASTIC_RELEASE_STEPS`), and the tail's
+experts move over the coldest residents before it is lent (new `Backend::copy_within`;
+`VELOX_ELASTIC_KEEP_HOT=0` evicts the tail as before). RTX 5090 Laptop, 1K-token prompt with a
+32-token reply: decode 234 -> 456–492 tok/s, on par with `VELOX_ELASTIC_WS=0` (485); single-client
+CUA replay 121 -> 154–157 tok/s.
+
 ## 2026-12-21 · #310 · perf: DSpine2's tail walk can run as one launch
 New `Dsp2Op::TailWalk` (the 7 tail steps) and a `CudaKernels::dspine2` hook. RTX 5090 32 GB
 runs the walk in one persistent kernel: draft 2.61 -> 2.54 ms, acceptance unchanged; other cards
