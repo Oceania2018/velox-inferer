@@ -258,7 +258,7 @@ fn systemone_answers_every_question() {
         "state": "s",
         "questions": {
             "pick": {"type": "choice", "instructions": "?", "criteria": {"a": null, "b": null}},
-            "similar": {"type": "rank", "instructions": "?", "criteria": {"x": "1", "y": "2"}},
+            "level": {"type": "score", "instructions": "?", "criteria": ["low", "high"]},
         },
     });
     let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
@@ -266,11 +266,17 @@ fn systemone_answers_every_question() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["model"], "m");
     assert_eq!(v["answers"]["pick"]["choice"], "a");
-    assert_eq!(v["answers"]["similar"]["type"], "rank");
+    assert_eq!(v["answers"]["level"]["type"], "score");
     assert_eq!(
         v["usage"],
-        json!({"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 3})
+        json!({"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 2})
     );
+    // ninfer's rank extension is not accepted.
+    let rank = json!({"state": "s", "questions": {"similar": {"type": "rank", "instructions": "?",
+                      "criteria": {"x": "1", "y": "2"}}}});
+    let (s, body) = http(port, "POST", "/v1/systemone", &rank.to_string());
+    assert_eq!(s, 400, "{body}");
+    assert!(body.contains("rank is not supported"), "{body}");
     // llama.cpp's form leaves the model out: the loaded one answers.
     let mut no_model = req.clone();
     no_model.as_object_mut().unwrap().remove("model");
@@ -639,58 +645,47 @@ impl ChatEngine for Embedding {
 }
 
 #[test]
-fn rank_prefilter_grades_the_nearest_candidates() {
+fn the_request_prefilter_keeps_the_nearest_score_questions() {
     let port = start(Box::new(Embedding));
-    let rank = |pre: Value| {
-        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-            "criteria": {"a": "valve stuck", "b": "pump seal leaking", "c": "door squeaks", "d": "pump noisy"},
-            "prefilter": pre}}})
+    let q = |text: &str| json!({"type": "score", "instructions": text, "criteria": ["unrelated", "same problem"]});
+    let body = |pre: Value| {
+        json!({"state": "the pump leaks", "prefilter": pre, "questions": {
+            "a": q("pump seal leaking"), "b": q("valve stuck"), "c": q("pump motor noisy"), "d": q("door")}})
     };
-    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 2})).to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let a = &v["answers"]["similar"];
-    // Only the two pump orders were graded: two branches scored.
-    assert_eq!(v["usage"]["output_tokens"], 2, "{body}");
-    assert_eq!(a["prefilter"]["judged"], 2, "{body}");
-    assert_eq!(a["prefilter"]["candidates"], 4);
-    let sim = a["similarities"].as_object().unwrap();
-    let keys: Vec<&str> = sim.keys().map(String::as_str).collect();
-    // Graded first, then the skipped ones as null.
-    assert_eq!(keys.len(), 4);
-    assert!(sim["b"].is_number() && sim["d"].is_number(), "{body}");
-    assert!(sim["a"].is_null() && sim["c"].is_null(), "{body}");
-    assert!(keys[..2].contains(&"b") && keys[..2].contains(&"d"));
-    assert!(a["ranking"].as_array().unwrap().iter().all(|r| r["key"] == "b" || r["key"] == "d"));
-    assert_eq!(a["coarse"]["b"], json!({"score": 1.0, "rank": 0}));
-    assert_eq!(a["coarse"]["d"]["rank"], 1);
-    assert_eq!(a["coarse"]["a"]["score"], 0.0);
-    // A floor both pump orders reach.
-    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 3, "min_score": 1.0})).to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["usage"]["output_tokens"], 2, "{body}");
-    let (s, body) = http(port, "POST", "/v1/systemone", &rank(json!({"top_k": 2, "min_score": 1.5})).to_string());
-    assert_eq!(s, 400, "{body}");
-    // A floor no candidate reaches: nothing is scored, every candidate is skipped.
-    let mut none = rank(json!({"top_k": 2, "min_score": 0.99}));
-    none["state"] = "the boiler".into();
-    let (s, body) = http(port, "POST", "/v1/systemone", &none.to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let a = &v["answers"]["similar"];
-    assert_eq!(v["usage"]["output_tokens"], 0, "{body}");
-    assert_eq!(a["prefilter"]["judged"], 0);
-    assert!(a["similarities"].as_object().unwrap().values().all(Value::is_null), "{body}");
-    assert_eq!(a["ranking"], json!([]));
-    // Without an embedding model: every candidate graded, the answer says so.
-    let plain = start(Box::new(Scoring));
-    let (s, body) = http(plain, "POST", "/v1/systemone", &rank(json!({"top_k": 2})).to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["answers"]["similar"]["prefilter"], "unavailable");
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(json!({"top_k": 2, "query": "pump"})).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let a = &v["answers"];
+    // The two pump questions are judged (by the chat model here); the others are skipped.
+    assert!(a["a"]["score"].is_number() && a["c"]["score"].is_number(), "{out}");
+    assert_eq!(a["b"]["skipped"], "prefilter", "{out}");
+    assert_eq!(a["d"]["skipped"], "prefilter");
+    assert_eq!(a["a"]["coarse"]["rank"], 0);
+    assert_eq!(a["c"]["coarse"]["rank"], 1);
+    assert!(a["b"]["coarse"]["score"].is_number());
+    assert_eq!(v["prefilter"]["judged"], 2);
+    assert_eq!(v["prefilter"]["candidates"], 4);
+    assert_eq!(v["usage"]["output_tokens"], 2);
+    // A floor keeps fewer.
+    let (s, out) = http(port, "POST", "/v1/systemone", &body(json!({"top_k": 4, "query": "pump", "min_score": 0.5})).to_string());
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["prefilter"]["judged"], 2);
+    // Without an embedding model every question is judged and the response says so.
+    let (s, out) = http(start(Box::new(Scoring)), "POST", "/v1/systemone", &body(json!({"top_k": 1})).to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["prefilter"], "unavailable");
     assert_eq!(v["usage"]["output_tokens"], 4);
-    assert!(v["answers"]["similar"]["similarities"].as_object().unwrap().values().all(Value::is_number));
+    // Out of range, on a request with images, or on a single question: 400.
+    for bad in [json!({"top_k": 65}), json!({"top_k": 0}), json!({"top_k": 2, "max_num_patches": 256})] {
+        assert_eq!(http(port, "POST", "/v1/systemone", &body(bad.clone()).to_string()).0, 400, "{bad}");
+    }
+    let mut with_images = body(json!({"top_k": 1}));
+    with_images["images"] = json!([IMG_A]);
+    assert_eq!(http(port, "POST", "/v1/systemone", &with_images.to_string()).0, 400);
+    let mut on_question = body(Value::Null);
+    on_question["questions"]["a"]["prefilter"] = json!({"top_k": 1});
+    assert_eq!(http(port, "POST", "/v1/systemone", &on_question.to_string()).0, 400);
 }
 
 #[test]
@@ -870,32 +865,9 @@ impl ChatEngine for Reranking {
 }
 
 #[test]
-fn the_reranker_judges_rank_and_each_image_noul() {
+fn the_reranker_judges_each_image_noul() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls: calls.clone() }));
-    let rank = |judge: Value| {
-        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-            "criteria": {"a": "valve stuck", "b": "pump seal leaking"}, "judge": judge,
-            "pipeline": {"verify": false}}}})
-    };
-    // Default: the reranker's scores are the similarities, in the chat model's format.
-    let (s, body) = http(port, "POST", "/v1/systemone", &rank(Value::Null).to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let a = &v["answers"]["similar"];
-    // Unverified: the reranker's order, no similarity (nothing compared with a threshold).
-    assert_eq!(a["similarities"], json!({"b": null, "a": null}), "{body}");
-    assert_eq!(a["ranking"], json!([{"key": "b", "rerank": 0.9, "verified": false},
-                                    {"key": "a", "rerank": 0.1, "verified": false}]));
-    assert_eq!(a["rerank"], json!({"b": 0.9, "a": 0.1}));
-    assert_eq!(a["type"], "rank");
-    assert!(a["legend"].is_object() && a["threshold"] == 0.5);
-    assert_eq!(v["usage"], json!({"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 2}));
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // "judge": "chat" keeps the chat model (Scoring rates the first candidate's levels high).
-    let (s, body) = http(port, "POST", "/v1/systemone", &rank("chat".into()).to_string());
-    assert_eq!(s, 200, "{body}");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{body}");
     // each_image noul: one score per image; a choice question beside it stays on the chat model.
     let req = json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {
         "dog": {"type": "noul", "instructions": "a dog?", "each_image": true, "pipeline": {"verify": false}},
@@ -913,42 +885,7 @@ fn the_reranker_judges_rank_and_each_image_noul() {
     let mut bad = req.clone();
     bad["questions"]["pick"]["judge"] = "rerank".into();
     assert_eq!(http(port, "POST", "/v1/systemone", &bad.to_string()).0, 400);
-    // On a server without one, a rank question asking for it goes to the chat model.
-    let plain = start(Box::new(Embedding));
-    assert_eq!(http(plain, "POST", "/v1/systemone", &rank("rerank".into()).to_string()).0, 200);
-}
-
-#[test]
-fn many_candidates_get_the_automatic_prefilter() {
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let port = start(Box::new(Reranking { calls }));
-    let n = auto_text() + 6;
-    let criteria: Map<String, Value> = (0..n)
-        .map(|i| (format!("k{i:03}"), Value::from(if i % 2 == 0 { "pump seal" } else { "door" })))
-        .collect();
-    let body = |judge: Value, pre: Value| {
-        json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-            "criteria": criteria.clone(), "judge": judge, "prefilter": pre, "pipeline": {"verify": false}}}})
-    };
-    let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, Value::Null).to_string());
-    assert_eq!(s, 200, "{out}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    let a = &v["answers"]["similar"];
-    // The embedding model kept auto_text() of them; the answer says so.
-    assert_eq!(a["prefilter"]["judged"], auto_text(), "{out}");
-    assert_eq!(a["prefilter"]["candidates"], n);
-    assert_eq!(v["usage"]["output_tokens"], auto_text());
-    let sims = a["similarities"].as_object().unwrap();
-    assert_eq!(sims.len(), n);
-    assert_eq!(a["rerank"].as_object().unwrap().len(), auto_text());
-    // An explicit prefilter wins.
-    let (s, out) = http(port, "POST", "/v1/systemone", &body(Value::Null, json!({"top_k": 3})).to_string());
-    assert_eq!(s, 200, "{out}");
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["answers"]["similar"]["prefilter"]["judged"], 3);
-    // The chat model gets no automatic prefilter.
-    let (s, out) = http(port, "POST", "/v1/systemone", &body("chat".into(), Value::Null).to_string());
-    assert_eq!(s, 200, "{out}");
-    assert!(serde_json::from_str::<Value>(&out).unwrap()["answers"]["similar"].get("prefilter").is_none(), "{out}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -957,21 +894,6 @@ fn the_pipeline_routes_by_the_understood_description() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(Reranking { calls }));
     let seen = || RERANK_SEEN.lock().unwrap().clone();
-    // Rank asks for verification: the chat model (Scoring: every candidate at level 0,
-    // irrelevant) verifies ceil(1 * 1) = 1, the reranker's best; nothing passes, so the ranking
-    // is empty, never padded.
-    let req = json!({"state": "the pump leaks", "questions": {"similar": {"type": "rank", "instructions": "?",
-        "criteria": {"a": "valve stuck", "b": "pump seal leaking", "c": "door"},
-        "judge": "rerank", "pipeline": {"reasoning_top_k": 1, "verify": 1}}}});
-    let (s, body) = http(port, "POST", "/v1/systemone", &req.to_string());
-    assert_eq!(s, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let a = &v["answers"]["similar"];
-    assert_eq!(a["ranking"], json!([]), "{body}");
-    assert!(a["similarities"]["b"].is_number() && a["similarities"]["a"].is_null(), "{body}");
-    assert_eq!(a["pipeline"], json!({"candidates": 3, "reranked": 3, "verified": 1, "relevant": 0, "k": 1}));
-    assert_eq!(v["usage"]["output_tokens"], 3 + 1, "{body}");
-
     let images = |instructions: &str, pipeline: Value| {
         json!({"state": "photos", "images": [IMG_A, IMG_B], "questions": {"q": {"type": "noul",
             "instructions": instructions, "each_image": true, "judge": "rerank", "pipeline": pipeline}}})
@@ -1253,12 +1175,6 @@ fn without_a_reranker_images_route_through_fgclip_and_the_chat_model() {
     let v = ask(body("a cat", json!({"judge": "chat"})));
     assert_eq!(v["usage"]["output_tokens"], 40, "{v}");
     assert!(v["answers"]["q"].get("pipeline").is_none());
-    // Rank questions asking for the reranker go to the chat model.
-    let (s, out) = http(port, "POST", "/v1/systemone", &json!({"state": "the pump leaks", "questions": {"r": {
-        "type": "rank", "instructions": "?", "criteria": {"a": "valve", "b": "pump seal"}, "judge": "rerank"}}}).to_string());
-    assert_eq!(s, 200, "{out}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    assert!(v["answers"]["r"]["similarities"]["a"].is_number(), "{out}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -1390,179 +1306,47 @@ impl ChatEngine for TextReranking {
     }
 }
 
-/// `n` candidates `c000 ..`: even ones about the pump, odd ones about a valve.
-fn text_candidates(n: usize) -> Value {
-    let mut m = serde_json::Map::new();
-    for i in 0..n {
-        let t = if i % 2 == 0 { format!("pump seal leaking {i}") } else { format!("valve stuck {i}") };
-        m.insert(format!("c{i:03}"), t.into());
-    }
-    Value::Object(m)
-}
-
-fn text_rank(state: &str, n: usize, extra: Value) -> Value {
-    let mut q = json!({"type": "rank", "instructions": "Rate each past work order.", "criteria": text_candidates(n)});
-    for (k, v) in extra.as_object().unwrap() {
-        q[k] = v.clone();
-    }
-    json!({"state": state, "questions": {"r": q}})
-}
-
 #[test]
-fn rank_questions_without_judge_stay_on_the_chat_model_with_the_text_reranker() {
-    // Production: VELOX_SYSTEMONE_JUDGE=rerank (the tests' default, unset) and real rank traffic
-    // without "judge"; VELOX_TEXT_JUDGE is not set, so nothing changes for them.
+fn text_score_questions_can_ask_for_the_text_reranker() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(TextReranking { calls: calls.clone() }));
-    for extra in [json!({}), json!({"judge": "chat"}), json!({"pipeline": {"reasoning_top_k": 4}}),
-                  json!({"pipeline": {"retrieve_top": 5}})] {
-        let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("the pump leaks", 20, extra.clone()).to_string());
-        assert_eq!(s, 200, "{out}");
-        let v: Value = serde_json::from_str(&out).unwrap();
-        let a = &v["answers"]["r"];
-        // The chat model graded all 20: every similarity a number, no pipeline, no rerank scores.
-        assert_eq!(v["usage"]["output_tokens"], 20, "{extra}: {out}");
-        assert_eq!(a["similarities"].as_object().unwrap().len(), 20);
-        assert!(a["similarities"].as_object().unwrap().values().all(Value::is_number), "{out}");
-        assert!(a.get("pipeline").is_none() && a.get("rerank").is_none(), "{out}");
-        assert_eq!(a["threshold"], 0.5);
-        assert!(v.get("timings_ms").is_none());
-    }
-    // The same request as before: the chat model's answer exactly (a server without the text
-    // reranker answers it byte for byte the same).
-    let plain = start(Box::new(Embedding));
-    let body = text_rank("the pump leaks", 20, json!({})).to_string();
-    let (_, with) = http(port, "POST", "/v1/systemone", &body);
-    let (_, without) = http(plain, "POST", "/v1/systemone", &body);
-    assert_eq!(with, without);
-    // More than 512 candidates without "judge" or a prefilter stay a 400.
-    assert_eq!(http(port, "POST", "/v1/systemone", &text_rank("x", 600, json!({})).to_string()).0, 400);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
-fn text_route_by_stage0_class() {
-    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let port = start(Box::new(TextReranking { calls: calls.clone() }));
-    let ask = |b: Value| -> Value {
-        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
-        assert_eq!(s, 200, "{out}");
-        serde_json::from_str(&out).unwrap()
+    let q = |text: &str, judge: Value| {
+        json!({"type": "score", "instructions": text, "criteria": ["no", "partly", "yes"], "judge": judge})
     };
-    let rerank = json!({"judge": "rerank"});
-    // Retrieve: the reranker over all 40, the chat model grades its top 32 (the default; one
-    // question each, P(true) ~ 0.906 in this fake), the other 8 are calibrated from them.
-    let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
-    let a = &v["answers"]["r"];
-    let p = &a["pipeline"];
-    assert_eq!(p["mode"], "text27", "{v}");
-    assert_eq!(p["stage0"]["class"], "retrieve");
-    assert_eq!(p["stage0"]["source"], "model");
-    assert!(p["stage0"]["wait_ms"].is_number());
-    assert_eq!(p["verified"], true);
-    assert_eq!(p["judged"].as_array().unwrap().len(), 32);
-    assert_eq!(p["calibrated"], 8);
-    assert_eq!(p["retrieve_top"], 32);
-    assert_eq!(p["reranked"], 40);
-    assert_eq!(v["usage"]["output_tokens"], 72);
-    // A question's own retrieve_top: 5 graded, echoed; 0: the reranker alone (no chat model).
-    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 5}})));
-    assert_eq!(v["answers"]["r"]["pipeline"]["judged"].as_array().unwrap().len(), 5, "{v}");
-    assert_eq!(v["answers"]["r"]["pipeline"]["retrieve_top"], 5);
-    assert_eq!(v["usage"]["output_tokens"], 45);
-    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 0}})));
-    assert_eq!(v["answers"]["r"]["pipeline"]["verified"], false, "{v}");
-    assert_eq!(v["answers"]["r"]["pipeline"]["retrieve_top"], 0);
-    assert_eq!(v["usage"]["output_tokens"], 40);
-    // Outside [0, 64]: a 400 that says so.
-    for bad in [json!(65), json!(-1), json!(2.5), json!("8")] {
-        let body = text_rank("the pump leaks", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": bad}}));
-        let (s, out) = http(port, "POST", "/v1/systemone", &body.to_string());
-        assert_eq!(s, 400, "{out}");
-        assert!(out.contains("pipeline.retrieve_top must be an integer in [0, 64]"), "{out}");
-    }
-    // The text route's default threshold is 0.3.
-    assert_eq!(a["threshold"], 0.3);
-    assert_eq!(a["ranking"][0]["verified"], true);
-    assert!(a.get("prefilter").is_none() && p.get("prefilter_ignored").is_none());
-    assert!(v["timings_ms"]["text_rerank"].is_number());
-    // The same state again: stage 0 from the cache. A question's own threshold is kept.
-    let v = ask(text_rank("the pump leaks", 40, rerank.clone()));
-    assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["source"], "cache");
-    let v = ask(text_rank("the pump leaks", 40, json!({"judge": "rerank", "threshold": 0.25})));
-    assert_eq!(v["answers"]["r"]["threshold"], 0.25);
-    // reasoning_top_k 0: the reranker's probabilities against the 0.3 default: the 20 pump
-    // candidates (~0.9), not the valve ones (~0.27); 0.25 lists all 40.
-    let only = |t: Value| {
-        let mut x = json!({"judge": "rerank", "pipeline": {"reasoning_top_k": 0}});
-        if !t.is_null() {
-            x["threshold"] = t;
-        }
-        ask(text_rank("the pump leaks", 40, x))
-    };
-    let v = only(Value::Null);
-    assert_eq!(v["answers"]["r"]["ranking"].as_array().unwrap().len(), 20, "{v}");
-    assert_eq!(v["answers"]["r"]["ranking"][0], json!({"key": "c000", "similarity": 0.9, "verified": false}));
-    assert_eq!(v["answers"]["r"]["similarities"]["c001"], 0.299);
-    assert_eq!(only(json!(0.25))["answers"]["r"]["ranking"].as_array().unwrap().len(), 40);
-    // Exclude: the chat model grades the reranker's top 32 with the original question (the
-    // anchors); the other 8 are calibrated from them. A question's retrieve_top does not apply.
-    let v = ask(text_rank("leaks not from the pump", 40, json!({"judge": "rerank", "pipeline": {"retrieve_top": 3}})));
-    let a = &v["answers"]["r"];
-    assert_eq!(a["pipeline"]["stage0"]["class"], "exclude", "{v}");
-    assert_eq!(a["pipeline"]["judged"].as_array().unwrap().len(), 32);
-    assert_eq!(a["pipeline"]["calibrated"], 8);
-    // One yes / no question per judged candidate (Scoring: P(true) ~ 0.906 each).
-    assert_eq!(a["pipeline"]["judge_form"], "each");
-    let s0 = a["similarities"]["c000"].as_f64().unwrap();
-    assert!((s0 - 0.906).abs() < 0.01, "{a}");
-    assert_eq!(v["answers"].as_object().unwrap().len(), 1, "the per-candidate answers stay internal: {v}");
-    assert!(a["pipeline"]["fit"]["offset"].is_number());
-    assert_eq!(a["pipeline"]["fit"]["slope"], pipeline::text_anchor_slope());
-    assert_eq!(v["usage"]["output_tokens"], 72);
-    assert!(a["similarities"].as_object().unwrap().values().all(Value::is_number), "{a}");
-    // Reason too.
-    let v = ask(text_rank("two pump repairs", 40, rerank.clone()));
-    assert_eq!(v["answers"]["r"]["pipeline"]["stage0"]["class"], "reason", "{v}");
-    assert_eq!(v["usage"]["output_tokens"], 72);
-    // reasoning_top_k 0: the reranker alone, no stage 0, at most the limit.
-    let v = ask(text_rank("leaks not from the pump", 20, json!({"judge": "rerank", "limit": 3, "pipeline": {"reasoning_top_k": 0}})));
-    let a = &v["answers"]["r"];
-    assert!(a["pipeline"].get("stage0").is_none(), "{v}");
-    assert_eq!(a["ranking"], json!([{"key": "c000", "similarity": 0.9, "verified": false},
-                                    {"key": "c002", "similarity": 0.898, "verified": false},
-                                    {"key": "c004", "similarity": 0.896, "verified": false}]));
-    assert_eq!(v["usage"]["output_tokens"], 20);
-    // No embedding on this route: 300 candidates all go to the reranker, and a request's own
-    // prefilter is ignored (and said so).
-    let v = ask(text_rank("the pump leaks", 300, rerank.clone()));
-    let a = &v["answers"]["r"];
-    assert_eq!(a["pipeline"]["reranked"], 300, "{a}");
-    assert!(a.get("prefilter").is_none() && a.get("coarse").is_none());
-    let v = ask(text_rank("the pump leaks", 300, json!({"judge": "rerank", "prefilter": {"top_k": 40}})));
-    let a = &v["answers"]["r"];
-    assert_eq!(a["pipeline"]["reranked"], 300, "{v}");
-    assert_eq!(a["pipeline"]["prefilter_ignored"], true);
-    assert!(a.get("coarse").is_none());
-    // At most 1024 candidates.
-    assert_eq!(ask(text_rank("the pump leaks", 1024, rerank.clone()))["answers"]["r"]["pipeline"]["reranked"], 1024);
-    let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("the pump leaks", 1025, rerank.clone()).to_string());
-    assert_eq!(s, 400, "{out}");
-    assert!(out.contains("at most 1024"), "{out}");
-}
-
-#[test]
-fn many_rank_candidates_need_a_prefilter_off_the_text_route() {
-    // Asking for the reranker lifts the 512-candidate parse limit, but a server without the text
-    // reranker would hand them all to the chat model: a 400.
-    let port = start(Box::new(Embedding));
-    let (s, out) = http(port, "POST", "/v1/systemone", &text_rank("x", 600, json!({"judge": "rerank"})).to_string());
-    assert_eq!(s, 400, "{out}");
-    assert!(out.contains("need a prefilter"), "{out}");
-    let (s, out) = http(port, "POST", "/v1/systemone",
-                        &text_rank("pump", 600, json!({"judge": "rerank", "prefilter": {"top_k": 10}})).to_string());
+    let body = json!({"state": "the pump leaks", "questions": {
+        "a": q("pump seal leaking", "rerank".into()), "b": q("valve stuck", "rerank".into()),
+        "c": q("pump motor", Value::Null), "pick": {"type": "choice", "instructions": "?", "criteria": {"x": null, "y": null}}}});
+    let (s, out) = http(port, "POST", "/v1/systemone", &body.to_string());
     assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let a = &v["answers"];
+    // One reranker call for both rerank questions: P = 0.9 and 0.299, scaled to the 3 levels.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(a["a"]["judge"], "rerank", "{out}");
+    assert!((a["a"]["score"].as_f64().unwrap() - 1.8).abs() < 1e-5, "{out}");
+    assert!((a["a"]["probabilities"]["1"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+    assert!((a["a"]["probabilities"]["2"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+    assert_eq!(a["a"]["legend"]["2"], "yes");
+    assert!((a["b"]["score"].as_f64().unwrap() - 0.598).abs() < 1e-5, "{out}");
+    // Without "judge" (VELOX_TEXT_JUDGE unset) and for other types: the chat model.
+    assert!(a["c"].get("judge").is_none(), "{out}");
+    assert_eq!(a["pick"]["type"], "choice");
+    // Reranker tokens and pairs count with the chat model's.
+    assert_eq!(v["usage"]["output_tokens"], 2 + 2, "{out}");
+    // A request-level prefilter cuts before the reranker: only "a" is left to judge.
+    let mut pre = body.clone();
+    pre["prefilter"] = json!({"top_k": 1, "query": "pump seal"});
+    pre["questions"].as_object_mut().unwrap().remove("c");
+    let (s, out) = http(port, "POST", "/v1/systemone", &pre.to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["answers"]["a"]["judge"], "rerank", "{out}");
+    assert_eq!(v["answers"]["b"]["skipped"], "prefilter");
+    // A score question over images cannot ask for it; a server without it answers 400.
+    let mut images = body.clone();
+    images["images"] = json!([IMG_A]);
+    assert_eq!(http(port, "POST", "/v1/systemone", &images.to_string()).0, 400);
+    assert_eq!(http(start(Box::new(Scoring)), "POST", "/v1/systemone", &body.to_string()).0, 400);
 }
 
 #[test]
