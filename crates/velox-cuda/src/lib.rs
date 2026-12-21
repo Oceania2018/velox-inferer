@@ -4794,6 +4794,22 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn copy_within(
+        &self,
+        buf: &mut CudaBuffer,
+        src_offset: usize,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        check::copy_within(buf.len, src_offset, dst_offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: both ranges validated above, inside one live allocation, not overlapping.
+        let base = buf.as_mut_ptr();
+        dtod(unsafe { base.add(dst_offset) }, unsafe { base.add(src_offset) }, len)
+    }
+
     fn attention(
         &self,
         q: &CudaBuffer,
