@@ -40,7 +40,7 @@ whichever lived at the end. The rows go back to the slots after 256 decode steps
 reuses them, and only a long reply returns them. Only mappings change, so requests allocate
 nothing from the driver. `VELOX_ELASTIC_WS=0` keeps whole buffers.
 
-Until #PRNUM the rows went back after 3 decode steps, so each request mapped and unmapped them once.
+Until #316 the rows went back after 3 decode steps, so each request mapped and unmapped them once.
 On the RTX 5090 Laptop (fixed expert slots), a 1K-token prompt with a 32-token reply then decoded
 in 112–126 ms instead of 57–99 ms.
 
