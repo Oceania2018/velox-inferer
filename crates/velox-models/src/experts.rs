@@ -237,6 +237,10 @@ impl<B: Backend> ExpertCache<B> {
                 self.lendable
             )));
         }
+        // The tail's experts move into free or colder slots before it goes, so the coldest
+        // residents leave instead of whichever happened to live at the end: a short decode after
+        // a wide prefill keeps its hot experts on the device.
+        let moved = self.keep_hot_tail(b, usable)?;
         let mut dirty = vec![false; self.maps.len()];
         for o in &mut self.owner[usable..] {
             if let Some((l, e)) = o.take() {
@@ -245,7 +249,7 @@ impl<B: Backend> ExpertCache<B> {
             }
         }
         for (l, d) in dirty.iter().enumerate() {
-            if *d {
+            if *d || moved[l] {
                 self.write_map(b, l)?;
             }
         }
@@ -259,6 +263,72 @@ impl<B: Backend> ExpertCache<B> {
         }
         self.tail_out += n;
         Ok(out)
+    }
+
+    /// Moves the residents of slots `keep..` (hottest first) into free slots below `keep`, or
+    /// over residents there that score lower (those go back to system RAM), with device copies.
+    /// Evicted experts' maps are written before the copies, so steps already queued never read a
+    /// slot being overwritten; the moved experts' maps are the caller's to write, after the copies
+    /// (returned: the layers that need it). A backend without `copy_within` moves nothing;
+    /// `VELOX_ELASTIC_KEEP_HOT=0` neither (the tail's experts are evicted, as before).
+    fn keep_hot_tail(&mut self, b: &B, keep: usize) -> Result<Vec<bool>> {
+        let mut moved = vec![false; self.maps.len()];
+        let first = self.first_slot();
+        if keep <= first || std::env::var("VELOX_ELASTIC_KEEP_HOT").is_ok_and(|v| v == "0") {
+            return Ok(moved);
+        }
+        // A backend without the copy keeps the old behaviour: the tail is evicted.
+        if let Err(Error::Unsupported(_)) = b.copy_within(&mut self.slots, 0, 0, 0) {
+            return Ok(moved);
+        }
+        let mut tail: Vec<(f32, usize)> = (keep..self.capacity)
+            .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
+            .collect();
+        tail.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Targets: free slots first, then residents coldest first.
+        let mut free: Vec<usize> = (first..keep)
+            .rev()
+            .filter(|&i| self.owner[i].is_none())
+            .collect();
+        let mut cold: Vec<(f32, usize)> = (first..keep)
+            .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
+            .collect();
+        cold.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut plan: Vec<(usize, usize)> = Vec::new();
+        let mut evicted = vec![false; self.maps.len()];
+        for &(s, from) in &tail {
+            let to = match free.pop() {
+                Some(i) => i,
+                None => match cold.last() {
+                    Some(&(c, i)) if s > c => {
+                        cold.pop();
+                        let (ol, oe) = self.owner[i].take().expect("resident slot");
+                        self.host_map[ol][oe] = UNMAPPED;
+                        evicted[ol] = true;
+                        i
+                    }
+                    _ => break,
+                },
+            };
+            plan.push((from, to));
+        }
+        if plan.is_empty() {
+            return Ok(moved);
+        }
+        for (l, d) in evicted.iter().enumerate() {
+            if *d {
+                self.write_map(b, l)?;
+            }
+        }
+        let words = self.slot_bytes / 4;
+        for &(from, to) in &plan {
+            b.copy_within(&mut self.slots, from * words, to * words, words)?;
+            let (l, e) = self.owner[from].take().expect("tail resident");
+            self.owner[to] = Some((l, e));
+            self.host_map[l][e] = to as i32;
+            moved[l] = true;
+        }
+        Ok(moved)
     }
 
     /// Takes back chunks [`Self::lend_tail_chunks`] lent (any of them, in any order): their slots
@@ -842,5 +912,59 @@ mod tests {
         c.lend(&b, true).unwrap();
         assert_eq!(c.lent(), Some(true));
         check(&c, 2, &[0, 1]);
+    }
+
+    /// Before the tail goes, its hot experts take the slots of the coldest residents, as exact
+    /// copies, and the maps name their new slots.
+    #[test]
+    fn tail_keeps_its_hot_experts() {
+        let b = CpuBackend;
+        let (experts, words, slots) = (8usize, 4usize, 6usize);
+        let data: Vec<f32> = (0..experts * words).map(|i| i as f32).collect();
+        let m = ExpertMatrix {
+            offset: 0,
+            rows: 1,
+            k: words,
+            format: WeightFormat::F32,
+        };
+        let rec = ExpertRecords {
+            records: b.upload(&data).unwrap(),
+            record_bytes: words * 4,
+            gate: m,
+            up: m,
+            down: m,
+            on_device: false,
+            act: Default::default(),
+            down_act: Default::default(),
+        };
+        let mut c = ExpertCache::new(&b, 1, experts, words * 4, slots).unwrap();
+        let select = |c: &mut ExpertCache<CpuBackend>, n: &[f32]| {
+            b.write_at(c.counts_mut(0), 0, n).unwrap();
+        };
+        // Experts 0..6 fill slots 0..6 in score order; then 4 and 5 (slots 4, 5) turn hot.
+        select(&mut c, &[6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0, 0.0]);
+        c.update_steps(&b, &[&rec], usize::MAX, u64::MAX, false).unwrap();
+        assert_eq!(c.host_map[0][..6], [0, 1, 2, 3, 4, 5]);
+        select(&mut c, &[0.0, 0.0, 0.0, 0.0, 100.0, 90.0, 0.0, 0.0]);
+        c.update_steps(&b, &[&rec], 0, u64::MAX, false).unwrap();
+        let moved = c.keep_hot_tail(&b, 4).unwrap();
+        for (l, m) in moved.iter().enumerate() {
+            if *m {
+                c.write_map(&b, l).unwrap();
+            }
+        }
+        // 4 and 5 took the coldest residents' slots (3 and 2); nothing lives in the tail.
+        assert_eq!(c.host_map[0], [0, 1, UNMAPPED, UNMAPPED, 3, 2, UNMAPPED, UNMAPPED]);
+        assert!(c.owner[4..].iter().all(Option::is_none));
+        let (mut map, mut held) = (vec![0f32; experts], vec![0f32; slots * words]);
+        b.download(&c.maps[0], &mut map).unwrap();
+        b.download(&c.slots, &mut held).unwrap();
+        let map: Vec<i32> = map.iter().map(|v| v.to_bits() as i32).collect();
+        assert_eq!(map, c.host_map[0]);
+        for e in [0usize, 1, 4, 5] {
+            let s = map[e] as usize;
+            assert_eq!(c.owner[s], Some((0, e)));
+            assert_eq!(held[s * words..][..words], data[e * words..][..words]);
+        }
     }
 }

@@ -560,6 +560,17 @@ pub fn copy(
     need("copy dst", dst, end)
 }
 
+/// [`copy`] inside one buffer of `len_buf` values; the two ranges must not overlap.
+pub fn copy_within(len_buf: usize, src_offset: usize, dst_offset: usize, len: usize) -> Result<()> {
+    copy(len_buf, src_offset, len_buf, dst_offset, len)?;
+    if src_offset < dst_offset + len && dst_offset < src_offset + len && len > 0 {
+        return Err(Error::Shape(format!(
+            "copy_within ranges overlap: {src_offset} and {dst_offset}, {len} values"
+        )));
+    }
+    Ok(())
+}
+
 pub fn attention(q: usize, k: usize, v: usize, out: usize, s: &AttnShape) -> Result<()> {
     if s.tokens == 0 || s.heads == 0 || s.kv_heads == 0 || s.head_dim == 0 {
         return Err(Error::Shape(format!(
