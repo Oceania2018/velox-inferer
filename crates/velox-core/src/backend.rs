@@ -2341,6 +2341,18 @@ pub trait Backend {
         dst_offset: usize,
         len: usize,
     ) -> Result<()>;
+    /// `buf[dst_offset ..][.. len] = buf[src_offset ..][.. len]`, the ranges not overlapping, in
+    /// stream order (outside graph capture). Moves expert slots inside one pool
+    /// ([`crate::ExpertBank`]); `Unsupported` where the backend has no such copy.
+    fn copy_within(
+        &self,
+        _buf: &mut Self::Buffer,
+        _src_offset: usize,
+        _dst_offset: usize,
+        _len: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("copy_within".into()))
+    }
     /// Several independent copies into `dsts` (written ranges must not overlap each other or a
     /// source), in stream order with other work but in any order among themselves: one submission
     /// for many small copies, such as a checkpoint's per-layer buffers going to system RAM.
