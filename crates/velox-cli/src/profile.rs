@@ -525,6 +525,9 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("copy", || self.inner.copy(src, so, dst, d, len))
     }
+    fn copy_within(&self, buf: &mut B::Buffer, so: usize, d: usize, len: usize) -> Result<()> {
+        self.time("copy_within", || self.inner.copy_within(buf, so, d, len))
+    }
     fn attention(
         &self,
         q: &B::Buffer,
