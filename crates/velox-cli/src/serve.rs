@@ -245,6 +245,8 @@ where
         // --dspine2-tau T (default 0.5; 0 off): DSpine2 lanes verifying together each verify only
         // the leading drafts whose confidences multiply to at least T (see EngineConfig).
         dspine2_tau: a.parse("dspine2-tau", 0.5f32)?,
+        // --dspine2-solo-tau T (default 0, off): the same cut for a DSpine2 lane verifying alone.
+        dspine2_solo_tau: a.parse("dspine2-solo-tau", 0.0f32)?,
         kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
         // System One rank candidates scored per forward pass, at most 512.
