@@ -304,7 +304,9 @@ fn rows_at<'a>(r: &Rows<'a, CudaBuffer>) -> (*const f32, i32, i32) {
 }
 
 /// (base, format code, k, scale offset in bytes) of a table's rows.
-fn table(t: &WeightView<'_, CudaBuffer>) -> Result<(*const u8, i32, i32, i64)> {
+/// A vocabulary table's (payload, format code, width, scale offset) for the DSpine2 kernels:
+/// code 0 f32, 1 bf16, 2 `fp8_e4m3fn_row_bf16` (its bf16 row multipliers at the offset, in bytes).
+pub fn table(t: &WeightView<'_, CudaBuffer>) -> Result<(*const u8, i32, i32, i64)> {
     let (code, scale_off) = match t.format {
         WeightFormat::F32 => (0, 0),
         WeightFormat::Bf16 => (1, 0),
@@ -322,6 +324,11 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
     // SAFETY (every call below): extents are checked where the shapes are not implied by the
     // caller's own buffers (velox-models' dspine2 sizes its workspace from the same constants).
     let (code, what) = match op {
+        Dsp2Op::TailWalk { .. } => {
+            return Err(Error::Unsupported(
+                "dspine2 tail_walk: no portable kernel".into(),
+            ))
+        }
         Dsp2Op::Conv2 {
             x,
             k,
@@ -1006,6 +1013,7 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
 /// The op's name for `VELOX_GPU_TIMING`.
 pub fn name(op: &Dsp2Op<'_, CudaBuffer>) -> &'static str {
     match op {
+        Dsp2Op::TailWalk { .. } => "dspine2 tail_walk",
         Dsp2Op::Conv2 { .. } => "dspine2 conv2",
         Dsp2Op::HeadPrep { .. } => "dspine2 head_prep",
         Dsp2Op::BuildSel { .. } => "dspine2 build_sel",

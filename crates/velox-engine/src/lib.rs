@@ -45,7 +45,7 @@ use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
     prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
     DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
-    WindowMedia, Workspace, DRAFT_PAGE_ROWS, KV_PAGE_ROWS,
+    WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS,
 };
 use velox_serve::{
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
@@ -134,11 +134,16 @@ pub struct EngineConfig {
     pub draft_tau: f32,
     /// When several DSpine2 lanes verify together, each verifies only its leading drafts whose
     /// confidences multiply to at least this (see `Dsp2Model::read`); 0 verifies all 7. A lone
-    /// lane always verifies all: its verify costs the same for 1 or 8 rows. RTX 5090 Laptop,
+    /// lane has its own cut (`dspine2_solo_tau`). RTX 5090 Laptop,
     /// 2 clients: general prompts 153.9 -> 173.4 tok/s at 0.5 (172.6 at 0.3; rows per window
     /// 7.9 -> 4.1, verify 27.6 -> 21.9 ms), CUA replay decode unchanged (86.2 -> 85.9 tok/s;
     /// 0.3: 84.4).
     pub dspine2_tau: f32,
+    /// A lone DSpine2 lane verifies only its leading drafts whose confidences multiply to at
+    /// least this; 0 verifies all 7. On a card whose experts are all on the device, verify
+    /// rows are not free: each row brings its own experts (top-8 of 256). RTX 5090 32 GB,
+    /// general prompts: 11.3 -> 9.3 ms a round for 2.93 -> 2.78 tokens at 0.3.
+    pub dspine2_solo_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -457,6 +462,10 @@ pub fn elastic_head_rows() -> usize {
 /// Prompt length of [`Core::warm_long`]'s short pass: short enough that a model with sparse
 /// attention (Qwen4's QSA) still attends densely.
 const WARM_SHORT: usize = 64;
+
+/// Drafts a DSpine2 lane verifying with others keeps when its confidence cut leaves this many or
+/// fewer (else all `DSPINE2_DRAFTS`).
+const DSPINE2_BATCH_SHORT: usize = 3;
 
 /// Prefill snapshots by storage: a device checkpoint, a pinned state the store had ready, or
 /// one pinned on the request path (logged with device memory).
@@ -2573,6 +2582,9 @@ impl<B: Backend> Core<B> {
     /// stays short. A depth the pool cannot back for every lane is skipped; best effort
     /// otherwise (a failure is logged; lanes are reset either way).
     fn warm_long(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
+        if self.dspine2 {
+            return self.warm_dspine2(st);
+        }
         use velox_models::qwen3_5::VERIFY_MAX;
         let (b, model) = (&self.b, &self.model);
         let limit = self.fe.public_vocab;
@@ -2800,6 +2812,168 @@ impl<B: Backend> Core<B> {
         b.synchronize()?;
         eprintln!(
             "warm-up: long-context steps in {:.1} s",
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    /// [`Self::warm_long`] for DSpine2 lanes. A lone lane's verify windows are 1 to
+    /// `DSPINE2_DRAFTS + 1` rows (drafts, copies of at most as many, and shorter ones near a
+    /// request's end or after a confidence cut), each a recorded step per length, dense or sparse
+    /// attention and session, as is the drafter's step per session. At the depths `warm_long`
+    /// uses, every lane runs each of them twice (the eager first run, then the recording), so no
+    /// request records one; other KV buckets then adopt these graphs (`VELOX_GRAPH_REUSE`).
+    /// Without it, each new shape instantiated a graph mid-request: 0.5–5 s each under WSL on
+    /// the RTX 5090, about 40% of a JSONL run's decode time.
+    fn warm_dspine2(&self, st: &mut Lanes<B>) -> Result<(), CoreError> {
+        use velox_models::qwen3_5::VERIFY_MAX;
+        let (b, model) = (&self.b, &self.model);
+        let limit = self.fe.public_vocab;
+        let t0 = Instant::now();
+        let r = (|| -> Result<(), CoreError> {
+            let Lanes {
+                ws, lanes, pool, ..
+            } = st;
+            if lanes.iter().any(|l| !matches!(l.drafter, Some(Drafter::DSpine2(_)))) {
+                return Ok(());
+            }
+            let chunk = self.cfg.chunk;
+            let longest = DSPINE2_DRAFTS + 1;
+            for (long, fill) in [
+                (true, [chunk, chunk]),
+                (false, [chunk, chunk]),
+                (false, [WARM_SHORT.min(chunk), 0]),
+            ] {
+                let rows = |cap: usize| {
+                    if long {
+                        cap
+                    } else {
+                        (fill[0] + fill[1] + 2 * VERIFY_MAX).min(cap)
+                    }
+                };
+                let need: usize = lanes
+                    .iter()
+                    .map(|l| l.session.kv_need(rows(l.session.capacity)))
+                    .sum();
+                let free = pool.as_ref().map_or(0, |p| p.free_sets());
+                if free < need {
+                    eprintln!(
+                        "warm-up: DSpine2 steps at {} context skipped ({free} pool sets free, every lane there needs {need})",
+                        if long { "full" } else { "short" }
+                    );
+                    continue;
+                }
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let t = Instant::now();
+                    let cap = lane.session.capacity;
+                    lane.session.stream_to(b, rows(cap))?;
+                    lane.session.prepare_kv(b, 0, rows(cap))?;
+                    let Some(Drafter::DSpine2(d)) = lane.drafter.as_mut() else {
+                        continue;
+                    };
+                    model.dspine2_reset(&mut lane.session);
+                    lane.session.pos = if long {
+                        cap.saturating_sub(2 * chunk + VERIFY_MAX + 1)
+                    } else {
+                        0
+                    };
+                    for n in fill.into_iter().filter(|&n| n > 0) {
+                        model.advance_rows(
+                            b,
+                            &mut lane.session,
+                            ws,
+                            &vec![0u32; n],
+                            None,
+                            &[],
+                            &mut [],
+                            &mut |_, _, _| Ok(()),
+                        )?;
+                    }
+                    let pos = lane.session.pos;
+                    let window = [0u32; VERIFY_MAX];
+                    for m in 1..=longest {
+                        for _ in 0..2 {
+                            lane.session.pos = pos;
+                            model.verify(b, &mut lane.session, ws, &window[..m], CANDIDATES, limit)?;
+                            model.commit(b, &mut lane.session, ws, m)?;
+                        }
+                    }
+                    // The last commit left the taps of its last row: the drafter can step.
+                    for _ in 0..2 {
+                        if d.model.launch(b, model, &lane.session, &mut d.ws, 0)? {
+                            d.model.read(b, &d.ws)?;
+                        }
+                    }
+                    b.synchronize()?;
+                    eprintln!(
+                        "warm-up: lane {j} DSpine2 steps at {pos} over the pool in {:.1} s",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                // Two lanes verifying together: one pass per pair of window lengths (a lane's
+                // first round has no drafts; the cut leaves 3 or 7). Other pairs of lanes take
+                // these graphs over when they first verify together (`VELOX_GRAPH_REUSE`).
+                if lanes.len() < 2 {
+                    continue;
+                }
+                let t = Instant::now();
+                let (full, short) = (longest, DSPINE2_BATCH_SHORT + 1);
+                // Both orders: a pair verifies in the order of its sessions' ids, which may be
+                // either lane's window first.
+                let mut pairs = vec![(full, full), (1, full), (full, 1), (1, 1)];
+                if self.cfg.dspine2_tau > 0.0 {
+                    pairs.extend([
+                        (short, full),
+                        (full, short),
+                        (short, short),
+                        (short, 1),
+                        (1, short),
+                    ]);
+                }
+                let pos = [lanes[0].session.pos, lanes[1].session.pos];
+                let window = [0u32; VERIFY_MAX];
+                for (m0, m1) in pairs {
+                    for _ in 0..2 {
+                        let (first, rest) = lanes.split_at_mut(1);
+                        let (s0, s1) = (&mut first[0].session, &mut rest[0].session);
+                        s0.pos = pos[0];
+                        s1.pos = pos[1];
+                        let mut sessions = [s0, s1];
+                        model.verify_sessions(
+                            b,
+                            &mut sessions,
+                            ws,
+                            &[&window[..m0], &window[..m1]],
+                            CANDIDATES,
+                            limit,
+                        )?;
+                        let [s0, s1] = sessions;
+                        model.commit(b, s0, ws, m0)?;
+                        model.commit(b, s1, ws, m1)?;
+                    }
+                }
+                b.synchronize()?;
+                eprintln!(
+                    "warm-up: DSpine2 lanes 0 and 1 together at {} over the pool in {:.1} s",
+                    pos[0],
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = &r {
+            eprintln!("warm-up: DSpine2 steps failed: {e}");
+        }
+        for lane in st.lanes.iter_mut() {
+            lane.session.restore(b, &lane.zero)?;
+            lane.session.trim_kv(b, 0)?;
+            lane.keys.clear();
+            lane.checkpoints.clear();
+            model.dspine2_reset(&mut lane.session);
+        }
+        b.synchronize()?;
+        eprintln!(
+            "warm-up: DSpine2 long-context steps in {:.1} s",
             t0.elapsed().as_secs_f64()
         );
         Ok(())
@@ -4355,7 +4529,10 @@ impl<B: Backend> Core<B> {
         let Some(Drafter::DSpine2(d)) = drafter.as_mut() else {
             unreachable!("caller checked");
         };
-        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
+        // A copy is at most as long as a draft: its window is then one of the draft windows'
+        // shapes (`warm_dspine2` records those), and a 16-row window cost more than it kept
+        // (RTX 5090 32 GB, JSONL: 11.6 ms for 6.4 tokens, against 8.8 ms for 7.0 drafted).
+        let room = DSPINE2_DRAFTS
             .min(a.job.max_tokens.saturating_sub(a.out.len()))
             .min(session.capacity.saturating_sub(session.pos + 1));
         let copied = (room > 0)
@@ -4388,11 +4565,25 @@ impl<B: Backend> Core<B> {
             }
             None if std::mem::take(&mut d.launched) => {
                 let (mut drafts, conf) = d.model.read(&self.b, &d.ws).map_err(core)?;
-                // Verifying with other lanes, a lane's rows cost (see `dspine2_tau`): only the
-                // drafts it is sure of go.
-                let tau = self.cfg.dspine2_tau;
-                if batched && tau > 0.0 {
-                    drafts.truncate(spec::confident_len(&conf, tau));
+                // Only the drafts the lane is sure of go: with other lanes (`dspine2_tau`), or
+                // alone (`dspine2_solo_tau`).
+                let tau = if batched {
+                    self.cfg.dspine2_tau
+                } else {
+                    self.cfg.dspine2_solo_tau
+                };
+                if tau > 0.0 {
+                    let mut n = spec::confident_len(&conf, tau);
+                    if batched {
+                        // Two widths only: a pair of lanes then verifies in one of 4 recorded
+                        // shapes (`warm_dspine2`), where any cut length made up to 64.
+                        n = if n <= DSPINE2_BATCH_SHORT {
+                            DSPINE2_BATCH_SHORT
+                        } else {
+                            DSPINE2_DRAFTS
+                        };
+                    }
+                    drafts.truncate(n);
                 }
                 (drafts, None)
             }

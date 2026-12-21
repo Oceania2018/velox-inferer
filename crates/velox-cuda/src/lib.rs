@@ -26,6 +26,7 @@ use velox_core::{
 
 pub mod portable;
 mod dspine2;
+pub use dspine2::table as dspine2_table;
 mod timing;
 
 mod ffi {
@@ -634,6 +635,13 @@ impl CudaBuffer {
 pub trait CudaKernels: Send + Sync {
     fn native_ops(&self) -> &'static [Op] {
         &[]
+    }
+
+    /// A DSpine2 op on a tuned kernel, or `Unsupported` for the portable one (which then runs
+    /// it; [`velox_core::dspine2::Dsp2Op::TailWalk`] has no portable kernel, so its caller falls
+    /// back to the per-step ops).
+    fn dspine2(&self, _op: &mut velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        Err(Error::Unsupported("dspine2: no tuned kernel".into()))
     }
 
     fn matmul(
@@ -2199,6 +2207,12 @@ const SCRATCH_ARENA_MIB: usize = 512;
 /// Bits 24..40 of a static step's key: its KV bucket (see `velox_core::graph_kv_index`).
 const GRAPH_KV_BITS: u64 = 0xffff << 24;
 
+/// Bits 40..56 of a step's key: the session (or sessions) whose buffers it binds.
+const GRAPH_SESSION_BITS: u64 = 0xffff << 40;
+
+/// A step of another session is adopted only when it has not run in this many graph runs.
+const ADOPT_IDLE_RUNS: u64 = 256;
+
 /// `VELOX_GRAPH_REUSE` (set, not empty or "0"): see [`GraphKeys::adopt`].
 fn graph_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2247,18 +2261,36 @@ impl GraphKeys {
     /// right after a long prefill) in a WDDM allocation call (D3DKMTCreateAllocation2), and
     /// once never returned; an update allocates nothing. A failed update falls back to
     /// instantiating, as before.
+    ///
+    /// Failing that, a sibling of another session (key bits 40..56: the same step over other
+    /// buffers, which an update repoints) that has not run in the last [`ADOPT_IDLE_RUNS`] graph
+    /// runs: graphs recorded for one lane (warm-up) then serve the others, and a new pair of
+    /// lanes verifying together updates another pair's graphs instead of instantiating its own.
+    /// A step still in use keeps its graphs, so lanes running side by side never take turns
+    /// re-recording one.
     fn adopt(&mut self, step: u64) {
         if step & GRAPH_STATIC == 0 || !self.reuse {
             return;
         }
         let base = step & !GRAPH_KV_BITS;
-        let Some(sibling) = self
-            .steps
-            .iter()
-            .filter(|(&k, _)| k != step && k & GRAPH_STATIC != 0 && k & !GRAPH_KV_BITS == base)
-            .min_by_key(|(_, st)| st.used)
-            .map(|(&k, _)| k)
-        else {
+        let other = step & !(GRAPH_KV_BITS | GRAPH_SESSION_BITS);
+        let idle = self.clock.saturating_sub(ADOPT_IDLE_RUNS);
+        let siblings = |same: bool| {
+            self.steps
+                .iter()
+                .filter(move |(&k, st)| {
+                    k != step
+                        && k & GRAPH_STATIC != 0
+                        && if same {
+                            k & !GRAPH_KV_BITS == base
+                        } else {
+                            k & !(GRAPH_KV_BITS | GRAPH_SESSION_BITS) == other && st.used < idle
+                        }
+                })
+                .min_by_key(|(_, st)| st.used)
+                .map(|(&k, _)| k)
+        };
+        let Some(sibling) = siblings(true).or_else(|| siblings(false)) else {
             return;
         };
         let Some(st) = self.steps.remove(&sibling) else {
@@ -3707,7 +3739,11 @@ impl Backend for CudaBackend {
     }
 
     fn dspine2(&self, op: velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
-        self.timed(dspine2::name(&op), || dspine2::run(op))
+        let mut op = op;
+        self.timed(dspine2::name(&op), || match self.kernels.dspine2(&mut op) {
+            Err(Error::Unsupported(_)) => dspine2::run(op),
+            r => r,
+        })
     }
 
     fn prev_gate(
@@ -5475,6 +5511,31 @@ mod graph_key_tests {
         }
         assert_eq!(g.adoptions, 0);
         assert_eq!(g.next, 5);
+    }
+
+    #[test]
+    fn another_sessions_step_is_adopted_only_once_idle() {
+        let mut g = keys(true);
+        let lane0 = bucket(1);
+        let seg = g.slot_for(lane0, lane0).unwrap();
+        g.recorded.insert(lane0);
+        g.touch(lane0);
+        // Lane 1's first recording while lane 0 still runs: slots of its own.
+        let lane1 = bucket(1) ^ 1 << 40;
+        assert_ne!(g.slot_for(lane1, lane1).unwrap(), seg);
+        assert_eq!(g.adoptions, 0);
+        // Once lane 0 has been idle long enough, lane 2 updates its graphs instead.
+        for _ in 0..=ADOPT_IDLE_RUNS {
+            g.touch(lane1);
+        }
+        let lane2 = bucket(4) ^ 2 << 40;
+        assert_eq!(g.slot_for(lane2, lane2).unwrap(), seg);
+        assert_eq!(g.adoptions, 1);
+        assert!(!g.steps.contains_key(&lane0) && !g.recorded.contains(&lane0));
+        // A sibling of the same session (another bucket) still comes first, idle or not.
+        let lane1_b = bucket(7) ^ 1 << 40;
+        let lane1_seg = g.slots[&lane1];
+        assert_eq!(g.slot_for(lane1_b, lane1_b).unwrap(), lane1_seg);
     }
 
     #[test]
