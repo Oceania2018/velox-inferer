@@ -62,6 +62,33 @@ impl<B: Backend> Qwen35Text<B> {
         k: usize,
         limit: usize,
     ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
+        // Two sessions go in the order of their ids, so a pair of lanes records one set of steps
+        // whichever comes first in a round (each order was a graph of its own: 0.5-16 s to
+        // instantiate under WSL). Not when the pass captures DFlash features, whose rows follow
+        // the windows' order.
+        if sessions.len() == 2 && windows.len() == 2 && ws.capture.is_empty() && sessions[0].id > sessions[1].id {
+            sessions.swap(0, 1);
+            let swapped = [windows[1], windows[0]];
+            let r = self.verify_fused_ordered(b, sessions, ws, &swapped, k, limit);
+            sessions.swap(0, 1);
+            return r.map(|mut out| {
+                out.swap(0, 1);
+                out
+            });
+        }
+        self.verify_fused_ordered(b, sessions, ws, windows, k, limit)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn verify_fused_ordered(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
         let c = &self.cfg;
         if sessions.len() != windows.len() || windows.is_empty() {
             return Err(Error::Shape(format!(
