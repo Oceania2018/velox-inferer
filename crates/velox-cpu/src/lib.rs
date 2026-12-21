@@ -261,6 +261,18 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn copy_within(
+        &self,
+        buf: &mut Vec<f32>,
+        src_offset: usize,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        check::copy_within(buf.len(), src_offset, dst_offset, len)?;
+        buf.copy_within(src_offset..src_offset + len, dst_offset);
+        Ok(())
+    }
+
     fn attention(
         &self,
         q: &Vec<f32>,
