@@ -17,7 +17,7 @@
 //! f32. Velox's own selection stands in for the reference's 2048 sparse + 512 local positions.
 
 use velox_core::backend::Copy2dShape;
-use velox_core::dspine2::{Dsp2Op, Ew, Rows};
+use velox_core::dspine2::{Dsp2Op, Ew, Rows, TAIL_WALK_SCRATCH};
 use velox_core::{Backend, Error, KvGatherShape, NormKind, Result, WeightView};
 use velox_weights::Artifact;
 
@@ -286,6 +286,15 @@ pub struct Dsp2Ws<B: Backend> {
     tao: B::Buffer,
     tpfx: B::Buffer,
     scores: B::Buffer,
+    /// [`Dsp2Op::TailWalk`]'s scratch (its barrier zeroed).
+    tw: B::Buffer,
+}
+
+/// `VELOX_DSPINE2_FUSED=0` keeps the tail walk on its per-step ops even where the backend runs
+/// it in one launch (for comparisons).
+fn tail_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_DSPINE2_FUSED").map_or(true, |v| v != "0"))
 }
 
 fn bits(v: i32) -> f32 {
@@ -599,6 +608,7 @@ impl<B: Backend> Dsp2Model<B> {
             tao: a(H)?,
             tpfx: a(H)?,
             scores: a(CAND)?,
+            tw: b.upload(&vec![0f32; TAIL_WALK_SCRATCH])?,
         })
     }
 
@@ -1170,6 +1180,44 @@ impl<B: Backend> Dsp2Model<B> {
 
         // ---- tail walk ----
         let t = &self.tail;
+        if tail_fused() {
+            let fused = ops(Dsp2Op::TailWalk {
+                embed,
+                head,
+                meta: &mut ws.meta,
+                tok: TOKS,
+                conf: CONF,
+                e_in: &ws.e_in,
+                u: &ws.u,
+                hn: &ws.hn,
+                cand: &ws.cand,
+                n_cand: CAND,
+                w_embed: self.p(t.embed_norm),
+                w_lm: self.p(t.lm_norm),
+                w_innov: self.p(self.innov_norm),
+                w_spine: self.p(self.spine_norm),
+                w_h: self.p(t.h_norm),
+                w_pfx: self.p(t.pfx_norm),
+                innov_down: self.view(&self.innov_down),
+                innov_up: self.view(&self.innov_up),
+                gate_up: self.view(&t.gate_up),
+                down: self.view(&t.down),
+                qkv: self.view(&t.qkv),
+                o: self.view(&t.o),
+                kb: &mut ws.kbuf,
+                vb: &mut ws.vbuf,
+                scratch: &mut ws.tw,
+                steps: r,
+                dim: H,
+                spine: 512,
+                heads: 16,
+                eps: EPS,
+            });
+            match fused {
+                Err(Error::Unsupported(_)) => {}
+                r => return r,
+            }
+        }
         for st in 0..r {
             ops(Dsp2Op::TailPrep {
                 embed,
