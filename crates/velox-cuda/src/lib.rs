@@ -26,6 +26,7 @@ use velox_core::{
 
 pub mod portable;
 mod dspine2;
+pub use dspine2::table as dspine2_table;
 mod timing;
 
 mod ffi {
@@ -634,6 +635,13 @@ impl CudaBuffer {
 pub trait CudaKernels: Send + Sync {
     fn native_ops(&self) -> &'static [Op] {
         &[]
+    }
+
+    /// A DSpine2 op on a tuned kernel, or `Unsupported` for the portable one (which then runs
+    /// it; [`velox_core::dspine2::Dsp2Op::TailWalk`] has no portable kernel, so its caller falls
+    /// back to the per-step ops).
+    fn dspine2(&self, _op: &mut velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        Err(Error::Unsupported("dspine2: no tuned kernel".into()))
     }
 
     fn matmul(
@@ -3731,7 +3739,11 @@ impl Backend for CudaBackend {
     }
 
     fn dspine2(&self, op: velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
-        self.timed(dspine2::name(&op), || dspine2::run(op))
+        let mut op = op;
+        self.timed(dspine2::name(&op), || match self.kernels.dspine2(&mut op) {
+            Err(Error::Unsupported(_)) => dspine2::run(op),
+            r => r,
+        })
     }
 
     fn prev_gate(
