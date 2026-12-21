@@ -8,6 +8,10 @@
 use crate::backend::WeightView;
 use crate::kv::KvFormat;
 
+/// Values [`Dsp2Op::TailWalk`]'s `scratch` holds: its intermediate vectors and a grid barrier
+/// (whose first two slots must be zero before the first use).
+pub const TAIL_WALK_SCRATCH: usize = 24 * 1024;
+
 /// A strided row source: row `r` starts at `buf[r * ld + off]`.
 pub struct Rows<'a, Buf> {
     pub buf: &'a Buf,
@@ -301,6 +305,53 @@ pub enum Dsp2Op<'a, Buf> {
         out_off: usize,
         rows: usize,
         dim: usize,
+        eps: f32,
+    },
+    /// The whole tail walk in one op (a backend may run it as one launch; the portable backend
+    /// answers `Unsupported` and the model runs the per-step ops). For step `st` in `0..steps`,
+    /// with `t` the token in `meta[tok + st]` (id bits) and `x[st]` row `st` of `x`:
+    ///
+    /// - `innov = [rms(embed[t] - e_in[st]) w_innov, rms(u[st]) w_spine]`,
+    ///   `idu = innov_up silu(innov_down innov)`;
+    /// - `thb = hn[st] + idu`, `act = swiglu(gate_up [rms(thb) w_h, rms(embed[t]) w_embed,
+    ///   rms(head[t]) w_lm])` (gate rows first), `thb += down act`;
+    /// - `qkv = qkv rms(thb) w_pfx`: its k / v become row `st` of `kb` / `vb`, and
+    ///   `thb += o attn` with the attention of [`Dsp2Op::TailAttn`];
+    /// - `meta[tok + st + 1]` = the candidate (`cand[st]`, `n_cand` ids) whose head row scores
+    ///   highest against `thb`, `meta[conf + st]` its probability over the candidates (as
+    ///   [`Dsp2Op::GatherDot`] then [`Dsp2Op::ArgmaxId`]).
+    ///
+    /// `scratch` holds [`TAIL_WALK_SCRATCH`] values the op may use.
+    TailWalk {
+        embed: WeightView<'a, Buf>,
+        head: WeightView<'a, Buf>,
+        meta: &'a mut Buf,
+        tok: usize,
+        conf: usize,
+        e_in: &'a Buf,
+        u: &'a Buf,
+        hn: &'a Buf,
+        cand: &'a Buf,
+        n_cand: usize,
+        w_embed: &'a Buf,
+        w_lm: &'a Buf,
+        w_innov: &'a Buf,
+        w_spine: &'a Buf,
+        w_h: &'a Buf,
+        w_pfx: &'a Buf,
+        innov_down: WeightView<'a, Buf>,
+        innov_up: WeightView<'a, Buf>,
+        gate_up: WeightView<'a, Buf>,
+        down: WeightView<'a, Buf>,
+        qkv: WeightView<'a, Buf>,
+        o: WeightView<'a, Buf>,
+        kb: &'a mut Buf,
+        vb: &'a mut Buf,
+        scratch: &'a mut Buf,
+        steps: usize,
+        dim: usize,
+        spine: usize,
+        heads: usize,
         eps: f32,
     },
     /// `out[off] = cand[cand_off + argmax(scores[..n])]` (id bits); with `p_off`, also
