@@ -15,6 +15,7 @@ use velox_core::backend::{
     WeightView,
 };
 use velox_core::check::to_i32;
+use velox_core::dspine2::Dsp2Op;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
 use velox_cuda::{graph_mode, portable, status, CudaBuffer, CudaKernels, GraphMode};
 
@@ -1438,6 +1439,177 @@ impl GgmlAct {
 
 pub struct Rtx5090Kernels;
 
+// ---- DSpine2 (kernels/rtx5090_dspine2.cu) ----
+
+#[repr(C)]
+struct VeloxTwMat {
+    base: *const u8,
+    n: i64,
+    k: i64,
+    row_begin: i64,
+}
+
+#[repr(C)]
+struct VeloxTwTable {
+    base: *const u8,
+    format: i32,
+    scale_off: i64,
+}
+
+/// Mirrors TwArgs in rtx5090_dspine2.cu.
+#[repr(C)]
+struct VeloxTailWalk {
+    emb: VeloxTwTable,
+    head: VeloxTwTable,
+    meta: *mut f32,
+    tok: i32,
+    conf: i32,
+    e_in: *const f32,
+    u: *const f32,
+    hn: *const f32,
+    cand: *const f32,
+    w_embed: *const f32,
+    w_lm: *const f32,
+    w_innov: *const f32,
+    w_spine: *const f32,
+    w_h: *const f32,
+    w_pfx: *const f32,
+    innov_down: VeloxTwMat,
+    innov_up: VeloxTwMat,
+    gate_up: VeloxTwMat,
+    down: VeloxTwMat,
+    qkv: VeloxTwMat,
+    o: VeloxTwMat,
+    kb: *mut f32,
+    vb: *mut f32,
+    g: *mut f32,
+    steps: i32,
+    eps: f32,
+}
+
+extern "C" {
+    fn velox_5090_dsp2_tail_walk(p: *const VeloxTailWalk) -> i32;
+}
+
+/// An NVFP4 `[rows, k]` view for the tail walk.
+fn tw_mat(w: &WeightView<'_, CudaBuffer>, rows: usize, k: usize, what: &str) -> Result<VeloxTwMat> {
+    if w.format != WeightFormat::Nvfp4 || w.rows != rows || w.k != k || k % 64 != 0 {
+        return Err(Error::Unsupported(format!(
+            "dspine2 tail_walk: {what} is {} [{}, {}], needs nvfp4 [{rows}, {k}]",
+            w.format.name(),
+            w.rows,
+            w.k
+        )));
+    }
+    Ok(VeloxTwMat {
+        base: w.buf.as_ptr().cast::<u8>(),
+        n: w.parent_rows as i64,
+        k: w.k as i64,
+        row_begin: w.row_begin as i64,
+    })
+}
+
+fn tw_table(t: &WeightView<'_, CudaBuffer>, dim: usize) -> Result<VeloxTwTable> {
+    let (base, format, k, scale_off) = velox_cuda::dspine2_table(t)?;
+    if k as usize != dim {
+        return Err(Error::Unsupported("dspine2 tail_walk: table width".into()));
+    }
+    Ok(VeloxTwTable {
+        base,
+        format,
+        scale_off,
+    })
+}
+
+fn tw_need(b: &CudaBuffer, n: usize, what: &str) -> Result<()> {
+    if b.len() < n {
+        return Err(Error::Shape(format!("dspine2 tail_walk: {what} holds {} < {n}", b.len())));
+    }
+    Ok(())
+}
+
+impl Rtx5090Kernels {
+    fn dspine2_tail_walk(&self, op: &mut Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        let Dsp2Op::TailWalk {
+            embed,
+            head,
+            meta,
+            tok,
+            conf,
+            e_in,
+            u,
+            hn,
+            cand,
+            n_cand,
+            w_embed,
+            w_lm,
+            w_innov,
+            w_spine,
+            w_h,
+            w_pfx,
+            innov_down,
+            innov_up,
+            gate_up,
+            down,
+            qkv,
+            o,
+            kb,
+            vb,
+            scratch,
+            steps,
+            dim,
+            spine,
+            heads,
+            eps,
+        } = op
+        else {
+            return Err(Error::Unsupported("dspine2: not a tail walk".into()));
+        };
+        let (dim, spine, steps) = (*dim, *spine, *steps);
+        if dim != 2048 || spine != 512 || *heads != 16 || *n_cand != 1024 || !(1..=8).contains(&steps) {
+            return Err(Error::Unsupported("dspine2 tail_walk: shape".into()));
+        }
+        let args = VeloxTailWalk {
+            emb: tw_table(embed, dim)?,
+            head: tw_table(head, dim)?,
+            meta: meta.as_mut_ptr(),
+            tok: to_i32("tail_walk tok", *tok)?,
+            conf: to_i32("tail_walk conf", *conf)?,
+            e_in: e_in.as_ptr(),
+            u: u.as_ptr(),
+            hn: hn.as_ptr(),
+            cand: cand.as_ptr(),
+            w_embed: w_embed.as_ptr(),
+            w_lm: w_lm.as_ptr(),
+            w_innov: w_innov.as_ptr(),
+            w_spine: w_spine.as_ptr(),
+            w_h: w_h.as_ptr(),
+            w_pfx: w_pfx.as_ptr(),
+            innov_down: tw_mat(innov_down, 384, dim + spine, "innov_down")?,
+            innov_up: tw_mat(innov_up, dim, 384, "innov_up")?,
+            gate_up: tw_mat(gate_up, 2 * dim, 3 * dim, "gate_up")?,
+            down: tw_mat(down, dim, dim, "down")?,
+            qkv: tw_mat(qkv, 3 * dim, dim, "qkv")?,
+            o: tw_mat(o, dim, dim, "o")?,
+            kb: kb.as_mut_ptr(),
+            vb: vb.as_mut_ptr(),
+            g: scratch.as_mut_ptr(),
+            steps: steps as i32,
+            eps: *eps,
+        };
+        tw_need(meta, (*tok + steps + 1).max(*conf + steps), "meta")?;
+        tw_need(e_in, steps * dim, "e_in")?;
+        tw_need(u, steps * spine, "u")?;
+        tw_need(hn, steps * dim, "hn")?;
+        tw_need(cand, steps * *n_cand, "cand")?;
+        tw_need(kb, steps * dim, "kb")?;
+        tw_need(vb, steps * dim, "vb")?;
+        tw_need(scratch, velox_core::dspine2::TAIL_WALK_SCRATCH, "scratch")?;
+        // SAFETY: extents checked above; the views' payloads were checked at load.
+        status(unsafe { velox_5090_dsp2_tail_walk(&args) }, "dspine2 tail_walk")
+    }
+}
+
 /// One layer for `velox_5090_vit_layer` (kernels/rtx5090_vit.cu): parent payload pointers and
 /// view offsets of the FP8 matrices, f32 vectors.
 #[repr(C)]
@@ -2214,6 +2386,13 @@ impl Rtx5090Kernels {
 }
 
 impl CudaKernels for Rtx5090Kernels {
+    fn dspine2(&self, op: &mut Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        match op {
+            Dsp2Op::TailWalk { .. } => self.dspine2_tail_walk(op),
+            _ => Err(Error::Unsupported("dspine2: portable".into())),
+        }
+    }
+
     fn native_ops(&self) -> &'static [Op] {
         &[
             Op::MatMul,
