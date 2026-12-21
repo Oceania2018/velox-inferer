@@ -33,9 +33,16 @@ kernel's module mid-request on a nearly full device stalled one step for 16 s.
 The prefill workspace holds every wide buffer at the chunk's rows (`--prefill-chunk`), but decode
 and verify use a few rows of them. With experts in system RAM, those buffers keep only their
 first `VELOX_ELASTIC_HEAD_ROWS` rows (512) of their own. A wider step maps the rows it needs, in
-steps of 512, to physical chunks lent by the expert slots' tail, and after 3 decode steps they go
-back to the slots. Only mappings change, so requests allocate nothing from the driver.
-`VELOX_ELASTIC_WS=0` keeps whole buffers.
+steps of 512, to physical chunks lent by the expert slots' tail. Before the tail goes, its
+experts move over the coldest residents (device copies), so the coldest leave the device, not
+whichever lived at the end. The rows go back to the slots after 256 decode steps in a row
+(`VELOX_ELASTIC_RELEASE_STEPS`): mapping costs 40–55 ms each way on WSL, so the next prompt
+reuses them, and only a long reply returns them. Only mappings change, so requests allocate
+nothing from the driver. `VELOX_ELASTIC_WS=0` keeps whole buffers.
+
+Until #PRNUM the rows went back after 3 decode steps, so each request mapped and unmapped them once.
+On the RTX 5090 Laptop (fixed expert slots), a 1K-token prompt with a 32-token reply then decoded
+in 112–126 ms instead of 57–99 ms.
 
 A large chunk then costs the slots only while a long prompt prefills. On an RTX 5060 Ti 16 GB
 (1 lane at 48K, in-process Qwen3-ASR, ~28.6K-token prompts):
