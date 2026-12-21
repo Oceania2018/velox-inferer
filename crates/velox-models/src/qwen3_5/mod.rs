@@ -1117,6 +1117,23 @@ pub const DECODE_ROWS: usize = 16;
 /// very short reply, or decode interleaved with another lane's prompt, does not refill them.
 pub const LEND_DECODE_RUN: usize = 3;
 
+/// Decode-width steps in a row before the elastic workspace gives its borrowed rows back to the
+/// expert slots (`VELOX_ELASTIC_RELEASE_STEPS` overrides). Mapping chunks in or out costs about
+/// 40–55 ms on WSL, so rows that went back after every short reply cost each request about 95 ms
+/// (RTX 5090 Laptop: 32-token replies 62 -> 120 ms). Kept, the next prompt reuses them; a long
+/// reply still returns them to the slots.
+pub const ELASTIC_RELEASE_STEPS: usize = 256;
+
+fn elastic_release_steps() -> usize {
+    static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| {
+        std::env::var("VELOX_ELASTIC_RELEASE_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(ELASTIC_RELEASE_STEPS)
+    })
+}
+
 /// Seconds between writes of the routing profile ([`Qwen35Text::expert_profile`]).
 pub const PROFILE_SAVE_SECS: u64 = 300;
 
@@ -1370,12 +1387,12 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         // The workspace's rows past its head: borrowed from the tail for a wide step, given back
-        // with the staging slots.
+        // after a long run of decode (see ELASTIC_RELEASE_STEPS).
         if let Some((el, mut bufs)) = ws.elastic_parts() {
             let cache = &mut e.cache;
             if tokens > el.head_rows() {
                 el.back_rows(b, &mut bufs, tokens, |n| cache.lend_tail_chunks(b, n))?;
-            } else if e.decode_run >= LEND_DECODE_RUN && el.rows() > el.head_rows() {
+            } else if e.decode_run >= elastic_release_steps() && el.rows() > el.head_rows() {
                 // Nothing queued may still read the rows.
                 b.synchronize()?;
                 el.release(b, &mut bufs, |c| cache.return_tail_chunks(b, c))?;
@@ -1548,7 +1565,8 @@ impl<B: Backend> Qwen35Text<B> {
 
     /// [`Self::workspace_with`] whose wide buffers keep only `head_rows` rows of their own: wide
     /// steps map the rest to chunks the expert cache's tail lends ([`Self::expert_tick`]), and
-    /// decode gives them back. Whole buffers when the model has no expert slots in virtual memory.
+    /// a long decode run gives them back. Whole buffers when the model has no expert slots in
+    /// virtual memory.
     pub fn workspace_elastic(
         &self,
         b: &B,
