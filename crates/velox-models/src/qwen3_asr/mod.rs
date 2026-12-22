@@ -1195,7 +1195,35 @@ impl<B: Backend> Qwen3Asr<B> {
         ws: &mut DecWorkspace<B>,
         bw: &mut BatchWorkspace<B>,
     ) -> Result<Vec<Vec<u32>>> {
+        let none = vec![&[][..]; seqs.len()];
+        self.step_batch_biased(b, pool, seqs, ids, drafts, &none, ws, bw)
+    }
+
+    /// [`Self::step_batch_draft`] with a logit bias per sequence: `biases[i]` lists (token, bias)
+    /// pairs added to sequence `i`'s logits before its greedy pick, on every row it feeds. The
+    /// device still picks every row; a biased row then reads its whole vocabulary row back
+    /// (~0.6 MB) and picks again on the host, so a bias costs a readback per row and step. It is
+    /// meant for the few requests that ask for one (`serve-asr`'s `logit_bias`), fed without
+    /// drafts; unbiased sequences in the same step are untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_biased(
+        &self,
+        b: &B,
+        pool: &mut KvPool<B>,
+        seqs: &mut [&mut PoolSeq],
+        ids: &[u32],
+        drafts: &[&[u32]],
+        biases: &[&[(u32, f32)]],
+        ws: &mut DecWorkspace<B>,
+        bw: &mut BatchWorkspace<B>,
+    ) -> Result<Vec<Vec<u32>>> {
         let n = seqs.len();
+        if biases.len() != n {
+            return Err(Error::Shape(format!(
+                "step_batch: {n} sequences, {} biases",
+                biases.len()
+            )));
+        }
         let rows = n + drafts.iter().map(|d| d.len()).sum::<usize>();
         if n == 0
             || n != ids.len()
@@ -1250,6 +1278,25 @@ impl<B: Backend> Qwen3Asr<B> {
         let mut host = vec![0f32; rows];
         b.synchronize()?;
         b.download(&bw.ids, &mut host)?;
+        // Biased sequences pick again from their logits rows (row r of the pass is logits row r:
+        // every row gets logits here).
+        if biases.iter().any(|bias| !bias.is_empty()) {
+            let v = self.cfg.dec.vocab;
+            let mut logits = vec![0f32; v];
+            let mut r = 0;
+            for (d, bias) in drafts.iter().zip(biases) {
+                for row in r..r + 1 + d.len() {
+                    if bias.is_empty() {
+                        continue;
+                    }
+                    b.copy(&bw.logits, row * v, &mut bw.row, 0, v)?;
+                    b.synchronize()?;
+                    b.download(&bw.row, &mut logits)?;
+                    host[row] = f32::from_bits(biased_argmax(&mut logits, bias));
+                }
+                r += 1 + d.len();
+            }
+        }
         let mut out = Vec::with_capacity(n);
         let mut r = 0;
         for (s, d) in seqs.iter_mut().zip(drafts) {
@@ -1536,6 +1583,17 @@ fn accepted(draft: &[u32], pred: &[u32]) -> usize {
         .count()
 }
 
+/// The greedy pick after adding `bias` (token, bias) to `logits` in place; ids past the vocabulary
+/// are ignored.
+pub fn biased_argmax(logits: &mut [f32], bias: &[(u32, f32)]) -> u32 {
+    for &(id, add) in bias {
+        if let Some(v) = logits.get_mut(id as usize) {
+            *v += add;
+        }
+    }
+    argmax(logits)
+}
+
 /// Index of the largest value (lowest index on ties, NaN never chosen).
 pub fn argmax(x: &[f32]) -> u32 {
     let mut best = 0;
@@ -1561,6 +1619,17 @@ mod tests {
         // The end token stops the sequence even when the draft has it too.
         assert_eq!(accepted(&[5, IM_END, 7], &[5, IM_END, 7, 8]), 1);
         assert_eq!(accepted(&[5, ENDOFTEXT, 7], &[5, ENDOFTEXT, 7, 8]), 1);
+    }
+
+    #[test]
+    fn bias_flips_only_close_picks() {
+        let mut logits = vec![0.0, 18.0, 15.5, 3.0];
+        // +4 lifts token 2 past token 1.
+        assert_eq!(biased_argmax(&mut logits.clone(), &[(2, 4.0)]), 2);
+        // +2 is not enough, and a token far behind stays behind.
+        assert_eq!(biased_argmax(&mut logits.clone(), &[(2, 2.0), (3, 4.0)]), 1);
+        // A negative bias can push the greedy pick down; ids past the vocabulary are ignored.
+        assert_eq!(biased_argmax(&mut logits, &[(1, -5.0), (99, 50.0)]), 2);
     }
 
     #[test]

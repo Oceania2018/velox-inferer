@@ -21,8 +21,8 @@ use velox_core::{Backend, Error, Result};
 use velox_frontend::PlainTokenizer;
 use velox_models::qwen3_asr::mel::{MelFrontend, SAMPLE_RATE};
 use velox_models::qwen3_asr::{
-    is_stop, BatchWorkspace, KvPool, PoolSeq, Qwen3Asr, AUDIO_PAD, IM_END, MAX_BATCH, PREFILL_ROWS,
-    VERIFY_ROWS,
+    biased_argmax, is_stop, BatchWorkspace, KvPool, PoolSeq, Qwen3Asr, AUDIO_PAD, IM_END,
+    MAX_BATCH, PREFILL_ROWS, VERIFY_ROWS,
 };
 
 use crate::args::Args;
@@ -49,6 +49,10 @@ struct Job {
     /// allowed language name. The prompt then ends in `language`, and the first output token is
     /// the allowed name the model scores highest instead of the greedy pick over every language.
     languages: Vec<u32>,
+    /// From the request's `logit_bias` (see [`parse_logit_bias`]): (token, bias) pairs added to
+    /// this request's logits before every greedy pick, its first token included. A biased request
+    /// runs without its draft and reads a logits row back per step (`Qwen3Asr::step_batch_biased`).
+    bias: Vec<(u32, f32)>,
     received: Instant,
     reply: Sender<std::result::Result<Done, String>>,
 }
@@ -382,6 +386,7 @@ fn engine<B: Backend>(
                 priority: 0,
                 draft: Vec::new(),
                 languages: Vec::new(),
+                bias: Vec::new(),
                 received: Instant::now(),
                 reply: warm_tx.clone(),
             });
@@ -536,8 +541,13 @@ fn engine<B: Backend>(
                 })
                 .collect();
             let drafts: Vec<&[u32]> = drafts.iter().map(Vec::as_slice).collect();
+            // Copied out for the same reason; empty for nearly every request.
+            let biases: Vec<Vec<(u32, f32)>> = active.iter().map(|a| a.job.bias.clone()).collect();
+            let biases: Vec<&[(u32, f32)]> = biases.iter().map(Vec::as_slice).collect();
             let mut seqs: Vec<&mut PoolSeq> = active.iter_mut().map(|a| &mut a.seq).collect();
-            m.step_batch_draft(b, &mut pool, &mut seqs, &ids, &drafts, &mut ws, &mut bw)?
+            m.step_batch_biased(
+                b, &mut pool, &mut seqs, &ids, &drafts, &biases, &mut ws, &mut bw,
+            )?
         };
         if serving {
             let accepted: usize = next.iter().map(|v| v.len() - 1).sum();
@@ -708,10 +718,15 @@ fn admit_group<B: Backend>(
         m.recycle_audio(audio);
         let mut firsts = firsts?;
         // A language allowlist: the first token is the language name, chosen among the allowed
-        // ones. The prompt's KV does not depend on it; the next step embeds the chosen id.
+        // ones. A logit bias applies to the first token too. The prompt's KV does not depend on
+        // the choice; the next step embeds the chosen id.
         for (i, (_, job)) in group.iter().enumerate() {
+            if job.languages.is_empty() && job.bias.is_empty() {
+                continue;
+            }
+            let mut logits = m.prefill_logits(b, &ws, bw, pooled, i)?;
+            firsts[i] = biased_argmax(&mut logits, &job.bias);
             if !job.languages.is_empty() {
-                let logits = m.prefill_logits(b, &ws, bw, pooled, i)?;
                 firsts[i] = best_of(&logits, &job.languages);
             }
         }
@@ -765,6 +780,45 @@ fn best_of(logits: &[f32], candidates: &[u32]) -> u32 {
             (b, _) => b,
         })
         .map_or(candidates[0], |(id, _)| id)
+}
+
+/// Entries a request's `logit_bias` may hold.
+const LOGIT_BIAS_MAX: usize = 64;
+
+/// A request's `logit_bias`: an object from token to bias, as OpenAI's (`{"12345": 4}`), whose keys
+/// may also be text that is one token (`{" dash": 4}`, leading space included). Absent or null is
+/// none. Each bias is clamped to [-100, 100]; a key that is neither an id nor one token is refused,
+/// so a misspelled word fails loudly instead of biasing nothing.
+fn parse_logit_bias(
+    value: &Value,
+    encode: impl Fn(&str) -> std::result::Result<Vec<u32>, String>,
+) -> std::result::Result<Vec<(u32, f32)>, String> {
+    let map = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Object(map) => map,
+        _ => return Err("logit_bias must be an object from token to bias".into()),
+    };
+    if map.len() > LOGIT_BIAS_MAX {
+        return Err(format!("logit_bias holds at most {LOGIT_BIAS_MAX} entries"));
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (key, v) in map {
+        let add = v
+            .as_f64()
+            .filter(|a| a.is_finite())
+            .ok_or_else(|| format!("logit_bias[{key:?}] must be a number"))?;
+        let id = if !key.is_empty() && key.bytes().all(|c| c.is_ascii_digit()) {
+            key.parse::<u32>()
+                .map_err(|_| format!("logit_bias key {key:?} is not a token id"))?
+        } else {
+            match encode(key)?[..] {
+                [id] => id,
+                _ => return Err(format!("logit_bias key {key:?} is not one token")),
+            }
+        };
+        out.push((id, add.clamp(-100.0, 100.0) as f32));
+    }
+    Ok(out)
 }
 
 fn finish<B: Backend>(pool: &mut KvPool<B>, a: Active, truncated: bool) {
@@ -977,9 +1031,16 @@ fn chat(
     let priority = req["priority"]
         .as_u64()
         .map_or(0, |p| p.min(u8::MAX as u64) as u8);
-    // The text expected after the prompt (after the assistant prefix, when one is sent).
+    let bias = parse_logit_bias(&req["logit_bias"], |s| {
+        tok.encode(s).map_err(|e| e.to_string())
+    })
+    .map_err(bad)?;
+    // The text expected after the prompt (after the assistant prefix, when one is sent). A biased
+    // request ignores it: verifying draft rows would read a logits row back for each of them.
     let draft = match req["draft"].as_str() {
-        Some(d) if !d.is_empty() => tok.encode(d).map_err(|e| bad(e.to_string()))?,
+        Some(d) if !d.is_empty() && bias.is_empty() => {
+            tok.encode(d).map_err(|e| bad(e.to_string()))?
+        }
         _ => Vec::new(),
     };
     let (reply, wait) = mpsc::channel();
@@ -991,6 +1052,7 @@ fn chat(
         priority,
         draft,
         languages,
+        bias,
         received: Instant::now(),
         reply,
     })
@@ -1140,6 +1202,28 @@ mod tests {
         assert_eq!(best_of(&[1.0, 1.0], &[1, 0]), 1);
         assert_eq!(best_of(&logits, &[4, 9, 2]), 2);
         assert_eq!(best_of(&logits, &[4]), 4);
+    }
+
+    #[test]
+    fn logit_bias_by_id_or_single_token_text() {
+        // A fake tokenizer: " dash" is one token, " hyphen" two.
+        let encode = |s: &str| -> std::result::Result<Vec<u32>, String> {
+            Ok(match s {
+                " dash" => vec![7],
+                " hyphen" => vec![8, 9],
+                _ => vec![1, 2, 3],
+            })
+        };
+        assert_eq!(parse_logit_bias(&Value::Null, encode).unwrap(), vec![]);
+        let mut got = parse_logit_bias(&json!({"42": 4, " dash": 2.5, "5": 1e9}), encode).unwrap();
+        got.sort_by_key(|e| e.0);
+        assert_eq!(got, vec![(5, 100.0), (7, 2.5), (42, 4.0)]);
+        assert!(parse_logit_bias(&json!({" hyphen": 4}), encode).is_err());
+        assert!(parse_logit_bias(&json!({"42": "4"}), encode).is_err());
+        assert!(parse_logit_bias(&json!([42]), encode).is_err());
+        let many: serde_json::Map<String, Value> =
+            (0..=LOGIT_BIAS_MAX).map(|i| (i.to_string(), json!(1))).collect();
+        assert!(parse_logit_bias(&Value::Object(many), encode).is_err());
     }
 
     #[test]
