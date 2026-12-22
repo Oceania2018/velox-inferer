@@ -523,16 +523,36 @@ fn parse_score(
             "{param}.criteria must have 2 to 10 levels"
         )));
     }
-    let mut user = format!("{state}\n\nQuestion: {instructions}\n\nScale (lowest first):");
+    let mut scale = String::from("Scale (lowest first):");
     for (level, d) in levels.iter().enumerate() {
         let description = require_text(d, &format!("{param}.criteria[{level}]"))?;
-        user.push_str(&format!("\n{level}: {description}"));
+        scale.push_str(&format!("\n{level}: {description}"));
         q.legend.push(description);
         q.candidates.push(level.to_string());
     }
     // Qwen encodes " 7" as two tokens, so the prefill ends at "(" and the bare digit is scored.
-    user.push_str("\n\nAnswer with the number of the level that fits best, in parentheses.");
-    q.request = scoring_request(system, user, "Answer: (");
+    let format = "Answer with the number of the level that fits best, in parentheses.";
+    // Text questions put the state, the scale and the answer format in one user turn and the
+    // question in the next. A request's score questions usually share all of the first turn (one
+    // instruction graded over many inputs): the engine feeds the questions' common prefix once
+    // (`score_plan`), so each question costs only its own text, and the turn boundary is a
+    // checkpoint (`checkpoint_positions`), so the next request with the same state and scale
+    // resumes after it instead of feeding them again. Image questions keep the single turn with
+    // the question first: the each_image layouts split that text around the scale and the format.
+    q.request = if q.text_only {
+        json!({
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": format!("{state}\n\n{scale}\n\n{format}")},
+                {"role": "user", "content": format!("Question: {instructions}")},
+                {"role": "assistant", "content": "Answer: ("},
+            ],
+            "chat_template_kwargs": {"enable_thinking": false},
+        })
+    } else {
+        let user = format!("{state}\n\nQuestion: {instructions}\n\n{scale}\n\n{format}");
+        scoring_request(system, user, "Answer: (")
+    };
     Ok(())
 }
 
@@ -1491,12 +1511,21 @@ mod tests {
         }
     }
 
+    /// The text of the question's user turns, joined as one prompt reads them (a text score
+    /// question has two: state, scale and format, then the question).
     fn user_text(q: &Question) -> String {
-        match &q.request["messages"][1]["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.last().unwrap()["text"].as_str().unwrap().into(),
-            _ => panic!("user content"),
-        }
+        q.request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| match &m["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.last().unwrap()["text"].as_str().unwrap().into(),
+                _ => panic!("user content"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     #[test]
@@ -1838,14 +1867,18 @@ mod tests {
             )
         );
         assert_eq!(done.candidates, [" true", " True", " false", " False"]);
+        // A text score question: state, scale and format in one turn, the question in the next.
         assert_eq!(
             user_text(level),
             format!(
-                "{state}\n\nQuestion: How bad?\n\nScale (lowest first):\n0: low\n1: high\n\n\
-                 Answer with the number of the level that fits best, in parentheses."
+                "{state}\n\nScale (lowest first):\n0: low\n1: high\n\n\
+                 Answer with the number of the level that fits best, in parentheses.\n\nQuestion: How bad?"
             )
         );
-        assert_eq!(level.request["messages"][2]["content"], "Answer: (");
+        assert_eq!(level.request["messages"][1]["role"], "user");
+        assert_eq!(level.request["messages"][2]["role"], "user");
+        assert_eq!(level.request["messages"][2]["content"], "Question: How bad?");
+        assert_eq!(level.request["messages"][3]["content"], "Answer: (");
         assert_eq!(level.candidates, ["0", "1"]);
     }
 
