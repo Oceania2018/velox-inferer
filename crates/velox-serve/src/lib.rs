@@ -441,6 +441,20 @@ impl TextStage0 {
     }
 }
 
+/// The request-level prefilter over text score questions (see `Server::score_prefilter`).
+struct ScorePrefilterRun {
+    /// `None`: no embedding model on this server, every question judged.
+    coarse: Option<ScoreCoarse>,
+}
+
+struct ScoreCoarse {
+    /// (question, cosine with the query, rank), most similar first.
+    ranked: Vec<(String, f32, usize)>,
+    judged: usize,
+    query_tokens: usize,
+    query_truncated: bool,
+}
+
 /// A prefiltered rank question's coarse stage (see `Server::rank_prefilter`).
 struct RankPrefilterRun {
     /// `None`: no embedding model on this server, every candidate graded.
@@ -1298,8 +1312,13 @@ impl Server {
         for (name, p) in &pre {
             answers.insert(name.clone(), json!({"type": p.kind.name(), "each_image": true, "images": vec![Value::Null; n_images]}));
         }
+        // Text score questions: the request-level prefilter's cut, then the text reranker's.
+        let score_pre = self.score_prefilter(&mut req, &mut answers)?;
+        let (ts_tokens, ts_positions) = self.text_score(&mut req, &mut answers)?;
         let mut layers = 0usize;
         let (mut input, mut cached, mut output, mut queue_ms) = (0u64, 0u64, 0u64, 0.0);
+        input += ts_tokens;
+        output += ts_positions;
         // Text-route rank questions: the text reranker over the candidates they kept; those the
         // chat model grades come back restricted to its candidates.
         let (tr_tokens, tr_positions, text_plans) = self.text_route(&mut req, &mut answers, text_stage0, &prefilter_ignored)?;
@@ -1412,6 +1431,22 @@ impl Server {
                 }
             }
         }
+        // The request-level prefilter: every ranked score question's coarse cosine and rank.
+        let mut request_prefilter = Value::Null;
+        if let Some(sp) = &score_pre {
+            match &sp.coarse {
+                None => request_prefilter = "unavailable".into(),
+                Some(c) => {
+                    for (name, cosine, rank) in &c.ranked {
+                        if let Some(a) = answers.get_mut(name) {
+                            a["coarse"] = json!({"score": (f64::from(*cosine) * 1e4).round() / 1e4, "rank": rank});
+                        }
+                    }
+                    request_prefilter = json!({"judged": c.judged, "candidates": c.ranked.len(),
+                                               "query_tokens": c.query_tokens, "query_truncated": c.query_truncated});
+                }
+            }
+        }
         // Prefiltered questions: the skipped images, and every image's coarse score and rank.
         for (name, p) in &pre {
             let entry = &mut answers[name];
@@ -1457,7 +1492,10 @@ impl Server {
         if layers > 0 {
             body["usage"]["layers"] = layers.into();
         }
-        if !pre.is_empty() || !rank_pre.is_empty() || !text_plans.is_empty() {
+        if !request_prefilter.is_null() {
+            body["prefilter"] = request_prefilter;
+        }
+        if !pre.is_empty() || !rank_pre.is_empty() || !text_plans.is_empty() || score_pre.is_some() {
             let r1 = |x: f64| (x * 10.0).round() / 10.0;
             body["timings_ms"] = json!({"prefilter": r1(prefilter_ms), "total": r1(t_req.elapsed().as_secs_f64() * 1e3)});
             if let Some((_, p)) = text_plans.first() {
@@ -2349,6 +2387,106 @@ impl Server {
             req.questions.remove(i);
         }
         Ok(out)
+    }
+
+    /// The request-level `prefilter` (see [`systemone::Request::prefilter`]): the text embedding
+    /// model ranks the request's text score questions (their instructions) against the query, in
+    /// one call; the `top_k` most similar (cosine at least `min_score`) stay, the others answer
+    /// `{"type": "score", "skipped": "prefilter"}` and leave `req`. Without an embedding model every
+    /// question stays (the response says so).
+    fn score_prefilter(
+        &self,
+        req: &mut systemone::Request,
+        answers: &mut Map<String, Value>,
+    ) -> Result<Option<ScorePrefilterRun>, ApiError> {
+        let Some(p) = req.prefilter.clone() else { return Ok(None) };
+        let asks: Vec<usize> = (0..req.questions.len()).filter(|&i| req.questions[i].text_scorable()).collect();
+        if asks.is_empty() {
+            return Err(ApiError::invalid("prefilter: the request has no score questions to rank"));
+        }
+        if self.engine.embedder().is_none() {
+            return Ok(Some(ScorePrefilterRun { coarse: None }));
+        }
+        let mut texts = vec![format!("Instruct: {}\nQuery:{}", p.instruction, p.query)];
+        texts.extend(asks.iter().map(|&i| req.questions[i].instructions.clone()));
+        let inputs: Vec<EmbedInput<'_>> = texts.iter().map(|t| EmbedInput::Text(t)).collect();
+        let e = self.engine.embed(&inputs, systemone::RANK_PREFILTER_TOKENS, true)?;
+        if e.embeddings.len() != texts.len() {
+            return Err(ApiError::internal("prefilter: embeddings do not match the request"));
+        }
+        let qv = &e.embeddings[0];
+        let cosines: Vec<f32> = (1..texts.len())
+            .map(|k| e.embeddings[k].iter().zip(qv).map(|(a, b)| a * b).sum())
+            .collect();
+        let (order, picked) = systemone::top_k_above(&cosines, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
+        let ranked: Vec<(String, f32, usize)> =
+            order.iter().enumerate().map(|(r, &k)| (req.questions[asks[k]].name.clone(), cosines[k], r)).collect();
+        let mut drop = Vec::new();
+        for (k, &i) in asks.iter().enumerate() {
+            if !picked.contains(&k) {
+                answers.insert(req.questions[i].name.clone(), json!({"type": "score", "skipped": "prefilter"}));
+                drop.push(i);
+            }
+        }
+        for i in drop.into_iter().rev() {
+            req.questions.remove(i);
+        }
+        Ok(Some(ScorePrefilterRun {
+            coarse: Some(ScoreCoarse {
+                ranked,
+                judged: picked.len(),
+                query_tokens: e.tokens[0],
+                query_truncated: e.truncated[0],
+            }),
+        }))
+    }
+
+    /// Whether the text reranker judges `q`: a text score question ([`systemone::Question::
+    /// text_scorable`]) that asks for `"judge": "rerank"`, or leaves the judge unsaid with
+    /// `VELOX_TEXT_JUDGE=rerank`.
+    fn text_scores(&self, q: &systemone::Question) -> bool {
+        q.text_scorable()
+            && match q.judge {
+                Some(j) => j == systemone::Judge::Reranker,
+                None => pipeline::text_judge_default() && self.engine.text_reranker().is_some(),
+            }
+    }
+
+    /// The text reranker over the text score questions it judges (see [`Self::text_scores`]),
+    /// in one call: Instruct the server's text instruction, Query the state, Document each
+    /// question's instructions; each P(yes) becomes its answer ([`systemone::score_from_p`]) and
+    /// the question leaves `req`. Returns the reranker's prompt tokens and pairs.
+    fn text_score(&self, req: &mut systemone::Request, answers: &mut Map<String, Value>) -> Result<(u64, u64), ApiError> {
+        let idx: Vec<usize> = (0..req.questions.len()).filter(|&i| self.text_scores(&req.questions[i])).collect();
+        if idx.is_empty() {
+            return Ok((0, 0));
+        }
+        if self.engine.text_reranker().is_none() {
+            return Err(ApiError::invalid(format!(
+                "questions.{}: judge \"rerank\" needs the text reranker, which this server has not loaded",
+                req.questions[idx[0]].name
+            )));
+        }
+        let instruction = pipeline::text_rerank_instruction().unwrap_or(systemone::DEFAULT_RANK_INSTRUCTION);
+        let group = RerankGroup {
+            instruction,
+            query: req.questions[idx[0]].state.as_str(),
+            docs: idx.iter().map(|&i| RerankInput::Text(req.questions[i].instructions.as_str())).collect(),
+        };
+        let o = self.engine.text_rerank(std::slice::from_ref(&group))?;
+        if o.scores.len() != 1 || o.scores[0].len() != idx.len() {
+            return Err(ApiError::internal("text reranker: scores do not match the request"));
+        }
+        let pairs = idx.len() as u64;
+        drop(group);
+        for (&i, &p) in idx.iter().zip(&o.scores[0]) {
+            let q = &req.questions[i];
+            answers.insert(q.name.clone(), systemone::score_from_p(q, f64::from(p)));
+        }
+        for &i in idx.iter().rev() {
+            req.questions.remove(i);
+        }
+        Ok((o.tokens, pairs))
     }
 
     /// `POST /v1/embeddings` (OpenAI): `input` a string, an array of strings, an array of token
