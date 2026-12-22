@@ -1586,12 +1586,14 @@ impl<B: Backend> Qwen35Text<B> {
         let mut order: Vec<usize> = (0..windows.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
         let mut out = vec![0f32; windows.len() * n];
+        let lens: Vec<usize> = order.iter().map(|&i| windows[i].len()).collect();
+        let max_tokens = ws.max_tokens;
+        // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
+        let fits = |len: usize| (max_tokens / (len + 2)).min(score_pass_windows());
         let mut rest = &order[..];
-        while let Some(&head) = rest.first() {
-            let len = windows[head].len();
-            // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
-            let k = (ws.max_tokens / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
+        for k in super::plan_score_passes(&lens, fits, super::score_pass_cost()) {
             let (group, tail) = rest.split_at(k);
+            let len = windows[group[0]].len();
             self.score_pass_qwen4(b, s, ws, windows, media, group, len, targets, limit, &mut out)?;
             rest = tail;
         }

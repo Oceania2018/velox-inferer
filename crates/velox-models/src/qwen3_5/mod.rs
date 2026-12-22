@@ -393,6 +393,62 @@ fn score_ride_rows() -> usize {
     })
 }
 
+/// What one more System One scoring pass costs, in padded window rows (`VELOX_SCORE_PASS_COST`):
+/// every pass re-reads the weights (and, with experts in system RAM, moves them), while every row
+/// of a pass, padding included, is computed. Set, [`plan_score_passes`] splits the windows where a
+/// pass of its own costs less than padding the shorter windows to a long one. Unset: as few passes
+/// as fit, as before. The right value depends on the card (rows one weight read is worth): measure
+/// it per node.
+fn score_pass_cost() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELOX_SCORE_PASS_COST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
+/// How many windows each scoring pass takes. `lens` are the window lengths longest first; a pass
+/// starting at a window of length `len` is padded to `len` and holds at most `fits(len)` windows
+/// (at least one is always taken). Without a pass cost the passes are as full as they fit, the
+/// longest first. With one, the split minimizes `passes * cost + padded rows`, so a few long
+/// windows get a pass of their own instead of widening every other window to their length.
+fn plan_score_passes(lens: &[usize], fits: impl Fn(usize) -> usize, cost: Option<usize>) -> Vec<usize> {
+    let n = lens.len();
+    let Some(cost) = cost else {
+        let mut sizes = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let k = fits(lens[i]).clamp(1, n - i);
+            sizes.push(k);
+            i += k;
+        }
+        return sizes;
+    };
+    // best[j]: the least cost of passes over the first j windows; from[j]: where the last starts.
+    let mut best = vec![usize::MAX; n + 1];
+    let mut from = vec![0; n + 1];
+    best[0] = 0;
+    for i in 0..n {
+        let k = fits(lens[i]).clamp(1, n - i);
+        for j in i + 1..=i + k {
+            let c = best[i].saturating_add(cost).saturating_add((j - i) * lens[i]);
+            if c < best[j] {
+                best[j] = c;
+                from[j] = i;
+            }
+        }
+    }
+    let mut sizes = Vec::new();
+    let mut j = n;
+    while j > 0 {
+        sizes.push(j - from[j]);
+        j = from[j];
+    }
+    sizes.reverse();
+    sizes
+}
+
 /// The prefill part of a [`Qwen35Text::mixed_step`]: one chunk of a prompt, fed to `session`
 /// from its current position.
 pub struct PrefillChunk<'a, 'b, B: Backend> {
@@ -3421,12 +3477,12 @@ impl<B: Backend> Qwen35Text<B> {
         let room = s.capacity - s.pos;
         let mut order: Vec<usize> = (0..windows.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(windows[i].len()));
-        let mut passes: Vec<(usize, &[usize])> = Vec::new();
+        let lens: Vec<usize> = order.iter().map(|&i| windows[i].len()).collect();
+        let sizes = plan_score_passes(&lens, |len| (cap / len).min(room / len), score_pass_cost());
+        let mut passes: Vec<(usize, &[usize])> = Vec::with_capacity(sizes.len());
         let mut rest = &order[..];
-        while let Some(&head) = rest.first() {
-            let len = windows[head].len();
-            let n = (cap / len).min(room / len).max(1).min(rest.len());
-            passes.push((len, &rest[..n]));
+        for n in sizes {
+            passes.push((windows[rest[0]].len(), &rest[..n]));
             rest = &rest[n..];
         }
         let rows_max = passes
@@ -4612,6 +4668,33 @@ mod tests {
     use velox_core::backend::ActPolicy;
     use velox_core::format::WeightFormat;
     use velox_cpu::CpuBackend;
+
+    #[test]
+    fn score_passes_without_a_cost_are_as_full_as_they_fit() {
+        // The old packing: longest first, each pass as many windows as fit its first one.
+        let fits = |len: usize| 60 / len;
+        assert_eq!(plan_score_passes(&[30, 10, 10, 10], fits, None), vec![2, 2]);
+        assert_eq!(plan_score_passes(&[29, 15, 15, 15], |_| usize::MAX, None), vec![4]);
+        assert_eq!(plan_score_passes(&[], fits, None), Vec::<usize>::new());
+        // A window longer than a pass still gets one.
+        assert_eq!(plan_score_passes(&[90, 5], |len| 60 / len, None), vec![1, 1]);
+    }
+
+    #[test]
+    fn score_passes_split_off_a_long_window_when_padding_costs_more() {
+        // 1 window of 29 and 28 of 15: one pass pads 28 windows by 14 rows (392 rows).
+        let lens: Vec<usize> = std::iter::once(29).chain(std::iter::repeat(15).take(28)).collect();
+        let all = |_| usize::MAX;
+        assert_eq!(plan_score_passes(&lens, all, Some(100)), vec![1, 28]);
+        // A pass that costs more than the padding: one pass, as before.
+        assert_eq!(plan_score_passes(&lens, all, Some(1000)), vec![29]);
+        // Equal lengths never split, whatever the cost.
+        assert_eq!(plan_score_passes(&[15; 20], all, Some(0)), vec![20]);
+        // Capacity still holds: at most 10 windows of 15 per pass.
+        let sizes = plan_score_passes(&lens, |len| 150 / len, Some(100));
+        assert_eq!(sizes.iter().sum::<usize>(), 29);
+        assert!(sizes.iter().skip(1).all(|&k| k <= 10), "{sizes:?}");
+    }
 
     #[test]
     fn split_projection_matches_its_runs() -> Result<()> {
