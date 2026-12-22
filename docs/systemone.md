@@ -5,6 +5,12 @@ ninfer's decision endpoint (Ollama's System One spec plus ninfer's `rank` extens
 engine. ninfer's implementation is the reference: `src/serve/systemone.cpp` (requests, prompts,
 answers), `systemone_http.cpp` (HTTP) and `ProgramImpl::score_branches` (rank).
 
+**`rank` is no longer accepted (2026-12-21)**: `"type": "rank"` is a 400. Ask one `score` question
+per candidate instead; a text request's score questions can be judged by the text reranker
+(`"judge": "rerank"`, see "Text score questions on the text reranker") and cut first by a
+request-level `prefilter`. The rank sections below describe the code that served it and the
+measurements taken then.
+
 ## Contract
 
 ```
@@ -21,7 +27,7 @@ its declared type, a bare string is typed from its first bytes. Remote URLs are 
 | `choice` | object, 2-26 options | `Answer:` | `" A"` .. `" Z"` | `choice`, `probabilities`, `confidence` (1 - H/ln N) |
 | `noul` | optional `{true, false}` descriptions | `Answer:` | `" true" " True" " false" " False"` | `noul` = P(first two) |
 | `score` | array, 2-10 levels | `Answer: (` | `"0"` .. `"9"` | expected `score`, `legend`, `probabilities`, `confidence` |
-| `rank` | object, 1-512 candidates; `threshold` (0.5), `limit`, `scale` (2-10 levels) | `[` | after each branch `"<id>] "` (two-letter ids AA, BA, CA, .., the first letter cycling fastest so neighbours never share it): the level digits | `similarities` (expected level / (L - 1), most similar first), `ranking`, `legend`, `threshold` |
+| ~~`rank`~~ (400 since 2026-12-21) | object, 1-512 candidates; `threshold` (0.5), `limit`, `scale` (2-10 levels) | `[` | after each branch `"<id>] "` (two-letter ids AA, BA, CA, .., the first letter cycling fastest so neighbours never share it): the level digits | `similarities` (expected level / (L - 1), most similar first), `ranking`, `legend`, `threshold` |
 
 Candidate probabilities are renormalized among the scored tokens. Every question is one scoring
 request: system, user (images first, then the state and question), and the assistant prefill,
@@ -92,6 +98,30 @@ Query:
   system with the same kind of fault or symptom").
 
 Without the model the question is judged whole and its answer says `"prefilter": "unavailable"`.
+
+## Text score questions on the text reranker (extension)
+
+A `score` question of a request without images may ask for the text reranker
+(`--text-rerank-artifact`, Qwen3-Reranker) with `"judge": "rerank"` (with
+`VELOX_TEXT_JUDGE=rerank`, also when it leaves `judge` unsaid; on a server without the text
+reranker an explicit `"rerank"` is a 400). Every such question of a request is one pair of a
+single reranker call: Instruct = `VELOX_TEXT_RERANK_INSTRUCTION` (default the generic retrieval
+task), Query = the state, Document = the question's instructions. The reranker's P(yes) becomes
+the answer: `score` = P x (L - 1), `probabilities` split between the two levels around it,
+`confidence` = 1 - H(P) / ln 2, `"judge": "rerank"`. `usage` counts the reranker's prompt tokens
+and one output token per pair. Other questions of the request go to the chat model as usual.
+
+### Request-level `prefilter`
+
+`"prefilter": {query?, top_k (1..64), min_score?, instruction?}` at the top of a request without
+images ranks its text score questions with the embedding model (`--embed-artifact`), as the rank
+prefilter did: the query (default: the state) as `Instruct: {instruction}\nQuery:{query}`, each
+question's instructions as the document, by cosine. The `top_k` most similar (cosine at least
+`min_score`, in [-1, 1]) are judged (by the reranker or the chat model); the others answer
+`{"type": "score", "skipped": "prefilter"}`. Every ranked question's answer has
+`coarse: {score, rank}`, and the response has `prefilter: {judged, candidates, query_tokens,
+query_truncated}` (or `"unavailable"` without the embedding model: every question is judged). A
+request with images, or a `prefilter` on a single non-each_image question, is a 400.
 
 ## Reranker (extension)
 
