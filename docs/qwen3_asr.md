@@ -150,6 +150,18 @@ above: the system turn is written even when empty. llama-server drops it without
   realtime call streams x 10 min through the sidecar: 78% of fed draft tokens accepted, final p50
   0.60 -> 0.56 s, p90 0.72 -> 0.62 s, p99 0.92 -> 0.74 s, max 1.15 -> 0.87 s (500 ms VAD silence
   included), same 2772 finals.
+- Requests may carry a `logit_bias`: an object from token to bias added to that request's logits
+  before every greedy pick, its first token included, as OpenAI's (`{"12345": 4}`); a key may also
+  be text that is one token (`{" dash": 4}`, leading space included). At most 64 entries, each
+  clamped to [-100, 100]; a key that is neither an id nor one token is a 400. Other requests in
+  the batch are untouched: the device picks every row, then a biased row reads its logits row back
+  (~0.6 MB) and picks again on the host (`Qwen3Asr::step_batch_biased`), so a biased request
+  ignores its `draft`. The sidecar uses it to decode an email line a second time: the decoder
+  writes "john dash smith" as "John Smith" and "dan dot o dot connor" as "Dan O'Connor", and the
+  swallowed word is the runner-up, 0.5-2.4 logits behind (HF fp32, two TTS voices). +4 on
+  `" dot" " dash" " Dot" " Dash" " underscore"` recovered all three test names, added no sign to
+  emails said without one, and left address, price and phone lines unchanged (gaps 15-25); +8
+  added stray words ("yahoo dot com dot").
 - `VELOX_ASR_PHASES=1` prints, whenever the engine goes idle, wall time admitting (encode +
   prefill) vs decoding by rows fed (sequences plus draft tokens), and draft tokens fed / accepted. At 16 requests admission was 75% of the time before the
   split-K and encoder changes.
