@@ -228,8 +228,8 @@ COMMANDS:
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
                                 \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:
                                 rerank); runs on the engine worker (docs/systemone.md)
-      --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): System One's text route
-                                for rank questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
+      --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): judges System One text
+                                score questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
                                 also those without \"judge\"); see docs/systemone.md
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
