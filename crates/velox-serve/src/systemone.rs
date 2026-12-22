@@ -1,9 +1,9 @@
 //! Ollama-compatible System One decision endpoint (`POST /v1/systemone`), as ninfer serves it
 //! (`src/serve/systemone.cpp`): every question becomes one scoring request whose answer comes
-//! from candidate-token log-probabilities at a fixed position; nothing is decoded. Besides the
-//! standard `choice`, `noul` and `score` questions, ninfer's `rank` extension grades up to 512
-//! keyed candidates against the shared state in one request (one prefill plus one short branch per
-//! candidate) on an ordered similarity scale. As in the spec (docs.ollama.com/api/systemone),
+//! from candidate-token log-probabilities at a fixed position; nothing is decoded. Questions are
+//! the spec's `choice`, `noul` and `score`; ninfer's `rank` extension is not accepted (a 400: ask
+//! one `score` question per candidate, which the text reranker can judge, see
+//! [`Question::text_scorable`], and a request-level `prefilter` can cut). As in the spec (docs.ollama.com/api/systemone),
 //! `images` are base64 strings shared by every question, answers carry their `type`, and errors
 //! are `{"error": "<message>"}`. Extensions: `rank`, `system`, `usage.cached_input_tokens`,
 //! `each_image` (a question asked of every image on its own) and `prefilter` (see [`Prefilter`]:
@@ -33,20 +33,6 @@ pub const MAX_PREFILTER_CANDIDATES: usize = 4096;
 pub const MAX_BRANCH_TOKENS: usize = 5;
 /// Prompts a request's `each_image` questions expand to (questions x images), at most.
 pub const MAX_EACH_IMAGE_PROMPTS: usize = 512;
-
-/// Default rank scale, lowest first; callers replace it with `scale`. Level 3 separates problems
-/// on the same item that may share the cause or the remedy (including vague complaints) from
-/// clearly different ones.
-const DEFAULT_RANK_SCALE: [&str; 5] = [
-    "unrelated item and problem",
-    "different item with a similar symptom",
-    "same item, clearly different problem",
-    "same item, a problem that could share the cause or the remedy (including vague complaints \
-     such as 'not working')",
-    // A symptom-only request matches a past order that diagnosed a cause of that symptom.
-    "same underlying problem: the same item and the same failure, including a past order whose \
-     diagnosed cause explains the symptom in the new request",
-];
 
 const DEFAULT_SYSTEM: &str =
     "You answer decision questions about the given state. Follow the answer format exactly.";
@@ -238,6 +224,8 @@ pub struct Question {
     pub state: String,
     /// `"pipeline"` (see [`PipelineOpts`]).
     pub pipeline: PipelineOpts,
+    /// Whether the request has no images (a text-only question).
+    pub text_only: bool,
     /// The text the request ranks images against (an each_image `prefilter.query` given
     /// explicitly): the description stage 0 reads; `None`: the instructions.
     pub description: Option<String>,
@@ -253,6 +241,13 @@ impl Question {
             _ => false,
         }
     }
+
+    /// Whether the text reranker can judge this question: a `score` question of a request without
+    /// images. Its instructions are the document, the state the query, and the reranker's P(yes)
+    /// becomes the expected level ([`score_from_p`]).
+    pub fn text_scorable(&self) -> bool {
+        self.kind == Kind::Score && self.text_only && self.image.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -265,6 +260,10 @@ pub struct Request {
     pub layers: Option<usize>,
     /// The request's images as `image_url` parts, in order (what `prefilter` ranks).
     pub images: Vec<Value>,
+    /// The request-level `prefilter` (extension, requests without images): the text embedding
+    /// model ranks the request's text `score` questions (their instructions) against `query`, and
+    /// only the `top_k` most similar are judged; the others answer `{"skipped": "prefilter"}`.
+    pub prefilter: Option<Prefilter>,
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -549,103 +548,6 @@ fn parse_score(
 fn rank_id(n: usize) -> String {
     let letter = |i: usize| char::from(b'A' + i as u8);
     format!("{}{}", letter(n % 26), letter(n / 26))
-}
-
-/// The candidate list, the rating scale and the reply format form one shared prefix that ends
-/// inside the assistant answer at "["; each candidate is then the branch "<id>] " (see
-/// [`rank_id`]) and the rating digit that follows is scored.
-fn parse_rank(
-    item: &Value,
-    param: &str,
-    state: &str,
-    instructions: &str,
-    system: &str,
-    q: &mut Question,
-) -> Result<(), ApiError> {
-    let Some(Value::Object(map)) = item.get("criteria") else {
-        return Err(bad_request(format!(
-            "{param}.criteria must be an object of keyed candidate texts"
-        )));
-    };
-    let prefiltered = item.get("prefilter").is_some_and(|p| !p.is_null());
-    // A question asking for the reranker may list more: the text route scores them all (the
-    // server rejects it when the chat model would have to grade them all instead).
-    let most = if prefiltered || q.judge == Some(Judge::Reranker) { MAX_PREFILTER_CANDIDATES } else { MAX_RANK_CANDIDATES };
-    if map.is_empty() || map.len() > most {
-        return Err(with_code(
-            format!(
-                "{param}.criteria must have 1 to {MAX_RANK_CANDIDATES} candidates \
-                 ({MAX_PREFILTER_CANDIDATES} with a prefilter)"
-            ),
-            "too_many_candidates",
-        ));
-    }
-    let mut candidates = Vec::with_capacity(map.len());
-    for (key, text) in map {
-        candidates.push((
-            key.clone(),
-            require_text(text, &format!("{param}.criteria.{key}"))?,
-        ));
-    }
-    candidates.sort();
-    if let Some(t) = item.get("threshold").filter(|t| !t.is_null()) {
-        match t.as_f64() {
-            Some(v) if (0.0..=1.0).contains(&v) => {
-                q.threshold = v;
-                q.threshold_given = true;
-            }
-            _ => {
-                return Err(bad_request(format!(
-                    "{param}.threshold must be a number in [0, 1]"
-                )))
-            }
-        }
-    }
-    if let Some(l) = item.get("limit").filter(|l| !l.is_null()) {
-        // Integers only, as ninfer's is_number_integer (2.5 and 10.0 are rejected).
-        match l.as_i64() {
-            Some(n) if n >= 1 => q.limit = Some(n as usize),
-            _ => {
-                return Err(bad_request(format!(
-                    "{param}.limit must be a positive integer"
-                )))
-            }
-        }
-    }
-    match item.get("scale").filter(|s| !s.is_null()) {
-        Some(scale) => {
-            let levels = scale
-                .as_array()
-                .filter(|a| (2..=MAX_SCORE_LEVELS).contains(&a.len()))
-                .ok_or_else(|| {
-                    bad_request(format!(
-                        "{param}.scale must be an array of 2 to 10 level descriptions"
-                    ))
-                })?;
-            for (level, d) in levels.iter().enumerate() {
-                q.legend
-                    .push(require_text(d, &format!("{param}.scale[{level}]"))?);
-            }
-        }
-        None => q.legend = DEFAULT_RANK_SCALE.map(String::from).to_vec(),
-    }
-
-    q.rank = Some(RankSource {
-        state: state.to_string(),
-        instructions: instructions.to_string(),
-        system: system.to_string(),
-        candidates,
-        images: Vec::new(),
-    });
-    if map.len() <= MAX_RANK_CANDIDATES {
-        render_rank(q, None);
-    } else {
-        // More than one prompt can list: only a prefilter's cut is ever graded
-        // ([`restrict_rank`]); until then the prompt lists the first ones.
-        let first: Vec<usize> = (0..MAX_RANK_CANDIDATES).collect();
-        render_rank(q, Some(&first));
-    }
-    Ok(())
 }
 
 /// (Re)builds a rank question's prompt, keys and branches from its [`RankSource`], over the
@@ -935,6 +837,7 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             instructions: instructions.clone(),
             state: state.clone(),
             pipeline: parse_pipeline(item.get("pipeline"), &param)?,
+            text_only: images.is_empty(),
             description: item
                 .pointer("/prefilter/query")
                 .and_then(Value::as_str)
@@ -944,10 +847,14 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
             "choice" => (Kind::Choice, parse_choice),
             "noul" => (Kind::Noul, parse_noul),
             "score" => (Kind::Score, parse_score),
-            "rank" => (Kind::Rank, parse_rank),
+            "rank" => {
+                return Err(bad_request(format!(
+                    "{param}.type rank is not supported; ask one score question per candidate"
+                )))
+            }
             _ => {
                 return Err(bad_request(format!(
-                    "{param}.type must be choice, noul, score or rank"
+                    "{param}.type must be choice, noul or score"
                 )))
             }
         };
@@ -1002,9 +909,9 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
                 src.images = images.clone();
             }
             q.image = each_image.then_some(0);
-            if !q.rerankable() {
+            if !q.rerankable() && !q.text_scorable() {
                 return Err(bad_request(format!(
-                    "{param}.judge \"rerank\" applies to rank questions without images and each_image noul questions"
+                    "{param}.judge \"rerank\" applies to score questions without images and each_image noul questions"
                 )));
             }
             q.image = None;
@@ -1077,11 +984,21 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
         }
         out.push(q);
     }
+    let prefilter = match body.get("prefilter") {
+        None | Some(Value::Null) => None,
+        Some(_) if !images.is_empty() => {
+            return Err(bad_request(
+                "prefilter applies to requests without images (each_image questions take their own)",
+            ))
+        }
+        Some(_) => parse_prefilter(body, "request", &state, false, Kind::Score)?,
+    };
     Ok(Request {
         model,
         questions: out,
         layers,
         images,
+        prefilter,
     })
 }
 
@@ -1184,10 +1101,13 @@ fn parse_prefilter(
         None | Some(Value::Null) => return Ok(None),
         Some(p) => p,
     };
-    let param = format!("{param}.prefilter");
-    let rank = kind == Kind::Rank;
+    let request_level = param == "request";
+    let param = if request_level { "prefilter".to_string() } else { format!("{param}.prefilter") };
+    // The text form: a rank question's (no longer accepted) or the request-level one over its
+    // score questions.
+    let rank = kind == Kind::Rank || request_level;
     if !each_image && !rank {
-        return Err(bad_request(format!("{param} applies to each_image and rank questions")));
+        return Err(bad_request(format!("{param} applies to each_image questions and to the request")));
     }
     if !p.is_object() {
         return Err(bad_request(format!("{param} must be an object")));
@@ -1215,7 +1135,11 @@ fn parse_prefilter(
                 .ok_or_else(|| bad_request(format!("{param}.{key} must be an integer in [{lo}, {hi}]"))),
         }
     };
-    let most = if rank { MAX_RANK_CANDIDATES } else { MAX_EACH_IMAGE_PROMPTS };
+    let most = match kind {
+        _ if request_level => MAX_QUESTIONS,
+        Kind::Rank => MAX_RANK_CANDIDATES,
+        _ => MAX_EACH_IMAGE_PROMPTS,
+    };
     let probe = match p.get("probe") {
         None | Some(Value::Null) => None,
         Some(_) if rank => return Err(bad_request(format!("{param}.probe applies to each_image questions"))),
@@ -1497,6 +1421,27 @@ pub fn rank_answer(q: &Question, similarities: &[f64]) -> Value {
     json!({"type": "rank", "ranking": ranking, "similarities": sims, "legend": legend, "threshold": q.threshold})
 }
 
+/// A `score` answer from the text reranker's P(yes) (see [`Question::text_scorable`]): the
+/// expected level is `p * (L - 1)`, its probability split between the two levels around it, and
+/// the confidence is the reranker's own (1 - H(p) / ln 2).
+pub fn score_from_p(q: &Question, p: f64) -> Value {
+    let top = q.legend.len().saturating_sub(1).max(1);
+    let p = p.clamp(0.0, 1.0);
+    let x = p * top as f64;
+    let lo = (x.floor() as usize).min(top - 1);
+    let frac = x - lo as f64;
+    let mut probabilities = Map::new();
+    for level in 0..q.legend.len() {
+        let v = if level == lo { 1.0 - frac } else if level == lo + 1 { frac } else { 0.0 };
+        probabilities.insert(level.to_string(), v.into());
+    }
+    let legend: Map<String, Value> =
+        q.legend.iter().enumerate().map(|(l, d)| (l.to_string(), d.clone().into())).collect();
+    let h: f64 = [p, 1.0 - p].iter().filter(|&&v| v > 0.0).map(|&v| -v * v.ln()).sum();
+    json!({"type": "score", "score": x, "legend": legend, "probabilities": probabilities,
+           "confidence": 1.0 - h / 2f64.ln(), "judge": "rerank"})
+}
+
 /// A `noul` answer from P(true) (a reranker's score).
 pub fn noul_answer(p: f64) -> Value {
     json!({"type": "noul", "noul": p})
@@ -1526,24 +1471,16 @@ pub fn output_tokens(q: &Question) -> u64 {
 mod tests {
     use super::*;
 
-    fn rank_body(criteria: Value) -> Value {
+    fn score_body() -> Value {
         json!({
             "model": "qwen3.8-27b",
             "state": "New request: kitchen faucet leaking",
             "questions": {"similar": {
-                "type": "rank",
-                "instructions": "Rate how similar each past work order is to the new request:",
-                "criteria": criteria,
+                "type": "score",
+                "instructions": "Past work order: faucet drips",
+                "criteria": ["unrelated", "partly", "same problem"],
             }},
         })
-    }
-
-    fn numbered(count: usize) -> Value {
-        Value::Object(
-            (0..count)
-                .map(|i| (format!("WO-{i}"), format!("candidate {i}").into()))
-                .collect(),
-        )
     }
 
     /// The error code a parse raises, or "" when it succeeds.
@@ -1564,7 +1501,7 @@ mod tests {
 
     #[test]
     fn layers_is_an_optional_positive_integer() {
-        let mut body = rank_body(json!({"a": "x", "b": "y"}));
+        let mut body = score_body();
         assert_eq!(parse(&body).unwrap().layers, None);
         body["layers"] = json!(56);
         assert_eq!(parse(&body).unwrap().layers, Some(56));
@@ -1574,31 +1511,6 @@ mod tests {
             body["layers"] = bad;
             assert!(parse(&body).is_err());
         }
-    }
-
-    #[test]
-    fn rank_scores_candidates_in_key_order() {
-        let r = parse(&rank_body(
-            json!({"b": "second", "a": "first", "c": "third"}),
-        ))
-        .unwrap();
-        assert_eq!(r.questions.len(), 1);
-        let q = &r.questions[0];
-        assert_eq!(q.kind, Kind::Rank);
-        assert_eq!(q.keys, ["a", "b", "c"]);
-        assert_eq!(q.branches, ["AA] ", "BA] ", "CA] "]);
-        assert_eq!(q.candidates, ["0", "1", "2", "3", "4"]);
-        assert_eq!((q.threshold, q.limit), (0.5, None));
-        let prompt = user_text(q);
-        assert!(prompt.contains("[AA] first") && prompt.contains("[CA] third"));
-        assert_eq!(q.request["messages"][2]["content"], "[");
-        assert_eq!(q.request["chat_template_kwargs"]["enable_thinking"], false);
-        // The same candidates listed differently build the same prompt.
-        let reordered = parse(&rank_body(
-            json!({"c": "third", "a": "first", "b": "second"}),
-        ))
-        .unwrap();
-        assert_eq!(user_text(&reordered.questions[0]), prompt);
     }
 
     #[test]
@@ -1614,49 +1526,6 @@ mod tests {
         assert_eq!(distinct.len(), ids.len());
         // Neighbours never share their first letter.
         assert!(ids.windows(2).all(|w| w[0].as_bytes()[0] != w[1].as_bytes()[0]));
-    }
-
-    #[test]
-    fn rank_prompt_lists_candidates_by_letter_id() {
-        let mut body = rank_body(json!({"x": "line one\nline two"}));
-        body["questions"]["similar"]["scale"] = json!(["no", "yes"]);
-        let q = &parse(&body).unwrap().questions[0];
-        assert_eq!(
-            user_text(q),
-            "New request: kitchen faucet leaking\n\nCandidates:\n[AA] line one line two\n\n\
-             Rate how similar each past work order is to the new request:\n\n1: yes\n0: no\n\n\
-             I will name one candidate by its id. Reply with the id in brackets followed by its \
-             rating."
-        );
-        assert_eq!(q.request["messages"][0]["content"], DEFAULT_SYSTEM);
-    }
-
-    #[test]
-    fn rank_options_and_limits() {
-        let mut custom = rank_body(json!({"x": "only"}));
-        custom["questions"]["similar"]["scale"] = json!(["no", "partly", "yes"]);
-        custom["questions"]["similar"]["threshold"] = json!(0.7);
-        custom["questions"]["similar"]["limit"] = json!(10);
-        let q = &parse(&custom).unwrap().questions[0];
-        assert_eq!(q.candidates.len(), 3);
-        assert_eq!((q.threshold, q.limit), (0.7, Some(10)));
-
-        assert_eq!(rejection(&rank_body(numbered(MAX_RANK_CANDIDATES))), "");
-        assert_eq!(
-            rejection(&rank_body(numbered(MAX_RANK_CANDIDATES + 1))),
-            "too_many_candidates"
-        );
-        assert_eq!(rejection(&rank_body(json!({}))), "too_many_candidates");
-        for (field, value) in [
-            ("threshold", json!(1.5)),
-            ("scale", json!(["only one level"])),
-            ("limit", json!(0)),
-            ("limit", json!(2.5)),
-        ] {
-            let mut bad = rank_body(json!({"x": "only"}));
-            bad["questions"]["similar"][field] = value;
-            assert!(!rejection(&bad).is_empty(), "{field}");
-        }
     }
 
     #[test]
@@ -1848,7 +1717,7 @@ mod tests {
 
     #[test]
     fn images_are_base64_and_precede_the_text() {
-        let mut body = rank_body(json!({"x": "only"}));
+        let mut body = score_body();
         body["images"] = json!(["iVBORw0KGgoAAAA=", "/9j/4AAQ"]);
         body["questions"]["done"] = json!({"type": "noul", "instructions": "Is the task done?"});
         for q in parse(&body).unwrap().questions {
@@ -1868,7 +1737,7 @@ mod tests {
             assert_eq!(parts[2]["type"], "text");
         }
         // llama.cpp's form: base64 data URLs keep their declared type; an untyped one is sniffed.
-        let mut data_urls = rank_body(json!({"x": "only"}));
+        let mut data_urls = score_body();
         data_urls["images"] = json!([
             "data:image/png;base64,iVBORw0KGgoAAAA=",
             "data:image/jpeg;base64,/9j/4AAQ",
@@ -1897,34 +1766,34 @@ mod tests {
             "data:image/png;base64,",
             "",
         ] {
-            let mut bad = rank_body(json!({"x": "only"}));
+            let mut bad = score_body();
             bad["images"] = json!([source]);
             assert!(!rejection(&bad).is_empty(), "{source}");
         }
-        let mut object_images = rank_body(json!({"x": "only"}));
+        let mut object_images = score_body();
         object_images["images"] = json!({"data": "aGVsbG8="});
         assert!(!rejection(&object_images).is_empty());
-        let mut empty = rank_body(json!({"x": "only"}));
+        let mut empty = score_body();
         empty["images"] = json!([]);
         assert_eq!(rejection(&empty), "");
     }
 
     #[test]
     fn instructions_and_keep_alive() {
-        let mut json_instructions = rank_body(json!({"x": "only"}));
+        let mut json_instructions = score_body();
         json_instructions["questions"]["similar"]["instructions"] =
             json!({"goal": "rate similarity"});
         json_instructions["keep_alive"] = json!("5m");
         let q = &parse(&json_instructions).unwrap().questions[0];
         assert!(user_text(q).contains("{\n  \"goal\": \"rate similarity\"\n}"));
-        let mut empty = rank_body(json!({"x": "only"}));
+        let mut empty = score_body();
         empty["questions"]["similar"]["instructions"] = json!({});
         assert!(!rejection(&empty).is_empty());
-        let mut bad_keep_alive = rank_body(json!({"x": "only"}));
+        let mut bad_keep_alive = score_body();
         bad_keep_alive["keep_alive"] = json!([]);
         assert!(!rejection(&bad_keep_alive).is_empty());
         assert!(!rejection(&json!({"model": "m", "state": "s"})).is_empty());
-        let mut unknown = rank_body(json!({"x": "only"}));
+        let mut unknown = score_body();
         unknown["questions"]["similar"]["type"] = json!("essay");
         assert!(!rejection(&unknown).is_empty());
         // The daemon's probe: an empty body is a 400.
@@ -1988,9 +1857,6 @@ mod tests {
                 "pick": {"type": "choice", "instructions": "?", "criteria": {"a": null, "b": null}},
                 "done": {"type": "noul", "instructions": "?"},
                 "level": {"type": "score", "instructions": "?", "criteria": ["l", "m", "h"]},
-                "similar": {"type": "rank", "instructions": "?", "scale": ["no", "yes"],
-                            "criteria": {"x": "1", "y": "2", "z": "3"}, "threshold": 0.4,
-                            "limit": 1},
             },
         });
         let r = parse(&body).unwrap();
@@ -2011,97 +1877,8 @@ mod tests {
         let level = answer(&r.questions[2], &[ln(0.2), ln(0.3), ln(0.5)]).unwrap();
         assert!((level["score"].as_f64().unwrap() - 1.3).abs() < 1e-6);
         assert_eq!(level["legend"]["2"], "h");
-        // Rank: x rates yes with 0.2, y with 0.9, z with 0.5; threshold 0.4, limit 1.
-        let rank = answer(
-            &r.questions[3],
-            &[ln(0.8), ln(0.2), ln(0.1), ln(0.9), ln(0.5), ln(0.5)],
-        )
-        .unwrap();
-        assert_eq!(rank["type"], "rank");
-        let order: Vec<&str> = rank["similarities"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(order, ["y", "z", "x"]);
-        assert_eq!(rank["ranking"].as_array().unwrap().len(), 1);
-        assert_eq!(rank["ranking"][0]["key"], "y");
-        assert!((rank["similarities"]["x"].as_f64().unwrap() - 0.2).abs() < 1e-6);
-        assert_eq!(rank["threshold"], 0.4);
-        assert!(answer(&r.questions[3], &[0.0]).is_err());
-        assert_eq!(output_tokens(&r.questions[3]), 3);
+        assert!(answer(&r.questions[2], &[0.0]).is_err());
         assert_eq!(output_tokens(&r.questions[0]), 1);
-    }
-
-    #[test]
-    fn rank_prefilter_takes_more_candidates_than_a_prompt_lists() {
-        let many = |n: usize| Value::Object((0..n).map(|i| (format!("k{i:04}"), json!(format!("text {i}")))).collect());
-        let mut body = rank_body(many(MAX_RANK_CANDIDATES + 1));
-        assert!(parse(&body).is_err(), "over the prompt limit without a prefilter");
-        body["questions"]["similar"]["prefilter"] = json!({"top_k": 32});
-        let mut q = parse(&body).unwrap().questions.remove(0);
-        assert_eq!(q.rank.as_ref().unwrap().candidates.len(), MAX_RANK_CANDIDATES + 1);
-        // The placeholder prompt lists at most one prompt's worth; the cut lists only its own.
-        assert_eq!(q.keys.len(), MAX_RANK_CANDIDATES);
-        restrict_rank(&mut q, &[MAX_RANK_CANDIDATES, 3]);
-        assert_eq!(q.keys, ["k0003", "k0512"]);
-        body["questions"]["similar"]["criteria"] = many(MAX_PREFILTER_CANDIDATES + 1);
-        assert!(parse(&body).is_err(), "over the prefilter limit");
-    }
-
-    #[test]
-    fn rank_prefilter_parses_with_its_own_options() {
-        let mut body = rank_body(json!({"x": "a", "y": "b"}));
-        body["questions"]["similar"]["prefilter"] = json!({"top_k": 256});
-        let q = &parse(&body).unwrap().questions[0];
-        let p = q.prefilter.clone().unwrap();
-        assert_eq!((p.top_k, p.query.as_str()), (256, "New request: kitchen faucet leaking"));
-        assert_eq!((p.instruction.as_str(), p.min_score), (DEFAULT_RANK_INSTRUCTION, None));
-        assert_eq!(q.rank.as_ref().unwrap().candidates.len(), 2);
-        body["questions"]["similar"]["prefilter"] = json!({"top_k": 8, "min_score": -0.25, "query": "leak", "instruction": "Find leaks"});
-        let p = parse(&body).unwrap().questions[0].prefilter.clone().unwrap();
-        assert_eq!((p.query.as_str(), p.instruction.as_str(), p.min_score), ("leak", "Find leaks", Some(-0.25)));
-        for bad in [
-            json!({"top_k": 513}),
-            json!({"top_k": 0}),
-            json!({"top_k": 4, "max_num_patches": 256}),
-            json!({"top_k": 4, "min_score": -1.5}),
-            json!({"top_k": 4, "instruction": ""}),
-        ] {
-            body["questions"]["similar"]["prefilter"] = bad.clone();
-            assert!(parse(&body).is_err(), "{bad}");
-        }
-        // The instruction is the rank form's; images keep max_num_patches.
-        let img = "data:image/png;base64,iVBORw0KGgo=";
-        let each = json!({"type": "noul", "instructions": "x", "each_image": true,
-                          "prefilter": {"top_k": 1, "instruction": "y"}});
-        assert!(parse(&json!({"state": "s", "images": [img], "questions": {"a": each}})).is_err());
-        let choice = json!({"type": "choice", "instructions": "x", "criteria": {"a": null, "b": null},
-                            "prefilter": {"top_k": 1}});
-        assert!(parse(&json!({"state": "s", "questions": {"a": choice}})).is_err());
-    }
-
-    #[test]
-    fn restrict_rank_lists_only_the_kept_candidates_with_fresh_ids() {
-        let mut body = rank_body(json!({"k1": "alpha", "k2": "beta\nlines", "k3": "gamma", "k4": "delta"}));
-        body["images"] = json!(["iVBORw0KGgoAAAA="]);
-        let mut q = parse(&body).unwrap().questions.remove(0);
-        let full = q.request.clone();
-        restrict_rank(&mut q, &[3, 1]);
-        assert_eq!(q.keys, ["k2", "k4"]);
-        assert_eq!(q.branches, ["AA] ", "BA] "]);
-        let text = user_text(&q);
-        assert!(text.contains("Candidates:\n[AA] beta lines\n[BA] delta\n\n"), "{text}");
-        assert!(!text.contains("alpha") && !text.contains("gamma"));
-        // The image still comes first, and nothing else of the prompt changed.
-        assert_eq!(q.request["messages"][1]["content"][0]["type"], "image_url");
-        assert_eq!(q.request["messages"][0], full["messages"][0]);
-        assert_eq!(q.request["messages"][2], full["messages"][2]);
-        // Keeping every candidate gives back the prompt as parsed.
-        restrict_rank(&mut q, &[0, 1, 2, 3]);
-        assert_eq!(q.request, full);
-        assert_eq!(q.keys, ["k1", "k2", "k3", "k4"]);
     }
 
     #[test]
@@ -2109,33 +1886,6 @@ mod tests {
         let (order, picked) = top_k_above(&[0.2, 0.9, -0.1, 0.5], 3, |x| x >= 0.3);
         assert_eq!(order, vec![1, 3, 0, 2]);
         assert_eq!(picked, vec![1, 3]);
-    }
-
-    #[test]
-    fn judge_is_parsed_and_checked() {
-        let mut body = rank_body(json!({"b": "tap drips", "a": "door sticks"}));
-        let r = parse(&body).unwrap();
-        let q = &r.questions[0];
-        assert_eq!(q.judge, None);
-        assert!(q.rerankable());
-        assert_eq!(q.instructions, "Rate how similar each past work order is to the new request:");
-        assert_eq!(q.state, "New request: kitchen faucet leaking");
-        // The candidate texts in the prompt's (sorted key) order.
-        assert_eq!(rank_texts(q), vec!["door sticks", "tap drips"]);
-        body["questions"]["similar"]["judge"] = "chat".into();
-        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Chat));
-        body["questions"]["similar"]["judge"] = "reranker".into();
-        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
-        body["questions"]["similar"]["judge"] = "rerank".into();
-        assert_eq!(parse(&body).unwrap().questions[0].judge, Some(Judge::Reranker));
-        body["questions"]["similar"]["judge"] = "27b".into();
-        assert!(parse(&body).is_err());
-        // A rank question over images is the chat model's.
-        body["questions"]["similar"]["judge"] = Value::Null;
-        body["images"] = json!(["iVBORw0KGgo="]);
-        assert!(!parse(&body).unwrap().questions[0].rerankable());
-        body["questions"]["similar"]["judge"] = "reranker".into();
-        assert!(parse(&body).is_err());
     }
 
     #[test]
@@ -2160,25 +1910,69 @@ mod tests {
     }
 
     #[test]
-    fn rank_answer_from_similarities_matches_the_chat_format() {
-        let mut body = rank_body(json!({"a": "x", "b": "y", "c": "z"}));
-        body["questions"]["similar"]["threshold"] = 0.4.into();
-        body["questions"]["similar"]["limit"] = 1.into();
+    fn rank_is_rejected() {
+        let body = json!({"state": "s", "questions": {"r": {"type": "rank", "instructions": "?", "criteria": {"a": "x"}}}});
+        let e = parse(&body).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("rank is not supported"), "{}", e.message);
+    }
+
+    #[test]
+    fn judge_rerank_applies_to_text_score_and_each_image_noul() {
+        let mut body = score_body();
         let q = &parse(&body).unwrap().questions[0];
-        let a = rank_answer(q, &[0.3, 0.9, 0.5]);
-        assert_eq!(a["type"], "rank");
-        assert_eq!(a["ranking"], json!([{"key": "b", "similarity": 0.9}]));
-        assert_eq!(a["similarities"], json!({"b": 0.9, "c": 0.5, "a": 0.3}));
-        assert_eq!(a["threshold"], 0.4);
-        assert_eq!(a["legend"]["4"], DEFAULT_RANK_SCALE[4]);
-        // The chat model's path builds the same object from rating log-probabilities.
-        let levels = q.legend.len();
-        let mut lp = vec![f32::NEG_INFINITY; 3 * levels];
-        lp[0] = 0.0; // a: level 0
-        lp[levels + levels - 1] = 0.0; // b: top level
-        lp[2 * levels + 2] = 0.0; // c: level 2 of 0..4
-        let chat = answer(q, &lp).unwrap();
-        assert_eq!(chat, rank_answer(q, &[0.0, 1.0, 0.5]));
-        assert_eq!(noul_answer(0.25), json!({"type": "noul", "noul": 0.25}));
+        assert!(q.text_scorable() && !q.rerankable());
+        assert_eq!(q.judge, None);
+        for (judge, want) in [("rerank", Some(Judge::Reranker)), ("reranker", Some(Judge::Reranker)), ("chat", Some(Judge::Chat))] {
+            body["questions"]["similar"]["judge"] = judge.into();
+            assert_eq!(parse(&body).unwrap().questions[0].judge, want, "{judge}");
+        }
+        body["questions"]["similar"]["judge"] = "27b".into();
+        assert!(parse(&body).is_err());
+        // Over images a score question is the chat model's.
+        body["questions"]["similar"]["judge"] = "rerank".into();
+        body["images"] = json!(["iVBORw0KGgo="]);
+        assert!(parse(&body).is_err());
+        body["questions"]["similar"]["judge"] = Value::Null;
+        assert!(!parse(&body).unwrap().questions[0].text_scorable());
+        // choice and noul cannot ask for it without each_image.
+        let noul = json!({"state": "s", "questions": {"n": {"type": "noul", "instructions": "?", "judge": "rerank"}}});
+        assert!(parse(&noul).is_err());
+    }
+
+    #[test]
+    fn a_reranker_probability_becomes_the_expected_level() {
+        let q = &parse(&score_body()).unwrap().questions[0];
+        let a = score_from_p(q, 0.75);
+        assert_eq!(a["type"], "score");
+        assert_eq!(a["judge"], "rerank");
+        assert!((a["score"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((a["probabilities"]["1"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((a["probabilities"]["2"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(a["probabilities"]["0"], 0.0);
+        assert_eq!(a["legend"]["2"], "same problem");
+        // The ends: all mass on one level; P = 0.5 has no confidence.
+        assert_eq!(score_from_p(q, 1.0)["probabilities"]["2"], 1.0);
+        assert_eq!(score_from_p(q, 0.0)["probabilities"]["0"], 1.0);
+        assert!(score_from_p(q, 0.5)["confidence"].as_f64().unwrap().abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_request_prefilter_parses_for_text_requests_only() {
+        let mut body = score_body();
+        body["prefilter"] = json!({"top_k": 8});
+        let p = parse(&body).unwrap().prefilter.unwrap();
+        assert_eq!((p.top_k, p.query.as_str(), p.min_score), (8, "New request: kitchen faucet leaking", None));
+        assert_eq!(p.instruction, DEFAULT_RANK_INSTRUCTION);
+        body["prefilter"] = json!({"top_k": 2, "query": "leak", "min_score": -0.2, "instruction": "Find leaks"});
+        let p = parse(&body).unwrap().prefilter.unwrap();
+        assert_eq!((p.query.as_str(), p.instruction.as_str(), p.min_score), ("leak", "Find leaks", Some(-0.2)));
+        for bad in [json!({"top_k": 0}), json!({"top_k": 65}), json!({}), json!({"top_k": 1, "probe": {}})] {
+            body["prefilter"] = bad.clone();
+            assert!(parse(&body).is_err(), "{bad}");
+        }
+        body["prefilter"] = json!({"top_k": 1});
+        body["images"] = json!(["iVBORw0KGgo="]);
+        assert!(parse(&body).is_err());
     }
 }
