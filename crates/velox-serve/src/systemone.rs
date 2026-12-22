@@ -1511,12 +1511,21 @@ mod tests {
         }
     }
 
+    /// The text of the question's user turns, joined as one prompt reads them (a text score
+    /// question has two: state, scale and format, then the question).
     fn user_text(q: &Question) -> String {
-        match &q.request["messages"][1]["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.last().unwrap()["text"].as_str().unwrap().into(),
-            _ => panic!("user content"),
-        }
+        q.request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| match &m["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.last().unwrap()["text"].as_str().unwrap().into(),
+                _ => panic!("user content"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     #[test]
@@ -1863,9 +1872,10 @@ mod tests {
             user_text(level),
             format!(
                 "{state}\n\nScale (lowest first):\n0: low\n1: high\n\n\
-                 Answer with the number of the level that fits best, in parentheses."
+                 Answer with the number of the level that fits best, in parentheses.\n\nQuestion: How bad?"
             )
         );
+        assert_eq!(level.request["messages"][1]["role"], "user");
         assert_eq!(level.request["messages"][2]["role"], "user");
         assert_eq!(level.request["messages"][2]["content"], "Question: How bad?");
         assert_eq!(level.request["messages"][3]["content"], "Answer: (");
