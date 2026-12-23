@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use velox_core::{Backend, Error, Result};
-use velox_frontend::clip::decode_image;
+use velox_frontend::image::decode_bytes;
 use velox_frontend::image::{preprocess, ImagePatches};
 use velox_frontend::rerank::{RerankDoc, RerankTokenizer};
 use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
@@ -87,7 +87,7 @@ struct Ctx<'a, B: Backend> {
 impl<B: Backend> Ctx<'_, B> {
     fn load_image(&self, path: &Path) -> Result<ImagePatches> {
         let bytes = std::fs::read(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        let (rgb, w, h) = decode_image(&bytes)?;
+        let (rgb, w, h) = decode_bytes(&bytes)?;
         let c = &self.model.cfg;
         preprocess(&rgb, w, h, c.min_pixels, c.max_pixels)
     }

@@ -4,11 +4,9 @@ mod args;
 mod asr;
 mod bench;
 mod bench_verify;
-mod clip;
 mod vision_check;
 mod vision_requant;
 mod drafter;
-mod embed;
 mod generate;
 mod profile;
 mod prompt_debug;
@@ -21,6 +19,7 @@ mod serve_asr;
 mod serve_tts;
 mod tts;
 mod weights;
+mod wemm;
 
 use std::process::ExitCode;
 
@@ -122,30 +121,22 @@ COMMANDS:
   import-dspine2         DSpine2 drafter checkpoint (Qwen4 DSpine2) -> a standalone .vi with the
                           dspine2 component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 true|false] (NVFP4 matrices; default true)
-  import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
-                          fgclip2 component (serve --clip-artifact: System One prefilter)
-      --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
-  clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
   vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
       --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98] [--vision-only true]
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
-  import-qwen3-embedding  Qwen3-Embedding checkpoint (HF, BF16 safetensors) -> a standalone .vi with
-                          the qwen3_embed component (serve --embed-artifact: /v1/embeddings, rank prefilter)
-      --dir <dir> --output <.vi> [--fp8 all|none] (FP8-row layer matrices; default all) [--name <id>]
-  embed-check             Qwen3-Embedding against a PyTorch reference, retrieval on pools, timings
-      --artifact <.vi> [--ref <ref.json>] [--min-cos 0.99] [--pools <pools.json> --instruction <task>
-      --min-recall32 <x>] [--bench N --bench-pools <pools.json> --bench-tokens 300] [--max-tokens 512]
+  import-wemm             WeMM-Embedding checkpoint (HF) -> a standalone .vi with the wemm and vision
+                          components (and the audio tower's tensors)
+      --dir <dir> --output <.vi> [--ffn fp8|fp8-a8|bf16] (the FP8 FFN tensors: codes kept with a bf16
+                          scale, or decoded to bf16; default fp8) [--name <id>]
+  wemm-check              WeMM-Embedding against a reference (scripts/wemm_reference.py)
+      --artifact <.vi> --ref <ref.json> [--min-cos 0.999] [--only text|image|audio] [--bench true] [--profile-ops true]
   import-qwen3-vl-reranker  Qwen3-VL-Reranker checkpoint (HF, BF16 safetensors) -> a standalone .vi with
                           the qwen3_vl_rerank and vision components (serve --rerank-artifact)
       --dir <dir> --output <.vi> [--fp8 none|text|all] (FP8-row matrices: none, the text decoder,
       or decoder and vision tower; default all; the decoder's MLP down projections stay BF16
       unless --fp8-down) [--name <id>]
-  import-qwen3-reranker   Qwen3-Reranker checkpoint (HF Qwen3ForCausalLM, BF16) -> a standalone .vi with the
-                          qwen3_vl_rerank component, text only (serve --text-rerank-artifact)
-      --dir <dir> --output <.vi> [--fp8 all|none] (FP8-row decoder matrices; default all; the MLP
-      down projections stay BF16 unless --fp8-down) [--name <id>]
-  rerank-check            Qwen3-VL-Reranker (or a text Qwen3-Reranker artifact) against a PyTorch reference (scores and token ids), timings
+  rerank-check            Qwen3-VL-Reranker against a PyTorch reference (scores and token ids), timings
       --artifact <.vi> [--ref <dir with ref.json and img/> --ref-json ref_fp32.json] [--max-delta 0.01] [--bench-pairs <ref dir>
       --reps 10] [--eval-images <rr_ref_images.jsonl> --images-dir <dir> --instruction <text>]
       [--eval-text <rr_ref_text.json>] [--out <scores.json>]
@@ -215,22 +206,18 @@ COMMANDS:
                                 rest read from disk on demand (2048; 0: the whole table, 11.7 GB)
       --ple-profile <file>      pages to load into that cache at start; rewritten every 5 minutes (writable volume)
       --vision-artifact <.vi>   vision tower from its own file (vision-requant), in place of the artifact's
-      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One prefilter (coarse image ranking before each_image judging)
       --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;
                                 --asr-kv-rows, --asr-max-batch, --asr-model-id as serve-asr's flags)
                                 (runs on the engine worker, between chat forward calls)
       --tts-model-dir <dir>     Qwen3-TTS CustomVoice beside the chat model: POST /v1/audio/speech
                                 (--tts-precision q8, --tts-kv-format nvfp4, --tts-tokenizer, --tts-model-id)
-      --embed-artifact <.vi>    Qwen3-Embedding (import-qwen3-embedding): POST /v1/embeddings and System
-                                One rank prefilter (embedding top-k before the chat model grades)
-      --embed-model-id <id>     /v1/embeddings model name (default: the embedding artifact's name)
+      --wemm-artifact <.vi>     WeMM-Embedding (import-wemm): POST /v1/embeddings for text, images and audio,
+                                and System One's prefilters
+                                (--wemm-model-id; --wemm-max-image-tokens, default 1024)
       --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
                                 \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:
                                 rerank); runs on the engine worker (docs/systemone.md)
-      --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): judges System One text
-                                score questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
-                                also those without \"judge\"); see docs/systemone.md
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -322,14 +309,11 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-dflash") => weights::import_dflash(a),
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-dspine2") => weights::import_dspine2(a),
-        Some("import-fgclip2") => weights::import_fgclip2(a),
-        Some("clip-check") => clip::run(a),
         Some("vision-check") => vision_check::run(a),
         Some("vision-requant") => vision_requant::run(a),
-        Some("import-qwen3-embedding") => weights::import_qwen3_embedding(a),
-        Some("embed-check") => embed::run(a),
+        Some("import-wemm") => weights::import_wemm(a),
+        Some("wemm-check") => wemm::run(a),
         Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),
-        Some("import-qwen3-reranker") => weights::import_qwen3_reranker(a),
         Some("rerank-check") => rerank::run(a),
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),

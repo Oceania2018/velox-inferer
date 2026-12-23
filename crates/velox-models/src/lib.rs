@@ -4,10 +4,12 @@
 pub mod elastic;
 pub mod experts;
 pub mod ggml_extra;
-pub mod fgclip2;
 pub mod qwen3_5;
 pub mod qwen3_asr;
 pub mod qwen3_embed;
 pub mod qwen3_tts;
 pub mod qwen3_vl_rerank;
 pub mod qwen4_exp;
+pub mod resize;
+pub mod wemm;
+pub mod wemm_audio;

@@ -834,6 +834,8 @@ impl ChatEngine for Reranking {
             logits: queries.iter().map(|_| (0..images.len()).map(|i| -(i as f32)).collect()).collect(),
             query_tokens: vec![3; queries.len()],
             query_truncated: vec![false; queries.len()],
+            image_features: (0..images.len()).map(|i| vec![i as f32]).collect(),
+            query_features: queries.iter().map(|q| vec![q.len() as f32]).collect(),
             ..Default::default()
         })
     }
@@ -1342,11 +1344,16 @@ fn text_score_questions_can_ask_for_the_text_reranker() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["answers"]["a"]["judge"], "rerank", "{out}");
     assert_eq!(v["answers"]["b"]["skipped"], "prefilter");
-    // A score question over images cannot ask for it; a server without it answers 400.
+    // A score question over images cannot ask for it; a server without it has the chat model
+    // answer, and the answer says so.
     let mut images = body.clone();
     images["images"] = json!([IMG_A]);
     assert_eq!(http(port, "POST", "/v1/systemone", &images.to_string()).0, 400);
-    assert_eq!(http(start(Box::new(Scoring)), "POST", "/v1/systemone", &body.to_string()).0, 400);
+    let (s, out) = http(start(Box::new(Scoring)), "POST", "/v1/systemone", &body.to_string());
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["answers"]["a"]["judge"], "chat", "{out}");
+    assert!(v["answers"]["c"].get("judge").is_none(), "{out}");
 }
 
 #[test]
@@ -1481,4 +1488,228 @@ fn a_lost_side_model_fails_health() {
     let (status, body) = http(port, "GET", "/health", "");
     assert_eq!(status, 503);
     assert!(body.contains("asr: engine stopped"), "{body}");
+}
+
+#[test]
+fn embeddings_take_images_with_an_image_text_model() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(NoReranker(Reranking { calls }, 0)));
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAA="}});
+    let post = |b: Value| http(port, "POST", "/v1/embeddings", &b.to_string());
+    let (status, body) = post(json!({"input": [image, image]}));
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["model"], "fg-clip2");
+    assert_eq!(v["data"][1]["embedding"], json!([1.0]));
+    assert_eq!(post(json!({"input": image})).0, 200);
+    // Texts and images share the request; each keeps its place.
+    let (status, body) = post(json!({"input": [image, "a boiler", image]}));
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["data"][1]["embedding"], json!([8.0]));
+    assert_eq!(v["data"][2]["embedding"], json!([1.0]));
+    assert_eq!(post(json!({"input": "a boiler", "model": "fg-clip2"})).0, 200);
+    assert_eq!(post(json!({"input": [image, 5]})).0, 400);
+    assert_eq!(post(json!({"input": [image], "model": "other"})).0, 404);
+}
+
+/// Only the multimodal embedding model beside the chat model: a text or image embeds as
+/// `[1, 0]`, or `[0, 1]` when the text names a valve.
+struct OnlyMultimodal;
+
+impl ChatEngine for OnlyMultimodal {
+    fn architecture(&self) -> &str {
+        "OnlyMultimodal"
+    }
+
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        Scoring.generate(req, emit)
+    }
+
+    fn scores(&self) -> bool {
+        true
+    }
+
+    fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
+        Scoring.score(queries)
+    }
+
+    fn multimodal(&self) -> Option<MultimodalInfo<'_>> {
+        Some(MultimodalInfo { id: "toy-mm", max_image_tokens: 256 })
+    }
+
+    fn embed_multimodal(
+        &self,
+        inputs: &[MultimodalInput<'_>],
+        _instruction: &str,
+        max_image_tokens: usize,
+        _truncate: bool,
+    ) -> Result<EmbedOutcome, ApiError> {
+        let embeddings = inputs
+            .iter()
+            .map(|i| match i {
+                MultimodalInput::Text(t) if t.contains("valve") => vec![0.0, 1.0],
+                _ => vec![1.0, 0.0],
+            })
+            .collect();
+        Ok(EmbedOutcome {
+            embeddings,
+            tokens: inputs
+                .iter()
+                .map(|i| if matches!(i, MultimodalInput::Image(_)) { max_image_tokens } else { 4 })
+                .collect(),
+            truncated: vec![false; inputs.len()],
+            tokenize_ms: 0.0,
+            model_ms: 0.0,
+        })
+    }
+
+    fn relevance(&self) -> bool {
+        true
+    }
+
+    fn coarse_is_multimodal(&self) -> bool {
+        true
+    }
+
+    fn relevance_coarse(&self, queries: &[&str], images: &[&[u8]], n: usize) -> Result<CoarseOutcome, ApiError> {
+        Ok(CoarseOutcome {
+            logits: queries.iter().map(|_| (0..images.len()).map(|i| 0.5 - 0.01 * i as f32).collect()).collect(),
+            query_tokens: vec![n; queries.len()],
+            query_truncated: vec![false; queries.len()],
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn embeddings_go_to_the_multimodal_model() {
+    let port = start(Box::new(OnlyMultimodal));
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAA="}});
+    let post = |b: Value| http(port, "POST", "/v1/embeddings", &b.to_string());
+    let (status, body) = post(json!({"input": [image, "a valve"], "max_image_tokens": 64}));
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["model"], "toy-mm");
+    assert_eq!(v["data"][1]["embedding"], json!([0.0, 1.0]));
+    // Without max_image_tokens an image gets 64; a request may ask up to the server's cap.
+    for (asked, got) in [(None, 64), (Some(256), 256)] {
+        let mut body = json!({"input": [image]});
+        if let Some(n) = asked {
+            body["max_image_tokens"] = n.into();
+        }
+        let (_, body) = post(body);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["usage"]["prompt_tokens"], got, "{body}");
+    }
+    assert_eq!(post(json!({"input": "a", "model": "toy-mm", "dimensions": 1})).0, 200);
+    assert_eq!(post(json!({"input": "a", "model": "fg-clip2"})).0, 404);
+    assert_eq!(post(json!({"input": "a", "max_image_tokens": 32})).0, 400);
+    assert_eq!(post(json!({"input": "a", "max_image_tokens": 257})).0, 400);
+    let remote = json!({"type": "image_url", "image_url": {"url": "http://example.com/a.png"}});
+    assert_eq!(post(json!({"input": remote})).0, 400);
+    assert_eq!(post(json!({"input": [[1, 2]]})).0, 400);
+}
+
+#[test]
+fn pipeline_anchor_opts_an_image_question_into_the_chat_model_route() {
+    let port = start(Box::new(OnlyMultimodal));
+    let images: Vec<String> = (0..20).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let post = |q: Value| http(port, "POST", "/v1/systemone", &json!({"state": "photos", "images": images, "questions": {"q": q}}).to_string());
+    let ask = |judge: Option<&str>, pipeline: Value| -> Value {
+        let mut q = json!({"type": "noul", "instructions": "a dog", "each_image": true, "pipeline": pipeline});
+        if let Some(j) = judge {
+            q["judge"] = j.into();
+        }
+        let (s, out) = post(q);
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    // Without the opt-in each judge is what it was: WeMM alone, or the chat model on every image.
+    for judge in [Some("rerank"), None] {
+        let v = ask(judge, json!({}));
+        assert_eq!(v["answers"]["q"]["judge"], "rerank", "{v}");
+        assert!(v["answers"]["q"].get("pipeline").is_none(), "{v}");
+    }
+    let v = ask(Some("chat"), json!({"anchor": false}));
+    assert!(v["answers"]["q"].get("pipeline").is_none(), "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 20, "{v}");
+    // With it, whatever the judge: stage 0, then the chat model on the coarse model's best only.
+    for judge in [Some("rerank"), Some("chat"), None] {
+        let v = ask(judge, json!({"anchor": true}));
+        let p = &v["answers"]["q"]["pipeline"];
+        assert_eq!(p["mode"], "clip27", "{v}");
+        let judged = if p["stage0"]["class"] == "retrieve" { 2 } else { 16 };
+        assert_eq!(p["verified"].as_u64().unwrap_or(p["judged_ranks"].as_array().unwrap().len() as u64), judged, "{v}");
+        assert_eq!(v["usage"]["output_tokens"], judged, "{v}");
+    }
+    let (s, out) = post(json!({"type": "score", "instructions": "a dog", "criteria": ["no", "yes"], "each_image": true,
+                               "pipeline": {"anchor": true}}));
+    assert_eq!(s, 400, "{out}");
+    let (s, out) = post(json!({"type": "noul", "instructions": "a dog", "each_image": true, "pipeline": {"anchor": 1}}));
+    assert_eq!(s, 400, "{out}");
+}
+
+#[test]
+fn system_one_runs_on_the_multimodal_model_alone() {
+    let port = start(Box::new(OnlyMultimodal));
+    let post = |b: Value| {
+        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let score = |text: &str, judge: Option<&str>| {
+        let mut q = json!({"type": "score", "instructions": text, "criteria": ["no", "yes"]});
+        if let Some(j) = judge {
+            q["judge"] = j.into();
+        }
+        q
+    };
+    // The prefilter keeps the two valve questions; the embedding model judges one asked by name
+    // and one left to the default, and "chat" stays on the chat model.
+    let v = post(json!({"state": "a valve", "prefilter": {"top_k": 3, "query": "a valve"},
+                        "questions": {"a": score("pump", Some("rerank")), "b": score("valve", Some("rerank")),
+                                      "c": score("valve 2", None), "d": score("valve 3", Some("chat"))}}));
+    assert_eq!(v["answers"]["a"]["skipped"], "prefilter", "{v}");
+    let p = crate::judge::text_calibration().probability(1.0);
+    for name in ["b", "c"] {
+        assert_eq!(v["answers"][name]["judge"], "rerank", "{v}");
+        assert!((v["answers"][name]["score"].as_f64().unwrap() - p).abs() < 1e-9, "{v}");
+    }
+    assert_ne!(v["answers"]["d"]["judge"], "rerank", "{v}");
+    assert!(v["answers"]["d"]["score"].is_number(), "{v}");
+
+    // Every image, whatever its number, and whatever the description asks for.
+    let images: Vec<String> = (0..20).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let calibration = crate::judge::image_calibration();
+    for judge in [Some("rerank"), None] {
+        let mut q = json!({"type": "noul", "instructions": "a photo without a dog", "each_image": true});
+        if let Some(j) = judge {
+            q["judge"] = j.into();
+        }
+        let v = post(json!({"state": "photos", "images": images, "questions": {"q": q}}));
+        assert_eq!(v["answers"]["q"]["judge"], "rerank", "{v}");
+        for i in [0, 19] {
+            let p = calibration.probability(f64::from(0.5 - 0.01 * i as f32));
+            let a = &v["answers"]["q"]["images"][i];
+            assert_eq!(a["judge"], "rerank", "{v}");
+            assert!((a["noul"].as_f64().unwrap() - p).abs() < 1e-9, "{v}");
+        }
+        // The mock's query tokens are the patches it was asked for.
+        assert_eq!(v["usage"]["input_tokens"], 256, "{v}");
+    }
+
+    // prefilter.max_num_patches sets the budget. An explicit prefilter.query is the description,
+    // so the prefilter's comparison answers the judge; without one the images are compared again,
+    // with the instructions.
+    for (query, judged) in [(Some("a dog"), 0), (None, 1024)] {
+        let mut prefilter = json!({"top_k": 20, "max_num_patches": 1024});
+        if let Some(q) = query {
+            prefilter["query"] = q.into();
+        }
+        let v = post(json!({"state": "photos", "images": images, "questions": {"q": {
+            "type": "noul", "instructions": "a dog", "each_image": true, "prefilter": prefilter}}}));
+        assert_eq!(v["usage"]["input_tokens"], judged, "{v}");
+        let p = calibration.probability(0.5);
+        assert!((v["answers"]["q"]["images"][0]["noul"].as_f64().unwrap() - p).abs() < 1e-9, "{v}");
+    }
 }

@@ -893,7 +893,8 @@ fn check_k(b: &Builder, binding: &str, k: u64) -> Result<()> {
 
 /// One decoder block: `src` is the checkpoint prefix (`model.language_model.layers.3`), `dst` the
 /// binding prefix (`text/layers/3`).
-fn block(b: &mut Builder, c: &TextConfig, kind: LayerKind, src: &str, dst: &str) -> Result<()> {
+/// A block's norms and mixer (everything but its FFN).
+fn block_mixer(b: &mut Builder, c: &TextConfig, kind: LayerKind, src: &str, dst: &str) -> Result<()> {
     let t = |s: &str| format!("{src}.{s}");
     let p = |s: &str| format!("{dst}/{s}");
     let hidden = c.hidden as u64;
@@ -997,6 +998,14 @@ fn block(b: &mut Builder, c: &TextConfig, kind: LayerKind, src: &str, dst: &str)
             )?;
         }
     }
+    Ok(())
+}
+
+fn block(b: &mut Builder, c: &TextConfig, kind: LayerKind, src: &str, dst: &str) -> Result<()> {
+    block_mixer(b, c, kind, src, dst)?;
+    let t = |s: &str| format!("{src}.{s}");
+    let p = |s: &str| format!("{dst}/{s}");
+    let hidden = c.hidden as u64;
     match &c.ffn {
         FfnConfig::Dense { .. } => {
             b.linears(
@@ -1602,18 +1611,17 @@ fn read_piece(
 
 mod dspine;
 pub(crate) mod dspine2;
-mod fgclip2;
 mod qwen3_embed;
 mod qwen3_vl_rerank;
-pub(crate) use fgclip2::encode_fp8_rows;
+mod wemm;
+pub(crate) use qwen3_embed::encode_fp8_rows;
 #[cfg(test)]
 mod tests;
 
 pub use dspine::{import_dspine, DSpineQuant};
 pub use dspine2::import_dspine2;
-pub use fgclip2::{import_fgclip2, ClipQuant};
-pub use qwen3_embed::import_qwen3_embedding;
-pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
+pub use wemm::{import_wemm, WemmFfn};
+pub use qwen3_vl_rerank::{import_qwen3_vl_reranker, RerankQuant};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections
