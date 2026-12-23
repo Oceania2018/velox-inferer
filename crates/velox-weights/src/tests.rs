@@ -55,6 +55,20 @@ fn write_ninfer(dir: &Path, mutate: impl FnOnce(&mut Value)) -> PathBuf {
 }
 
 #[test]
+fn object_reader_reads_rows_in_place() {
+    let t = TempDir::new("rows");
+    let a = Artifact::open(write_ninfer(&t.0, |_| {})).unwrap();
+    let r = a.object_reader("w.qk").unwrap();
+    let all = a.read_object("w.qk").unwrap();
+    let mut got = vec![0u8; 4 * 32];
+    r.read_rows(&[5, 0, 0, 7], 32, &mut got).unwrap();
+    let want: Vec<u8> = [5, 0, 0, 7].iter().flat_map(|&i| all[i * 32..(i + 1) * 32].to_vec()).collect();
+    assert_eq!(got, want);
+    assert!(r.read_rows(&[8], 32, &mut got).is_err());
+    assert!(a.object_reader("missing").is_err());
+}
+
+#[test]
 fn opens_valid_ninfer() {
     let t = TempDir::new("open");
     let a = Artifact::open(write_ninfer(&t.0, |_| {})).unwrap();

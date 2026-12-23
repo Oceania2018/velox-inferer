@@ -4523,6 +4523,16 @@ impl Backend for CudaBackend {
             .then(|| unsafe { std::slice::from_raw_parts_mut(buf.ptr.cast::<u8>(), buf.len * 4) })
     }
 
+    fn resize_patchify(
+        &self,
+        src: &CudaBuffer,
+        plan: &velox_core::backend::ResizePlan,
+        tmp: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<()> {
+        self.timed("resize_patchify", || portable::resize_patchify(src, plan, tmp, out))
+    }
+
     fn download(&self, buf: &CudaBuffer, out: &mut [f32]) -> Result<()> {
         check::elementwise("download", &[buf.len], out.len())?;
         if !out.is_empty() {

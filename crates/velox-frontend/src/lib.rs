@@ -1,13 +1,13 @@
 //! Text frontend: HF tokenizer, Jinja chat template (rendered like HF `apply_chat_template`),
 //! stop tokens and Qwen XML tool-call parsing. Resources come from the artifact.
 
-pub mod clip;
-pub mod embed;
+pub mod audio;
 pub mod image;
 pub mod plain;
 pub mod rerank;
 pub mod template;
 pub mod tool_calls;
+pub mod wemm;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
