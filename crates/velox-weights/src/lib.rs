@@ -121,9 +121,9 @@ pub struct FileEntry {
 pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2"];
 
 /// Components served next to a chat model from an artifact of their own (`velox import-dspine`,
-/// `velox import-fgclip2`, `velox import-qwen3-embedding`, `velox import-qwen3-vl-reranker`): an
+/// `velox import-fgclip2`, `velox import-qwen3-embedding`, `velox import-qwen3-vl-reranker`, `velox import-wemm`): an
 /// artifact holding only these needs no `text` component.
-pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2", "fgclip2", "qwen3_embed", "qwen3_vl_rerank"];
+pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2", "fgclip2", "qwen3_embed", "qwen3_vl_rerank", "wemm"];
 
 pub struct Artifact {
     pub path: PathBuf,
@@ -168,7 +168,82 @@ pub fn hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Positional reads of one object, for tables read row by row as they are used instead of loaded:
+/// what has been read once stays in the OS page cache, which may also drop it under memory pressure.
+pub struct ObjectReader {
+    file: File,
+    path: PathBuf,
+    base: u64,
+    bytes: u64,
+}
+
+impl ObjectReader {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Fills `buf` from byte `at` of the object.
+    pub fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        if at.checked_add(buf.len() as u64).is_none_or(|end| end > self.bytes) {
+            return bad(format!("read [{at}, +{}) outside an object of {} bytes", buf.len(), self.bytes));
+        }
+        read_exact_at(&self.file, buf, self.base + at).map_err(|e| Error::Io(self.path.clone(), e))
+    }
+
+    /// Row `ids[i]` (of `row` bytes) into the `i`th row of `dst`. A run of one id is read once.
+    pub fn read_rows(&self, ids: &[u32], row: usize, dst: &mut [u8]) -> Result<()> {
+        if row == 0 || dst.len() / row < ids.len() {
+            return bad(format!("{} rows of {row} bytes into {} bytes", ids.len(), dst.len()));
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            if i > 0 && ids[i - 1] == id {
+                dst.copy_within((i - 1) * row..i * row, i * row);
+            } else {
+                self.read_at(u64::from(id) * row as u64, &mut dst[i * row..(i + 1) * row])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, at)
+}
+
+#[cfg(windows)]
+fn read_exact_at(f: &File, mut buf: &mut [u8], mut at: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(f, buf, at)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                at += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Artifact {
+    /// A reader of object `id`, which must lie in one file.
+    pub fn object_reader(&self, id: &str) -> Result<ObjectReader> {
+        let o = self
+            .object(id)
+            .ok_or_else(|| Error::Format(format!("no object '{id}'")))?;
+        let f = self
+            .files
+            .iter()
+            .find(|f| o.offset >= f.logical_start && o.offset + o.bytes <= f.logical_start + f.payload_bytes)
+            .ok_or_else(|| Error::Format(format!("object '{id}' is not within one file")))?;
+        Ok(ObjectReader {
+            file: File::open(&f.path).map_err(|e| Error::Io(f.path.clone(), e))?,
+            path: f.path.clone(),
+            base: f.payload_start + (o.offset - f.logical_start),
+            bytes: o.bytes,
+        })
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let (mut f, h) = read_header(&path)?;
@@ -490,11 +565,12 @@ impl Artifact {
         // A drafter-only artifact (e.g. `velox import-dspine`) is served next to its target's,
         // as is an FG-CLIP 2 one (`velox import-fgclip2`) or a Qwen3-Embedding one
         // (`velox import-qwen3-embedding`).
-        // A reranker's artifact carries its own vision tower (targeting the reranker).
+        // A reranker's or WeMM's artifact carries its own vision tower (targeting it).
         let drafter_only = !comps.is_empty()
             && comps.keys().all(|k| {
                 SIDECAR_COMPONENTS.contains(&k.as_str())
-                    || (k == "vision" && comps.contains_key("qwen3_vl_rerank"))
+                    || (k == "vision"
+                        && (comps.contains_key("qwen3_vl_rerank") || comps.contains_key("wemm")))
             });
         // A vision tower on its own (`velox vision-requant --vision-only`) is composed into a model
         // artifact (`compose --take-components vision`), and a binding pack (`velox extract`, no

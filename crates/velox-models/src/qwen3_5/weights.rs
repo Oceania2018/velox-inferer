@@ -311,33 +311,7 @@ impl<B: Backend> TextWeights<B> {
         }
         let mut layers = Vec::with_capacity(cfg.layers.len());
         for (i, kind) in cfg.layers.iter().enumerate() {
-            let p = |s: &str| format!("text/layers/{i}/{s}");
-            let input_norm = l.param(&p("input_norm"), cfg.hidden)?;
-            let mixer = match kind {
-                LayerKind::Gdn => {
-                    let qkv = l.runs_of(&[&p("gdn/query"), &p("gdn/key"), &p("gdn/value")])?;
-                    let ab = l.runs_of(&[&p("gdn/a_projection"), &p("gdn/b_projection")])?;
-                    let z = l.matrix(&p("gdn/z"))?;
-                    let out = l.matrix(&p("gdn/output"))?;
-                    expect(&p("gdn qkv"), qkv.rows(), cfg.gdn_qkv())?;
-                    expect(&p("gdn ab"), ab.rows(), 2 * cfg.gdn_v_heads)?;
-                    expect(&p("gdn z"), z.rows, cfg.gdn_v())?;
-                    let qkvz = qkv.single().and_then(|q| fuse(&[q, &z]));
-                    Mixer::Gdn {
-                        qkv,
-                        z,
-                        qkvz,
-                        ab,
-                        out,
-                        conv: l.param(&p("gdn/convolution"), cfg.conv_width * cfg.gdn_qkv())?,
-                        a_log: l.param(&p("gdn/a_log"), cfg.gdn_v_heads)?,
-                        dt_bias: l.param(&p("gdn/dt_bias"), cfg.gdn_v_heads)?,
-                        norm: l.param(&p("gdn/norm"), cfg.gdn_v_dim)?,
-                    }
-                }
-                LayerKind::FullAttention => load_attention(&mut l, cfg, &p)?,
-            };
-            let layer = finish_layer(&mut l, cfg, &p, input_norm, mixer)?;
+            let layer = load_layer(&mut l, cfg, &format!("text/layers/{i}"), *kind)?;
             layers.push(layer);
             progress(&format!(
                 "layer {}/{} ({:.1} GB)",
@@ -364,6 +338,43 @@ impl<B: Backend> TextWeights<B> {
             host_bytes: l.host_bytes,
         })
     }
+}
+
+/// The decoder layer of kind `kind` bound under `prefix` (`{prefix}/input_norm`, its mixer and
+/// its FFN).
+pub(crate) fn load_layer<B: Backend>(
+    l: &mut Loader<'_, B>,
+    cfg: &TextConfig,
+    prefix: &str,
+    kind: LayerKind,
+) -> Result<Layer> {
+    let p = |s: &str| format!("{prefix}/{s}");
+    let input_norm = l.param(&p("input_norm"), cfg.hidden)?;
+    let mixer = match kind {
+        LayerKind::Gdn => {
+            let qkv = l.runs_of(&[&p("gdn/query"), &p("gdn/key"), &p("gdn/value")])?;
+            let ab = l.runs_of(&[&p("gdn/a_projection"), &p("gdn/b_projection")])?;
+            let z = l.matrix(&p("gdn/z"))?;
+            let out = l.matrix(&p("gdn/output"))?;
+            expect(&p("gdn qkv"), qkv.rows(), cfg.gdn_qkv())?;
+            expect(&p("gdn ab"), ab.rows(), 2 * cfg.gdn_v_heads)?;
+            expect(&p("gdn z"), z.rows, cfg.gdn_v())?;
+            let qkvz = qkv.single().and_then(|q| fuse(&[q, &z]));
+            Mixer::Gdn {
+                qkv,
+                z,
+                qkvz,
+                ab,
+                out,
+                conv: l.param(&p("gdn/convolution"), cfg.conv_width * cfg.gdn_qkv())?,
+                a_log: l.param(&p("gdn/a_log"), cfg.gdn_v_heads)?,
+                dt_bias: l.param(&p("gdn/dt_bias"), cfg.gdn_v_heads)?,
+                norm: l.param(&p("gdn/norm"), cfg.gdn_v_dim)?,
+            }
+        }
+        LayerKind::FullAttention => load_attention(l, cfg, &p)?,
+    };
+    finish_layer(l, cfg, &p, input_norm, mixer)
 }
 
 fn expect(what: &str, got: usize, want: usize) -> Result<()> {

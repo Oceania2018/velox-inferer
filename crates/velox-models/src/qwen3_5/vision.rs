@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 
 use serde_json::Value;
+use crate::resize::{grid_values, resize_images, RawStaging, RgbAt};
 use velox_core::backend::{
     Backend, Fence, FullAttnShape, GeluKind, RopeLayout, RopePosShape, VitLayer, VitRope, VitShape, WeightView,
 };
@@ -139,13 +140,18 @@ pub struct Qwen35Vision<B: Backend> {
 }
 
 struct VisionWs<B: Backend> {
-    /// The grid and image count `pos` holds position embeddings for.
+    /// The grid `pos` holds position embeddings for, and for how many images of it.
     grid: (usize, usize, usize),
     /// Patches the buffers hold: the largest grid seen (the engine's warm-up encodes the largest
     /// its pixel budget allows), so smaller images reuse them and nothing is reallocated.
     cap: usize,
-    /// Interpolated position embeddings of the grid, once per image of the call.
+    /// Interpolated position embeddings of the grid, once per image (`[cap, hidden]`): a call with
+    /// no more images of that grid uses a prefix of it.
     pos: B::Buffer,
+    /// Pinned system memory a new grid's `pos` is written to first (`None`: as for `staging`).
+    pos_staging: Option<B::Buffer>,
+    /// The point after the device's last copy out of `pos_staging` (as `copied`).
+    pos_copied: Option<Option<Fence>>,
     x: B::Buffer,
     h: B::Buffer,
     attn: B::Buffer,
@@ -165,6 +171,8 @@ struct VisionWs<B: Backend> {
     /// The point after the device's last copy out of `staging`: the next call waits for it before
     /// overwriting (`Some(None)`: no fences, synchronize).
     copied: Option<Option<Fence>>,
+    /// Decoded images on their way to [`Backend::resize_patchify`] (`f` and `m` take them).
+    raw: RawStaging<B>,
     /// Physical memory of the buffers above beyond the text workspace's (see
     /// [`Qwen35Vision::encode_in`]). Declared last, so the buffers mapping it drop first.
     _own: Vec<B::Chunk>,
@@ -202,8 +210,74 @@ pub(crate) fn alloc_over<B: Backend>(
     Ok((bufs, own))
 }
 
+/// Patches the buffers hold at least when images are resized on the device.
+const RESIZE_PATCHES: usize = 4096;
+
+/// Part of a batch's input to the tower.
+#[derive(Clone, Copy)]
+pub enum PatchSource<'a> {
+    /// Whole images' patches, preprocessed on the host.
+    Patches(&'a [f32]),
+    /// One decoded RGB8 image, resized to the batch's grid and patchified on the device.
+    Rgb { data: &'a [u8], width: usize, height: usize },
+}
+
+/// Writes `parts`' bytes back to back into `dst` (their total size), on up to `threads` threads.
+fn copy_parts(dst: &mut [u8], parts: &[&[f32]], threads: usize) {
+    let per = dst.len().div_ceil(threads.max(1)).div_ceil(64).max(1) * 64;
+    // Each thread's run of `dst` and the source slices that fill it.
+    let mut srcs = parts.iter().map(|p| {
+        // SAFETY: f32 has no invalid bit patterns; the slice covers exactly `p`.
+        unsafe { std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), std::mem::size_of_val(*p)) }
+    });
+    let mut left: &[u8] = &[];
+    std::thread::scope(|sc| {
+        for mut run in dst.chunks_mut(per) {
+            let mut pieces = Vec::new();
+            while !run.is_empty() {
+                if left.is_empty() {
+                    let Some(next) = srcs.next() else { break };
+                    left = next;
+                    continue;
+                }
+                let take = left.len().min(run.len());
+                let (d, rest) = run.split_at_mut(take);
+                pieces.push((d, &left[..take]));
+                left = &left[take..];
+                run = rest;
+            }
+            sc.spawn(move || {
+                for (d, s) in pieces {
+                    d.copy_from_slice(s);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod copy_tests {
+    #[test]
+    fn parts_land_back_to_back_whatever_the_threads() {
+        let parts: Vec<Vec<f32>> = (0..7).map(|i| (0..i * 11).map(|j| (i * 100 + j) as f32).collect()).collect();
+        let parts: Vec<&[f32]> = parts.iter().map(Vec::as_slice).collect();
+        let want: Vec<u8> = parts.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect();
+        for threads in [1, 3, 8, 100] {
+            let mut dst = vec![0u8; want.len()];
+            super::copy_parts(&mut dst, &parts, threads);
+            assert_eq!(dst, want, "{threads} threads");
+        }
+    }
+}
+
 impl<B: Backend> Qwen35Vision<B> {
     pub fn load(b: &B, art: &Artifact, text_hidden: usize) -> Result<Self> {
+        Self::load_with(b, art, text_hidden, vision_fp8())
+    }
+
+    /// [`Self::load`] with the fused FP8 stack chosen by the caller (`fp8`) instead of
+    /// `VELOX_VISION_FP8`.
+    pub fn load_with(b: &B, art: &Artifact, text_hidden: usize, fp8: bool) -> Result<Self> {
         let cv = art
             .components()
             .get("vision")
@@ -255,7 +329,7 @@ impl<B: Backend> Qwen35Vision<B> {
                 fc2: lin(&mut l, &p("mlp/fc2"), &p("mlp/fc2_bias"), h)?,
             });
         }
-        let fused = if vision_fp8() {
+        let fused = if fp8 {
             (0..cfg.depth)
                 .map(|n| {
                     let p = |s: &str| format!("vision/layers/{n}/{s}");
@@ -314,6 +388,16 @@ impl<B: Backend> Qwen35Vision<B> {
             bytes,
             ws: Mutex::new(None),
         })
+    }
+
+    /// The weight matrices and the small parameters, for an owner that parks them in system RAM.
+    pub(crate) fn weights_mut(&mut self) -> (&mut Vec<B::Buffer>, &mut Vec<B::Buffer>) {
+        (&mut self.parents, &mut self.params)
+    }
+
+    /// Frees the activation buffers; the next encode allocates them again.
+    pub(crate) fn drop_workspace(&self) {
+        *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn view(&self, d: &WDesc) -> WeightView<'_, B::Buffer> {
@@ -498,14 +582,43 @@ impl<B: Backend> Qwen35Vision<B> {
         count: usize,
         shared: &[B::Chunk],
     ) -> Result<(B::Buffer, Vec<B::Buffer>)> {
+        self.encode_parts(b, &[PatchSource::Patches(patches)], gh, gw, count, shared)
+    }
+
+    /// [`Self::encode_deep`] with the batch's input as parts back to back (one per image, say):
+    /// patches are copied straight into the upload's staging, decoded images are resized on the
+    /// device.
+    pub fn encode_parts(
+        &self,
+        b: &B,
+        sources: &[PatchSource<'_>],
+        gh: usize,
+        gw: usize,
+        count: usize,
+        shared: &[B::Chunk],
+    ) -> Result<(B::Buffer, Vec<B::Buffer>)> {
         let c = &self.cfg;
         // Patches of all `count` images; each image's are contiguous.
         let n = gh * gw * count;
-        if gh % 2 != 0 || gw % 2 != 0 || count == 0 || patches.len() != n * c.patch_features() {
-            return Err(Error::Shape(format!(
-                "vision input: {count} image(s) of grid {gh}x{gw}, {} features",
-                patches.len()
-            )));
+        // Where the parts go in the input: host patches as (offset, values), images by patch row.
+        let (mut patches, mut at_value, mut images) = (Vec::new(), Vec::new(), Vec::new());
+        let mut features = 0;
+        for source in sources {
+            match *source {
+                PatchSource::Patches(p) => {
+                    at_value.push(features);
+                    patches.push(p);
+                    features += p.len();
+                }
+                PatchSource::Rgb { data, width, height } => {
+                    let patch = features / c.patch_features();
+                    images.push(RgbAt { data, width, height, patch });
+                    features += grid_values(gh, gw);
+                }
+            }
+        }
+        if gh % 2 != 0 || gw % 2 != 0 || count == 0 || features != n * c.patch_features() {
+            return Err(Error::Shape(format!("vision input: {count} image(s) of grid {gh}x{gw}, {features} features")));
         }
         let (h, d) = (c.hidden, c.head_dim());
         let coords = Self::patch_coords(gh, gw);
@@ -514,7 +627,6 @@ impl<B: Backend> Qwen35Vision<B> {
             .flatten()
             .chain(std::iter::repeat_n(coords.iter().map(|p| p.1 as u32), count).flatten())
             .collect();
-        let pos_rows = || self.position_embeddings(&coords, gh, gw).repeat(count);
         let rope = RopePosShape {
             tokens: n,
             heads: c.heads,
@@ -545,36 +657,32 @@ impl<B: Backend> Qwen35Vision<B> {
             .lock()
             .map_err(|_| Error::Backend("vision workspace poisoned".into()))?;
         let t_lock = t_all.elapsed().as_secs_f64() * 1e3;
-        if guard
-            .as_ref()
-            .is_some_and(|w| w.grid != (gh, gw, count) && w.cap >= n)
-        {
-            // Same buffers, this grid's position embeddings (the old ones freed first).
-            let ws = guard.as_mut().expect("checked");
-            ws.grid = (gh, gw, count);
-            ws.pos = b.alloc(1)?;
-            ws.pos = b.upload(&pos_rows())?;
-        }
-        if guard.as_ref().is_none_or(|w| w.cap < n) {
+        // Decoded images pass through `f` and `m`: at least a full batch's size, which holds
+        // any image resized on the device.
+        let need = if images.is_empty() { n } else { n.max(RESIZE_PATCHES) };
+        if guard.as_ref().is_none_or(|w| w.cap < need) {
             *guard = None; // free the smaller buffers first
             let inter = c.intermediate.max(self.merger_fc1.0.rows);
             // `pos` persists across calls with the grid, so it is not in shared memory.
-            let (hn, fn_) = (n * h, n * inter);
+            let (hn, fn_) = (need * h, need * inter);
             let feat = c.patch_features();
-            let mut lens = vec![hn, hn, hn, hn, hn, hn, hn, fn_, fn_, n * feat];
+            let mut lens = vec![hn, hn, hn, hn, hn, hn, hn, fn_, fn_, need * feat];
             if !self.fused.is_empty() {
-                lens.extend(b.vit_scratch(self.vit_shape(n, count)));
+                lens.extend(b.vit_scratch(self.vit_shape(need, count)));
             }
             let (mut bufs, own) = alloc_over(b, &lens, shared)?;
             let vit = bufs.split_off(10);
             let inp = bufs.pop().expect("ten buffers");
-            let staging = b.alloc_host(n * feat).ok().filter(|s| b.host_bytes(s).is_some());
+            let staging = b.alloc_host(need * feat).ok().filter(|s| b.host_bytes(s).is_some());
+            let pos_staging = b.alloc_host(need * h).ok().filter(|s| b.host_bytes(s).is_some());
             let [x, hb, attn, q, k, v, o, f, m]: [B::Buffer; 9] =
                 bufs.try_into().ok().expect("nine buffers");
             *guard = Some(VisionWs {
-                grid: (gh, gw, count),
-                cap: n,
-                pos: b.upload(&pos_rows())?,
+                grid: (0, 0, 0),
+                cap: need,
+                pos: b.alloc(need * h)?,
+                pos_staging,
+                pos_copied: None,
                 x,
                 h: hb,
                 attn,
@@ -588,10 +696,35 @@ impl<B: Backend> Qwen35Vision<B> {
                 inp,
                 staging,
                 copied: None,
+                raw: RawStaging::default(),
                 _own: own,
             });
         }
         let ws = guard.as_mut().expect("allocated above");
+        if (ws.grid.0, ws.grid.1) != (gh, gw) || ws.grid.2 < count {
+            // Queued like the patches: a blocking upload would drain the device between batches.
+            let one = self.position_embeddings(&coords, gh, gw);
+            match ws.pos_staging.as_mut() {
+                Some(st) => {
+                    match ws.pos_copied.take() {
+                        Some(Some(f)) => f.wait()?,
+                        Some(None) => b.synchronize()?,
+                        None => {}
+                    }
+                    let dst = b.host_bytes_mut(st).expect("pinned staging");
+                    let image = vec![&one[..]; count];
+                    copy_parts(&mut dst[..n * h * std::mem::size_of::<f32>()], &image, 1);
+                    b.copy(st, 0, &mut ws.pos, 0, n * h)?;
+                    ws.pos_copied = Some(b.fence()?);
+                }
+                None => {
+                    for i in 0..count {
+                        b.write_at(&mut ws.pos, i * one.len(), &one)?;
+                    }
+                }
+            }
+            ws.grid = (gh, gw, count);
+        }
         let VisionWs {
             pos,
             x,
@@ -607,11 +740,18 @@ impl<B: Backend> Qwen35Vision<B> {
             inp,
             staging,
             copied,
+            raw,
             ..
         } = ws;
         let t_ws = t_all.elapsed().as_secs_f64() * 1e3;
         mark("workspace")?;
+        // Images first: their pixels and intermediate take `f` and `m`, which are free until the
+        // stack runs, and their patches land in `inp` beside the host's.
+        if !images.is_empty() {
+            resize_images(b, &images, gh, gw, raw, f, m, inp)?;
+        }
         match staging.as_mut() {
+            _ if patches.is_empty() => {}
             Some(st) => {
                 // The device may still be copying the previous call's patches out of it.
                 match copied.take() {
@@ -620,22 +760,30 @@ impl<B: Backend> Qwen35Vision<B> {
                     None => {}
                 }
                 let dst = b.host_bytes_mut(st).expect("pinned staging");
-                // SAFETY: f32 has no invalid bit patterns; the slice covers exactly `patches`.
-                let src = unsafe {
-                    std::slice::from_raw_parts(patches.as_ptr().cast::<u8>(), std::mem::size_of_val(patches))
-                };
                 // Several threads: one copies ~6 GB/s, a batch of 512x512 images is 100 MB.
                 let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
-                let per = src.len().div_ceil(threads).div_ceil(64) * 64;
-                std::thread::scope(|sc| {
-                    for (d, s) in dst[..src.len()].chunks_mut(per).zip(src.chunks(per)) {
-                        sc.spawn(move || d.copy_from_slice(s));
+                let values: usize = patches.iter().map(|p| p.len()).sum();
+                copy_parts(&mut dst[..values * std::mem::size_of::<f32>()], &patches, threads);
+                // The staging holds the host parts back to back; each run of neighbours goes to
+                // its place.
+                let (mut from, mut k) = (0, 0);
+                while k < patches.len() {
+                    let (start, mut len) = (at_value[k], patches[k].len());
+                    k += 1;
+                    while k < patches.len() && at_value[k] == start + len {
+                        len += patches[k].len();
+                        k += 1;
                     }
-                });
-                b.copy(st, 0, inp, 0, patches.len())?;
+                    b.copy(st, from, inp, start, len)?;
+                    from += len;
+                }
                 *copied = Some(b.fence()?);
             }
-            None => b.write_at(inp, 0, patches)?,
+            None => {
+                for (p, &at) in patches.iter().zip(&at_value) {
+                    b.write_at(inp, at, p)?;
+                }
+            }
         }
         let t_up = t_all.elapsed().as_secs_f64() * 1e3;
         mark("upload")?;

@@ -42,7 +42,8 @@ pub use dflash::{
 pub use mtp::{MtpNext, MtpRope, MtpSession, MtpWorkspace};
 pub use paging::{KvChunkSet, KvPool, KvShare};
 pub use ple_tier::{set_ple_tier_options, PleTier, PleTierOptions, DEFAULT_CACHE_MIB, MIN_CACHE_MIB};
-pub use vision::{Qwen35Vision, VisionConfig};
+pub use vision::{PatchSource, Qwen35Vision, VisionConfig};
+pub(crate) use weights::load_layer;
 pub use weights::{DenseFfn, Ffn, Layer, Mixer, MoeFfn, Runs, TextWeights, WDesc};
 pub(crate) use vision::alloc_over as vision_alloc_over;
 pub(crate) use weights::Loader;
@@ -142,7 +143,7 @@ where
 /// once; `hb`: its bf16 twin when there is one): q | k | v into `qkv_y`, z into `z_y` and a | b
 /// into `ab_y`.
 #[allow(clippy::too_many_arguments)]
-fn gdn_projections<'w, B: Backend>(
+pub(crate) fn gdn_projections<'w, B: Backend>(
     b: &B,
     view: impl Fn(&WDesc) -> WeightView<'w, B::Buffer>,
     h: &B::Buffer,

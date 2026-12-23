@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use velox_core::{Backend, Error, Result};
-use velox_frontend::clip::decode_image;
+use velox_frontend::image::decode_bytes;
 use velox_frontend::image::{preprocess, ImagePatches};
 use velox_models::qwen3_5::Qwen35Vision;
 use velox_weights::Artifact;
@@ -85,7 +85,7 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let mut imgs = Vec::new();
     for f in files {
         let bytes = std::fs::read(&f).map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;
-        let (rgb, w, h) = decode_image(&bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let (rgb, w, h) = decode_bytes(&bytes).map_err(|e| Error::Config(e.to_string()))?;
         let p = preprocess(&rgb, w, h, min_px, max_px).map_err(|e| Error::Config(e.to_string()))?;
         // One grid per batch: the first image's.
         if imgs.first().is_none_or(|f: &ImagePatches| (f.grid_h, f.grid_w) == (p.grid_h, p.grid_w)) {

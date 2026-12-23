@@ -155,6 +155,10 @@ pub struct PipelineOpts {
     /// (0..=[`MAX_REASON_TOP`]; 0: FG-CLIP alone, exclusions unchecked); `None`: the server's
     /// `VELOX_PIPELINE_REASON_TOP`. The text route ignores it.
     pub reason_top: Option<usize>,
+    /// each_image noul: take the coarse model + chat model route (see
+    /// `crate::pipeline::ClipPlan`) whatever the question's judge says and whether or not a
+    /// reranker is loaded.
+    pub anchor: Option<bool>,
 }
 
 /// The largest `pipeline.retrieve_top` a request may ask for (text route).
@@ -346,7 +350,7 @@ fn split_data_url(url: &str) -> Option<(&str, &str)> {
 /// Images shared by every question, in request order: base64 strings (the spec) or base64 data
 /// URLs (llama.cpp's form). Remote URLs are not fetched. Returned as OpenAI `image_url` parts
 /// with data URLs.
-fn parse_images(body: &Value) -> Result<Vec<Value>, ApiError> {
+pub(crate) fn parse_images(body: &Value) -> Result<Vec<Value>, ApiError> {
     let images = match body.get("images") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(a)) => a,
@@ -918,6 +922,9 @@ pub fn parse(body: &Value) -> Result<Request, ApiError> {
                 "{param}.pipeline.retrieve_top must be an integer in [0, {MAX_IMAGE_RETRIEVE_TOP}] for each_image questions"
             )));
         }
+        if q.pipeline.anchor == Some(true) && !(each_image && kind == Kind::Noul) {
+            return Err(bad_request(format!("{param}.pipeline.anchor needs an each_image noul question")));
+        }
         if layout.is_some() && !each_image {
             return Err(bad_request(format!("{param}.each_image_layout needs each_image")));
         }
@@ -1055,6 +1062,11 @@ fn parse_pipeline(v: Option<&Value>, param: &str) -> Result<PipelineOpts, ApiErr
         None | Some(Value::Null) => {}
         Some(Value::Bool(b)) => o.understand = Some(*b),
         Some(_) => return Err(bad_request(format!("{param}.pipeline.understand must be a boolean"))),
+    }
+    match p.get("anchor") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => o.anchor = Some(*b),
+        Some(_) => return Err(bad_request(format!("{param}.pipeline.anchor must be a boolean"))),
     }
     match p.get("retrieve_top") {
         None | Some(Value::Null) => {}

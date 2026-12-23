@@ -752,6 +752,15 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.snake_beta(x, alpha, inv_beta, rows, dim)
         })
     }
+    fn resize_patchify(
+        &self,
+        src: &B::Buffer,
+        plan: &velox_core::backend::ResizePlan,
+        tmp: &mut B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        self.time("resize_patchify", || self.inner.resize_patchify(src, plan, tmp, out))
+    }
     fn gelu(&self, x: &mut B::Buffer, len: usize, kind: GeluKind) -> Result<()> {
         self.time("gelu", || self.inner.gelu(x, len, kind))
     }
