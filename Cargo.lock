@@ -921,6 +921,7 @@ dependencies = [
  "serde_json",
  "velox-core",
  "velox-cpu",
+ "velox-frontend",
  "velox-weights",
 ]
 

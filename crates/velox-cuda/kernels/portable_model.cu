@@ -2899,3 +2899,86 @@ VELOX_API int velox_portable_moe_experts(const float* x, const float* ids, const
     moe_combine_kernel<<<velox_grid_1d(static_cast<long long>(rows) * hidden, 256), 256>>>(o, w, rows, k, hidden, y);
     return velox_launch_status();
 }
+
+// ---- Image resize and patchify (Backend::resize_patchify) ----
+//
+// velox_frontend::image::preprocess on the device, the same arithmetic value for value: the
+// intrinsics keep every product and sum separately rounded (no FMA contraction).
+
+// Words per image in the job table: see velox_portable_resize_patchify.
+#define VELOX_RESIZE_WORDS 11
+// src, width, height, out_width, out_height, x_spans, y_spans, tmp, patch, first row-pass item,
+// first output pixel.
+
+__device__ __forceinline__ const uint32_t* resize_job(const uint32_t* jobs, int count, uint32_t item, int key) {
+    int lo = 0, hi = count - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (jobs[mid * VELOX_RESIZE_WORDS + key] <= item) lo = mid;
+        else hi = mid - 1;
+    }
+    return jobs + lo * VELOX_RESIZE_WORDS;
+}
+
+__global__ void resize_rows_kernel(const uint8_t* src, const uint32_t* jobs, int count, const uint32_t* spans,
+                                   const float* weights, uint8_t* tmp, uint32_t total) {
+    const uint32_t item = blockIdx.x * blockDim.x + threadIdx.x;
+    if (item >= total) return;
+    const uint32_t* j = resize_job(jobs, count, item, 9);
+    const uint32_t local = item - j[9], width = j[1], out_w = j[3];
+    const uint32_t y = local / out_w, x = local % out_w;
+    const uint32_t* span = spans + 3 * (j[5] + x);
+    const uint8_t* from = src + j[0] + (size_t)(y * width + span[0]) * 3;
+    uint8_t* to = tmp + j[7] + (size_t)local * 3;
+    const float* w = weights + span[2];
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
+    for (uint32_t k = 0; k < span[1]; k++, from += 3) {
+        acc0 = __fadd_rn(acc0, __fmul_rn(w[k], (float)from[0]));
+        acc1 = __fadd_rn(acc1, __fmul_rn(w[k], (float)from[1]));
+        acc2 = __fadd_rn(acc2, __fmul_rn(w[k], (float)from[2]));
+    }
+    to[0] = (uint8_t)fminf(fmaxf(rintf(acc0), 0.f), 255.f);
+    to[1] = (uint8_t)fminf(fmaxf(rintf(acc1), 0.f), 255.f);
+    to[2] = (uint8_t)fminf(fmaxf(rintf(acc2), 0.f), 255.f);
+}
+
+__global__ void resize_patch_kernel(const uint8_t* tmp, const uint32_t* jobs, int count, const uint32_t* spans,
+                                    const float* weights, const float* lut, float* out, uint32_t total) {
+    const uint32_t item = blockIdx.x * blockDim.x + threadIdx.x;
+    if (item >= total) return;
+    const uint32_t* j = resize_job(jobs, count, item, 10);
+    const uint32_t local = item - j[10], out_w = j[3];
+    const uint32_t y = local / out_w, x = local % out_w;
+    const uint32_t* span = spans + 3 * (j[6] + y);
+    const uint8_t* from = tmp + j[7] + (size_t)(span[0] * out_w + x) * 3;
+    const float* w = weights + span[2];
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
+    for (uint32_t k = 0; k < span[1]; k++, from += out_w * 3) {
+        acc0 = __fadd_rn(acc0, __fmul_rn(w[k], (float)from[0]));
+        acc1 = __fadd_rn(acc1, __fmul_rn(w[k], (float)from[1]));
+        acc2 = __fadd_rn(acc2, __fmul_rn(w[k], (float)from[2]));
+    }
+    // 16 x 16 patches in 2 x 2 merge groups, then channel, temporal slot, row, column.
+    const uint32_t group = (y / 32) * (out_w / 32) + x / 32;
+    const uint32_t patch = j[8] + group * 4 + ((y / 16) % 2) * 2 + (x / 16) % 2;
+    float* to = out + (size_t)patch * 1536 + (y % 16) * 16 + x % 16;
+    const float v0 = lut[(uint32_t)fminf(fmaxf(rintf(acc0), 0.f), 255.f)];
+    const float v1 = lut[(uint32_t)fminf(fmaxf(rintf(acc1), 0.f), 255.f)];
+    const float v2 = lut[(uint32_t)fminf(fmaxf(rintf(acc2), 0.f), 255.f)];
+    to[0] = v0;
+    to[256] = v0;
+    to[512] = v1;
+    to[768] = v1;
+    to[1024] = v2;
+    to[1280] = v2;
+}
+
+// `jobs`: VELOX_RESIZE_WORDS per image; `rows` and `pixels` the two passes' item counts.
+VELOX_API int velox_portable_resize_patchify(const uint8_t* src, const uint32_t* jobs, int count, const uint32_t* spans,
+                                             const float* weights, const float* lut, uint8_t* tmp, float* out,
+                                             uint32_t rows, uint32_t pixels) {
+    if (count <= 0) return 0;
+    resize_rows_kernel<<<(rows + 255) / 256, 256>>>(src, jobs, count, spans, weights, tmp, rows);
+    resize_patch_kernel<<<(pixels + 255) / 256, 256>>>(tmp, jobs, count, spans, weights, lut, out, pixels);
+    return velox_launch_status();
+}
