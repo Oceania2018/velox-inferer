@@ -6,10 +6,10 @@
 //!
 //! Many inputs run together, sorted by length and packed back to back into passes of at most
 //! [`batch_rows`] rows (no padding). Attention is causal within each input; the GDN recurrence starts from a zero state at
-//! each input's first row. Nothing is kept between passes, so one input must fit one pass. As in
-//! [`crate::qwen3_embed`], the token embedding stays in system RAM (a pass's rows are gathered
-//! into pinned memory and copied in one transfer), there is no output head, and the activations map
-//! over the chat model's workspace memory ([`Wemm::reserve`]).
+//! each input's first row. Nothing is kept between passes, so one input must fit one pass. The token
+//! embedding stays in the artifact file: a pass's rows are read into pinned memory and copied in one
+//! transfer, and the OS page cache keeps what was read. There is no output head, and the activations
+//! map over the chat model's workspace memory ([`Wemm::reserve`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -20,7 +20,7 @@ use velox_core::backend::{
 };
 use velox_core::format::{bf16_to_f32, f32_to_bf16, WeightFormat};
 use velox_core::{ActPolicy, Error, Result};
-use velox_weights::Artifact;
+use velox_weights::{Artifact, ObjectKind, ObjectReader};
 
 use crate::qwen3_5::{
     gdn_projections, load_layer, vision_alloc_over as alloc_over, DenseFfn, Ffn, Layer, Loader, Mixer,
@@ -271,6 +271,27 @@ impl<B: Backend> Parking<B> {
 /// Index of the audio tower's weights in [`Wemm::parking`]: they move on their own.
 const AUDIO: usize = 4;
 
+fn table_error(e: velox_weights::Error) -> Error {
+    Error::Config(format!("{COMPONENT}/token_embedding: {e}"))
+}
+
+/// A reader of the token embedding, checked against the config.
+fn token_table<B: Backend>(art: &Artifact, l: &Loader<'_, B>, cfg: &TextConfig) -> Result<ObjectReader> {
+    let name = format!("{COMPONENT}/token_embedding");
+    let (id, range) = l.binding(&name)?;
+    let fits = match art.object(&id).map(|o| &o.kind) {
+        Some(ObjectKind::Tensor { shape, format, layout }) => {
+            shape[..] == [cfg.vocab as u64, cfg.hidden as u64]
+                && WeightFormat::from_names(format, layout)? == WeightFormat::Bf16
+        }
+        _ => false,
+    };
+    if !fits || range.is_some() {
+        return Err(Error::Config(format!("{name}: a whole BF16 [{}, {}] object is required", cfg.vocab, cfg.hidden)));
+    }
+    art.object_reader(&id).map_err(table_error)
+}
+
 pub struct Wemm<B: Backend> {
     pub cfg: TextConfig,
     pub wemm: WemmConfig,
@@ -281,13 +302,15 @@ pub struct Wemm<B: Backend> {
     pub audio: Option<WemmAudioTower<B>>,
     parents: Vec<B::Buffer>,
     params: Vec<B::Buffer>,
-    /// BF16 `[vocab, hidden]`, in system RAM the device reads.
-    embed: WDesc,
+    /// The token embedding, BF16 `[vocab, hidden]`, left in the artifact file and read a row at a time.
+    table: ObjectReader,
     layers: Vec<Layer>,
     final_norm: usize,
-    /// Device bytes of the weights (decoder, vision and audio), and system RAM (the token embedding).
+    /// Device bytes of the weights (decoder, vision and audio), pinned system RAM, and the token
+    /// embedding's size in the file.
     pub bytes: u64,
     pub host_bytes: u64,
+    pub table_bytes: u64,
     ws: Mutex<Option<WemmWs<B>>>,
     /// Decoder matrices and parameters, then the vision tower's, then the audio tower's. The small parameters park too:
     /// left on the device they sit between the matrices and keep the pool from releasing them.
@@ -307,12 +330,8 @@ impl<B: Backend> Wemm<B> {
             return Err(Error::Unsupported("wemm: a dense Qwen3.5 decoder is required".into()));
         }
         let mut l = Loader::new(b, art);
-        let table = format!("{COMPONENT}/token_embedding");
-        l.host = vec![table.clone()];
-        let embed = l.matrix(&table)?;
-        if embed.k != cfg.hidden || embed.rows != cfg.vocab {
-            return Err(Error::Config(format!("{table} shape does not match the config")));
-        }
+        let table = token_table(art, &l, &cfg)?;
+        let table_bytes = table.bytes();
         let layers = cfg
             .layers
             .iter()
@@ -355,11 +374,12 @@ impl<B: Backend> Wemm<B> {
             audio,
             parents,
             params,
-            embed,
+            table,
             layers,
             final_norm,
             bytes,
             host_bytes,
+            table_bytes,
             ws: Mutex::new(None),
             parking,
         })
@@ -477,14 +497,10 @@ impl<B: Backend> Wemm<B> {
         let (bufs, own) = alloc_over(b, &lens, shared)?;
         let [x, hb, y, qkv, conv_out, z, ab, o, q, g, k, v, qn, kn, attn, mg, gu, last, normed, tok]: [B::Buffer; 20] =
             bufs.try_into().ok().expect("twenty buffers");
-        // Host gathering needs the table's bytes on the host and pinned staging.
-        let staging: Vec<B::Buffer> = if b.host_bytes(&self.parents[self.embed.parent]).is_some() {
-            (0..2)
-                .map_while(|_| b.alloc_host((rows * h).div_ceil(2)).ok().filter(|s| b.host_bytes(s).is_some()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Pinned buffers the token rows are read into (none: they go through ordinary memory).
+        let staging: Vec<B::Buffer> = (0..2)
+            .map_while(|_| b.alloc_host((rows * h).div_ceil(2)).ok().filter(|s| b.host_bytes(s).is_some()))
+            .collect();
         *guard = Some(WemmWs {
             rows,
             x,
@@ -569,29 +585,28 @@ impl<B: Backend> Wemm<B> {
         Ok(out)
     }
 
-    /// The token embedding rows of `ids` into `ws.x` (see `Qwen3Embed::embed_rows`).
+    /// The token embedding rows of `ids` into `ws.x`, read from the artifact file.
     fn embed_rows(&self, b: &B, ws: &mut WemmWs<B>, ids: &[u32]) -> Result<()> {
-        let table = &self.parents[self.embed.parent];
-        let (Some(bytes), false) = (b.host_bytes(table), ws.staging.is_empty()) else {
-            return b.embed(ids, &self.view(&self.embed), &mut ws.x);
-        };
-        let row = 2 * self.cfg.hidden;
-        let slot = ws.passes % ws.staging.len();
-        ws.passes += 1;
-        // The device may still be copying the pass before last out of this buffer.
-        match ws.copied[slot].take() {
-            Some(Some(f)) => f.wait()?,
-            Some(None) => b.synchronize()?,
-            None => {}
+        let (row, n) = (2 * self.cfg.hidden, ids.len());
+        if ws.staging.is_empty() {
+            let mut bytes = vec![0u8; n * row];
+            self.table.read_rows(ids, row, &mut bytes).map_err(table_error)?;
+            let words: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+            b.write_at(&mut ws.tok, 0, &words)?;
+        } else {
+            let slot = ws.passes % ws.staging.len();
+            ws.passes += 1;
+            // The device may still be copying the pass before last out of this buffer.
+            match ws.copied[slot].take() {
+                Some(Some(f)) => f.wait()?,
+                Some(None) => b.synchronize()?,
+                None => {}
+            }
+            let dst = b.host_bytes_mut(&mut ws.staging[slot]).expect("pinned staging");
+            self.table.read_rows(ids, row, dst).map_err(table_error)?;
+            b.copy(&ws.staging[slot], 0, &mut ws.tok, 0, (n * row).div_ceil(4))?;
+            ws.copied[slot] = Some(b.fence()?);
         }
-        let dst = b.host_bytes_mut(&mut ws.staging[slot]).expect("pinned staging");
-        for (d, &id) in dst.chunks_exact_mut(row).zip(ids) {
-            let at = (self.embed.row_begin + id as usize) * row;
-            d.copy_from_slice(&bytes[at..at + row]);
-        }
-        let n = ids.len();
-        b.copy(&ws.staging[slot], 0, &mut ws.tok, 0, (n * row).div_ceil(4))?;
-        ws.copied[slot] = Some(b.fence()?);
         let view = WeightView {
             buf: &ws.tok,
             format: WeightFormat::Bf16,
