@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use velox_core::backend::PoolShape;
+use velox_core::backend::ResizePlan;
 use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{PrefixSeq, SeqsAttnShape};
@@ -1309,6 +1310,18 @@ extern "C" {
         axes: i32,
         layout: i32,
     ) -> i32;
+    fn velox_portable_resize_patchify(
+        src: *const u8,
+        jobs: *const u32,
+        count: i32,
+        spans: *const u32,
+        weights: *const f32,
+        lut: *const f32,
+        tmp: *mut u8,
+        out: *mut f32,
+        rows: u32,
+        pixels: u32,
+    ) -> i32;
     fn velox_portable_rope_table(
         pos: *const u32,
         tokens: i32,
@@ -1585,6 +1598,45 @@ pub fn rope_positions(x: &mut CudaBuffer, positions: &[u32], s: RopePosShape) ->
 
 /// The rotary table of [`rope_positions`] at these positions: `[tokens, rotary_dim]`, each row its
 /// `rotary_dim / 2` cosines then sines.
+pub fn resize_patchify(src: &CudaBuffer, plan: &ResizePlan, tmp: &mut CudaBuffer, out: &mut CudaBuffer) -> Result<()> {
+    plan.check(src.len * 4, tmp.len * 4, out.len)?;
+    if plan.images.is_empty() {
+        return Ok(());
+    }
+    let word = |v: usize| u32::try_from(v).map_err(|_| Error::Shape("resize_patchify: past u32".into()));
+    let (mut jobs, mut rows, mut pixels) = (Vec::with_capacity(plan.images.len() * 11), 0usize, 0usize);
+    for i in &plan.images {
+        for v in [i.src, i.width, i.height, i.out_width, i.out_height, i.x_spans, i.y_spans, i.tmp, i.patch, rows, pixels] {
+            jobs.extend_from_slice(&word(v)?.to_le_bytes());
+        }
+        rows += i.height * i.out_width;
+        pixels += i.out_height * i.out_width;
+    }
+    let spans: Vec<u8> = plan.spans.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let weights: Vec<u8> = plan.weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let lut: Vec<u8> = plan.lut.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (jobs, spans, weights, lut) = (stage(&jobs)?, stage(&spans)?, stage(&weights)?, stage(&lut)?);
+    // SAFETY: `check` bounds every read and write of the plan by the buffers; the tables were just
+    // staged.
+    status(
+        unsafe {
+            velox_portable_resize_patchify(
+                src.ptr.cast(),
+                jobs.cast(),
+                to_i32("images", plan.images.len())?,
+                spans.cast(),
+                weights.cast(),
+                lut.cast(),
+                tmp.ptr.cast(),
+                out.ptr,
+                word(rows)?,
+                word(pixels)?,
+            )
+        },
+        "portable resize_patchify",
+    )
+}
+
 pub fn rope_table(positions: &[u32], s: RopePosShape) -> Result<CudaBuffer> {
     check::rope_positions(s.tokens * s.heads * s.head_dim, positions, &s)?;
     let mut table = CudaBuffer::new(s.tokens * s.rotary_dim)?;

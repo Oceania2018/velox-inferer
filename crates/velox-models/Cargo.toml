@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 velox-core.workspace = true
+velox-frontend.workspace = true
 velox-weights.workspace = true
 serde_json.workspace = true
 
