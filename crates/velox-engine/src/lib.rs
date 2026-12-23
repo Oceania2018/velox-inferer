@@ -33,22 +33,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use velox_core::{Backend, Error as CoreError, KvFormat, StateFormat};
 use velox_frontend::image::{
-    decode_data_url, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
+    decode_bytes, decode_data_url, image_dimensions, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
 };
-use velox_frontend::clip::{decode_image, ClipTokenizer};
-use velox_frontend::embed::EmbedTokenizer;
 use velox_frontend::rerank::{RerankDoc, RerankTokenizer};
+use velox_frontend::wemm::{Media, WemmTokenizer};
+use velox_models::qwen3_asr::mel::MelFrontend;
+use velox_models::wemm_audio;
 use velox_frontend::{parse_output, Frontend};
-use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
-use velox_models::qwen3_embed::Qwen3Embed;
+use velox_models::resize::resizable_on_device;
+use velox_models::wemm::{Wemm, WemmImage, WemmInput};
 use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::qwen3_5::{
     prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
-    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
+    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedInput, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
     RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -486,26 +488,130 @@ pub struct QwenEngine<B: Backend> {
     results: ScoreCache,
 }
 
-/// An image-text model served next to the chat model (System One `prefilter`'s coarse
-/// stage): FG-CLIP 2 and its tokenizer. It runs on the engine worker between forward calls, in
-/// the chat model's workspace memory.
-pub struct Clip<B: Backend> {
-    pub model: FgClip2<B>,
-    pub tokenizer: ClipTokenizer,
+/// The multimodal embedding model served next to the chat model (`/v1/embeddings`):
+/// WeMM-Embedding, its tokenizer and name. It runs on the engine worker between forward calls,
+/// its activations over the chat model's workspace memory.
+pub struct Multimodal<B: Backend> {
+    /// Behind a lock so the worker can park it ([`Wemm::park`]) when idle.
+    model: Mutex<Wemm<B>>,
+    tokenizer: WemmTokenizer,
+    id: String,
+    /// The server's cap on an image's tokens.
+    max_image_tokens: usize,
+    /// Read by the HTTP threads without waiting for a running encode.
+    max_tokens: usize,
+    min_pixels: u64,
+    image_token: u32,
+    audio_token: u32,
+    /// The log-mel frontend, when the model has an audio tower.
+    mel: Option<MelFrontend>,
+    last_use: Mutex<Instant>,
+    /// When a request last carried audio: the audio tower parks on its own clock.
+    audio_last_use: Mutex<Instant>,
 }
 
-/// A text embedding model served next to the chat model (`/v1/embeddings`, System One rank
-/// `prefilter`): Qwen3-Embedding, its tokenizer and the name requests address it by. Like
-/// [`Clip`], it runs on the engine worker between forward calls, in the chat model's workspace
-/// memory.
-pub struct Embedder<B: Backend> {
-    pub model: Qwen3Embed<B>,
-    pub tokenizer: EmbedTokenizer,
-    pub id: String,
+impl<B: Backend> Multimodal<B> {
+    pub fn new(model: Wemm<B>, tokenizer: WemmTokenizer, id: String, max_image_tokens: usize) -> Result<Self, CoreError> {
+        let max_tokens = model.max_tokens();
+        // An image and its template must fit one pass.
+        let most = max_tokens.saturating_sub(TEMPLATE_RESERVE);
+        if !(MIN_IMAGE_TOKENS..=most).contains(&max_image_tokens) {
+            return Err(CoreError::Unsupported(format!(
+                "wemm: max image tokens must be in [{MIN_IMAGE_TOKENS}, {most}] ({max_tokens} rows per pass)"
+            )));
+        }
+        let (min_pixels, image_token) = (model.wemm.min_pixels, model.wemm.image_token);
+        let audio_token = model.wemm.audio_token;
+        let mel = model.audio.is_some().then(|| MelFrontend::with_bands(wemm_audio::MELS));
+        Ok(Self {
+            model: Mutex::new(model),
+            tokenizer,
+            id,
+            max_image_tokens,
+            max_tokens,
+            min_pixels,
+            image_token,
+            audio_token,
+            mel,
+            last_use: Mutex::new(Instant::now()),
+            audio_last_use: Mutex::new(Instant::now()),
+        })
+    }
+}
+
+/// Rows left beside an image for its template and the instruction.
+const TEMPLATE_RESERVE: usize = 64;
+/// Pixels an uploaded image may have (checked from its header, before decoding).
+const MAX_UPLOAD_PIXELS: u64 = 50_000_000;
+/// Tokens the HTTP side hands the worker per [`WemmCall`] at most (two passes): chat requests
+/// keep running between calls.
+const WEMM_CALL_TOKENS: usize = 8192;
+/// Inputs whose images are decoded and resized together, on several threads.
+const WEMM_PREPROCESS_GROUP: usize = 64;
+/// Calls of one request sent to the engine worker and not yet answered.
+const WEMM_CALLS_AHEAD: usize = 1;
+/// Seconds an uploaded recording may last (the checkpoint's limit).
+const MAX_AUDIO_SECONDS: usize = 360;
+
+/// Decoded bytes an image may have to be resized on the device (the group being decoded and the
+/// call being filled hold them); larger ones are preprocessed here.
+const WEMM_DEVICE_IMAGE_BYTES: usize = 16 << 20;
+/// Decoded bytes a call to the worker holds at most.
+const WEMM_CALL_IMAGE_BYTES: usize = 512 << 20;
+
+/// An image on its way to the embedding model.
+enum WemmPixels {
+    Patches(ImagePatches),
+    /// Decoded RGB8, to be resized to the grid on the device.
+    Rgb { data: Vec<u8>, width: usize, height: usize, grid_h: usize, grid_w: usize },
+}
+
+impl WemmPixels {
+    fn image(&self) -> WemmImage<'_> {
+        match self {
+            WemmPixels::Patches(p) => {
+                WemmImage { pixels: PatchSource::Patches(&p.data), grid_h: p.grid_h, grid_w: p.grid_w }
+            }
+            &WemmPixels::Rgb { ref data, width, height, grid_h, grid_w } => {
+                WemmImage { pixels: PatchSource::Rgb { data, width, height }, grid_h, grid_w }
+            }
+        }
+    }
+
+    fn merged_tokens(&self) -> usize {
+        match self {
+            WemmPixels::Patches(p) => p.merged_tokens(),
+            WemmPixels::Rgb { grid_h, grid_w, .. } => grid_h * grid_w / (MERGE * MERGE),
+        }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        match self {
+            WemmPixels::Patches(_) => 0,
+            WemmPixels::Rgb { data, .. } => data.len(),
+        }
+    }
+}
+
+/// `VELOX_WEMM_GPU_RESIZE=0` keeps the embedding model's image preprocessing on the host.
+fn wemm_device_resize() -> bool {
+    !std::env::var("VELOX_WEMM_GPU_RESIZE").is_ok_and(|v| v == "0")
+}
+
+/// One input for the worker: its token ids, image and recording's log-mel (empty without one).
+struct WemmItem {
+    ids: Vec<u32>,
+    image: Option<WemmPixels>,
+    mel: Vec<f32>,
+}
+
+struct WemmCall {
+    items: Vec<WemmItem>,
+    reply: mpsc::Sender<Result<Vec<Vec<f32>>, CoreError>>,
 }
 
 /// A reranker served next to the chat model (System One rank and each_image noul judging):
-/// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Embedder`], it runs on the engine worker
+/// Qwen3-VL-Reranker, its tokenizer and its name. Like [`Multimodal`], it runs on the engine worker
 /// between forward calls, in the chat model's workspace memory.
 pub struct Reranker<B: Backend> {
     /// Behind a lock so the worker can park it ([`Qwen3VlRerank::park`]) when idle.
@@ -523,7 +629,7 @@ impl<B: Backend> Reranker<B> {
 }
 
 /// `VELOX_SIDE_PARK_IDLE_S` (default 900, 15 minutes; 0: off): side models that may wait in
-/// system RAM (the rerankers, the in-process ASR) start there and come to device memory on their
+/// system RAM (the rerankers, the text embedding model, the in-process ASR) start there and come to device memory on their
 /// first use; after this many seconds without use they go back, freeing their device memory.
 pub fn side_park_idle() -> Option<Duration> {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -533,19 +639,13 @@ pub fn side_park_idle() -> Option<Duration> {
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
 pub struct SideModels<B: Backend> {
-    pub clip: Option<Clip<B>>,
-    pub embed: Option<Embedder<B>>,
     pub rerank: Option<Reranker<B>>,
-    /// The text-only reranker (Qwen3-Reranker, `--text-rerank-artifact`): System One's text
-    /// route for rank questions (see `velox_serve::pipeline`).
-    pub text_rerank: Option<Reranker<B>>,
+    pub wemm: Option<Multimodal<B>>,
 }
 
 /// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
 /// into `images`, each distinct image once, so the model encodes it once).
 struct RerankCall {
-    /// The text reranker's pairs (else the VL reranker's).
-    text: bool,
     pairs: Vec<(Vec<u32>, Vec<usize>)>,
     images: Arc<Vec<ImagePatches>>,
     reply: mpsc::Sender<Result<Vec<f32>, CoreError>>,
@@ -554,26 +654,6 @@ struct RerankCall {
 /// Tokens the HTTP side hands the worker per [`RerankCall`] at most (whole groups; a group
 /// larger than this goes alone): chat requests keep running between calls.
 const RERANK_CALL_TOKENS: usize = 32768;
-
-/// Token ids for the worker to embed with [`Embedder`]; the answer is their unit embeddings.
-struct EmbedCall {
-    ids: Vec<Vec<u32>>,
-    reply: mpsc::Sender<Result<Vec<Vec<f32>>, CoreError>>,
-}
-
-/// Tokens the HTTP side hands the worker per [`EmbedCall`] at most (a few passes): a large
-/// `/v1/embeddings` request goes in several, so chat requests keep running between them.
-const EMBED_CALL_TOKENS: usize = 16384;
-
-/// Text and images for the worker to embed with [`Clip`]; the answer is the text embedding and
-/// the image embeddings in order.
-struct ClipCall {
-    /// Token ids per query.
-    ids: Vec<Vec<u32>>,
-    images: Vec<ClipPatches>,
-    /// Text embeddings per query, image embeddings.
-    reply: mpsc::Sender<Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), CoreError>>,
-}
 
 /// The model and request handling shared by the HTTP threads and the worker.
 struct Core<B: Backend> {
@@ -586,10 +666,8 @@ struct Core<B: Backend> {
     dflash: Option<DFlashModel<B>>,
     /// Every lane drafts with DSpine2 (`EngineConfig::dspine2`).
     dspine2: bool,
-    clip: Option<Clip<B>>,
-    embed: Option<Embedder<B>>,
+    wemm: Option<Multimodal<B>>,
     rerank: Option<Reranker<B>>,
-    text_rerank: Option<Reranker<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -887,8 +965,7 @@ enum SlotCall {
 enum Msg {
     Job(Job),
     Slot(SlotCall),
-    Clip(ClipCall),
-    Embed(EmbedCall),
+    Wemm(WemmCall),
     Rerank(RerankCall),
 }
 
@@ -1545,26 +1622,12 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        Self::with_clip(b, model, vision, dflash, None, fe, cfg)
-    }
-
-    /// [`Self::new`] with an image-text model for System One `prefilter`.
-    pub fn with_clip(
-        b: B,
-        model: Qwen35Text<B>,
-        vision: Option<Qwen35Vision<B>>,
-        dflash: Option<DFlashModel<B>>,
-        clip: Option<Clip<B>>,
-        fe: Frontend,
-        cfg: EngineConfig,
-    ) -> Result<Self, CoreError> {
-        let side = SideModels { clip, embed: None, rerank: None, text_rerank: None };
+        let side = SideModels { wemm: None, rerank: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
-    /// [`Self::new`] with the models served next to the chat model: an image-text model (System
-    /// One each_image `prefilter`) and a text embedding model (`/v1/embeddings`, rank
-    /// `prefilter`).
+    /// [`Self::new`] with the models served next to the chat model: the multimodal embedding
+    /// model (`/v1/embeddings`, System One prefilters) and the reranker.
     pub fn with_side_models(
         b: B,
         model: Qwen35Text<B>,
@@ -1574,7 +1637,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, embed, rerank, text_rerank } = side;
+        let SideModels { wemm, rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting (DSpine2 captures its own taps).
         let mtp_rows = dflash.is_none() && cfg.dspine2.is_none();
@@ -1795,10 +1858,8 @@ where
             window_images: Mutex::new(WindowImageCache::default()),
             dflash,
             dspine2: dsp2.is_some(),
-            clip,
-            embed,
+            wemm,
             rerank,
-            text_rerank,
             fe,
             cfg,
             special,
@@ -2222,47 +2283,68 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    /// Embeds a [`ClipCall`]'s text and images and answers it.
-    fn run_clip(&self, c: ClipCall) {
-        let r = match &self.clip {
-            None => Err(CoreError::Unsupported("no image-text model loaded".into())),
-            Some(clip) => c
-                .ids
-                .iter()
-                .map(|ids| clip.model.encode_text(&self.b, ids))
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|t| {
-                    let refs: Vec<&ClipPatches> = c.images.iter().collect();
-                    Ok((t, clip.model.encode_images(&self.b, &refs)?))
-                }),
-        };
-        let _ = c.reply.send(r);
-    }
-
-    /// Embeds an [`EmbedCall`]'s texts and answers it.
-    fn run_embed(&self, c: EmbedCall) {
-        let r = match &self.embed {
-            None => Err(CoreError::Unsupported("no text embedding model loaded".into())),
-            Some(e) => {
-                let refs: Vec<&[u32]> = c.ids.iter().map(Vec::as_slice).collect();
-                e.model.encode(&self.b, &refs)
+    /// Embeds a [`WemmCall`]'s inputs and answers it. `shared`: the chat workspace's chunks.
+    fn run_wemm(&self, c: WemmCall, shared: &[B::Chunk]) {
+        let r = match &self.wemm {
+            None => Err(CoreError::Unsupported("no multimodal embedding model loaded".into())),
+            Some(w) => {
+                let mut m = w.model.lock().expect("wemm lock");
+                let audio = c.items.iter().any(|x| !x.mel.is_empty());
+                if m.is_parked() || (audio && m.is_audio_parked()) {
+                    let t = Instant::now();
+                    match m.unpark(&self.b, audio) {
+                        Ok(n) => eprintln!(
+                            "[side] {} back in device memory ({:.2} GB) in {:.1} ms",
+                            w.id,
+                            n as f64 / 1e9,
+                            t.elapsed().as_secs_f64() * 1e3
+                        ),
+                        // Still runs, reading its weights from system RAM.
+                        Err(err) => eprintln!("[side] {} stays in system RAM: {err}", w.id),
+                    }
+                }
+                *w.last_use.lock().expect("wemm lock") = Instant::now();
+                if audio {
+                    *w.audio_last_use.lock().expect("wemm lock") = Instant::now();
+                }
+                let images: Vec<Vec<WemmImage<'_>>> = c
+                    .items
+                    .iter()
+                    .map(|x| {
+                        x.image
+                            .iter()
+                            .map(WemmPixels::image)
+                            .collect()
+                    })
+                    .collect();
+                let audio: Vec<Vec<&[f32]>> = c
+                    .items
+                    .iter()
+                    .map(|x| (!x.mel.is_empty()).then_some(x.mel.as_slice()).into_iter().collect())
+                    .collect();
+                let inputs: Vec<WemmInput<'_>> = c
+                    .items
+                    .iter()
+                    .zip(&images)
+                    .zip(&audio)
+                    .map(|((x, images), audio)| WemmInput { ids: &x.ids, images, audio })
+                    .collect();
+                m.reserve(&self.b, shared).and_then(|()| m.encode(&self.b, &inputs, shared))
             }
         };
         let _ = c.reply.send(r);
     }
 
-    /// Parks the rerankers unused for [`side_park_idle`]; the next time a resident one would be,
-    /// if any.
+    /// Parks the rerankers and the embedding model unused for [`side_park_idle`]; the next time a
+    /// resident one would be, if any.
     fn park_idle_side(&self) -> Option<Instant> {
         let idle = side_park_idle()?;
         let mut next: Option<Instant> = None;
-        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+        if let Some(r) = &self.rerank {
             let due = *r.last_use.lock().expect("reranker lock") + idle;
             let mut m = r.model.lock().expect("reranker lock");
             if m.is_parked() {
-                continue;
-            }
-            if Instant::now() >= due {
+            } else if Instant::now() >= due {
                 match m.park(&self.b) {
                     Ok(n) => eprintln!(
                         "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
@@ -2276,14 +2358,49 @@ impl<B: Backend> Core<B> {
                 next = Some(next.map_or(due, |n: Instant| n.min(due)));
             }
         }
+        if let Some(w) = &self.wemm {
+            let due = *w.last_use.lock().expect("wemm lock") + idle;
+            let mut m = w.model.lock().expect("wemm lock");
+            if !m.is_parked() && Instant::now() >= due {
+                // Its activations stay: they map over the chat model's workspace.
+                match m.park(&self.b, false) {
+                    Ok(n) => eprintln!(
+                        "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                        w.id,
+                        idle.as_secs(),
+                        n as f64 / 1e9
+                    ),
+                    Err(err) => eprintln!("[side] {}: park failed: {err}", w.id),
+                }
+            } else {
+                if !m.is_parked() {
+                    next = Some(next.map_or(due, |n: Instant| n.min(due)));
+                }
+                // The audio tower goes back sooner when only text and images keep arriving.
+                let audio_due = *w.audio_last_use.lock().expect("wemm lock") + idle;
+                if m.audio.is_none() || m.is_audio_parked() {
+                } else if Instant::now() >= audio_due {
+                    match m.park_audio(&self.b) {
+                        Ok(n) => eprintln!(
+                            "[side] {}: no audio for {} s: audio tower to system RAM ({:.2} GB of device memory free)",
+                            w.id,
+                            idle.as_secs(),
+                            n as f64 / 1e9
+                        ),
+                        Err(err) => eprintln!("[side] {}: audio park failed: {err}", w.id),
+                    }
+                } else {
+                    next = Some(next.map_or(audio_due, |n: Instant| n.min(audio_due)));
+                }
+            }
+        }
         next
     }
 
     /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
     /// reranker's vision activations map over.
     fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
-        let model = if c.text { &self.text_rerank } else { &self.rerank };
-        let r = match model {
+        let r = match &self.rerank {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
                 let mut m = rr.model.lock().expect("reranker lock");
@@ -2470,41 +2587,48 @@ impl<B: Backend> Core<B> {
             // The largest image: its buffers are the ones every later image reuses.
             v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
         }
-        if let Some(c) = &self.clip {
+        if let Some(w) = &self.wemm {
+            let mut m = w.model.lock().expect("wemm lock");
+            // Audio too, once: the pass below sizes its activations.
+            let audio = m.audio.is_some();
+            m.unpark(b, audio)?;
             let t = Instant::now();
-            c.model.reserve(b, ws.scratch_chunks())?;
-            let side = c.model.cfg.pos_side;
-            let p = ClipPatches {
-                data: vec![0u8; side * side * c.model.cfg.patch_features()],
-                gh: side,
-                gw: side,
-            };
-            c.model.encode_images(b, &[&p, &p])?;
-            let (ids, _, _) = c.tokenizer.encode("warm-up", c.model.cfg.text_len)?;
-            c.model.encode_text(b, &ids)?;
-            eprintln!(
-                "warm-up: fgclip2 ({:.0} MB of weights) in {:.1} ms",
-                c.model.bytes as f64 / 1e6,
-                t.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        if let Some(e) = &self.embed {
-            let t = Instant::now();
-            e.model.reserve(b, ws.scratch_chunks())?;
-            // A full pass (the buffers' largest use) and a single short text.
-            let rows = e.model.max_tokens();
-            let (one, _) = e.tokenizer.encode("warm-up", rows)?;
-            let long = vec![one[0]; rows];
-            e.model.encode(b, &[&long[..]])?;
-            e.model.encode(b, &[&one[..]])?;
+            m.reserve(b, ws.scratch_chunks())?;
+            // The largest passes, so requests allocate nothing: a full one of text, and the
+            // largest image batch (the tower takes 4096 patches, 1024 tokens, per call).
+            let rows = m.max_tokens();
+            let one = w.tokenizer.encode("", "warm-up", &[])?;
+            let mut long = vec![one[0]; rows - 1];
+            long.push(m.wemm.embedding_token);
+            m.encode(b, &[WemmInput { ids: &long, images: &[], audio: &[] }], ws.scratch_chunks())?;
+            let side = w.max_image_tokens.max(1024).isqrt() * 2;
+            let patches = vec![0.0f32; side * side * 3 * TEMPORAL * PATCH * PATCH];
+            let ids = w.tokenizer.encode("", "", &[Media::Image(side * side / 4)])?;
+            if ids.len() <= rows {
+                let image = [WemmImage { pixels: PatchSource::Patches(&patches), grid_h: side, grid_w: side }];
+                m.encode(b, &[WemmInput { ids: &ids, images: &image, audio: &[] }], ws.scratch_chunks())?;
+            }
+            if m.audio.is_some() {
+                // Two chunks: a full pass of the audio tower.
+                let mel = vec![0.0f32; 2 * wemm_audio::CHUNK_VALUES];
+                let media = Media::Audio { tokens: 2 * wemm_audio::CHUNK_TOKENS, seconds: 60.0 };
+                let ids = w.tokenizer.encode("", "", &[media])?;
+                m.encode(b, &[WemmInput { ids: &ids, images: &[], audio: &[&mel] }], ws.scratch_chunks())?;
+            }
             eprintln!(
                 "warm-up: {} ({:.0} MB of weights, {rows} rows per pass) in {:.1} ms",
-                e.id,
-                e.model.bytes as f64 / 1e6,
+                w.id,
+                m.bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
+            if side_park_idle().is_some() {
+                let n = m.park(b, false)?;
+                eprintln!("[side] {} waits in system RAM until used ({:.2} GB of device memory free)", w.id, n as f64 / 1e9);
+            } else {
+                m.park_audio(b)?;
+            }
         }
-        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
+        if let Some(r) = &self.rerank {
             let mut m = r.model.lock().expect("reranker lock");
             if m.is_parked() {
                 m.unpark(b)?;
@@ -2998,8 +3122,7 @@ impl<B: Backend> Core<B> {
         }
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
-        let mut clip_calls: Vec<ClipCall> = Vec::new();
-        let mut embed_calls: Vec<EmbedCall> = Vec::new();
+        let mut wemm_calls: Vec<WemmCall> = Vec::new();
         let mut rerank_calls: Vec<RerankCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
@@ -3042,19 +3165,13 @@ impl<B: Backend> Core<B> {
                         match m {
                             Msg::Job(j) => waiting.push_back(j),
                             Msg::Slot(c) => calls.push(c),
-                            Msg::Clip(c) => clip_calls.push(c),
-                            Msg::Embed(c) => embed_calls.push(c),
+                            Msg::Wemm(c) => wemm_calls.push(c),
                             Msg::Rerank(c) => rerank_calls.push(c),
                         }
                     }
                     drop(q);
-                    // Between forward calls, with the queue released: a coarse stage is a few
-                    // tens of milliseconds and its caller is waiting on it.
-                    for c in clip_calls.drain(..) {
-                        self.run_clip(c);
-                    }
-                    for c in embed_calls.drain(..) {
-                        self.run_embed(c);
+                    for c in wemm_calls.drain(..) {
+                        self.run_wemm(c, st.ws.scratch_chunks());
                     }
                     for c in rerank_calls.drain(..) {
                         self.run_rerank(c, st.ws.scratch_chunks());
@@ -5117,7 +5234,7 @@ impl<B: Backend> Core<B> {
                     .iter()
                     .position(|r| r == u)
                     .ok_or_else(|| ApiError::invalid(format!("no attached image for {u}")))?;
-                decode_image(attachments[i])
+                decode_bytes(attachments[i])
             } else {
                 decode_data_url(u)
             }
@@ -5958,9 +6075,12 @@ where
     B::Buffer: Send + Sync,
     B::Chunk: Send + Sync,
 {
-    /// [`ChatEngine::rerank`] on the VL reranker, or (`text`) on the text reranker.
-    fn rerank_on(&self, text: bool, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
-        let r = if text { self.core.text_rerank.as_ref() } else { self.core.rerank.as_ref() }
+    /// [`ChatEngine::rerank`] on the VL reranker.
+    fn rerank_on(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        let r = self
+            .core
+            .rerank
+            .as_ref()
             .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
 
         let t0 = Instant::now();
@@ -5998,7 +6118,7 @@ where
                             .map(|(j, bytes)| {
                                 let i = c * per + j;
                                 let (rgb, w, h) =
-                                    decode_image(bytes).map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
+                                    decode_bytes(bytes).map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
                                 preprocess(&rgb, w, h, cfg.min_pixels, cfg.max_pixels)
                                     .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
                             })
@@ -6047,7 +6167,7 @@ where
                 .jobs
                 .lock()
                 .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
-                .push_back(Msg::Rerank(RerankCall { text, pairs: call, images: patches.clone(), reply: tx }));
+                .push_back(Msg::Rerank(RerankCall { pairs: call, images: patches.clone(), reply: tx }));
             self.queue.cv.notify_one();
             scores.extend(
                 rx.recv()
@@ -6083,6 +6203,40 @@ where
             tokens,
             prepare_ms,
             model_ms: t1.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+}
+
+impl<B> QwenEngine<B>
+where
+    B: Backend + Send + Sync,
+    B::Buffer: Send + Sync,
+    B::Chunk: Send + Sync,
+{
+    /// The coarse stage on the multimodal model: each query's cosine with each image. Images
+    /// are resized to at most `max_patches` 16x16 patches (4 per token, at least
+    /// [`MIN_IMAGE_TOKENS`] tokens). `VELOX_WEMM_IMAGE_INSTRUCTION` is the queries' task
+    /// (default none).
+    fn multimodal_coarse(&self, queries: &[&str], images: &[&[u8]], max_patches: usize) -> Result<CoarseOutcome, ApiError> {
+        let instruction = std::env::var("VELOX_WEMM_IMAGE_INSTRUCTION").unwrap_or_default();
+        let tokens = (max_patches / 4).max(MIN_IMAGE_TOKENS);
+        let inputs: Vec<MultimodalInput<'_>> = images.iter().map(|i| MultimodalInput::Image(i)).collect();
+        let seen = self.embed_multimodal(&inputs, "", tokens, false)?;
+        let inputs: Vec<MultimodalInput<'_>> = queries.iter().map(|q| MultimodalInput::Text(q)).collect();
+        let asked = self.embed_multimodal(&inputs, &instruction, tokens, true)?;
+        let logits = asked
+            .embeddings
+            .iter()
+            .map(|q| seen.embeddings.iter().map(|v| v.iter().zip(q).map(|(a, b)| a * b).sum()).collect())
+            .collect();
+        Ok(CoarseOutcome {
+            logits,
+            query_tokens: asked.tokens,
+            query_truncated: asked.truncated,
+            image_features: seen.embeddings,
+            query_features: asked.embeddings,
+            decode_ms: seen.tokenize_ms,
+            model_ms: seen.model_ms + asked.model_ms,
         })
     }
 }
@@ -6284,7 +6438,11 @@ where
     }
 
     fn relevance(&self) -> bool {
-        self.core.clip.is_some()
+        self.core.wemm.is_some()
+    }
+
+    fn coarse_is_multimodal(&self) -> bool {
+        self.core.wemm.is_some()
     }
 
     fn relevance_coarse(
@@ -6293,164 +6451,174 @@ where
         images: &[&[u8]],
         max_patches: usize,
     ) -> Result<CoarseOutcome, ApiError> {
-        let clip = self
+        self.multimodal_coarse(queries, images, max_patches)
+    }
+
+    fn multimodal(&self) -> Option<MultimodalInfo<'_>> {
+        self.core.wemm.as_ref().map(|w| MultimodalInfo { id: &w.id, max_image_tokens: w.max_image_tokens })
+    }
+
+    fn embed_multimodal(
+        &self,
+        inputs: &[MultimodalInput<'_>],
+        instruction: &str,
+        max_image_tokens: usize,
+        truncate: bool,
+    ) -> Result<EmbedOutcome, ApiError> {
+        let w = self
             .core
-            .clip
+            .wemm
             .as_ref()
-            .ok_or_else(|| ApiError::not_implemented("no image-text model loaded"))?;
-        let t0 = Instant::now();
-        let mut ids = Vec::with_capacity(queries.len());
-        let (mut used, mut truncated) = (Vec::new(), Vec::new());
-        for q in queries {
-            let (i, u, t) = clip.tokenizer.encode(q, clip.model.cfg.text_len).map_err(core)?;
-            ids.push(i);
-            used.push(u);
-            truncated.push(t);
-        }
-        // Decode and preprocess on several threads (a 256x256 JPEG is ~1 ms).
-        let patch = clip.model.cfg.patch;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 16)
-            .min(images.len().max(1));
-        let per = images.len().div_ceil(threads).max(1);
-        let patches: Vec<ClipPatches> = std::thread::scope(|sc| {
-            let handles: Vec<_> = images
-                .chunks(per)
-                .enumerate()
-                .map(|(c, chunk)| {
-                    sc.spawn(move || {
-                        chunk
-                            .iter()
-                            .enumerate()
-                            .map(|(j, bytes)| {
-                                let i = c * per + j;
-                                let (rgb, w, h) = decode_image(bytes)
-                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))?;
-                                clip_preprocess(&rgb, w, h, patch, max_patches)
-                                    .map_err(|e| ApiError::invalid(format!("image[{i}]: {e}")))
-                            })
-                            .collect::<Result<Vec<_>, ApiError>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(ApiError::internal("image decoding panicked"))))
-                .collect::<Result<Vec<Vec<_>>, _>>()
-                .map(|v| v.into_iter().flatten().collect())
-        })?;
-        let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let t1 = Instant::now();
-        let (tx, rx) = mpsc::channel();
-        self.queue
-            .jobs
-            .lock()
-            .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
-            .push_back(Msg::Clip(ClipCall {
-                ids,
-                images: patches,
-                reply: tx,
-            }));
-        self.queue.cv.notify_one();
-        let (texts, feats) = rx
-            .recv()
-            .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
-            .map_err(core)?;
-        Ok(CoarseOutcome {
-            logits: texts
-                .iter()
-                .map(|text| feats.iter().map(|f| clip.model.logit(f, text)).collect())
-                .collect(),
-            query_tokens: used,
-            query_truncated: truncated,
-            decode_ms,
-            model_ms: t1.elapsed().as_secs_f64() * 1e3,
-        })
-    }
-
-    fn embedder(&self) -> Option<&str> {
-        self.core.embed.as_ref().map(|e| e.id.as_str())
-    }
-
-    fn embed_max_tokens(&self) -> usize {
-        self.core.embed.as_ref().map_or(0, |e| e.model.max_tokens())
-    }
-
-    fn embed(&self, inputs: &[EmbedInput<'_>], max_tokens: usize, truncate: bool) -> Result<EmbedOutcome, ApiError> {
-        let e = self
-            .core
-            .embed
-            .as_ref()
-            .ok_or_else(|| ApiError::not_implemented("no text embedding model loaded"))?;
-        let t0 = Instant::now();
-        let max_tokens = max_tokens.clamp(1, e.model.max_tokens());
-        // Texts are tokenized together (on several threads), token inputs cut the same way.
-        let texts: Vec<&str> = inputs
-            .iter()
-            .filter_map(|i| match i {
-                EmbedInput::Text(t) => Some(*t),
-                EmbedInput::Tokens(_) => None,
-            })
-            .collect();
-        let mut encoded = e.tokenizer.encode_many(&texts, max_tokens).map_err(core)?.into_iter();
-        let mut ids = Vec::with_capacity(inputs.len());
+            .ok_or_else(|| ApiError::not_implemented("no multimodal embedding model loaded"))?;
+        let max_image_tokens = max_image_tokens.min(w.max_image_tokens);
+        let (mut tokenize_ms, mut model_ms) = (0.0, 0.0);
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut tokens = Vec::with_capacity(inputs.len());
         let mut truncated = Vec::with_capacity(inputs.len());
-        for (i, input) in inputs.iter().enumerate() {
-            let (t, cut) = match input {
-                EmbedInput::Text(_) => encoded.next().expect("one encoding per text"),
-                EmbedInput::Tokens(t) => {
-                    if let Some(&bad) = t.iter().find(|&&id| id as usize >= e.model.cfg.vocab) {
-                        return Err(ApiError::invalid(format!("input[{i}]: token {bad} is past the vocabulary")));
-                    }
-                    e.tokenizer.finish(t.to_vec(), max_tokens)
-                }
-            };
-            ids.push(t);
-            truncated.push(cut);
-        }
-        if let Some(i) = truncated.iter().position(|&c| c).filter(|_| !truncate) {
-            return Err(ApiError::invalid(format!(
-                "input[{i}] is longer than {max_tokens} tokens (pass \"truncate\": true to cut it)"
-            )));
-        }
-        let tokenize_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let t1 = Instant::now();
-        let tokens: Vec<usize> = ids.iter().map(Vec::len).collect();
-        // Calls of at most EMBED_CALL_TOKENS tokens, one after another: the worker runs chat
-        // steps between them.
-        let mut embeddings = Vec::with_capacity(ids.len());
-        let mut ids = ids.into_iter().peekable();
-        while ids.peek().is_some() {
-            let mut call = Vec::new();
-            let mut n = 0;
-            while let Some(next) = ids.peek() {
-                if !call.is_empty() && n + next.len() > EMBED_CALL_TOKENS {
-                    break;
-                }
-                n += next.len();
-                call.push(ids.next().expect("peeked"));
+        let mut call: Vec<WemmItem> = Vec::new();
+        let mut queued = 0usize;
+        let mut queued_bytes = 0usize;
+        // Decoding and resizing take longer than the GPU on one thread: a group of inputs is
+        // preprocessed on several, so a request holds few images' patches at once.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+        // 32 x 32 pixels per token.
+        let max_pixels = max_image_tokens as u64 * 1024;
+        let min_pixels = w.min_pixels.min(max_pixels);
+        let on_device = wemm_device_resize();
+        let see = |i: usize, bytes: &[u8]| -> Result<WemmPixels, ApiError> {
+            let bad = |e: CoreError| ApiError::invalid(format!("input[{i}]: {e}"));
+            let (width, height) = image_dimensions(bytes).map_err(bad)?;
+            if u64::from(width) * u64::from(height) > MAX_UPLOAD_PIXELS {
+                return Err(ApiError::invalid(format!(
+                    "input[{i}]: {width}x{height} is over {MAX_UPLOAD_PIXELS} pixels"
+                )));
+            }
+            let (rgb, width, height) = decode_bytes(bytes).map_err(bad)?;
+            let (rh, rw) = smart_resize(height, width, min_pixels, max_pixels).map_err(bad)?;
+            if on_device && rgb.len() <= WEMM_DEVICE_IMAGE_BYTES && resizable_on_device(width, height, rw) {
+                let (grid_h, grid_w) = (rh / PATCH, rw / PATCH);
+                return Ok(WemmPixels::Rgb { data: rgb, width, height, grid_h, grid_w });
+            }
+            preprocess(&rgb, width, height, min_pixels, max_pixels).map(WemmPixels::Patches).map_err(bad)
+        };
+        let mut ready: std::collections::VecDeque<Result<WemmPixels, ApiError>> = Default::default();
+        // A call runs on the engine worker while the next inputs are preprocessed here; at most
+        // WEMM_CALLS_AHEAD wait for it, and their vectors are taken in the order sent.
+        let mut pending = std::collections::VecDeque::new();
+        let mut take = |pending: &mut std::collections::VecDeque<mpsc::Receiver<velox_core::Result<Vec<Vec<f32>>>>>,
+                        keep: usize,
+                        embeddings: &mut Vec<Vec<f32>>|
+         -> Result<(), ApiError> {
+            let t = Instant::now();
+            while pending.len() > keep {
+                let rx = pending.pop_front().expect("longer than keep");
+                embeddings.extend(
+                    rx.recv()
+                        .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+                        .map_err(core)?,
+                );
+            }
+            model_ms += t.elapsed().as_secs_f64() * 1e3;
+            Ok(())
+        };
+        let send = |call: &mut Vec<WemmItem>, pending: &mut std::collections::VecDeque<_>| -> Result<(), ApiError> {
+            if call.is_empty() {
+                return Ok(());
             }
             let (tx, rx) = mpsc::channel();
             self.queue
                 .jobs
                 .lock()
                 .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
-                .push_back(Msg::Embed(EmbedCall { ids: call, reply: tx }));
+                .push_back(Msg::Wemm(WemmCall { items: std::mem::take(call), reply: tx }));
             self.queue.cv.notify_one();
-            embeddings.extend(
-                rx.recv()
-                    .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
-                    .map_err(core)?,
-            );
+            pending.push_back(rx);
+            Ok(())
+        };
+        for (i, input) in inputs.iter().enumerate() {
+            let t = Instant::now();
+            if i % WEMM_PREPROCESS_GROUP == 0 {
+                let images: Vec<(usize, &[u8])> = inputs[i..inputs.len().min(i + WEMM_PREPROCESS_GROUP)]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, input)| match input {
+                        MultimodalInput::Image(bytes) => Some((i + k, &bytes[..])),
+                        _ => None,
+                    })
+                    .collect();
+                let per = images.len().div_ceil(threads).max(1);
+                let see = &see;
+                std::thread::scope(|sc| {
+                    let runs: Vec<_> = images
+                        .chunks(per)
+                        .map(|c| sc.spawn(move || c.iter().map(|&(i, b)| see(i, b)).collect::<Vec<_>>()))
+                        .collect();
+                    for r in runs {
+                        ready.extend(r.join().unwrap_or_else(|_| vec![Err(ApiError::internal("image decoding panicked"))]));
+                    }
+                });
+            }
+            let bad = |e: CoreError| ApiError::invalid(format!("input[{i}]: {e}"));
+            let mut mel = Vec::new();
+            let (mut ids, image) = match input {
+                MultimodalInput::Text(text) => (w.tokenizer.encode(instruction, text, &[]).map_err(core)?, None),
+                MultimodalInput::Audio(bytes) => {
+                    let front = w.mel.as_ref().ok_or_else(|| {
+                        ApiError::invalid(format!("input[{i}]: the embedding model takes no audio"))
+                    })?;
+                    let samples = velox_frontend::audio::load(bytes, MAX_AUDIO_SECONDS).map_err(bad)?;
+                    mel = wemm_audio::log_mel(front, &samples);
+                    let media = Media::Audio {
+                        tokens: wemm_audio::chunks(samples.len()) * wemm_audio::CHUNK_TOKENS,
+                        seconds: samples.len() as f64 / wemm_audio::SAMPLE_RATE as f64,
+                    };
+                    (w.tokenizer.encode(instruction, "", &[media]).map_err(core)?, None)
+                }
+                MultimodalInput::Image(_) => {
+                    let patches = ready.pop_front().ok_or_else(|| ApiError::internal("an image was not preprocessed"))??;
+                    let media = [Media::Image(patches.merged_tokens())];
+                    let ids = w.tokenizer.encode(instruction, "", &media).map_err(core)?;
+                    (ids, Some(patches))
+                }
+            };
+            // Text that spells a media marker would claim a medium that is not there.
+            let heard = mel.len() / wemm_audio::CHUNK_VALUES * wemm_audio::CHUNK_TOKENS;
+            if ids.iter().filter(|&&id| id == w.audio_token).count() != heard {
+                return Err(ApiError::invalid(format!("input[{i}]: a text holds a reserved audio marker")));
+            }
+            let marks = ids.iter().filter(|&&id| id == w.image_token).count();
+            if marks != image.as_ref().map_or(0, |p| p.merged_tokens()) {
+                return Err(ApiError::invalid(format!("input[{i}]: a text holds a reserved image marker")));
+            }
+            let cut = ids.len() > w.max_tokens;
+            if cut {
+                let media = image.is_some() || !mel.is_empty();
+                if !truncate || media {
+                    return Err(ApiError::invalid(format!(
+                        "input[{i}] is longer than {} tokens{}",
+                        w.max_tokens,
+                        if media { "" } else { " (pass \"truncate\": true to cut it)" }
+                    )));
+                }
+                // The template's end (`<|im_end|><embedding>`) stays.
+                ids.drain(w.max_tokens - 2..ids.len() - 2);
+            }
+            tokenize_ms += t.elapsed().as_secs_f64() * 1e3;
+            let raw = image.as_ref().map_or(0, WemmPixels::raw_bytes);
+            if queued + ids.len() > WEMM_CALL_TOKENS || queued_bytes + raw > WEMM_CALL_IMAGE_BYTES {
+                send(&mut call, &mut pending)?;
+                take(&mut pending, WEMM_CALLS_AHEAD, &mut embeddings)?;
+                (queued, queued_bytes) = (0, 0);
+            }
+            queued += ids.len();
+            queued_bytes += raw;
+            tokens.push(ids.len());
+            truncated.push(cut);
+            call.push(WemmItem { ids, image, mel });
         }
-        Ok(EmbedOutcome {
-            embeddings,
-            tokens,
-            truncated,
-            tokenize_ms,
-            model_ms: t1.elapsed().as_secs_f64() * 1e3,
-        })
+        send(&mut call, &mut pending)?;
+        take(&mut pending, 0, &mut embeddings)?;
+        Ok(EmbedOutcome { embeddings, tokens, truncated, tokenize_ms, model_ms })
     }
 
     fn reranker(&self) -> Option<&str> {
@@ -6458,15 +6626,7 @@ where
     }
 
     fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
-        self.rerank_on(false, groups)
-    }
-
-    fn text_reranker(&self) -> Option<&str> {
-        self.core.text_rerank.as_ref().map(|r| r.id.as_str())
-    }
-
-    fn text_rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
-        self.rerank_on(true, groups)
+        self.rerank_on(groups)
     }
 
     fn load(&self) -> Option<EngineLoad> {

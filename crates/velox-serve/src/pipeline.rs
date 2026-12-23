@@ -112,6 +112,21 @@ pub fn anchor_slope() -> f64 {
     *S.get_or_init(|| env_parse::<f64>("VELOX_PIPELINE_ANCHOR_SLOPE").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.2))
 }
 
+/// [`anchor_slope`] for the multimodal embedding model's cosines
+/// (`VELOX_WEMM_ANCHOR_SLOPE`, default [`DEFAULT_MULTIMODAL_ANCHOR_SLOPE`]; operators only).
+pub fn multimodal_anchor_slope() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        env_parse::<f64>("VELOX_WEMM_ANCHOR_SLOPE")
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .unwrap_or(DEFAULT_MULTIMODAL_ANCHOR_SLOPE)
+    })
+}
+
+/// Fitted on 52 COCO descriptions over 256 images against the chat model's verdicts (WeMM at 64
+/// image tokens, the chat model on the top 32); see docs/systemone.md for the held-out numbers.
+pub const DEFAULT_MULTIMODAL_ANCHOR_SLOPE: f64 = 80.0;
+
 /// A calibrated score: the anchor's P moved along FG-CLIP's logit by `slope * (z - z_anchor)`,
 /// `sigmoid(logit(clamp(p_anchor)) + slope * (z - z_anchor))`.
 pub fn calibrate(p_anchor: f64, z_anchor: f32, z: f32, slope: f64) -> f64 {

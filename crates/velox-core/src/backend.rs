@@ -811,6 +811,75 @@ pub enum RopeLayout {
     Blocked,
 }
 
+/// The vision towers' patch geometry [`Backend::resize_patchify`] writes: 16x16 patches, 2x2 of
+/// them a merge group, each still frame filling both temporal slots.
+pub const RESIZE_PATCH: usize = 16;
+pub const RESIZE_MERGE: usize = 2;
+pub const RESIZE_TEMPORAL: usize = 2;
+/// Values of one patch: `3 * temporal * patch * patch`.
+pub const RESIZE_PATCH_FEATURES: usize = 3 * RESIZE_TEMPORAL * RESIZE_PATCH * RESIZE_PATCH;
+
+/// One RGB8 image of a [`ResizePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeImage {
+    /// Byte offset of its pixels (`height * width * 3`, row by row) in the source buffer.
+    pub src: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The resized size, both multiples of `RESIZE_PATCH * RESIZE_MERGE`.
+    pub out_width: usize,
+    pub out_height: usize,
+    /// First of its `out_width` (`out_height`) entries in [`ResizePlan::spans`].
+    pub x_spans: usize,
+    pub y_spans: usize,
+    /// Byte offset of its `height * out_width * 3` intermediate in the scratch buffer.
+    pub tmp: usize,
+    /// Its first patch row in the output.
+    pub patch: usize,
+}
+
+/// What [`Backend::resize_patchify`] does: a separable resampling (horizontal pass first, each
+/// rounded to uint8, ties to even), the values looked up in `lut`, cut into patches.
+#[derive(Clone, Debug)]
+pub struct ResizePlan {
+    pub images: Vec<ResizeImage>,
+    /// Per output index: `[first input index, taps, first weight]`.
+    pub spans: Vec<[u32; 3]>,
+    pub weights: Vec<f32>,
+    /// The normalised value of each uint8.
+    pub lut: [f32; 256],
+}
+
+impl ResizePlan {
+    /// Checks every index the plan reads or writes against buffers of `src` / `tmp` bytes and
+    /// `out` values.
+    pub fn check(&self, src: usize, tmp: usize, out: usize) -> Result<()> {
+        let bad = |what: &str| Err(Error::Shape(format!("resize_patchify: {what}")));
+        for i in &self.images {
+            let tile = RESIZE_PATCH * RESIZE_MERGE;
+            if i.width == 0 || i.height == 0 || i.out_width % tile != 0 || i.out_height % tile != 0 {
+                return bad("a size is zero or not a multiple of the merge group");
+            }
+            if i.src + i.width * i.height * 3 > src || i.tmp + i.height * i.out_width * 3 > tmp {
+                return bad("an image does not fit its buffer");
+            }
+            let patches = (i.out_width / RESIZE_PATCH) * (i.out_height / RESIZE_PATCH);
+            if (i.patch + patches) * RESIZE_PATCH_FEATURES > out {
+                return bad("the patches do not fit the output");
+            }
+            for (first, len, input) in [(i.x_spans, i.out_width, i.width), (i.y_spans, i.out_height, i.height)] {
+                let Some(spans) = self.spans.get(first..first + len) else { return bad("spans out of range") };
+                for &[begin, taps, weight] in spans {
+                    if (begin + taps) as usize > input || (weight + taps) as usize > self.weights.len() {
+                        return bad("a span out of range");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Rotate-half rotary over the first `rotary_dim` dims of each head of `[tokens, heads, head_dim]`,
 /// pair `(i, i + R/2)` rotated by `positions[axis(i)][t] * freq(i)`; see [`RopeLayout`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2612,6 +2681,19 @@ pub trait Backend {
         rows: usize,
         dim: usize,
     ) -> Result<()>;
+    /// Resizes, normalises and patchifies the RGB8 images of `plan` from `src`'s bytes into
+    /// `out`, `[patches, RESIZE_PATCH_FEATURES]` with each image's patches in merge-group order
+    /// from its `patch` row on; `tmp` holds the intermediate images.
+    fn resize_patchify(
+        &self,
+        src: &Self::Buffer,
+        plan: &ResizePlan,
+        tmp: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        let _ = (src, plan, tmp, out);
+        Err(Error::Unsupported("resize_patchify".into()))
+    }
     /// `x[i] = gelu(x[i])` for the first `len` elements.
     fn gelu(&self, x: &mut Self::Buffer, len: usize, kind: GeluKind) -> Result<()>;
     /// SnakeBeta activation (BigVGAN) per column of `rows` rows of width `dim`:
