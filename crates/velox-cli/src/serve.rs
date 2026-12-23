@@ -319,16 +319,17 @@ where
     };
     let margin = 1536 + ((chunk - 1024) as f64 * per_1024) as usize;
     crate::generate::enable_experts(&b, &mut model, a, margin)?;
-    // The models WeMM replaced. "none" (what compose files pass) is still accepted.
+    // The models WeMM replaced. Older compose files still pass their paths, and a node that rebuilds
+    // before its compose file is updated must still start: warn and go on without them.
     for (flag, model) in [
         ("clip-artifact", "FG-CLIP 2"),
         ("embed-artifact", "Qwen3-Embedding"),
         ("text-rerank-artifact", "Qwen3-Reranker"),
     ] {
         if a.get(flag).is_some_and(|p| !is_none_path(p)) {
-            return Err(Error::Config(format!(
-                "--{flag}: {model} was removed; --wemm-artifact serves embeddings and System One prefilters"
-            )));
+            eprintln!(
+                "warning: --{flag} ignored: {model} was removed; --wemm-artifact serves embeddings and System One prefilters"
+            );
         }
     }
     // --wemm-artifact: WeMM-Embedding (velox import-wemm) for /v1/embeddings, text and images.
@@ -345,9 +346,9 @@ where
                 .or_else(|| wa.name().map(String::from))
                 .unwrap_or_else(|| "multimodal-embedding".into());
             eprintln!(
-                "{id} loaded ({:.2} GB of weights, {:.2} GB always in system RAM) in {:.1}s{}",
+                "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used) in {:.1}s{}",
                 model.bytes as f64 / 1e9,
-                model.host_bytes as f64 / 1e9,
+                model.table_bytes as f64 / 1e9,
                 t.elapsed().as_secs_f64(),
                 in_use(&b)
             );
