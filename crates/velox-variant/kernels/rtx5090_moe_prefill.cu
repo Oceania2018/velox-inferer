@@ -1016,7 +1016,7 @@ bool pf_stage_enabled() {
 int pf_prefetch_rows() {
     static const int rows = [] {
         const char* v = getenv("VELOX_MOE_STAGE_PREFETCH_ROWS");
-        return v != nullptr ? atoi(v) : 128;
+        return v != nullptr ? atoi(v) : 2048;
     }();
     return rows;
 }
