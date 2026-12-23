@@ -11,6 +11,77 @@ per candidate instead; a text request's score questions can be judged by the tex
 request-level `prefilter`. The rank sections below describe the code that served it and the
 measurements taken then.
 
+## The embedding model (2026-12-23)
+
+FG-CLIP 2, Qwen3-Embedding and the text reranker (Qwen3-Reranker) are gone: WeMM-Embedding
+(`--wemm-artifact`) is the one side embedding model. Where the text below says FG-CLIP, the image
+route now ranks by WeMM cosine (an image at `max_num_patches / 4` tokens, at least 64); where it
+says the embedding model, WeMM embeds. The text reranker route is off; `"judge": "rerank"` is
+answered by WeMM itself (see "WeMM as the rerank judge"). Thresholds and measurements below were taken with the old models and have not been refitted:
+`prefilter.min_score` is now a cosine floor. A `retrieve` image question on that route is
+calibrated from its anchors with `VELOX_WEMM_ANCHOR_SLOPE` (default 80; see "The anchored route
+with WeMM").
+
+## The anchored route with WeMM
+
+`"pipeline": {"anchor": true}` on an `each_image` `noul` question takes the coarse model + chat
+model route described below whatever its `judge` says: stage 0 reads the description, WeMM orders
+the images, and the chat model judges its top 2 (`retrieve`; the rest is calibrated from the better
+of the two) or its top 16 (`exclude`, `reason`). `retrieve_top`, `reason_top` and
+`reasoning_top_k` (the length of `pipeline.top`, default 8) apply as below. Without the field every
+judge behaves as before.
+
+It trades accuracy for judgments. Measured on COCO, 256 images, against the chat model judging the
+top 16 by WeMM (60 held-out `retrieve` descriptions, many with look-alike images):
+
+| the chat model judges | judgments | matches found | wrong among the reported | same set |
+|---|---|---|---|---|
+| top 16 (`"judge": "chat"`, `top_k` 16) | 16 | all (reference) | - | 60/60 |
+| top 8 (`top_k` 8) | 8 | 94% | 0% | 56/60 |
+| top 4 (`top_k` 4) | 4 | 76% | 0% | 46/60 |
+| anchored (`anchor`, slope 80) | 2 | 74% | 20% | 37/60 |
+
+Judging fewer images with `"judge": "chat"` is the more accurate way to spend less; use `anchor`
+when the chat model's time matters more than that. WeMM's cosine separates look-alikes too weakly
+for the calibration to stand in for the chat model.
+
+## WeMM as the rerank judge
+
+With WeMM loaded and no reranker, a question that asks for `"judge": "rerank"`, itself or by
+leaving `judge` unsaid under `VELOX_SYSTEMONE_JUDGE=rerank` (also the default when unset), is
+answered by WeMM alone: no stage 0, no chat model, no lane. It covers a `score` question of a
+request without images (query = the state, document = the instructions) and an `each_image`
+`noul` question (every image, or what a request's own `prefilter` keeps, against the description:
+an explicit `prefilter.query`, else the instructions). Their answers say `"judge": "rerank"`; `"judge": "chat"`
+stays on the chat model, as do the other question kinds.
+
+The probability is `sigmoid(scale * (cosine - midpoint))`, set by
+`VELOX_WEMM_TEXT_CALIBRATION` and `VELOX_WEMM_IMAGE_CALIBRATION` (`"scale,midpoint"`).
+`VELOX_WEMM_TEXT_INSTRUCTION` is the instruction the state is embedded under.
+
+An image is judged at 64 tokens unless the question sends `prefilter.max_num_patches` (4 patches a
+token, so 1024 = 256 tokens; at least 64 tokens, at most `--wemm-max-image-tokens`). A prefilter
+needs `top_k`: set it to the number of images to set only the budget. With an explicit
+`prefilter.query` the prefilter's comparison is reused; without one the prefilter ranks by the state
+and the kept images are embedded again for the instructions.
+The image calibration was fitted at 64 tokens. `/v1/embeddings` likewise reads an image at
+`max_image_tokens`, default 64, at most `--wemm-max-image-tokens`, and returns the first 768
+values of the 1024, renormalized (`dimensions` asks for another length; System One ranks on all
+1024). Held out from the fit (492 labelled work-order pairs, probability at 0.5; the chat model on the
+same `score` questions in brackets):
+
+| description | accuracy | AUC |
+|---|---|---|
+| all | 0.74 (0.85) | 0.69 (0.90) |
+| retrieve (200) | 0.82 (0.83) | 0.78 (0.88) |
+| exclude (147) | 0.62 (0.86) | 0.63 (0.96) |
+| reason (145) | 0.76 (0.86) | 0.68 (0.91) |
+
+One cosine reads topic, not logic: a description that excludes or needs reasoning is judged much
+worse than by the chat model (no `reason` pair that matched reached 0.5), so ask `"judge": "chat"`
+for those. The image calibration scores 0.99 on 4,000 held-out COCO caption pairs whose negative
+is a random image, an easy test that says little about look-alike images.
+
 ## Contract
 
 ```

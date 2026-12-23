@@ -5,6 +5,7 @@
 //! change its numerics.
 
 use velox_core::backend::ProbePoolShape;
+use velox_core::backend::{ResizePlan, RESIZE_MERGE, RESIZE_PATCH, RESIZE_PATCH_FEATURES, RESIZE_TEMPORAL};
 use velox_core::backend::{
     log_softmax_gather_row, top_k_row, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
     Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnShape,
@@ -103,6 +104,52 @@ impl Backend for CpuBackend {
     fn host_bytes_mut<'a>(&self, buf: &'a mut Vec<f32>) -> Option<&'a mut [u8]> {
         // SAFETY: as above; any bit pattern is a valid f32.
         Some(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), buf.len() * 4) })
+    }
+
+    fn resize_patchify(&self, src: &Vec<f32>, plan: &ResizePlan, tmp: &mut Vec<f32>, out: &mut Vec<f32>) -> Result<()> {
+        plan.check(src.len() * 4, tmp.len() * 4, out.len())?;
+        // The source's bytes, as uploaded.
+        let src: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for i in &plan.images {
+            let tap = |span: [u32; 3], at: &dyn Fn(usize) -> u8| -> u8 {
+                let [begin, taps, weight] = span.map(|v| v as usize);
+                let mut acc = 0f32;
+                for k in 0..taps {
+                    acc += plan.weights[weight + k] * f32::from(at(begin + k));
+                }
+                acc.round_ties_even().clamp(0.0, 255.0) as u8
+            };
+            let mut rows = vec![0u8; i.height * i.out_width * 3];
+            for y in 0..i.height {
+                for x in 0..i.out_width {
+                    for c in 0..3 {
+                        let at = |j: usize| src[i.src + (y * i.width + j) * 3 + c];
+                        rows[(y * i.out_width + x) * 3 + c] = tap(plan.spans[i.x_spans + x], &at);
+                    }
+                }
+            }
+            for y in 0..i.out_height {
+                for x in 0..i.out_width {
+                    let group = (y / RESIZE_PATCH / RESIZE_MERGE) * (i.out_width / RESIZE_PATCH / RESIZE_MERGE)
+                        + x / RESIZE_PATCH / RESIZE_MERGE;
+                    let within = (y / RESIZE_PATCH % RESIZE_MERGE) * RESIZE_MERGE + x / RESIZE_PATCH % RESIZE_MERGE;
+                    let patch = i.patch + group * RESIZE_MERGE * RESIZE_MERGE + within;
+                    for c in 0..3 {
+                        let at = |j: usize| rows[(j * i.out_width + x) * 3 + c];
+                        let v = plan.lut[usize::from(tap(plan.spans[i.y_spans + y], &at))];
+                        for t in 0..RESIZE_TEMPORAL {
+                            let slot = (c * RESIZE_TEMPORAL + t) * RESIZE_PATCH * RESIZE_PATCH
+                                + (y % RESIZE_PATCH) * RESIZE_PATCH
+                                + x % RESIZE_PATCH;
+                            out[patch * RESIZE_PATCH_FEATURES + slot] = v;
+                        }
+                    }
+                }
+            }
+        }
+        // The intermediate is private to the call here; the buffer is only checked for size.
+        let _ = tmp;
+        Ok(())
     }
 
     fn upload_bytes(&self, data: &[u8]) -> Result<Vec<f32>> {

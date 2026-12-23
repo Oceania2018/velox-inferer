@@ -52,6 +52,11 @@ impl Default for MelFrontend {
 
 impl MelFrontend {
     pub fn new() -> Self {
+        Self::with_bands(N_MELS)
+    }
+
+    /// The same frontend with `bands` mel bands.
+    pub fn with_bands(bands: usize) -> Self {
         let window: Vec<f64> = (0..N_FFT)
             .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / N_FFT as f64).cos())
             .collect();
@@ -69,11 +74,11 @@ impl MelFrontend {
             .map(|i| i as f64 * (SAMPLE_RATE as f64 / 2.0) / (BINS - 1) as f64)
             .collect();
         let (m0, m1) = (hz_to_mel(0.0), hz_to_mel(SAMPLE_RATE as f64 / 2.0));
-        let edges: Vec<f64> = (0..N_MELS + 2)
-            .map(|i| mel_to_hz(m0 + (m1 - m0) * i as f64 / (N_MELS + 1) as f64))
+        let edges: Vec<f64> = (0..bands + 2)
+            .map(|i| mel_to_hz(m0 + (m1 - m0) * i as f64 / (bands + 1) as f64))
             .collect();
-        let mut filters = Vec::with_capacity(N_MELS);
-        for m in 0..N_MELS {
+        let mut filters = Vec::with_capacity(bands);
+        for m in 0..bands {
             let (lo, c, hi) = (edges[m], edges[m + 1], edges[m + 2]);
             let norm = 2.0 / (hi - lo);
             let w: Vec<f64> = fft_freqs
@@ -147,13 +152,18 @@ impl MelFrontend {
         }
     }
 
-    /// `[N_MELS, frames]` row-major log-mel of 16 kHz mono PCM.
+    /// `[bands, frames]` row-major log-mel of 16 kHz mono PCM.
     pub fn compute(&self, pcm: &[i16]) -> Vec<f32> {
-        let frames = Self::frames(pcm.len());
+        let x: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        self.compute_samples(&x)
+    }
+
+    /// [`Self::compute`] of float samples in `[-1, 1]`.
+    pub fn compute_samples(&self, x: &[f32]) -> Vec<f32> {
+        let frames = Self::frames(x.len());
         if frames == 0 {
             return Vec::new();
         }
-        let x: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
         let mut power = vec![0f64; frames * BINS];
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
@@ -162,11 +172,11 @@ impl MelFrontend {
         let per = frames.div_ceil(threads);
         std::thread::scope(|sc| {
             for (i, part) in power.chunks_mut(per * BINS).enumerate() {
-                let x = &x;
                 sc.spawn(move || self.power(x, i * per, part));
             }
         });
-        let mut logmel = vec![0f64; N_MELS * frames];
+        let bands = self.filters.len();
+        let mut logmel = vec![0f64; bands * frames];
         for t in 0..frames {
             let p = &power[t * BINS..][..BINS];
             for (m, (first, w)) in self.filters.iter().enumerate() {

@@ -74,7 +74,7 @@ fn cubic(x: f32) -> f32 {
 }
 
 /// Per output index: first input index and normalised tap weights.
-fn coefficients(input: usize, output: usize) -> Vec<(usize, Vec<f32>)> {
+pub fn coefficients(input: usize, output: usize) -> Vec<(usize, Vec<f32>)> {
     let scale = input as f32 / output as f32;
     let filter_scale = scale.max(1.0);
     let support = 2.0 * filter_scale;
@@ -159,7 +159,12 @@ pub fn decode_data_url(url: &str) -> Result<(Vec<u8>, usize, usize)> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .map_err(|e| Error::Config(format!("image base64: {e}")))?;
-    let img = image::load_from_memory(&bytes)
+    decode_bytes(&bytes)
+}
+
+/// Decodes an encoded image file (PNG or JPEG) into RGB8 with its width and height.
+pub fn decode_bytes(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    let img = image::load_from_memory(bytes)
         .map_err(|e| Error::Config(format!("image decode: {e}")))?
         .to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -172,6 +177,21 @@ fn fnv(data: &[u8], seed: u64) -> u64 {
     })
 }
 
+/// Width and height of an encoded image, read from its header: to reject a huge one before
+/// decoding it.
+pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| Error::Config(format!("image header: {e}")))?
+        .into_dimensions()
+        .map_err(|e| Error::Config(format!("image header: {e}")))
+}
+
+/// The normalised value of each uint8: `bf16_rne(v / 127.5 - 1)`.
+pub fn pixel_lut() -> [f32; 256] {
+    std::array::from_fn(|v| bf16_to_f32(f32_to_bf16(v as f32 / 127.5 - 1.0)))
+}
+
 /// Full preprocessing of an RGB8 image.
 pub fn preprocess(
     rgb: &[u8],
@@ -182,10 +202,7 @@ pub fn preprocess(
 ) -> Result<ImagePatches> {
     let (rh, rw) = smart_resize(h, w, min_pixels, max_pixels)?;
     let img = resize_rgb(rgb, w, h, rw, rh);
-    // Lookup table: bf16_rne(v / 127.5 - 1).
-    let lut: Vec<f32> = (0..=255u32)
-        .map(|v| bf16_to_f32(f32_to_bf16(v as f32 / 127.5 - 1.0)))
-        .collect();
+    let lut = pixel_lut();
     let (gh, gw) = (rh / PATCH, rw / PATCH);
     let feat = 3 * TEMPORAL * PATCH * PATCH;
     let mut data = Vec::with_capacity(gh * gw * feat);

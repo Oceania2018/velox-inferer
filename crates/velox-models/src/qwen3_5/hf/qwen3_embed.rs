@@ -1,28 +1,32 @@
-//! Qwen3-Embedding (`Qwen/Qwen3-Embedding-*`, HF `Qwen3ForCausalLM` / `Qwen3Model` weights, BF16
-//! safetensors) as a standalone `.vi` holding only the `qwen3_embed` component, served next to
-//! the chat model (`velox serve --embed-artifact`) for `/v1/embeddings` and System One rank
-//! `prefilter`. See [`crate::qwen3_embed`].
-//!
-//! Bindings (`embed/layers/{i}/`):
-//!
-//! - `attn_norm`, `ffn_norm`, `q_norm`, `k_norm` (BF16 vectors);
-//! - `attention/{query,key,value}`: one stacked object `[q | k | v]` (one GEMM);
-//! - `attention/output`;
-//! - `mlp/{gate,up}`: one stacked object `[gate | up]` (one GEMM, then SwiGLU), and `mlp/down`.
-//!
-//! Matrices are FP8 (E4M3, one BF16 multiplier per row, `AllowA8`) with `--fp8 all` (default), or
-//! BF16 as stored with `--fp8 none`. `embed/token_embedding` stays BF16 (the engine keeps it in
-//! system RAM and gathers rows); `embed/final_norm` is the final RMSNorm. The tokenizer travels
-//! as the component's `tokenizer.json` resource.
+//! The Qwen3 decoder's import (`rerank/`, the layout [`crate::qwen3_embed::Qwen3Embed`] reads),
+//! used by the reranker importer, and the FP8-row encoder.
 
-use std::path::Path;
 
-use serde_json::{json, Map, Value};
-use velox_core::format::{bf16_to_f32, f32_to_bf16};
+use serde_json::{json, Value};
+use velox_core::format::{align256, bf16_to_f32, f32_to_bf16};
+use velox_core::quant::f32_to_e4m3fn;
 use velox_core::{Error, Result};
 
-use super::fgclip2::encode_fp8_rows;
-use super::{read_json, write_artifact, Builder, ImportReport, Piece, Policy, RowSrc, SafeTensors};
+use super::{Builder, Piece, Policy, RowSrc};
+
+/// `x` (`[n, k]`) as `fp8_e4m3fn_row_bf16` / `row_scale_v1`: per row, the BF16 multiplier
+/// `amax / 448` and codes `e4m3(x / multiplier)`, so every row uses the full E4M3 range.
+pub(crate) fn encode_fp8_rows(x: &[f32], n: usize, k: usize) -> Vec<u8> {
+    let codes_len = align256(n * k);
+    let mut out = vec![0u8; codes_len + 2 * n];
+    for r in 0..n {
+        let row = &x[r * k..(r + 1) * k];
+        let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let bits = f32_to_bf16(amax / 448.0);
+        let scale = f32::from_bits(u32::from(bits) << 16);
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        for (c, &v) in row.iter().enumerate() {
+            out[r * k + c] = f32_to_e4m3fn(v * inv);
+        }
+        out[codes_len + 2 * r..codes_len + 2 * r + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
 
 /// The f32 values of rows `[r0, r0 + rows)` of BF16 or F32 tensor `name` (read as a matrix), and
 /// its column count.
@@ -195,59 +199,3 @@ fn int(v: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| Error::Config(format!("qwen3 embedding config: '{key}' must be an integer")))
 }
 
-/// Imports a Qwen3-Embedding checkpoint directory (`config.json`, `model.safetensors`,
-/// `tokenizer.json`). `fp8`: the layers' matrices as FP8 rows (else BF16). `name`: the artifact's
-/// name (default: the directory's), which `serve` reports as the embedding model id.
-pub fn import_qwen3_embedding(
-    dir: &Path,
-    out: &Path,
-    fp8: bool,
-    name: Option<&str>,
-    progress: &mut dyn FnMut(&str),
-) -> Result<ImportReport> {
-    let v = read_json(&dir.join("config.json"))?;
-    if v["model_type"].as_str() != Some("qwen3") {
-        return Err(Error::Config(format!(
-            "{}: model_type is not qwen3 (a Qwen3-Embedding checkpoint)",
-            dir.display()
-        )));
-    }
-    let st = SafeTensors::open_dir(dir)?;
-    let mut b = Builder::new(&st);
-    // Sentence-transformers exports name the tensors without the `model.` prefix.
-    let prefix = if b.has("model.embed_tokens.weight") { "model." } else { "" };
-    decoder(&mut b, prefix, "embed", &v, fp8, true, progress)?;
-
-    let tok_path = dir.join("tokenizer.json");
-    let tok = std::fs::read(&tok_path).map_err(|e| Error::Config(format!("{}: {e}", tok_path.display())))?;
-    let mut e = Map::new();
-    e.insert("kind".into(), "resource".into());
-    e.insert("encoding".into(), "raw_bytes_v1".into());
-    let tok_id = b.push("resource/qwen3_embed/tokenizer.json".into(), e, vec![Piece::Data(tok)]);
-
-    let name = name.map(String::from).unwrap_or_else(|| {
-        dir.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string()
-    });
-    let mut components = Map::new();
-    components.insert(
-        "qwen3_embed".into(),
-        json!({ "config": v, "resources": { "tokenizer.json": tok_id } }),
-    );
-    let provenance = json!({
-        "converter": "velox import-qwen3-embedding",
-        "hf": { "dir": name, "architectures": v.get("architectures") },
-        "fp8": fp8,
-    });
-    let w = write_artifact(&st, b, components, json!({ "name": name }), provenance, out, progress)?;
-    Ok(ImportReport {
-        formats: w.formats,
-        objects: w.objects,
-        bindings: w.bindings,
-        uses: w.uses,
-        payload_bytes: w.payload,
-        mtp: false,
-    })
-}
