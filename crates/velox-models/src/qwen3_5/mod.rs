@@ -1454,15 +1454,14 @@ impl<B: Backend> Qwen35Text<B> {
         self.session_in(b, capacity, kv_format, false)
     }
 
-    /// Streams the attention K/V of a paged Qwen4 session past `window` resident rows (see
+    /// Streams the attention K/V of a paged session past `window` resident rows (see
     /// `paging::KvStream`): rows further behind move to pinned host memory. Before the session
-    /// writes any row. False when it does not apply (not Qwen4, not paged, or the window
-    /// covers the capacity): nothing changes.
+    /// writes any row. False when it does not apply (not paged, or the window covers the
+    /// capacity): nothing changes. Qwen4 gathers the rows its sparse attention selects on decode
+    /// steps; full attention (Qwen3.5) reads every row, so each of its steps uploads each layer's
+    /// host rows first and runs unrecorded.
     /// `chunk`: the most rows one step writes (the prefill chunk).
     pub fn stream_kv(&self, b: &B, s: &mut Session<B>, window: usize, chunk: usize) -> Result<bool> {
-        if self.cfg.qwen4.is_none() {
-            return Ok(false);
-        }
         s.stream_enable(b, window, chunk, self.cfg.attention_layers())
     }
 
@@ -1842,7 +1841,7 @@ impl<B: Backend> Qwen35Text<B> {
             | u64::from(ws.keep_rows) << 10
             | 1 << 11;
         let key = graph_key(GRAPH_ADVANCE, shape, s, Some(s.pos + 1));
-        if self.cfg.qwen4.is_some() {
+        if self.cfg.qwen4.is_some() || s.kv_streamed() {
             self.chunk(b, s, ws, Ids::Slot(1), 0, None, &[], &mut [])?;
         } else {
             b.graph(key, &mut || {
@@ -1915,6 +1914,8 @@ impl<B: Backend> Qwen35Text<B> {
             // Recorded steps run every layer; an early-exit session runs eagerly.
             && s.layers.is_none()
             && self.cfg.qwen4.is_none()
+            // A recording would fix the size of the host rows it uploads.
+            && !s.kv_streamed()
         {
             // Decode and verify steps repeat with the same structure: one recorded graph per shape.
             let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
@@ -2198,6 +2199,7 @@ impl<B: Backend> Qwen35Text<B> {
                         None => Rope::At(rope_pos0),
                     };
                     let kv_format = s.kv_format;
+                    s.stream_upload(b, ai)?;
                     self.attention_mixer(
                         b,
                         ws,
@@ -2901,7 +2903,8 @@ impl<B: Backend> Qwen35Text<B> {
         let shape = t as u64 | u64::from(!ws.capture.is_empty()) << 9;
         let kv = (t <= STATIC_MAX_TOKENS).then_some(s.pos + t);
         let key = graph_key(GRAPH_VERIFY, shape, s, kv);
-        b.graph(key, &mut || {
+        let streamed = s.kv_streamed();
+        let mut step = || {
             {
                 // The window's GDN layers advance from the session's state into the spec buffers
                 // (see `chunk`), so the state to roll back to stays in place.
@@ -2927,7 +2930,12 @@ impl<B: Backend> Qwen35Text<B> {
                 NormKind::Offset,
             )?;
             b.linear(&ws.hidden, &w.view(&w.head), &mut ws.logits_rows, t)
-        })?;
+        };
+        if streamed {
+            step()?;
+        } else {
+            b.graph(key, &mut step)?;
+        }
         b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k)
     }
 
@@ -3187,7 +3195,7 @@ impl<B: Backend> Qwen35Text<B> {
         // states and positions are per-call values (see `Backend::graph`), so the recording
         // serves whichever sequences the batch holds.
         let m = windows[0].len();
-        if windows.iter().all(|w| w.len() == m) {
+        if windows.iter().all(|w| w.len() == m) && !sessions.iter().any(|s| s.kv_streamed()) {
             let kv = sessions.iter().map(|s| s.pos + m).max().unwrap_or(0);
             let key = GRAPH_VERIFY_BATCH
                 | GRAPH_STATIC
@@ -4275,6 +4283,7 @@ impl<B: Backend> Qwen35Text<B> {
             };
             let kv_format = p.s.kv_format;
             let pos0 = p.s.pos;
+            p.s.stream_upload(b, ai)?;
             self.attend_rows(b, ws, &mut p.s.kv[ai], kv_format, tp, pos0, rope)?;
         }
         if bw.scoring {
@@ -4282,11 +4291,15 @@ impl<B: Backend> Qwen35Text<B> {
             // (appended to the cache just above).
             match pre {
                 Some(p) => self.attend_windows(b, ws, bw, &mut *p.s, ai, rows, tp)?,
-                None => self.attend_windows(b, ws, bw, &mut *sessions[0], ai, rows, 0)?,
+                None => {
+                    sessions[0].stream_upload(b, ai)?;
+                    self.attend_windows(b, ws, bw, &mut *sessions[0], ai, rows, 0)?
+                }
             }
         }
         for (i, &(r0, m)) in rows.iter().enumerate().filter(|_| !bw.scoring) {
             let s = &mut *sessions[i];
+            s.stream_upload(b, ai)?;
             let r = tp + r0;
             b.copy(&ws.qn, r * qd, &mut bw.q, 0, m * qd)?;
             b.copy(&ws.kn, r * kd, &mut bw.k, 0, m * kd)?;
