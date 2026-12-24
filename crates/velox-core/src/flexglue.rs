@@ -2,25 +2,43 @@
 //! maps are `[h * w, channels]` rows, so convolutions are [`FlexOp::Unfold`] followed by
 //! [`crate::Backend::linear`]. Run by [`crate::Backend::flexglue`]; device backends only.
 
-/// One op; every buffer is f32.
+/// A layer norm's weight, bias and epsilon ([`crate::Backend::layer_norm`]).
+pub struct LayerNorm<'a, Buf> {
+    pub weight: &'a Buf,
+    pub bias: &'a Buf,
+    pub eps: f32,
+}
+
+/// Widest row the normalizing ops take.
+pub const MAX_NORM: usize = 1024;
+
+/// One op; every buffer is f32. The normalizing ones fuse what a composition of `add_bias`,
+/// `layer_norm`, activations and copies would do in a pass each.
 pub enum FlexOp<'a, Buf> {
     /// Convolution windows as rows: `out[oy * ow + ox] = x[(oy*stride - pad + ky) * w + ox*stride
     /// - pad + kx]` for `ky`, `kx` in `0..kernel` (row-major, zeros outside), each `c` values;
     /// `oh = (h + 2 pad - kernel) / stride + 1`, `ow` alike.
     Unfold { x: &'a Buf, out: &'a mut Buf, h: usize, w: usize, c: usize, kernel: usize, stride: usize, pad: usize },
-    /// Depthwise 7x7 convolution with zero padding 3: `weight` is `[49, dim]`.
-    DwConv7 { x: &'a Buf, weight: &'a Buf, bias: &'a Buf, out: &'a mut Buf, h: usize, w: usize, dim: usize },
-    /// `x[r, d] += gamma[d] * y[r, d]`.
-    ScaleAdd { x: &'a mut Buf, y: &'a Buf, gamma: &'a Buf, rows: usize, dim: usize },
+    /// Depthwise 7x7 convolution with zero padding 3 (`weight` is `[49, dim]`), then `norm`.
+    DwConv7Norm { x: &'a Buf, weight: &'a Buf, bias: &'a Buf, norm: LayerNorm<'a, Buf>, out: &'a mut Buf, h: usize, w: usize, dim: usize },
+    /// `x[r, d] += gamma[d] * (y[r, d] + bias[d])`; no `gamma`: ones.
+    Residual { x: &'a mut Buf, y: &'a Buf, bias: &'a Buf, gamma: Option<&'a Buf>, rows: usize, dim: usize },
     /// `x += ` the `[ch * cw, dim]` map `y` resized to `h x w` (bilinear, half-pixel centers).
     UpsampleAdd { x: &'a mut Buf, y: &'a Buf, h: usize, w: usize, ch: usize, cw: usize, dim: usize },
-    /// Rotates the pairs `(2i, 2i + 1)` of each head by its row's angles: `cos_sin` is
-    /// `[rows, head_dim / 2, 2]`.
-    Rotary { x: &'a mut Buf, cos_sin: &'a Buf, rows: usize, heads: usize, head_dim: usize },
+    /// Attention inputs from a projection: columns `first..first + heads * head_dim` of the
+    /// `cols`-wide `x`, plus `bias`, then per head `norm`, then its pairs `(2i, 2i + 1)` rotated by
+    /// the row's angles (`cos_sin`: `[rows, head_dim / 2, 2]`). `swap` exchanges the two halves of
+    /// the output's rows.
+    Heads {
+        x: &'a Buf, cols: usize, first: usize, bias: &'a Buf, norm: Option<LayerNorm<'a, Buf>>, cos_sin: Option<&'a Buf>,
+        swap: bool, out: &'a mut Buf, rows: usize, heads: usize, head_dim: usize,
+    },
+    /// `out[r] = [x[r], norm(y[r] + bias)]`, `dim` values each.
+    ConcatNorm { x: &'a Buf, y: &'a Buf, bias: &'a Buf, norm: LayerNorm<'a, Buf>, out: &'a mut Buf, rows: usize, dim: usize },
+    /// `out = act(norm(x + bias))`: `max(v, 0)`, or the erf GELU when `gelu`.
+    NormAct { x: &'a Buf, bias: &'a Buf, norm: LayerNorm<'a, Buf>, gelu: bool, out: &'a mut Buf, rows: usize, dim: usize },
     /// Rows scaled to unit length.
     Normalize { x: &'a mut Buf, rows: usize, dim: usize },
-    /// `x = max(x, 0)`.
-    Relu { x: &'a mut Buf, len: usize },
     /// Per row of `logits` (`[n, h * w]`): `y = (temperature * logits - max) / 2`, the 1.5-entmax
     /// distribution `p = (y - tau)+^2`, and its 3x3 window around the maximum (clamped at the
     /// border): `out[r] = (x, y, mass)`, the window's mean cell center in `[-1, 1]` and its sum
@@ -43,12 +61,13 @@ impl<Buf> FlexOp<'_, Buf> {
     pub fn name(&self) -> &'static str {
         match self {
             FlexOp::Unfold { .. } => "flexglue unfold",
-            FlexOp::DwConv7 { .. } => "flexglue dwconv7",
-            FlexOp::ScaleAdd { .. } => "flexglue scale_add",
+            FlexOp::DwConv7Norm { .. } => "flexglue dwconv7_norm",
+            FlexOp::Residual { .. } => "flexglue residual",
             FlexOp::UpsampleAdd { .. } => "flexglue upsample_add",
-            FlexOp::Rotary { .. } => "flexglue rotary",
+            FlexOp::Heads { .. } => "flexglue heads",
+            FlexOp::ConcatNorm { .. } => "flexglue concat_norm",
+            FlexOp::NormAct { .. } => "flexglue norm_act",
             FlexOp::Normalize { .. } => "flexglue normalize",
-            FlexOp::Relu { .. } => "flexglue relu",
             FlexOp::Readout { .. } => "flexglue readout",
             FlexOp::Sample { .. } => "flexglue sample",
             FlexOp::Density { .. } => "flexglue density",

@@ -1,20 +1,22 @@
 //! [`Backend::flexglue`](velox_core::Backend::flexglue) on the portable kernels
 //! (kernels/portable_flexglue.cu).
 
-use velox_core::flexglue::FlexOp;
+use velox_core::flexglue::{FlexOp, LayerNorm, MAX_NORM};
 use velox_core::{Error, Result};
 
 use crate::{status, CudaBuffer};
 
 extern "C" {
     fn velox_flexglue_unfold(x: *const f32, out: *mut f32, h: i32, w: i32, c: i32, kernel: i32, stride: i32, pad: i32) -> i32;
-    fn velox_flexglue_dwconv7(x: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, h: i32, w: i32, dim: i32) -> i32;
-    fn velox_flexglue_scale_add(x: *mut f32, y: *const f32, gamma: *const f32, rows: i32, dim: i32) -> i32;
+    fn velox_flexglue_dwconv7_norm(x: *const f32, weight: *const f32, bias: *const f32, nw: *const f32, nb: *const f32, eps: f32, out: *mut f32, h: i32, w: i32, dim: i32) -> i32;
+    fn velox_flexglue_residual(x: *mut f32, y: *const f32, bias: *const f32, gamma: *const f32, rows: i32, dim: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_flexglue_heads(x: *const f32, cols: i32, bias: *const f32, nw: *const f32, nb: *const f32, eps: f32, cos_sin: *const f32, shift: i32, out: *mut f32, rows: i32, heads: i32, head_dim: i32) -> i32;
+    fn velox_flexglue_concat_norm(x: *const f32, y: *const f32, bias: *const f32, nw: *const f32, nb: *const f32, eps: f32, out: *mut f32, rows: i32, dim: i32) -> i32;
+    fn velox_flexglue_norm_act(x: *const f32, bias: *const f32, nw: *const f32, nb: *const f32, eps: f32, gelu: i32, out: *mut f32, rows: i32, dim: i32) -> i32;
     fn velox_flexglue_upsample_add(x: *mut f32, y: *const f32, h: i32, w: i32, ch: i32, cw: i32, dim: i32) -> i32;
-    fn velox_flexglue_rotary(x: *mut f32, cos_sin: *const f32, rows: i32, heads: i32, head_dim: i32) -> i32;
     fn velox_flexglue_density(points: *const f32, out: *mut f32, n: i32, deviation: f32) -> i32;
     fn velox_flexglue_normalize(x: *mut f32, rows: i32, dim: i32) -> i32;
-    fn velox_flexglue_relu(x: *mut f32, len: i64) -> i32;
     fn velox_flexglue_readout(logits: *const f32, temperature: f32, out: *mut f32, n: i32, h: i32, w: i32) -> i32;
     fn velox_flexglue_sample(x: *const f32, points: *const f32, stride: i32, out: *mut f32, n: i32, h: i32, w: i32, dim: i32) -> i32;
     fn velox_flexglue_finish(m: *mut f32, offsets: *const f32, gate: *const f32, n: i32, bins: i32, h: i32, w: i32) -> i32;
@@ -34,6 +36,14 @@ fn need(what: &str, bufs: &[(&CudaBuffer, usize)]) -> Result<()> {
     Ok(())
 }
 
+/// Requires `norm` to cover rows of `dim`, and a kernel's shared memory to hold one.
+fn normed(what: &str, norm: &LayerNorm<'_, CudaBuffer>, dim: usize) -> Result<()> {
+    if dim > MAX_NORM {
+        return Err(Error::Shape(format!("{what}: rows of {dim}, at most {MAX_NORM}")));
+    }
+    need(what, &[(norm.weight, dim), (norm.bias, dim)])
+}
+
 pub(crate) fn run(op: FlexOp<'_, CudaBuffer>) -> Result<()> {
     let what = op.name();
     // SAFETY (every call below): `need` checked each buffer against the shape the kernel reads or
@@ -47,29 +57,66 @@ pub(crate) fn run(op: FlexOp<'_, CudaBuffer>) -> Result<()> {
             need(what, &[(x, h * w * c), (out, cells * kernel * kernel * c)])?;
             unsafe { velox_flexglue_unfold(x.as_ptr(), out.as_mut_ptr(), i(h)?, i(w)?, i(c)?, i(kernel)?, i(stride)?, i(pad)?) }
         }
-        FlexOp::DwConv7 { x, weight, bias, out, h, w, dim } => {
+        FlexOp::DwConv7Norm { x, weight, bias, norm, out, h, w, dim } => {
+            normed(what, &norm, dim)?;
             need(what, &[(x, h * w * dim), (weight, 49 * dim), (bias, dim), (out, h * w * dim)])?;
-            unsafe { velox_flexglue_dwconv7(x.as_ptr(), weight.as_ptr(), bias.as_ptr(), out.as_mut_ptr(), i(h)?, i(w)?, i(dim)?) }
+            let (nw, nb) = (norm.weight.as_ptr(), norm.bias.as_ptr());
+            unsafe {
+                velox_flexglue_dwconv7_norm(
+                    x.as_ptr(), weight.as_ptr(), bias.as_ptr(), nw, nb, norm.eps, out.as_mut_ptr(), i(h)?, i(w)?, i(dim)?,
+                )
+            }
         }
-        FlexOp::ScaleAdd { x, y, gamma, rows, dim } => {
-            need(what, &[(x, rows * dim), (y, rows * dim), (gamma, dim)])?;
-            unsafe { velox_flexglue_scale_add(x.as_mut_ptr(), y.as_ptr(), gamma.as_ptr(), i(rows)?, i(dim)?) }
+        FlexOp::Residual { x, y, bias, gamma, rows, dim } => {
+            need(what, &[(x, rows * dim), (y, rows * dim), (bias, dim), (gamma.unwrap_or(bias), dim)])?;
+            let gamma = gamma.map_or(std::ptr::null(), |g| g.as_ptr());
+            unsafe { velox_flexglue_residual(x.as_mut_ptr(), y.as_ptr(), bias.as_ptr(), gamma, i(rows)?, i(dim)?) }
         }
         FlexOp::UpsampleAdd { x, y, h, w, ch, cw, dim } => {
             need(what, &[(x, h * w * dim), (y, ch * cw * dim)])?;
             unsafe { velox_flexglue_upsample_add(x.as_mut_ptr(), y.as_ptr(), i(h)?, i(w)?, i(ch)?, i(cw)?, i(dim)?) }
         }
-        FlexOp::Rotary { x, cos_sin, rows, heads, head_dim } => {
-            need(what, &[(x, rows * heads * head_dim), (cos_sin, rows * head_dim)])?;
-            unsafe { velox_flexglue_rotary(x.as_mut_ptr(), cos_sin.as_ptr(), i(rows)?, i(heads)?, i(head_dim)?) }
+        FlexOp::Heads { x, cols, first, bias, norm, cos_sin, swap, out, rows, heads, head_dim } => {
+            let dim = heads * head_dim;
+            if head_dim % 32 != 0 || !(1..=32).contains(&heads) || first + dim > cols || (swap && rows % 2 != 0) {
+                return Err(Error::Shape(format!("{what}: {heads} heads of {head_dim} at {first} of {cols}, {rows} rows")));
+            }
+            need(what, &[(x, rows * cols), (bias, dim), (out, rows * dim), (cos_sin.unwrap_or(out), rows * head_dim)])?;
+            if let Some(n) = &norm {
+                normed(what, n, head_dim)?;
+            }
+            let null = std::ptr::null();
+            let (nw, nb, eps) = norm.map_or((null, null, 0.0), |n| (n.weight.as_ptr(), n.bias.as_ptr(), n.eps));
+            unsafe {
+                velox_flexglue_heads(
+                    x.as_ptr().add(first), i(cols)?, bias.as_ptr(), nw, nb, eps, cos_sin.map_or(null, |c| c.as_ptr()),
+                    i(if swap { rows / 2 } else { 0 })?, out.as_mut_ptr(), i(rows)?, i(heads)?, i(head_dim)?,
+                )
+            }
+        }
+        FlexOp::ConcatNorm { x, y, bias, norm, out, rows, dim } => {
+            normed(what, &norm, dim)?;
+            need(what, &[(x, rows * dim), (y, rows * dim), (bias, dim), (out, 2 * rows * dim)])?;
+            let (nw, nb) = (norm.weight.as_ptr(), norm.bias.as_ptr());
+            unsafe {
+                velox_flexglue_concat_norm(
+                    x.as_ptr(), y.as_ptr(), bias.as_ptr(), nw, nb, norm.eps, out.as_mut_ptr(), i(rows)?, i(dim)?,
+                )
+            }
+        }
+        FlexOp::NormAct { x, bias, norm, gelu, out, rows, dim } => {
+            normed(what, &norm, dim)?;
+            need(what, &[(x, rows * dim), (bias, dim), (out, rows * dim)])?;
+            let (nw, nb) = (norm.weight.as_ptr(), norm.bias.as_ptr());
+            unsafe {
+                velox_flexglue_norm_act(
+                    x.as_ptr(), bias.as_ptr(), nw, nb, norm.eps, i32::from(gelu), out.as_mut_ptr(), i(rows)?, i(dim)?,
+                )
+            }
         }
         FlexOp::Normalize { x, rows, dim } => {
             need(what, &[(x, rows * dim)])?;
             unsafe { velox_flexglue_normalize(x.as_mut_ptr(), i(rows)?, i(dim)?) }
-        }
-        FlexOp::Relu { x, len } => {
-            need(what, &[(x, len)])?;
-            unsafe { velox_flexglue_relu(x.as_mut_ptr(), len as i64) }
         }
         FlexOp::Readout { logits, temperature, out, n, h, w } => {
             need(what, &[(logits, n * h * w), (out, n * 3)])?;
