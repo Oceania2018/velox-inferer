@@ -1678,7 +1678,7 @@ mod tests;
 pub use dspine::{import_dspine, DSpineQuant};
 pub use dspine2::import_dspine2;
 pub use fgclip2::{import_fgclip2, ClipQuant};
-pub use flexglue::import_flexglue;
+pub use flexglue::{import_flexglue, FlexGlueFp8};
 pub use wemm::{import_wemm, WemmFfn};
 pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
 
