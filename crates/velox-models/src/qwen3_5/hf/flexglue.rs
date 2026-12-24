@@ -32,12 +32,14 @@ fn read(b: &Builder<'_>, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
 
 /// Which matrices are FP8 (E4M3 rows with a scale each, 8-bit activations); the rest are BF16.
 /// The first convolution always is: it reads pixels.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FlexGlueFp8 {
     None,
+    /// The matcher layers' only.
+    Matcher,
     /// The ConvNeXt backbone's.
     Backbone,
-    /// And the matcher layers'.
+    /// Both.
     Layers,
     /// And the neck's and the head's.
     All,
@@ -47,20 +49,21 @@ impl FlexGlueFp8 {
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "none" => FlexGlueFp8::None,
+            "matcher" => FlexGlueFp8::Matcher,
             "backbone" => FlexGlueFp8::Backbone,
             "layers" => FlexGlueFp8::Layers,
             "all" => FlexGlueFp8::All,
-            other => return Err(Error::Config(format!("--fp8 must be none, backbone, layers or all, got '{other}'"))),
+            other => return Err(Error::Config(format!("--fp8 must be none, matcher, backbone, layers or all, got '{other}'"))),
         })
     }
 
     fn covers(self, id: &str) -> bool {
-        let part = match id.split('/').next() {
-            Some("backbone") => FlexGlueFp8::Backbone,
-            Some("layers") => FlexGlueFp8::Layers,
-            _ => FlexGlueFp8::All,
-        };
-        self >= part && id != "backbone/down0"
+        use FlexGlueFp8::*;
+        match id.split('/').next() {
+            Some("backbone") => matches!(self, Backbone | Layers | All) && id != "backbone/down0",
+            Some("layers") => matches!(self, Matcher | Layers | All),
+            _ => self == All,
+        }
     }
 }
 
