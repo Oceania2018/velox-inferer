@@ -209,7 +209,7 @@ mod tests {
             .flat_map(|(data, (w, h))| {
                 // The target size whatever the source's aspect: resize, then patchify unchanged.
                 let resized = velox_frontend::image::resize_rgb(data, w, h, out_w, out_h);
-                preprocess(&resized, out_w, out_h, pixels, pixels).unwrap().data
+                preprocess(&resized, out_w, out_h, pixels, pixels).unwrap().data.to_vec()
             })
             .collect();
         let b = CpuBackend::default();

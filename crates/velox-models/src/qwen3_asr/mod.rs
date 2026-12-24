@@ -250,6 +250,14 @@ impl<B: Backend> Qwen3Asr<B> {
         Ok(freed)
     }
 
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&mut self, b: &B) -> u64 {
+        if !self.parked {
+            return 0;
+        }
+        self.mats_mut().into_iter().map(|m| 4 * b.len(m) as u64).sum()
+    }
+
     /// Brings the parked weight matrices back to device memory; returns the bytes allocated. On
     /// failure (no device memory) the model stays parked, still usable.
     pub fn unpark(&mut self, b: &B) -> Result<u64> {

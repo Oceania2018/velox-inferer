@@ -21,6 +21,7 @@ use velox_core::format::bf16_to_f32;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
 
+use crate::parking::Parking;
 use crate::qwen3_5::{vision_alloc_over as alloc_over, Loader, WDesc};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,6 +272,7 @@ struct ClipWs<B: Backend> {
 pub struct FgClip2<B: Backend> {
     pub cfg: ClipConfig,
     parents: Vec<B::Buffer>,
+    parking: Parking<B>,
     params: Vec<B::Buffer>,
     patch: (WDesc, usize),
     /// `[pos_side * pos_side, hidden]`, resized on the host per grid.
@@ -308,6 +310,29 @@ pub struct FgClip2<B: Backend> {
 }
 
 impl<B: Backend> FgClip2<B> {
+    /// Whether the weight matrices wait in system RAM.
+    pub fn is_parked(&self) -> bool {
+        !self.parking.is_empty()
+    }
+
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self) -> u64 {
+        self.parking.bytes()
+    }
+
+    /// Moves the weight matrices to pinned system RAM; returns the device bytes freed. The model
+    /// still runs, reading them over PCIe.
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        let freed = self.parking.park(b, &mut self.parents)?;
+        b.release_unused_memory()?;
+        Ok(freed)
+    }
+
+    /// Brings them back to device memory; returns the bytes allocated.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        self.parking.unpark(b, &mut self.parents)
+    }
+
     pub fn load(b: &B, art: &Artifact) -> Result<Self> {
         let comp = art
             .components()
@@ -413,6 +438,7 @@ impl<B: Backend> FgClip2<B> {
         Ok(FgClip2 {
             cfg,
             parents,
+            parking: Parking::new(),
             params,
             patch,
             pos_table,

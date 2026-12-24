@@ -22,6 +22,7 @@ use velox_core::format::{bf16_to_f32, f32_to_bf16, WeightFormat};
 use velox_core::{ActPolicy, Error, Result};
 use velox_weights::{Artifact, ObjectKind, ObjectReader};
 
+use crate::parking::Parking;
 use crate::qwen3_5::{
     gdn_projections, load_layer, vision_alloc_over as alloc_over, DenseFfn, Ffn, Layer, Loader, Mixer,
     PatchSource, Qwen35Vision, TextConfig, WDesc,
@@ -185,89 +186,6 @@ struct WemmWs<B: Backend> {
     _own: Vec<B::Chunk>,
 }
 
-/// Weight buffers moved between device memory and pinned system RAM (see
-/// [`crate::qwen3_embed::Qwen3Embed::park`]). The pinned copies are made at load and kept, so
-/// parking only swaps buffers and never allocates.
-struct Parking<B: Backend> {
-    parked: Vec<usize>,
-    copies: Vec<Option<B::Buffer>>,
-}
-
-impl<B: Backend> Parking<B> {
-    fn new() -> Self {
-        Parking { parked: Vec::new(), copies: Vec::new() }
-    }
-
-    /// Makes the pinned copies of `parents`. Does nothing on a backend without pinned memory
-    /// ([`Self::park`] then reports it).
-    fn prepare(&mut self, b: &B, parents: &[B::Buffer]) -> Result<()> {
-        self.copies.resize_with(parents.len(), || None);
-        for (i, parent) in parents.iter().enumerate() {
-            if b.host_bytes(parent).is_some() {
-                continue;
-            }
-            let len = b.len(parent);
-            let mut h = b.alloc_host(len)?;
-            if b.host_bytes(&h).is_none() {
-                break;
-            }
-            b.copy(parent, 0, &mut h, 0, len)?;
-            self.copies[i] = Some(h);
-        }
-        b.synchronize()
-    }
-
-    fn park(&mut self, b: &B, parents: &mut [B::Buffer]) -> Result<u64> {
-        if !self.parked.is_empty() {
-            return Ok(0);
-        }
-        self.copies.resize_with(parents.len(), || None);
-        b.synchronize()?;
-        let mut freed = 0u64;
-        for (i, parent) in parents.iter_mut().enumerate() {
-            if b.host_bytes(parent).is_some() {
-                continue; // already in system RAM (the token embedding)
-            }
-            let len = b.len(parent);
-            let host = match self.copies[i].take() {
-                Some(h) => h,
-                None => {
-                    let mut h = b.alloc_host(len)?;
-                    if b.host_bytes(&h).is_none() {
-                        return Err(Error::Unsupported("park: no pinned system memory".into()));
-                    }
-                    b.copy(parent, 0, &mut h, 0, len)?;
-                    h
-                }
-            };
-            let dev = std::mem::replace(parent, host);
-            // The copy has read it before it goes.
-            b.synchronize()?;
-            drop(dev);
-            freed += 4 * len as u64;
-            self.parked.push(i);
-            velox_core::parked::parked(4 * len as u64);
-        }
-        Ok(freed)
-    }
-
-    fn unpark(&mut self, b: &B, parents: &mut [B::Buffer]) -> Result<u64> {
-        let mut bytes = 0u64;
-        // A matrix leaves the parked list only once it is back: on failure the rest stay parked.
-        while let Some(&i) = self.parked.last() {
-            let len = b.len(&parents[i]);
-            let mut dev = b.alloc(len)?;
-            b.copy(&parents[i], 0, &mut dev, 0, len)?;
-            self.copies[i] = Some(std::mem::replace(&mut parents[i], dev));
-            self.parked.pop();
-            bytes += 4 * len as u64;
-            velox_core::parked::unparked(4 * len as u64);
-        }
-        b.synchronize()?;
-        Ok(bytes)
-    }
-}
-
 /// Index of the audio tower's weights in [`Wemm::parking`]: they move on their own.
 const AUDIO: usize = 4;
 
@@ -363,7 +281,7 @@ impl<B: Backend> Wemm<B> {
         // Audio is on demand: it waits in system RAM until [`Self::unpark`] is asked for it.
         // Without pinned copies (no pinned memory on this backend) it stays where it is.
         if let Some(a) = audio.as_mut() {
-            if parking[AUDIO].copies.iter().any(Option::is_some) {
+            if parking[AUDIO].has_copies() {
                 parking[AUDIO].park(b, a.weights_mut())?;
                 b.release_unused_memory()?;
             }
@@ -389,12 +307,17 @@ impl<B: Backend> Wemm<B> {
 
     /// Whether the decoder or the vision tower waits in system RAM.
     pub fn is_parked(&self) -> bool {
-        self.parking[..AUDIO].iter().any(|p| !p.parked.is_empty())
+        self.parking[..AUDIO].iter().any(|p| !p.is_empty())
     }
 
     /// Whether the audio tower waits in system RAM.
     pub fn is_audio_parked(&self) -> bool {
-        !self.parking[AUDIO].parked.is_empty()
+        !self.parking[AUDIO].is_empty()
+    }
+
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self, audio: bool) -> u64 {
+        self.parking[..if audio { AUDIO + 1 } else { AUDIO }].iter().map(Parking::bytes).sum()
     }
 
     /// Moves the audio tower's weights alone back to system RAM; returns the bytes freed.
