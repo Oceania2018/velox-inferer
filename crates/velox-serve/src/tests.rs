@@ -834,8 +834,6 @@ impl ChatEngine for Reranking {
             logits: queries.iter().map(|_| (0..images.len()).map(|i| -(i as f32)).collect()).collect(),
             query_tokens: vec![3; queries.len()],
             query_truncated: vec![false; queries.len()],
-            image_features: (0..images.len()).map(|i| vec![i as f32]).collect(),
-            query_features: queries.iter().map(|q| vec![q.len() as f32]).collect(),
             ..Default::default()
         })
     }
@@ -1339,9 +1337,15 @@ fn text_score_questions_can_ask_for_the_text_reranker() {
     let mut pre = body.clone();
     pre["prefilter"] = json!({"top_k": 1, "query": "pump seal"});
     pre["questions"].as_object_mut().unwrap().remove("c");
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
     let (s, out) = http(port, "POST", "/v1/systemone", &pre.to_string());
     assert_eq!(s, 200, "{out}");
     let v: Value = serde_json::from_str(&out).unwrap();
+    // The text reranker cuts too, although this engine has an embedding model; then it judges.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 2, "{out}");
+    assert_eq!(v["prefilter"]["model"], "toy-text-rerank", "{out}");
+    assert_eq!(v["prefilter"]["score"], "probability", "{out}");
+    assert!((v["answers"]["a"]["coarse"]["score"].as_f64().unwrap() - 0.9).abs() < 1e-4, "{out}");
     assert_eq!(v["answers"]["a"]["judge"], "rerank", "{out}");
     assert_eq!(v["answers"]["b"]["skipped"], "prefilter");
     // A score question over images cannot ask for it; a server without it has the chat model
@@ -1491,26 +1495,19 @@ fn a_lost_side_model_fails_health() {
 }
 
 #[test]
-fn embeddings_take_images_with_an_image_text_model() {
+fn fg_clip_serves_no_embeddings() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let port = start(Box::new(NoReranker(Reranking { calls }, 0)));
     let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAA="}});
-    let post = |b: Value| http(port, "POST", "/v1/embeddings", &b.to_string());
-    let (status, body) = post(json!({"input": [image, image]}));
-    assert_eq!(status, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["model"], "fg-clip2");
-    assert_eq!(v["data"][1]["embedding"], json!([1.0]));
-    assert_eq!(post(json!({"input": image})).0, 200);
-    // Texts and images share the request; each keeps its place.
-    let (status, body) = post(json!({"input": [image, "a boiler", image]}));
-    assert_eq!(status, 200, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["data"][1]["embedding"], json!([8.0]));
-    assert_eq!(v["data"][2]["embedding"], json!([1.0]));
-    assert_eq!(post(json!({"input": "a boiler", "model": "fg-clip2"})).0, 200);
-    assert_eq!(post(json!({"input": [image, 5]})).0, 400);
-    assert_eq!(post(json!({"input": [image], "model": "other"})).0, 404);
+    // The engine's own embedding model reads text only.
+    for (body, want) in [
+        (json!({"input": [image]}), 400),
+        (json!({"input": "a boiler", "model": "fg-clip2"}), 404),
+        (json!({"input": "a boiler"}), 200),
+    ] {
+        let (status, out) = http(port, "POST", "/v1/embeddings", &body.to_string());
+        assert_eq!(status, want, "{out}");
+    }
 }
 
 /// Only the multimodal embedding model beside the chat model: a text or image embeds as
@@ -1672,6 +1669,17 @@ fn with_both_models_fgclip_orders_images_and_the_multimodal_one_judges_texts() {
         {"type": "score", "instructions": "a leak", "criteria": ["no", "yes"], "judge": "rerank"}}}));
     assert_eq!(v["usage"]["output_tokens"], 1, "{v}");
     assert_eq!(v["answers"]["q"]["judge"], "rerank", "{v}");
+    // Unnamed embeddings are the multimodal model's, images too: one space for both.
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}});
+    for input in [json!("a dog"), json!([image]), json!([image, "a dog"])] {
+        let (s, out) = http(port, "POST", "/v1/embeddings", &json!({"input": input}).to_string());
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["model"], "toy-mm", "{out}");
+    }
+    for input in [json!("a dog"), json!([image])] {
+        let (s, out) = http(port, "POST", "/v1/embeddings", &json!({"input": input, "model": "fg-clip2"}).to_string());
+        assert_eq!(s, 404, "{out}");
+    }
 }
 
 #[test]

@@ -6061,8 +6061,6 @@ where
             logits,
             query_tokens: asked.tokens,
             query_truncated: asked.truncated,
-            image_features: seen.embeddings,
-            query_features: asked.embeddings,
             decode_ms: seen.tokenize_ms,
             model_ms: seen.model_ms + asked.model_ms,
         })
@@ -6349,8 +6347,6 @@ where
             logits,
             query_tokens: used,
             query_truncated: truncated,
-            image_features: feats,
-            query_features: texts,
             decode_ms,
             model_ms: t1.elapsed().as_secs_f64() * 1e3,
         })
