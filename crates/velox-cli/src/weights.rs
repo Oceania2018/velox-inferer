@@ -341,6 +341,28 @@ pub fn import_fgclip2(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub fn import_flexglue(a: &Args) -> Result<ExitCode> {
+    let dir = Path::new(required(a, "dir")?);
+    let output = Path::new(required(a, "output")?);
+    let layers = match a.get("layers") {
+        None => 6,
+        Some(v) => v
+            .parse()
+            .ok()
+            .filter(|n| (1..=9).contains(n))
+            .ok_or_else(|| Error::Config(format!("--layers must be 1 to 9, got '{v}'")))?,
+    };
+    let r = velox_models::qwen3_5::hf::import_flexglue(dir, layers, output, &mut |line| eprintln!("[import] {line}"))?;
+    println!(
+        "wrote {} ({:.2} GB; {} objects, {} bindings); structure ok",
+        output.display(),
+        gb(r.payload_bytes),
+        r.objects,
+        r.bindings
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn import_wemm(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "dir")?);
     let output = Path::new(required(a, "output")?);

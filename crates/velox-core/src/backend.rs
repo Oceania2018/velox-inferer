@@ -3863,6 +3863,11 @@ pub trait Backend {
         let _ = op;
         Err(Error::Unsupported("dspine2".into()))
     }
+    /// One of the FlexGlue matcher's pieces; see [`crate::flexglue::FlexOp`]. Device backends only.
+    fn flexglue(&self, op: crate::flexglue::FlexOp<'_, Self::Buffer>) -> Result<()> {
+        let _ = op;
+        Err(Error::Unsupported("flexglue".into()))
+    }
     /// DSpine's gated message from each row's predecessor; see [`PrevGateShape`].
     fn prev_gate(
         &self,
