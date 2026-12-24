@@ -1217,11 +1217,15 @@ fn window_passes(cap: usize, lens: &[usize]) -> (Vec<usize>, usize) {
 /// A question whose image comes first (choice) shares almost none, so the questions with the
 /// shortest prefixes may stay on their own: the cheapest split is taken. A job per pass, so other
 /// requests' steps still run between them.
-fn image_jobs(cap: usize, prompts: &[(&[u32], usize)], gs: &[Vec<usize>]) -> Vec<(Vec<usize>, usize)> {
-    let jobs = |members: &[&Vec<usize>]| -> (Vec<(Vec<usize>, usize)>, usize) {
-        let mut all: Vec<usize> = members.iter().flat_map(|g| g.iter().copied()).collect();
-        let fork = image_fork(prompts, &all);
+fn image_jobs(
+    cap: usize,
+    prompts: &[(&[u32], usize)],
+    gs: &[Vec<usize>],
+    im_start: Option<u32>,
+) -> Vec<(Vec<usize>, usize)> {
+    let from = |all: &[usize], fork: usize, prompt: usize| -> (Vec<(Vec<usize>, usize)>, usize) {
         let rows = |i: usize| prompts[i].0.len() - fork;
+        let mut all = all.to_vec();
         all.sort_by_key(|&i| std::cmp::Reverse(rows(i)));
         let lens: Vec<usize> = all.iter().map(|&i| rows(i)).collect();
         let (passes, cost) = window_passes(cap, &lens);
@@ -1232,7 +1236,19 @@ fn image_jobs(cap: usize, prompts: &[(&[u32], usize)], gs: &[Vec<usize>]) -> Vec
             split.push((pass.to_vec(), fork));
             rest = tail;
         }
-        (split, PASS_ROWS + fork + cost)
+        (split, prompt + cost)
+    };
+    let jobs = |members: &[&Vec<usize>]| -> (Vec<(Vec<usize>, usize)>, usize) {
+        let all: Vec<usize> = members.iter().flat_map(|g| g.iter().copied()).collect();
+        let fork = image_fork(prompts, &all);
+        let shared = from(&all, fork, PASS_ROWS + fork);
+        // The turn before it is usually a checkpoint already (every request's system prompt):
+        // windows from there need no prompt pass, for a few more rows each.
+        let turn = im_start.and_then(|t| prompts[all[0]].0[..fork].iter().rposition(|&k| k == t));
+        match turn.filter(|&t| t > 0).map(|t| from(&all, t, 0)) {
+            Some(turn) if turn.1 < shared.1 => turn,
+            _ => shared,
+        }
     };
     let mut order: Vec<&Vec<usize>> = gs.iter().collect();
     order.sort_by_key(|g| prompts[g[0]].1);
@@ -5711,7 +5727,7 @@ impl<B: Backend> Core<B> {
                         }
                     }
                     if gs.len() > 1 && self.model.cfg.qwen4.is_some() {
-                        image_jobs(self.score_pass_max, &prompts, &gs)
+                        image_jobs(self.score_pass_max, &prompts, &gs, self.special.im_start)
                     } else if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
                         gs.into_iter()
                             .map(|g| {
@@ -6854,7 +6870,7 @@ mod tests {
         let plan = |questions: &[(Vec<u32>, usize)]| {
             let (keys, gs) = build(questions);
             let prompts: Vec<(&[u32], usize)> = keys.iter().map(|(k, at)| (&k[..], *at)).collect();
-            let jobs = image_jobs(2048, &prompts, &gs);
+            let jobs = image_jobs(2048, &prompts, &gs, Some(9));
             let mut seen: Vec<usize> = jobs.iter().flat_map(|j| j.0.clone()).collect();
             seen.sort_unstable();
             assert_eq!(seen, (0..keys.len()).collect::<Vec<_>>());
@@ -6871,6 +6887,11 @@ mod tests {
         // A choice, its image after the 20 system tokens, does not lengthen the others' windows.
         qs.push((vec![1; 20], 90));
         assert_eq!(plan(&qs), vec![(22, 60), (18, 60), (8, 20)]);
+        // A turn starting (token 9) just before a short prefix ends: its windows start there.
+        let mut turn = vec![1; 20];
+        turn[17] = 9;
+        *qs.last_mut().expect("six questions") = (turn, 90);
+        assert_eq!(plan(&qs).last(), Some(&(8, 17)));
         // Questions that repeat far more than a pass costs stay on their own.
         let long = |q: u32| (vec![q; 900], 16);
         assert_eq!(plan(&[long(3), long(4)]), vec![(8, 900), (8, 900)]);
