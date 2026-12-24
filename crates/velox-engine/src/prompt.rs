@@ -95,7 +95,7 @@ mod tests {
         ImagePatches {
             grid_h: gh,
             grid_w: gw,
-            data: Vec::new(),
+            data: Default::default(),
             hash,
         }
     }
