@@ -3,6 +3,8 @@
 //! and patchify in merge-group order. Matching ninfer bit for bit matters: the vision tower sees
 //! exactly these values.
 
+use std::sync::Arc;
+
 use base64::Engine as _;
 use velox_core::format::{bf16_to_f32, f32_to_bf16};
 use velox_core::{Error, Result};
@@ -18,8 +20,9 @@ pub struct ImagePatches {
     /// Patch grid (rows, columns), both even.
     pub grid_h: usize,
     pub grid_w: usize,
-    /// `[grid_h * grid_w, 1536]` in merge-group order.
-    pub data: Vec<f32>,
+    /// `[grid_h * grid_w, 1536]` in merge-group order (1.5 MB for 256x256), shared by clones: a
+    /// System One request puts each image in many prompts.
+    pub data: Arc<Vec<f32>>,
     /// Content hash (of the decoded pixels and size) for prefix-cache keys.
     pub hash: u64,
 }
@@ -236,7 +239,7 @@ pub fn preprocess(
     Ok(ImagePatches {
         grid_h: gh,
         grid_w: gw,
-        data,
+        data: Arc::new(data),
         hash,
     })
 }
