@@ -15,7 +15,7 @@
 use std::sync::Mutex;
 
 use velox_core::backend::{Backend, Copy2dShape, FullAttnShape, GeluKind, WeightView};
-use velox_core::flexglue::FlexOp;
+use velox_core::flexglue::{FlexOp, LayerNorm};
 use velox_core::rng::counter_uniform;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
@@ -97,9 +97,9 @@ struct Ffn {
 }
 
 struct Layer {
-    q: Lin,
-    k: Lin,
-    v: Lin,
+    /// The query, key and value projections as one matrix, and their biases.
+    qkv: WDesc,
+    qkv_bias: [usize; 3],
     q_norm: Norm,
     k_norm: Norm,
     out: Lin,
@@ -262,10 +262,15 @@ impl<B: Backend> FlexGlue<B> {
         let layers = (0..layers)
             .map(|i| {
                 let (s, c) = (format!("layers/{i}/self"), format!("layers/{i}/cross"));
+                let [q, k, v] = ["query", "key", "value"].map(|n| load_lin(l, &format!("{s}/{n}"), true));
+                let (q, k, v) = (q?, k?, v?);
+                let follows = |a: &WDesc, b: &WDesc| b.parent == a.parent && b.row_begin == a.row_begin + a.rows;
+                if !follows(&q.0, &k.0) || !follows(&k.0, &v.0) {
+                    return Err(Error::Unsupported(format!("{s}: query, key and value must be consecutive rows of one matrix")));
+                }
                 Ok(Layer {
-                    q: load_lin(l, &format!("{s}/query"), true)?,
-                    k: load_lin(l, &format!("{s}/key"), true)?,
-                    v: load_lin(l, &format!("{s}/value"), true)?,
+                    qkv_bias: [q.1, k.1, v.1].map(|b| b.expect("loaded with a bias")),
+                    qkv: WDesc { rows: 3 * TOKEN, ..q.0 },
                     q_norm: load_norm(l, &format!("{s}/query_norm"), HEAD_DIM)?,
                     k_norm: load_norm(l, &format!("{s}/key_norm"), HEAD_DIM)?,
                     out: load_lin(l, &format!("{s}/output"), true)?,
@@ -355,8 +360,8 @@ impl<B: Backend> FlexGlue<B> {
         Ok(())
     }
 
-    fn lin(&self, b: &B, x: &B::Buffer, w: &Lin, y: &mut B::Buffer, m: usize) -> Result<()> {
-        let d = &w.0;
+    /// `x` times a matrix, without the layer's bias.
+    fn mul(&self, b: &B, x: &B::Buffer, d: &WDesc, y: &mut B::Buffer, m: usize) -> Result<()> {
         let view = WeightView {
             buf: &self.parents[d.parent],
             format: d.format,
@@ -366,11 +371,24 @@ impl<B: Backend> FlexGlue<B> {
             rows: d.rows,
             act: d.act,
         };
-        b.linear(x, &view, y, m)?;
+        b.linear(x, &view, y, m)
+    }
+
+    fn lin(&self, b: &B, x: &B::Buffer, w: &Lin, y: &mut B::Buffer, m: usize) -> Result<()> {
+        self.mul(b, x, &w.0, y, m)?;
         match w.1 {
-            Some(bias) => b.add_bias(y, &self.params[bias], m, d.rows),
+            Some(_) => b.add_bias(y, self.bias(w), m, w.0.rows),
             None => Ok(()),
         }
+    }
+
+    /// The bias of a layer that has one.
+    fn bias(&self, w: &Lin) -> &B::Buffer {
+        &self.params[w.1.expect("a layer with a bias")]
+    }
+
+    fn ln(&self, n: Norm, eps: f32) -> LayerNorm<'_, B::Buffer> {
+        LayerNorm { weight: &self.params[n.0], bias: &self.params[n.1], eps }
     }
 
     fn norm(&self, b: &B, x: &B::Buffer, n: Norm, y: &mut B::Buffer, rows: usize, dim: usize, eps: f32) -> Result<()> {
@@ -405,12 +423,11 @@ impl<B: Backend> FlexGlue<B> {
             let rows = g * g;
             for k in blocks {
                 let (w, bias) = (&self.params[k.dwconv.0], &self.params[k.dwconv.1]);
-                b.flexglue(FlexOp::DwConv7 { x, weight: w, bias, out: t, h: g, w: g, dim })?;
-                self.norm(b, t, k.norm, u, rows, dim, 1e-6)?;
-                self.lin(b, u, &k.fc1, hidden, rows)?;
-                b.gelu(hidden, rows * 4 * dim, GeluKind::Erf)?;
-                self.lin(b, hidden, &k.fc2, t, rows)?;
-                b.flexglue(FlexOp::ScaleAdd { x, y: t, gamma: &self.params[k.gamma], rows, dim })?;
+                b.flexglue(FlexOp::DwConv7Norm { x, weight: w, bias, norm: self.ln(k.norm, 1e-6), out: u, h: g, w: g, dim })?;
+                self.mul(b, u, &k.fc1.0, hidden, rows)?;
+                b.add_bias_gelu(hidden, self.bias(&k.fc1), rows, 4 * dim, GeluKind::Erf)?;
+                self.mul(b, hidden, &k.fc2.0, t, rows)?;
+                b.flexglue(FlexOp::Residual { x, y: t, bias: self.bias(&k.fc2), gamma: Some(&self.params[k.gamma]), rows, dim })?;
             }
             b.copy(x, 0, &mut s[st], 0, rows * dim)?;
         }
@@ -418,9 +435,10 @@ impl<B: Backend> FlexGlue<B> {
         let g = 2 * GRID;
         self.norm(b, &s[0], self.stem.0, t, g * g, DIMS[0], 1e-5)?;
         b.flexglue(FlexOp::Unfold { x: t, out: big, h: g, w: g, c: DIMS[0], kernel: 3, stride: 1, pad: 1 })?;
-        self.lin(b, big, &self.stem.1, u, g * g)?;
-        self.norm(b, u, self.stem.2, t, g * g, TOKEN / 4, 1e-5)?;
-        b.gelu(t, g * g * TOKEN / 4, GeluKind::Erf)?;
+        self.mul(b, big, &self.stem.1 .0, u, g * g)?;
+        b.flexglue(FlexOp::NormAct {
+            x: u, bias: self.bias(&self.stem.1), norm: self.ln(self.stem.2, 1e-5), gelu: true, out: t, rows: g * g, dim: TOKEN / 4,
+        })?;
         b.flexglue(FlexOp::Unfold { x: t, out: big, h: g, w: g, c: TOKEN / 4, kernel: 2, stride: 2, pad: 0 })?;
         self.lin(b, big, &self.fine, x, CELLS)?;
         for (i, (norm, proj)) in self.coarse.iter().enumerate() {
@@ -434,10 +452,10 @@ impl<B: Backend> FlexGlue<B> {
             }
         }
         self.norm(b, x, self.mlp.0, t, CELLS, TOKEN, 1e-5)?;
-        self.lin(b, t, &self.mlp.1, u, CELLS)?;
-        b.gelu(u, CELLS * TOKEN, GeluKind::Erf)?;
-        self.lin(b, u, &self.mlp.2, t, CELLS)?;
-        b.add(x, t, CELLS * TOKEN)?;
+        self.mul(b, t, &self.mlp.1 .0, u, CELLS)?;
+        b.add_bias_gelu(u, self.bias(&self.mlp.1), CELLS, TOKEN, GeluKind::Erf)?;
+        self.mul(b, u, &self.mlp.2 .0, t, CELLS)?;
+        b.flexglue(FlexOp::Residual { x, y: t, bias: self.bias(&self.mlp.2), gamma: None, rows: CELLS, dim: TOKEN })?;
         self.lin(b, x, &self.neck_out.0, t, CELLS)?;
         self.norm(b, t, self.neck_out.1, u, CELLS, FEATURE, 1e-5)?;
         let mut out = vec![0f32; CELLS * FEATURE];
@@ -445,28 +463,29 @@ impl<B: Backend> FlexGlue<B> {
         Ok(out)
     }
 
-    /// `x += ffn([x, norm(message)])` over both images' rows, the message in `t`.
+    /// `x += ffn([x, norm(message)])` over both images' rows, the message being `out` of the
+    /// attention's result in `u`.
     #[allow(clippy::too_many_arguments)]
     fn ffn(
         &self,
         b: &B,
+        out: &Lin,
         f: &Ffn,
         x: &mut B::Buffer,
         t: &mut B::Buffer,
-        u: &mut B::Buffer,
+        u: &B::Buffer,
         big: &mut B::Buffer,
         hidden: &mut B::Buffer,
     ) -> Result<()> {
         let rows = 2 * CELLS;
-        self.norm(b, t, f.message_norm, u, rows, TOKEN, 1e-5)?;
-        let at = |dst_offset| Copy2dShape { rows, cols: TOKEN, src_offset: 0, src_stride: TOKEN, dst_offset, dst_stride: 2 * TOKEN };
-        b.copy2d(x, big, at(0))?;
-        b.copy2d(u, big, at(TOKEN))?;
-        self.lin(b, big, &f.fc1, hidden, rows)?;
-        self.norm(b, hidden, f.norm, big, rows, 2 * TOKEN, 1e-5)?;
-        b.gelu(big, rows * 2 * TOKEN, GeluKind::Erf)?;
-        self.lin(b, big, &f.fc2, t, rows)?;
-        b.add(x, t, rows * TOKEN)
+        self.mul(b, u, &out.0, t, rows)?;
+        let norm = self.ln(f.message_norm, 1e-5);
+        b.flexglue(FlexOp::ConcatNorm { x, y: t, bias: self.bias(out), norm, out: big, rows, dim: TOKEN })?;
+        self.mul(b, big, &f.fc1.0, hidden, rows)?;
+        let norm = self.ln(f.norm, 1e-5);
+        b.flexglue(FlexOp::NormAct { x: hidden, bias: self.bias(&f.fc1), norm, gelu: true, out: big, rows, dim: 2 * TOKEN })?;
+        self.mul(b, big, &f.fc2.0, t, rows)?;
+        b.flexglue(FlexOp::Residual { x, y: t, bias: self.bias(&f.fc2), gamma: None, rows, dim: TOKEN })
     }
 
     /// Matches every cell of two images' [`Features`] in both directions.
@@ -485,31 +504,28 @@ impl<B: Backend> FlexGlue<B> {
         // Each image's cells are one sequence: self attention over its own rows, cross attention
         // over the other's, which the keys and values swapped halves make its own.
         let attn = FullAttnShape { tokens: rows, heads: HEADS, head_dim: HEAD_DIM };
-        let swap = |from: &B::Buffer, to: &mut B::Buffer| {
-            b.copy(from, half, to, 0, half)?;
-            b.copy(from, 0, to, half, half)
+        let heads = |x: &B::Buffer, cols, first, bias, norm: Option<Norm>, cos_sin, swap, out: &mut B::Buffer| {
+            let norm = norm.map(|n| self.ln(n, 1e-5));
+            b.flexglue(FlexOp::Heads { x, cols, first, bias, norm, cos_sin, swap, out, rows, heads: HEADS, head_dim: HEAD_DIM })
         };
+        let angles = Some(&*angles);
         for l in &self.layers {
-            self.lin(b, x, &l.q, t, rows)?;
-            self.norm(b, t, l.q_norm, q, rows * HEADS, HEAD_DIM, 1e-5)?;
-            self.lin(b, x, &l.k, t, rows)?;
-            self.norm(b, t, l.k_norm, k, rows * HEADS, HEAD_DIM, 1e-5)?;
-            self.lin(b, x, &l.v, v, rows)?;
-            for r in [&mut *q, &mut *k] {
-                b.flexglue(FlexOp::Rotary { x: r, cos_sin: angles, rows, heads: HEADS, head_dim: HEAD_DIM })?;
-            }
+            self.mul(b, x, &l.qkv, big, rows)?;
+            let bias = l.qkv_bias.map(|i| &self.params[i]);
+            heads(big, 3 * TOKEN, 0, bias[0], Some(l.q_norm), angles, false, q)?;
+            heads(big, 3 * TOKEN, TOKEN, bias[1], Some(l.k_norm), angles, false, k)?;
+            heads(big, 3 * TOKEN, 2 * TOKEN, bias[2], None, None, false, v)?;
             b.attention_full_seqs(q, k, v, u, attn, 2)?;
-            self.lin(b, u, &l.out, t, rows)?;
-            self.ffn(b, &l.ffn, x, t, u, big, hidden)?;
+            self.ffn(b, &l.out, &l.ffn, x, t, u, big, hidden)?;
 
-            self.lin(b, x, &l.cross_qk, t, rows)?;
-            self.norm(b, t, l.cross_norm, q, rows * HEADS, HEAD_DIM, 1e-5)?;
-            swap(q, k)?;
-            self.lin(b, x, &l.cross_v, t, rows)?;
-            swap(t, v)?;
+            self.mul(b, x, &l.cross_qk.0, t, rows)?;
+            let bias = self.bias(&l.cross_qk);
+            heads(t, TOKEN, 0, bias, Some(l.cross_norm), None, false, q)?;
+            heads(t, TOKEN, 0, bias, Some(l.cross_norm), None, true, k)?;
+            self.mul(b, x, &l.cross_v.0, t, rows)?;
+            heads(t, TOKEN, 0, self.bias(&l.cross_v), None, None, true, v)?;
             b.attention_full_seqs(q, k, v, u, attn, 2)?;
-            self.lin(b, u, &l.cross_out, t, rows)?;
-            self.ffn(b, &l.cross_ffn, x, t, u, big, hidden)?;
+            self.ffn(b, &l.cross_out, &l.cross_ffn, x, t, u, big, hidden)?;
         }
 
         // The head: `s[i]` holds image i's cells, `s[2 + i]` their search vectors.
@@ -528,9 +544,9 @@ impl<B: Backend> FlexGlue<B> {
             b.flexglue(FlexOp::Sample { x: &s[j], points: v, stride: 3, out: x, n: CELLS, h: GRID, w: GRID, dim: TOKEN })?;
             // Offsets from the cell and what it matched: two encoders side by side, then a head.
             let mut mlp = |m: &Mlp, src: &B::Buffer, dst: &mut B::Buffer, tmp: &mut B::Buffer, dim: usize| {
-                self.lin(b, src, &m.0, tmp, CELLS)?;
-                self.norm(b, tmp, m.1, u, CELLS, dim, 1e-5)?;
-                b.flexglue(FlexOp::Relu { x: u, len: CELLS * dim })?;
+                self.mul(b, src, &m.0 .0, tmp, CELLS)?;
+                let (bias, norm) = (self.bias(&m.0), self.ln(m.1, 1e-5));
+                b.flexglue(FlexOp::NormAct { x: tmp, bias, norm, gelu: false, out: u, rows: CELLS, dim })?;
                 self.lin(b, u, &m.2, dst, CELLS)
             };
             let side = |dst_offset| Copy2dShape {
