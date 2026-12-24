@@ -492,16 +492,17 @@ impl TextStage0 {
 
 /// The request-level prefilter over text score questions (see `Server::score_prefilter`).
 struct ScorePrefilterRun {
-    /// `None`: no embedding model on this server, every question judged.
+    /// `None`: no text reranker nor embedding model on this server, every question judged.
     coarse: Option<ScoreCoarse>,
 }
 
 struct ScoreCoarse {
-    /// (question, cosine with the query, rank), most similar first.
+    /// (question, score, rank), best first: the text reranker's P(yes), or the cosine with the
+    /// query.
     ranked: Vec<(String, f32, usize)>,
     judged: usize,
-    query_tokens: usize,
-    query_truncated: bool,
+    /// What the response's `prefilter` says about the model that ranked.
+    info: Value,
 }
 
 /// A prefiltered rank question's coarse stage (see `Server::rank_prefilter`).
@@ -1585,7 +1586,7 @@ impl Server {
                 }
             }
         }
-        // The request-level prefilter: every ranked score question's coarse cosine and rank.
+        // The request-level prefilter: every ranked score question's coarse score and rank.
         let mut request_prefilter = Value::Null;
         if let Some(sp) = &score_pre {
             match &sp.coarse {
@@ -1596,8 +1597,9 @@ impl Server {
                             a["coarse"] = json!({"score": (f64::from(*cosine) * 1e4).round() / 1e4, "rank": rank});
                         }
                     }
-                    request_prefilter = json!({"judged": c.judged, "candidates": c.ranked.len(),
-                                               "query_tokens": c.query_tokens, "query_truncated": c.query_truncated});
+                    request_prefilter = c.info.clone();
+                    request_prefilter["judged"] = c.judged.into();
+                    request_prefilter["candidates"] = c.ranked.len().into();
                 }
             }
         }
@@ -2577,11 +2579,11 @@ impl Server {
         Ok(out)
     }
 
-    /// The request-level `prefilter` (see [`systemone::Request::prefilter`]): the text embedding
-    /// model ranks the request's text score questions (their instructions) against the query, in
-    /// one call; the `top_k` most similar (cosine at least `min_score`) stay, the others answer
-    /// `{"type": "score", "skipped": "prefilter"}` and leave `req`. Without an embedding model every
-    /// question stays (the response says so).
+    /// The request-level `prefilter` (see [`systemone::Request::prefilter`]): the text reranker,
+    /// else the embedding model, ranks the request's text score questions (their instructions)
+    /// against the query, in one call; the `top_k` best (P(yes), or cosine, at least `min_score`)
+    /// stay, the others answer `{"type": "score", "skipped": "prefilter"}` and leave `req`. Without
+    /// either model every question stays (the response says so).
     fn score_prefilter(
         &self,
         req: &mut systemone::Request,
@@ -2592,22 +2594,36 @@ impl Server {
         if asks.is_empty() {
             return Err(ApiError::invalid("prefilter: the request has no score questions to rank"));
         }
-        if !self.can_embed_text() {
+        let (scores, info): (Vec<f32>, Value) = if let Some(model) = self.engine.text_reranker() {
+            let group = RerankGroup {
+                instruction: &p.instruction,
+                query: &p.query,
+                docs: asks.iter().map(|&i| RerankInput::Text(req.questions[i].instructions.as_str())).collect(),
+            };
+            let mut o = self.engine.text_rerank(std::slice::from_ref(&group))?;
+            if o.scores.len() != 1 || o.scores[0].len() != asks.len() {
+                return Err(ApiError::internal("prefilter: reranker scores do not match the request"));
+            }
+            (o.scores.remove(0), json!({"model": model, "score": "probability", "tokens": o.tokens}))
+        } else if self.can_embed_text() {
+            let mut texts = vec![(Some(p.instruction.clone()), p.query.clone())];
+            texts.extend(asks.iter().map(|&i| (None, req.questions[i].instructions.clone())));
+            let e = self.embed_retrieval(&texts)?;
+            if e.embeddings.len() != texts.len() {
+                return Err(ApiError::internal("prefilter: embeddings do not match the request"));
+            }
+            let qv = &e.embeddings[0];
+            let cosines = (1..texts.len())
+                .map(|k| e.embeddings[k].iter().zip(qv).map(|(a, b)| a * b).sum())
+                .collect();
+            let info = json!({"score": "cosine", "query_tokens": e.tokens[0], "query_truncated": e.truncated[0]});
+            (cosines, info)
+        } else {
             return Ok(Some(ScorePrefilterRun { coarse: None }));
-        }
-        let mut texts = vec![(Some(p.instruction.clone()), p.query.clone())];
-        texts.extend(asks.iter().map(|&i| (None, req.questions[i].instructions.clone())));
-        let e = self.embed_retrieval(&texts)?;
-        if e.embeddings.len() != texts.len() {
-            return Err(ApiError::internal("prefilter: embeddings do not match the request"));
-        }
-        let qv = &e.embeddings[0];
-        let cosines: Vec<f32> = (1..texts.len())
-            .map(|k| e.embeddings[k].iter().zip(qv).map(|(a, b)| a * b).sum())
-            .collect();
-        let (order, picked) = systemone::top_k_above(&cosines, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
+        };
+        let (order, picked) = systemone::top_k_above(&scores, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
         let ranked: Vec<(String, f32, usize)> =
-            order.iter().enumerate().map(|(r, &k)| (req.questions[asks[k]].name.clone(), cosines[k], r)).collect();
+            order.iter().enumerate().map(|(r, &k)| (req.questions[asks[k]].name.clone(), scores[k], r)).collect();
         let mut drop = Vec::new();
         for (k, &i) in asks.iter().enumerate() {
             if !picked.contains(&k) {
@@ -2622,8 +2638,7 @@ impl Server {
             coarse: Some(ScoreCoarse {
                 ranked,
                 judged: picked.len(),
-                query_tokens: e.tokens[0],
-                query_truncated: e.truncated[0],
+                info,
             }),
         }))
     }
@@ -3107,8 +3122,9 @@ impl Server {
             serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
         let is_image = |v: &Value| v.get("type").and_then(Value::as_str) == Some("image_url");
         let named = req.get("model").and_then(Value::as_str) == Some(IMAGE_EMBED_MODEL);
-        // The multimodal model answers requests naming it, and unnamed ones that no other loaded
-        // model takes (the response's `model` says which answered).
+        // The multimodal model answers requests naming it and unnamed ones (texts go to the text
+        // embedding model when that is loaded), so unnamed texts and images share one space
+        // whatever else is loaded. FG-CLIP 2 answers `model: "fg-clip2"` only.
         if let Some(info) = self.engine.multimodal() {
             let has_image = match req.get("input") {
                 Some(Value::Array(a)) => a.iter().any(is_image),
@@ -3117,8 +3133,7 @@ impl Server {
             };
             let wanted = match req.get("model").filter(|m| !m.is_null()) {
                 Some(m) => m.as_str() == Some(info.id),
-                None if has_image => !self.has_fg_clip(),
-                None => self.engine.embedder().is_none(),
+                None => has_image || self.engine.embedder().is_none(),
             };
             if wanted {
                 return self.multimodal_embeddings(&req, info);
