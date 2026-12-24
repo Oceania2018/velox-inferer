@@ -441,9 +441,6 @@ pub struct CoarseOutcome {
     /// Per query: its tokens (with the end token), and whether it was cut to the model's length.
     pub query_tokens: Vec<usize>,
     pub query_truncated: Vec<bool>,
-    /// Unit embedding of each image and of each query, in order; the two share one space.
-    pub image_features: Vec<Vec<f32>>,
-    pub query_features: Vec<Vec<f32>>,
     /// Decoding and preprocessing the images, and the model's device time (queue included).
     pub decode_ms: f64,
     pub model_ms: f64,
@@ -735,9 +732,6 @@ struct Request {
 }
 
 const MAX_BODY: usize = 256 << 20;
-/// Images one `/v1/image-embeddings` request may carry, so chat steps keep running between calls.
-const MAX_EMBED_IMAGES: usize = 64;
-const IMAGE_EMBED_MODEL: &str = "fg-clip2";
 /// Items, images, encoded bytes per image and instruction bytes of one multimodal
 /// `/v1/embeddings` request.
 const MAX_MM_ITEMS: usize = 256;
@@ -1087,10 +1081,6 @@ impl Server {
         }
     }
 
-    fn has_fg_clip(&self) -> bool {
-        self.engine.relevance() && !self.engine.coarse_is_multimodal()
-    }
-
     fn can_embed_text(&self) -> bool {
         self.engine.embedder().is_some() || self.engine.multimodal().is_some()
     }
@@ -1169,7 +1159,7 @@ impl Server {
 
     /// Whether `/v1/embeddings` is served: for text, images, or both.
     fn embeds(&self) -> bool {
-        self.engine.embedder().is_some() || self.engine.relevance() || self.engine.multimodal().is_some()
+        self.engine.embedder().is_some() || self.engine.multimodal().is_some()
     }
 
     fn metrics(&self) -> String {
@@ -2812,124 +2802,6 @@ impl Server {
         Ok((o.tokens, pairs))
     }
 
-    /// `/v1/embeddings` with the image-text model: the unit embedding of each item of `input`, an
-    /// image (JPEG / PNG) or a string (its text tower, lowercased; over its length it is a 400
-    /// unless `truncate`). Images and texts share one space, so cosine compares either with
-    /// either; the text embedding model's space is a different one. At most [`MAX_EMBED_IMAGES`]
-    /// items. `max_num_patches` (64..=4096, default 256) caps each image's 16x16 patches;
-    /// `model`, when given, must be [`IMAGE_EMBED_MODEL`].
-    fn image_text_embeddings(&self, req: &Value, input: &[Value]) -> Result<Value, ApiError> {
-        if !self.has_fg_clip() {
-            return Err(match req.get("model").and_then(Value::as_str) {
-                Some(IMAGE_EMBED_MODEL) => ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model '{IMAGE_EMBED_MODEL}' is not loaded on this server"),
-                },
-                _ => ApiError::invalid("no image-text model is loaded: input must be text"),
-            });
-        }
-        if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
-            if m.as_str() != Some(IMAGE_EMBED_MODEL) {
-                return Err(ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model {m} not found (image embeddings: '{IMAGE_EMBED_MODEL}')"),
-                });
-            }
-        }
-        if input.is_empty() || input.len() > MAX_EMBED_IMAGES {
-            return Err(ApiError::invalid(format!("input must hold 1 to {MAX_EMBED_IMAGES} items")));
-        }
-        let truncate = match req.get("truncate") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ApiError::invalid("truncate must be a boolean")),
-        };
-        let max_patches = match req.get("max_num_patches") {
-            None | Some(Value::Null) => 256,
-            Some(v) => v
-                .as_u64()
-                .filter(|n| (64..=4096).contains(n))
-                .ok_or_else(|| ApiError::invalid("max_num_patches must be an integer in [64, 4096]"))?
-                as usize,
-        };
-        let base64 = match req.get("encoding_format").and_then(Value::as_str) {
-            None | Some("float") => false,
-            Some("base64") => true,
-            Some(other) => return Err(ApiError::invalid(format!("encoding_format must be float or base64, got '{other}'"))),
-        };
-        if req.get("dimensions").is_some_and(|d| !d.is_null()) {
-            return Err(ApiError::invalid("dimensions does not apply to image embeddings"));
-        }
-        let (mut urls, mut texts) = (Vec::new(), Vec::new());
-        // Per item: whether it is an image; each kind keeps its order.
-        let mut kinds = Vec::with_capacity(input.len());
-        for (i, item) in input.iter().enumerate() {
-            match (item.as_str(), item.pointer("/image_url/url").and_then(Value::as_str)) {
-                (Some(t), _) if !t.is_empty() => texts.push(t),
-                (None, Some(u)) => urls.push(u),
-                _ => {
-                    return Err(ApiError::invalid(format!(
-                        "input[{i}]: every item must be a non-empty string or an image_url object"
-                    )))
-                }
-            }
-            kinds.push(!item.is_string());
-        }
-        let parts = systemone::parse_images(&json!({ "images": urls }))?;
-        let bytes = parts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                systemone::image_bytes(p, &[], &[])
-                    .ok_or_else(|| ApiError::invalid(format!("image {i} of input: not readable as image data")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
-        let out = self.engine.relevance_coarse(&texts, &refs, max_patches)?;
-        if out.image_features.len() != refs.len() || out.query_features.len() != texts.len() {
-            return Err(ApiError::internal("embeddings do not match the request"));
-        }
-        if !truncate && out.query_truncated.contains(&true) {
-            return Err(ApiError::invalid("a text is longer than the image-text model reads; set truncate: true"));
-        }
-        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
-            eprintln!(
-                "[embeddings] {} images, {} texts: decode {:.1} ms, model {:.1} ms",
-                refs.len(),
-                texts.len(),
-                out.decode_ms,
-                out.model_ms
-            );
-        }
-        let (mut images, mut queries) = (out.image_features.iter(), out.query_features.iter());
-        let data: Vec<Value> = kinds
-            .iter()
-            .filter_map(|&image| if image { images.next() } else { queries.next() })
-            .enumerate()
-            .map(|(i, v)| {
-                let embedding = if base64 {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    Value::String(systemone::base64_encode(&bytes))
-                } else {
-                    json!(v)
-                };
-                json!({"object": "embedding", "index": i, "embedding": embedding})
-            })
-            .collect();
-        let tokens: usize = out.query_tokens.iter().sum();
-        self.prompt_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
-        Ok(json!({
-            "object": "list",
-            "data": data,
-            "model": IMAGE_EMBED_MODEL,
-            "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
-        }))
-    }
-
     /// `/v1/embeddings` with the multimodal model: each item of `input` (a string, or
     /// `{"type": "image_url", "image_url": {"url": <base64 data URL>}}`; one or an array) gets a
     /// unit embedding in one shared space. Extensions: `instruction` (the task, put before every
@@ -3095,9 +2967,8 @@ impl Server {
     /// ids or an array of those; `encoding_format` `float` (default) or `base64` (little-endian
     /// f32); `dimensions` keeps the first N values, renormalized (Qwen3-Embedding is trained for
     /// that). Extension: `truncate: true` cuts inputs over the model's length instead of a 400.
-    /// With an image-text model, `input` may hold images (`{"type": "image_url",
-    /// "image_url": {"url": <base64 data URL>}}`), or `model` may name it, see
-    /// [`Self::image_text_embeddings`].
+    /// With the multimodal model, `input` may hold images and audio too, see
+    /// [`Self::multimodal_embeddings`].
     /// Runs on the engine worker between chat steps; takes no lane.
     fn embeddings(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
         let t_req = Instant::now();
@@ -3121,10 +2992,9 @@ impl Server {
         let req: Value =
             serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
         let is_image = |v: &Value| v.get("type").and_then(Value::as_str) == Some("image_url");
-        let named = req.get("model").and_then(Value::as_str) == Some(IMAGE_EMBED_MODEL);
         // The multimodal model answers requests naming it and unnamed ones (texts go to the text
         // embedding model when that is loaded), so unnamed texts and images share one space
-        // whatever else is loaded. FG-CLIP 2 answers `model: "fg-clip2"` only.
+        // whatever else is loaded. FG-CLIP 2 only orders System One's images.
         if let Some(info) = self.engine.multimodal() {
             let has_image = match req.get("input") {
                 Some(Value::Array(a)) => a.iter().any(is_image),
@@ -3139,11 +3009,6 @@ impl Server {
                 return self.multimodal_embeddings(&req, info);
             }
         }
-        match req.get("input") {
-            Some(Value::Array(a)) if named || a.iter().any(is_image) => return self.image_text_embeddings(&req, a),
-            Some(v) if named || is_image(v) => return self.image_text_embeddings(&req, std::slice::from_ref(v)),
-            _ => {}
-        }
         if self.engine.embedder().is_none() {
             if let (Some(mm), Some(m)) = (self.engine.multimodal(), req.get("model").filter(|m| !m.is_null())) {
                 return Err(ApiError {
@@ -3157,7 +3022,7 @@ impl Server {
         let id = self
             .engine
             .embedder()
-            .ok_or_else(|| ApiError::invalid("no text embedding model is loaded: input must be images"))?
+            .ok_or_else(|| ApiError::invalid("no embedding model is loaded"))?
             .to_string();
         if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
             if m.as_str() != Some(id.as_str()) {
