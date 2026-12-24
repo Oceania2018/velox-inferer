@@ -1666,6 +1666,7 @@ fn read_piece(
 
 mod dspine;
 pub(crate) mod dspine2;
+mod fgclip2;
 mod qwen3_embed;
 mod qwen3_vl_rerank;
 mod wemm;
@@ -1675,8 +1676,9 @@ mod tests;
 
 pub use dspine::{import_dspine, DSpineQuant};
 pub use dspine2::import_dspine2;
+pub use fgclip2::{import_fgclip2, ClipQuant};
 pub use wemm::{import_wemm, WemmFfn};
-pub use qwen3_vl_rerank::{import_qwen3_vl_reranker, RerankQuant};
+pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections

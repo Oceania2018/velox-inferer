@@ -1007,7 +1007,7 @@ impl Server {
             ),
             ("GET", "/v1/models") => {
                 let mut data = vec![json!({"id": self.cfg.model_id, "object": "model", "created": self.started, "owned_by": "velox-inferer"})];
-                if let Some(m) = self.engine.multimodal() {
+                if let Some(m) = self.engine.multimodal().filter(|m| m.id != self.cfg.model_id) {
                     data.push(json!({"id": m.id, "object": "model", "created": self.started, "owned_by": "velox-inferer"}));
                 }
                 if let Some(id) = self.engine.embedder() {
@@ -2649,7 +2649,7 @@ impl Server {
         if q.text_scorable() {
             return self.engine.text_reranker().is_none();
         }
-        q.kind == systemone::Kind::Noul && q.image.is_some() && self.engine.relevance() && !pipeline::force_clip27()
+        q.kind == systemone::Kind::Noul && q.image.is_some() && self.engine.coarse_is_multimodal() && !pipeline::force_clip27()
     }
 
     /// Answers the questions the embedding model judges (see [`Self::wemm_judges`]) with its

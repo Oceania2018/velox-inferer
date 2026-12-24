@@ -11,16 +11,26 @@ per candidate instead; a text request's score questions can be judged by the tex
 request-level `prefilter`. The rank sections below describe the code that served it and the
 measurements taken then.
 
-## The embedding model (2026-12-23)
+## The side models (2026-12-24)
 
-FG-CLIP 2, Qwen3-Embedding and the text reranker (Qwen3-Reranker) are gone: WeMM-Embedding
-(`--wemm-artifact`) is the one side embedding model. Where the text below says FG-CLIP, the image
-route now ranks by WeMM cosine (an image at `max_num_patches / 4` tokens, at least 64); where it
-says the embedding model, WeMM embeds. The text reranker route is off; `"judge": "rerank"` is
-answered by WeMM itself (see "WeMM as the rerank judge"). Thresholds and measurements below were taken with the old models and have not been refitted:
-`prefilter.min_score` is now a cosine floor. A `retrieve` image question on that route is
-calibrated from its anchors with `VELOX_WEMM_ANCHOR_SLOPE` (default 80; see "The anchored route
-with WeMM").
+Beside the chat model, any of these can be loaded:
+
+- FG-CLIP 2 (`--clip-artifact`) orders images. The FG-CLIP sections below describe it as it runs.
+- WeMM-Embedding (`--wemm-artifact`) orders texts, and images when FG-CLIP 2 is not loaded: it then
+  ranks by cosine (an image at `max_num_patches / 4` tokens, at least 64), and
+  `prefilter.min_score` is a cosine floor. It also answers `"judge": "rerank"` (see "WeMM as the
+  rerank judge"; image questions only without FG-CLIP 2). A `retrieve` image question on its route
+  is calibrated from its anchors with `VELOX_WEMM_ANCHOR_SLOPE` (default 80; see "The anchored
+  route with WeMM").
+
+- The text reranker (Qwen3-Reranker, `--text-rerank-artifact`) judges text `score` questions that
+  ask for `"judge": "rerank"`, before WeMM does (see "Text score questions on the text reranker").
+
+Without WeMM there is no text prefilter (every candidate is judged); without the text reranker too,
+`"judge": "rerank"` on a text question is answered by the chat model. WeMM in a process of its own
+(`velox serve-wemm`) serves `/v1/embeddings` only: System One does not call it. Qwen3-Embedding is gone; where the text below says the embedding model, WeMM
+embeds. The thresholds and measurements for texts were taken with the old models and have not been
+refitted.
 
 ## The anchored route with WeMM
 
