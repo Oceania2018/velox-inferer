@@ -1667,6 +1667,7 @@ fn read_piece(
 mod dspine;
 pub(crate) mod dspine2;
 mod fgclip2;
+mod flexglue;
 mod qwen3_embed;
 mod qwen3_vl_rerank;
 mod wemm;
@@ -1677,6 +1678,7 @@ mod tests;
 pub use dspine::{import_dspine, DSpineQuant};
 pub use dspine2::import_dspine2;
 pub use fgclip2::{import_fgclip2, ClipQuant};
+pub use flexglue::import_flexglue;
 pub use wemm::{import_wemm, WemmFfn};
 pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
 

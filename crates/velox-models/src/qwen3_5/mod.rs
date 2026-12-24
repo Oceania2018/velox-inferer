@@ -1353,6 +1353,17 @@ impl<B: Backend> Qwen35Text<B> {
         Ok((freed, c.capacity, c.capacity * c.slot_bytes, experts))
     }
 
+    /// Lets the expert slots hold `extra` more bytes of device memory than their own
+    /// ([`ExpertCache::set_extra`]); returns how many they hold. 0 without expert slots.
+    pub fn set_extra_expert_bytes(&self, b: &B, ws: &mut Workspace<B>, extra: usize) -> Result<usize> {
+        let Some(e) = &self.experts else {
+            return Ok(0);
+        };
+        // The workspace's borrowed tail chunks first: the pool is resized whole.
+        self.release_workspace_rows(b, ws)?;
+        e.lock().expect("expert cache lock").cache.set_extra(b, extra)
+    }
+
     /// Writes the routing profile now (see [`Self::expert_profile`]).
     pub fn save_expert_profile(&self) -> Result<()> {
         let Some(e) = &self.experts else {

@@ -59,7 +59,9 @@ impl<B: Backend> Drop for KvChunkSet<B> {
 pub struct KvPool<B: Backend> {
     free: Mutex<Vec<B::Chunk>>,
     per_set: usize,
-    sets: usize,
+    /// Sets the pool owns, and how many of them are borrowed ([`Self::resize_extra`]).
+    sets: AtomicUsize,
+    extra: AtomicUsize,
     /// Sets created outside the pool because it was empty (freed, not pooled, when dropped).
     overflow: AtomicUsize,
 }
@@ -73,14 +75,46 @@ impl<B: Backend> KvPool<B> {
         Ok(Arc::new(KvPool {
             free: Mutex::new(free),
             per_set,
-            sets,
+            sets: AtomicUsize::new(sets),
+            extra: AtomicUsize::new(0),
             overflow: AtomicUsize::new(0),
         }))
     }
 
     /// Sets in the pool.
     pub fn sets(&self) -> usize {
-        self.sets
+        self.sets.load(Ordering::Relaxed)
+    }
+
+    /// Chunks of one set.
+    pub fn per_set(&self) -> usize {
+        self.per_set
+    }
+
+    /// Sets of [`Self::sets`] that are borrowed.
+    pub fn extra(&self) -> usize {
+        self.extra.load(Ordering::Relaxed)
+    }
+
+    /// Grows or shrinks the pool to its own sets plus `extra` borrowed ones. Growing stops early
+    /// when the device has no more; shrinking takes only free sets, so sessions keep theirs.
+    /// Returns the borrowed sets held now.
+    pub fn resize_extra(&self, b: &B, extra: usize) -> Result<usize> {
+        while self.extra() < extra {
+            let Ok(set) = (0..self.per_set).map(|_| b.alloc_chunk()).collect::<Result<Vec<_>>>() else {
+                break;
+            };
+            self.give(set);
+            self.extra.fetch_add(1, Ordering::Relaxed);
+            self.sets.fetch_add(1, Ordering::Relaxed);
+        }
+        while self.extra() > extra {
+            let Some(set) = self.take(self.per_set) else { break };
+            drop(set);
+            self.extra.fetch_sub(1, Ordering::Relaxed);
+            self.sets.fetch_sub(1, Ordering::Relaxed);
+        }
+        Ok(self.extra())
     }
 
     /// Whole sets' worth of chunks not held by any session.

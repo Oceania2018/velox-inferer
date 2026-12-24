@@ -1266,6 +1266,10 @@ impl<B: Backend> Backend for Profiled<B> {
         self.time("dspine2", || self.inner.dspine2(op))
     }
 
+    fn flexglue(&self, op: velox_core::flexglue::FlexOp<'_, Self::Buffer>) -> Result<()> {
+        self.time(op.name(), || self.inner.flexglue(op))
+    }
+
     fn prev_gate(
         &self,
         packed: &Self::Buffer,
