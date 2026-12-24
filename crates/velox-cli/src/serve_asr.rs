@@ -586,9 +586,7 @@ fn engine<B: Backend>(
         if !serving && warm_left == 0 {
             serving = true;
             eprintln!("warmed up in {:.1?}", t_warm.elapsed());
-            if park_idle.is_some() {
-                park(b, &mut m, "until used");
-            }
+            last_use = Instant::now();
             let _ = ready.send(Ok(()));
         }
         if steps % 5000 == 0 {
