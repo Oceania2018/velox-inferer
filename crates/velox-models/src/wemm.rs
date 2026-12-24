@@ -342,8 +342,10 @@ impl<B: Backend> Wemm<B> {
         let host_bytes = l.host_bytes;
         let (parents, params, bytes) = l.finish();
         // The fused FP8 stack rounds activations and misses WeMM's cosine 0.999 (worst 0.9929), so
-        // the chat model's `VELOX_VISION_FP8` does not select it here.
-        let fused = std::env::var("VELOX_WEMM_VISION_FP8").is_ok_and(|v| v == "1");
+        // the chat model's `VELOX_VISION_FP8` does not select it here. When asked for it runs every
+        // batch: on this smaller tower it is faster down to one image (RTX 5090, one of 64 tokens
+        // through the whole model: 9.3 vs 10.8 ms).
+        let fused = std::env::var("VELOX_WEMM_VISION_FP8").is_ok_and(|v| v == "1").then_some(0);
         let mut vision = Qwen35Vision::load_with(b, art, cfg.hidden, fused)?;
         let mut audio = WemmAudioTower::load(b, art, cfg.hidden)?;
         let mut parking: [Parking<B>; 5] = std::array::from_fn(|_| Parking::new());
