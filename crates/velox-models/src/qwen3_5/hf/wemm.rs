@@ -24,7 +24,7 @@ use velox_core::format::{align256, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16};
 use velox_core::{Error, Result};
 
 use super::{
-    block_mixer, read_json, tensor_entry, vision_tower, write_artifact, Builder, ImportReport, Piece, Policy,
+    block_mixer, read_json, tensor_entry, vision_tower, write_artifact, Builder, ImportReport, LayerKind, Piece, Policy,
     RowSrc, SafeTensors, TextConfig, DENSE_ARCHITECTURE,
 };
 use crate::wemm::COMPONENT;
@@ -52,6 +52,29 @@ impl WemmFfn {
             "fp8-a8" => Ok(WemmFfn::Fp8Act8),
             "bf16" => Ok(WemmFfn::Bf16),
             other => Err(Error::Config(format!("--ffn must be fp8, fp8-a8 or bf16, got '{other}'"))),
+        }
+    }
+}
+
+/// Which mixer matrices of the language layers to re-encode from BF16 to FP8 rows (`--lang`).
+/// The checkpoint stores them in BF16, so this is lossy; the token embedding, convolutions,
+/// norms and the GDN's a / b projections stay as they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WemmLang {
+    /// Full attention's q, gate, k, v and o.
+    pub attention: bool,
+    /// The GDN's qkv, z and output projections.
+    pub gdn: bool,
+}
+
+impl WemmLang {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "bf16" => Ok(Self::default()),
+            "fp8-attn" => Ok(Self { attention: true, gdn: false }),
+            "fp8-gdn" => Ok(Self { attention: false, gdn: true }),
+            "fp8" => Ok(Self { attention: true, gdn: true }),
+            other => Err(Error::Config(format!("--lang must be bf16, fp8-attn, fp8-gdn or fp8, got '{other}'"))),
         }
     }
 }
@@ -168,6 +191,7 @@ pub fn import_wemm(
     dir: &Path,
     out: &Path,
     ffn: WemmFfn,
+    lang: WemmLang,
     name: Option<&str>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<ImportReport> {
@@ -200,7 +224,12 @@ pub fn import_wemm(
         progress(&format!("layer {}/{}", i + 1, c.layers.len()));
         let src = format!("{TEXT}layers.{i}");
         let dst = format!("{COMPONENT}/layers/{i}");
+        b.requantize_fp8 = match kind {
+            LayerKind::Gdn => lang.gdn,
+            LayerKind::FullAttention => lang.attention,
+        };
         block_mixer(&mut b, &c, kind, &src, &dst)?;
+        b.requantize_fp8 = false;
         let s = |n: &str| format!("{src}.mlp.{n}_proj.weight");
         let d = |n: &str| format!("{dst}/mlp/{n}");
         if b.get(&s("gate"))?.dtype == "F8_E4M3" {
@@ -258,6 +287,7 @@ pub fn import_wemm(
         "converter": "velox import-wemm",
         "hf": { "dir": name, "architectures": v.get("architectures") },
         "ffn": format!("{ffn:?}").to_lowercase(),
+        "requantized_fp8": { "attention": lang.attention, "gdn": lang.gdn },
     });
     let w = write_artifact(&st, b, components, json!({ "name": name }), provenance, out, progress)?;
     Ok(ImportReport {
@@ -268,4 +298,19 @@ pub fn import_wemm(
         payload_bytes: w.payload,
         mtp: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lang_selects_the_mixers_to_requantize() {
+        let lang = |s: &str| WemmLang::parse(s).map(|l| (l.attention, l.gdn)).ok();
+        assert_eq!(lang("bf16"), Some((false, false)));
+        assert_eq!(lang("fp8-attn"), Some((true, false)));
+        assert_eq!(lang("fp8-gdn"), Some((false, true)));
+        assert_eq!(lang("fp8"), Some((true, true)));
+        assert_eq!(lang("nvfp4"), None);
+    }
 }

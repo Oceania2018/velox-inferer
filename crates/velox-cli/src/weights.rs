@@ -323,8 +323,9 @@ pub fn import_wemm(a: &Args) -> Result<ExitCode> {
     let dir = Path::new(required(a, "dir")?);
     let output = Path::new(required(a, "output")?);
     let ffn = velox_models::qwen3_5::hf::WemmFfn::parse(a.get("ffn").unwrap_or("fp8"))?;
+    let lang = velox_models::qwen3_5::hf::WemmLang::parse(a.get("lang").unwrap_or("bf16"))?;
     let t0 = std::time::Instant::now();
-    let r = velox_models::qwen3_5::hf::import_wemm(dir, output, ffn, a.get("name"), &mut |line| {
+    let r = velox_models::qwen3_5::hf::import_wemm(dir, output, ffn, lang, a.get("name"), &mut |line| {
         eprintln!("[import] {line}")
     })?;
     for (format, objects, bytes) in &r.formats {
