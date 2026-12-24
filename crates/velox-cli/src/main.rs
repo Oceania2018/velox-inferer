@@ -4,6 +4,7 @@ mod args;
 mod asr;
 mod bench;
 mod bench_verify;
+mod clip;
 mod vision_check;
 mod vision_requant;
 mod drafter;
@@ -17,6 +18,7 @@ mod select;
 mod serve;
 mod serve_asr;
 mod serve_tts;
+mod serve_wemm;
 mod tts;
 mod weights;
 mod wemm;
@@ -121,6 +123,10 @@ COMMANDS:
   import-dspine2         DSpine2 drafter checkpoint (Qwen4 DSpine2) -> a standalone .vi with the
                           dspine2 component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 true|false] (NVFP4 matrices; default true)
+  import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
+                          fgclip2 component (serve --clip-artifact)
+      --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
+  clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
   vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
       --artifact <.vi> --mmproj <.gguf> --format nvfp4|bf16 --output <.vi> [--min-cos 0.98] [--vision-only true]
@@ -150,6 +156,8 @@ COMMANDS:
       [--precision q8|nvfp4|bf16|exact] [--kv-format f32|bf16|fp8|nvfp4] [--greedy 1] [--seed 1]
       [--streaming 1] [--tokenizer <tokenizer.json>]
       [--codes <u32 [frames,16]>] [--dump <dir>] [--repeat 1] (docs/qwen3_tts.md)
+  serve-wemm              WeMM-Embedding on its own, without a chat model: POST /v1/embeddings
+      --artifact <.vi> [--port 8020] [--model-id <id>] [--max-image-tokens 1024]
   serve-asr               Qwen3-ASR behind llama-server's /v1/chat/completions (input_audio)
       --gguf <text .gguf> --mmproj <mmproj .gguf> --tokenizer <tokenizer.json>
       [--host 0.0.0.0] [--port 8080] [--max-batch 32] [--max-tokens 512] [--kv-rows 8192] [--kv-format fp8|f32|bf16|nvfp4]
@@ -212,8 +220,11 @@ COMMANDS:
                                 (runs on the engine worker, between chat forward calls)
       --tts-model-dir <dir>     Qwen3-TTS CustomVoice beside the chat model: POST /v1/audio/speech
                                 (--tts-precision q8, --tts-kv-format nvfp4, --tts-tokenizer, --tts-model-id)
+      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One's image prefilter, and /v1/embeddings
+                                of images and short texts (model fg-clip2)
       --wemm-artifact <.vi>     WeMM-Embedding (import-wemm): POST /v1/embeddings for text, images and audio,
-                                and System One's prefilters
+                                and System One's prefilters (images: when FG-CLIP 2 is not loaded); see also
+                                serve-wemm
                                 (--wemm-model-id; --wemm-max-image-tokens, default 1024)
       --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
@@ -312,6 +323,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-dspine2") => weights::import_dspine2(a),
         Some("vision-check") => vision_check::run(a),
         Some("vision-requant") => vision_requant::run(a),
+        Some("import-fgclip2") => weights::import_fgclip2(a),
+        Some("clip-check") => clip::run(a),
         Some("import-wemm") => weights::import_wemm(a),
         Some("wemm-check") => wemm::run(a),
         Some("import-qwen3-vl-reranker") => weights::import_qwen3_vl_reranker(a),
@@ -319,6 +332,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("generate") => generate::run(a),
         Some("asr") => asr::run(a),
         Some("tts") => tts::run(a),
+        Some("serve-wemm") => serve_wemm::run(a),
         Some("serve-asr") => serve_asr::run(a),
         Some("serve") => serve::run(a),
         Some("prompt-debug") => prompt_debug::run(a),
