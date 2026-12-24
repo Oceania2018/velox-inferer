@@ -8,6 +8,7 @@ mod clip;
 mod vision_check;
 mod vision_requant;
 mod drafter;
+mod flexglue;
 mod generate;
 mod profile;
 mod prompt_debug;
@@ -126,6 +127,11 @@ COMMANDS:
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
                           fgclip2 component (serve --clip-artifact)
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
+  import-flexglue         FlexGlue release weights re-saved as float32 safetensors -> a standalone .vi with
+                          the flexglue component (serve --flexglue-artifact)
+      --dir <dir> --output <.vi> [--layers <n>] (matcher layers kept; default 6)
+  flexglue-check          FlexGlue against dumped PyTorch tensors, and a timing
+      --artifact <.vi> --ref <dir>
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
   vision-check            Qwen3.5 vision tower: per-op vs fused FP8 (VELOX_VISION_FP8) on --images <dir>
   vision-requant          Re-encode a model artifact's vision matrices from an mmproj BF16 GGUF
@@ -330,6 +336,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("vision-check") => vision_check::run(a),
         Some("vision-requant") => vision_requant::run(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
+        Some("import-flexglue") => weights::import_flexglue(a),
+        Some("flexglue-check") => flexglue::run(a),
         Some("clip-check") => clip::run(a),
         Some("import-wemm") => weights::import_wemm(a),
         Some("wemm-check") => wemm::run(a),
