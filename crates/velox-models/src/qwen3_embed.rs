@@ -275,6 +275,11 @@ impl<B: Backend> Qwen3Embed<B> {
         !self.parked.is_empty()
     }
 
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self, b: &B) -> u64 {
+        self.parked.iter().map(|&i| 4 * b.len(&self.parents[i]) as u64).sum()
+    }
+
     /// Moves the weight matrices in device memory to pinned system RAM the device can read
     /// ([`Backend::alloc_host`]) and frees their device memory; returns the bytes freed. The first
     /// call copies them out; later ones reuse the copies [`Self::unpark`] kept. A parked model

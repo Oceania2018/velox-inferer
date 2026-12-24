@@ -5,6 +5,8 @@ pub mod elastic;
 pub mod experts;
 pub mod ggml_extra;
 pub mod fgclip2;
+pub mod flexglue;
+mod parking;
 pub mod qwen3_5;
 pub mod qwen3_asr;
 pub mod qwen3_embed;
