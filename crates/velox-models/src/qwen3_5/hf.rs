@@ -1675,7 +1675,7 @@ mod tests;
 
 pub use dspine::{import_dspine, DSpineQuant};
 pub use dspine2::import_dspine2;
-pub use wemm::{import_wemm, WemmFfn, WemmLang};
+pub use wemm::{import_wemm, WemmFfn};
 pub use qwen3_vl_rerank::{import_qwen3_vl_reranker, RerankQuant};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16

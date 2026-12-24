@@ -127,9 +127,9 @@ COMMANDS:
       --artifact <.vi> [--ref <dir with ref.json>] [--min-cos 0.995] [--bench N --bench-side 256]
   import-wemm             WeMM-Embedding checkpoint (HF) -> a standalone .vi with the wemm and vision
                           components (and the audio tower's tensors)
-      --dir <dir> --output <.vi> [--ffn fp8|fp8-a8|bf16] [--lang bf16|fp8|fp8-attn|fp8-gdn] [--name <id>]
-      --ffn: the FP8 FFN tensors, codes kept with a bf16 scale (fp8, default) or decoded to bf16
-      --lang: the BF16 attention and GDN matrices, kept (bf16, default) or re-encoded as FP8 rows (lossy)
+      --dir <dir> --output <.vi> [--ffn fp8|fp8-a8|bf16] [--name <id>]
+      attention and GDN matrices become FP8 rows (lossy); --ffn: FP8 FFN codes with FP8 activations
+      (fp8-a8, default) or BF16 ones (fp8), or decoded to bf16
   wemm-check              WeMM-Embedding against a reference (scripts/wemm_reference.py)
       --artifact <.vi> --ref <ref.json> [--min-cos 0.999] [--only text|image|audio] [--bench true] [--profile-ops true]
   import-qwen3-vl-reranker  Qwen3-VL-Reranker checkpoint (HF, BF16 safetensors) -> a standalone .vi with
