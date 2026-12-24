@@ -579,6 +579,8 @@ struct Core<B: Backend> {
     special: SpecialTokens,
     /// Rows of one scoring pass: the longest window `score_plan` hands `score_windows`.
     score_cap: usize,
+    /// Rows of one Qwen4 scoring pass: it runs in the prefill workspace, not `score_cap`'s.
+    score_pass_max: usize,
     /// Decoder layers of a System One scoring pass (see [`systemone_layers`]); `None`: all.
     score_layers: Option<usize>,
     /// What `GET /metrics` reports of memory and the cache tiers, published by the worker.
@@ -1676,6 +1678,7 @@ where
         let sw = model.score_workspace(&b, pass_rows / SCORE_WINDOW, SCORE_WINDOW)?;
         // What `Qwen35Text::score_windows` takes per pass, so per window.
         let score_cap = (sw.max_seqs() * SCORE_WINDOW).min(ws.max_tokens());
+        let score_pass_max = ws.max_tokens();
         let model_layers = model.cfg.layers.len();
         // Qwen4 has no early exit (the prod default is Qwen3.8-27B's): every layer.
         let score_layers = systemone_layers().filter(|&n| n < model_layers && model.cfg.qwen4.is_none());
@@ -1788,6 +1791,7 @@ where
             cfg,
             special,
             score_cap,
+            score_pass_max,
             score_layers,
             gauges: Gauges::default(),
             slots,
@@ -5664,7 +5668,7 @@ impl<B: Backend> Core<B> {
                         .cfg
                         .qwen4
                         .is_some()
-                        .then(|| merged_windows(self.score_cap, longest, &per_question))
+                        .then(|| merged_windows(self.score_pass_max, longest, &per_question))
                         .flatten();
                     if let Some(per_pass) = together {
                         // A job per pass, all from the shared prefix, so other requests' steps
