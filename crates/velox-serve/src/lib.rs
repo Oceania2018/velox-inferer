@@ -441,9 +441,6 @@ pub struct CoarseOutcome {
     /// Per query: its tokens (with the end token), and whether it was cut to the model's length.
     pub query_tokens: Vec<usize>,
     pub query_truncated: Vec<bool>,
-    /// Unit embedding of each image and of each query, in order; the two share one space.
-    pub image_features: Vec<Vec<f32>>,
-    pub query_features: Vec<Vec<f32>>,
     /// Decoding and preprocessing the images, and the model's device time (queue included).
     pub decode_ms: f64,
     pub model_ms: f64,
@@ -492,16 +489,17 @@ impl TextStage0 {
 
 /// The request-level prefilter over text score questions (see `Server::score_prefilter`).
 struct ScorePrefilterRun {
-    /// `None`: no embedding model on this server, every question judged.
+    /// `None`: no text reranker nor embedding model on this server, every question judged.
     coarse: Option<ScoreCoarse>,
 }
 
 struct ScoreCoarse {
-    /// (question, cosine with the query, rank), most similar first.
+    /// (question, score, rank), best first: the text reranker's P(yes), or the cosine with the
+    /// query.
     ranked: Vec<(String, f32, usize)>,
     judged: usize,
-    query_tokens: usize,
-    query_truncated: bool,
+    /// What the response's `prefilter` says about the model that ranked.
+    info: Value,
 }
 
 /// A prefiltered rank question's coarse stage (see `Server::rank_prefilter`).
@@ -734,9 +732,6 @@ struct Request {
 }
 
 const MAX_BODY: usize = 256 << 20;
-/// Images one `/v1/image-embeddings` request may carry, so chat steps keep running between calls.
-const MAX_EMBED_IMAGES: usize = 64;
-const IMAGE_EMBED_MODEL: &str = "fg-clip2";
 /// Items, images, encoded bytes per image and instruction bytes of one multimodal
 /// `/v1/embeddings` request.
 const MAX_MM_ITEMS: usize = 256;
@@ -1086,10 +1081,6 @@ impl Server {
         }
     }
 
-    fn has_fg_clip(&self) -> bool {
-        self.engine.relevance() && !self.engine.coarse_is_multimodal()
-    }
-
     fn can_embed_text(&self) -> bool {
         self.engine.embedder().is_some() || self.engine.multimodal().is_some()
     }
@@ -1168,7 +1159,7 @@ impl Server {
 
     /// Whether `/v1/embeddings` is served: for text, images, or both.
     fn embeds(&self) -> bool {
-        self.engine.embedder().is_some() || self.engine.relevance() || self.engine.multimodal().is_some()
+        self.engine.embedder().is_some() || self.engine.multimodal().is_some()
     }
 
     fn metrics(&self) -> String {
@@ -1585,7 +1576,7 @@ impl Server {
                 }
             }
         }
-        // The request-level prefilter: every ranked score question's coarse cosine and rank.
+        // The request-level prefilter: every ranked score question's coarse score and rank.
         let mut request_prefilter = Value::Null;
         if let Some(sp) = &score_pre {
             match &sp.coarse {
@@ -1596,8 +1587,9 @@ impl Server {
                             a["coarse"] = json!({"score": (f64::from(*cosine) * 1e4).round() / 1e4, "rank": rank});
                         }
                     }
-                    request_prefilter = json!({"judged": c.judged, "candidates": c.ranked.len(),
-                                               "query_tokens": c.query_tokens, "query_truncated": c.query_truncated});
+                    request_prefilter = c.info.clone();
+                    request_prefilter["judged"] = c.judged.into();
+                    request_prefilter["candidates"] = c.ranked.len().into();
                 }
             }
         }
@@ -2577,11 +2569,11 @@ impl Server {
         Ok(out)
     }
 
-    /// The request-level `prefilter` (see [`systemone::Request::prefilter`]): the text embedding
-    /// model ranks the request's text score questions (their instructions) against the query, in
-    /// one call; the `top_k` most similar (cosine at least `min_score`) stay, the others answer
-    /// `{"type": "score", "skipped": "prefilter"}` and leave `req`. Without an embedding model every
-    /// question stays (the response says so).
+    /// The request-level `prefilter` (see [`systemone::Request::prefilter`]): the text reranker,
+    /// else the embedding model, ranks the request's text score questions (their instructions)
+    /// against the query, in one call; the `top_k` best (P(yes), or cosine, at least `min_score`)
+    /// stay, the others answer `{"type": "score", "skipped": "prefilter"}` and leave `req`. Without
+    /// either model every question stays (the response says so).
     fn score_prefilter(
         &self,
         req: &mut systemone::Request,
@@ -2592,22 +2584,36 @@ impl Server {
         if asks.is_empty() {
             return Err(ApiError::invalid("prefilter: the request has no score questions to rank"));
         }
-        if !self.can_embed_text() {
+        let (scores, info): (Vec<f32>, Value) = if let Some(model) = self.engine.text_reranker() {
+            let group = RerankGroup {
+                instruction: &p.instruction,
+                query: &p.query,
+                docs: asks.iter().map(|&i| RerankInput::Text(req.questions[i].instructions.as_str())).collect(),
+            };
+            let mut o = self.engine.text_rerank(std::slice::from_ref(&group))?;
+            if o.scores.len() != 1 || o.scores[0].len() != asks.len() {
+                return Err(ApiError::internal("prefilter: reranker scores do not match the request"));
+            }
+            (o.scores.remove(0), json!({"model": model, "score": "probability", "tokens": o.tokens}))
+        } else if self.can_embed_text() {
+            let mut texts = vec![(Some(p.instruction.clone()), p.query.clone())];
+            texts.extend(asks.iter().map(|&i| (None, req.questions[i].instructions.clone())));
+            let e = self.embed_retrieval(&texts)?;
+            if e.embeddings.len() != texts.len() {
+                return Err(ApiError::internal("prefilter: embeddings do not match the request"));
+            }
+            let qv = &e.embeddings[0];
+            let cosines = (1..texts.len())
+                .map(|k| e.embeddings[k].iter().zip(qv).map(|(a, b)| a * b).sum())
+                .collect();
+            let info = json!({"score": "cosine", "query_tokens": e.tokens[0], "query_truncated": e.truncated[0]});
+            (cosines, info)
+        } else {
             return Ok(Some(ScorePrefilterRun { coarse: None }));
-        }
-        let mut texts = vec![(Some(p.instruction.clone()), p.query.clone())];
-        texts.extend(asks.iter().map(|&i| (None, req.questions[i].instructions.clone())));
-        let e = self.embed_retrieval(&texts)?;
-        if e.embeddings.len() != texts.len() {
-            return Err(ApiError::internal("prefilter: embeddings do not match the request"));
-        }
-        let qv = &e.embeddings[0];
-        let cosines: Vec<f32> = (1..texts.len())
-            .map(|k| e.embeddings[k].iter().zip(qv).map(|(a, b)| a * b).sum())
-            .collect();
-        let (order, picked) = systemone::top_k_above(&cosines, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
+        };
+        let (order, picked) = systemone::top_k_above(&scores, p.top_k, |x| p.min_score.is_none_or(|m| x >= m));
         let ranked: Vec<(String, f32, usize)> =
-            order.iter().enumerate().map(|(r, &k)| (req.questions[asks[k]].name.clone(), cosines[k], r)).collect();
+            order.iter().enumerate().map(|(r, &k)| (req.questions[asks[k]].name.clone(), scores[k], r)).collect();
         let mut drop = Vec::new();
         for (k, &i) in asks.iter().enumerate() {
             if !picked.contains(&k) {
@@ -2622,8 +2628,7 @@ impl Server {
             coarse: Some(ScoreCoarse {
                 ranked,
                 judged: picked.len(),
-                query_tokens: e.tokens[0],
-                query_truncated: e.truncated[0],
+                info,
             }),
         }))
     }
@@ -2797,124 +2802,6 @@ impl Server {
         Ok((o.tokens, pairs))
     }
 
-    /// `/v1/embeddings` with the image-text model: the unit embedding of each item of `input`, an
-    /// image (JPEG / PNG) or a string (its text tower, lowercased; over its length it is a 400
-    /// unless `truncate`). Images and texts share one space, so cosine compares either with
-    /// either; the text embedding model's space is a different one. At most [`MAX_EMBED_IMAGES`]
-    /// items. `max_num_patches` (64..=4096, default 256) caps each image's 16x16 patches;
-    /// `model`, when given, must be [`IMAGE_EMBED_MODEL`].
-    fn image_text_embeddings(&self, req: &Value, input: &[Value]) -> Result<Value, ApiError> {
-        if !self.has_fg_clip() {
-            return Err(match req.get("model").and_then(Value::as_str) {
-                Some(IMAGE_EMBED_MODEL) => ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model '{IMAGE_EMBED_MODEL}' is not loaded on this server"),
-                },
-                _ => ApiError::invalid("no image-text model is loaded: input must be text"),
-            });
-        }
-        if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
-            if m.as_str() != Some(IMAGE_EMBED_MODEL) {
-                return Err(ApiError {
-                    status: 404,
-                    kind: "invalid_request_error",
-                    code: "model_not_found",
-                    message: format!("model {m} not found (image embeddings: '{IMAGE_EMBED_MODEL}')"),
-                });
-            }
-        }
-        if input.is_empty() || input.len() > MAX_EMBED_IMAGES {
-            return Err(ApiError::invalid(format!("input must hold 1 to {MAX_EMBED_IMAGES} items")));
-        }
-        let truncate = match req.get("truncate") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ApiError::invalid("truncate must be a boolean")),
-        };
-        let max_patches = match req.get("max_num_patches") {
-            None | Some(Value::Null) => 256,
-            Some(v) => v
-                .as_u64()
-                .filter(|n| (64..=4096).contains(n))
-                .ok_or_else(|| ApiError::invalid("max_num_patches must be an integer in [64, 4096]"))?
-                as usize,
-        };
-        let base64 = match req.get("encoding_format").and_then(Value::as_str) {
-            None | Some("float") => false,
-            Some("base64") => true,
-            Some(other) => return Err(ApiError::invalid(format!("encoding_format must be float or base64, got '{other}'"))),
-        };
-        if req.get("dimensions").is_some_and(|d| !d.is_null()) {
-            return Err(ApiError::invalid("dimensions does not apply to image embeddings"));
-        }
-        let (mut urls, mut texts) = (Vec::new(), Vec::new());
-        // Per item: whether it is an image; each kind keeps its order.
-        let mut kinds = Vec::with_capacity(input.len());
-        for (i, item) in input.iter().enumerate() {
-            match (item.as_str(), item.pointer("/image_url/url").and_then(Value::as_str)) {
-                (Some(t), _) if !t.is_empty() => texts.push(t),
-                (None, Some(u)) => urls.push(u),
-                _ => {
-                    return Err(ApiError::invalid(format!(
-                        "input[{i}]: every item must be a non-empty string or an image_url object"
-                    )))
-                }
-            }
-            kinds.push(!item.is_string());
-        }
-        let parts = systemone::parse_images(&json!({ "images": urls }))?;
-        let bytes = parts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                systemone::image_bytes(p, &[], &[])
-                    .ok_or_else(|| ApiError::invalid(format!("image {i} of input: not readable as image data")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
-        let out = self.engine.relevance_coarse(&texts, &refs, max_patches)?;
-        if out.image_features.len() != refs.len() || out.query_features.len() != texts.len() {
-            return Err(ApiError::internal("embeddings do not match the request"));
-        }
-        if !truncate && out.query_truncated.contains(&true) {
-            return Err(ApiError::invalid("a text is longer than the image-text model reads; set truncate: true"));
-        }
-        if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
-            eprintln!(
-                "[embeddings] {} images, {} texts: decode {:.1} ms, model {:.1} ms",
-                refs.len(),
-                texts.len(),
-                out.decode_ms,
-                out.model_ms
-            );
-        }
-        let (mut images, mut queries) = (out.image_features.iter(), out.query_features.iter());
-        let data: Vec<Value> = kinds
-            .iter()
-            .filter_map(|&image| if image { images.next() } else { queries.next() })
-            .enumerate()
-            .map(|(i, v)| {
-                let embedding = if base64 {
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    Value::String(systemone::base64_encode(&bytes))
-                } else {
-                    json!(v)
-                };
-                json!({"object": "embedding", "index": i, "embedding": embedding})
-            })
-            .collect();
-        let tokens: usize = out.query_tokens.iter().sum();
-        self.prompt_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
-        Ok(json!({
-            "object": "list",
-            "data": data,
-            "model": IMAGE_EMBED_MODEL,
-            "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
-        }))
-    }
-
     /// `/v1/embeddings` with the multimodal model: each item of `input` (a string, or
     /// `{"type": "image_url", "image_url": {"url": <base64 data URL>}}`; one or an array) gets a
     /// unit embedding in one shared space. Extensions: `instruction` (the task, put before every
@@ -3080,9 +2967,8 @@ impl Server {
     /// ids or an array of those; `encoding_format` `float` (default) or `base64` (little-endian
     /// f32); `dimensions` keeps the first N values, renormalized (Qwen3-Embedding is trained for
     /// that). Extension: `truncate: true` cuts inputs over the model's length instead of a 400.
-    /// With an image-text model, `input` may hold images (`{"type": "image_url",
-    /// "image_url": {"url": <base64 data URL>}}`), or `model` may name it, see
-    /// [`Self::image_text_embeddings`].
+    /// With the multimodal model, `input` may hold images and audio too, see
+    /// [`Self::multimodal_embeddings`].
     /// Runs on the engine worker between chat steps; takes no lane.
     fn embeddings(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
         let t_req = Instant::now();
@@ -3106,9 +2992,9 @@ impl Server {
         let req: Value =
             serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
         let is_image = |v: &Value| v.get("type").and_then(Value::as_str) == Some("image_url");
-        let named = req.get("model").and_then(Value::as_str) == Some(IMAGE_EMBED_MODEL);
-        // The multimodal model answers requests naming it, and unnamed ones that no other loaded
-        // model takes (the response's `model` says which answered).
+        // The multimodal model answers requests naming it and unnamed ones (texts go to the text
+        // embedding model when that is loaded), so unnamed texts and images share one space
+        // whatever else is loaded. FG-CLIP 2 only orders System One's images.
         if let Some(info) = self.engine.multimodal() {
             let has_image = match req.get("input") {
                 Some(Value::Array(a)) => a.iter().any(is_image),
@@ -3117,17 +3003,11 @@ impl Server {
             };
             let wanted = match req.get("model").filter(|m| !m.is_null()) {
                 Some(m) => m.as_str() == Some(info.id),
-                None if has_image => !self.has_fg_clip(),
-                None => self.engine.embedder().is_none(),
+                None => has_image || self.engine.embedder().is_none(),
             };
             if wanted {
                 return self.multimodal_embeddings(&req, info);
             }
-        }
-        match req.get("input") {
-            Some(Value::Array(a)) if named || a.iter().any(is_image) => return self.image_text_embeddings(&req, a),
-            Some(v) if named || is_image(v) => return self.image_text_embeddings(&req, std::slice::from_ref(v)),
-            _ => {}
         }
         if self.engine.embedder().is_none() {
             if let (Some(mm), Some(m)) = (self.engine.multimodal(), req.get("model").filter(|m| !m.is_null())) {
@@ -3142,7 +3022,7 @@ impl Server {
         let id = self
             .engine
             .embedder()
-            .ok_or_else(|| ApiError::invalid("no text embedding model is loaded: input must be images"))?
+            .ok_or_else(|| ApiError::invalid("no embedding model is loaded"))?
             .to_string();
         if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
             if m.as_str() != Some(id.as_str()) {

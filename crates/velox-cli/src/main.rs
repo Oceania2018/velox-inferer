@@ -224,8 +224,7 @@ COMMANDS:
                                 (runs on the engine worker, between chat forward calls)
       --tts-model-dir <dir>     Qwen3-TTS CustomVoice beside the chat model: POST /v1/audio/speech
                                 (--tts-precision q8, --tts-kv-format nvfp4, --tts-tokenizer, --tts-model-id)
-      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One's image prefilter, and /v1/embeddings
-                                of images and short texts (model fg-clip2)
+      --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One's image prefilter
       --wemm-artifact <.vi>     WeMM-Embedding (import-wemm): POST /v1/embeddings for text, images and audio,
                                 and System One's prefilters (images: when FG-CLIP 2 is not loaded); see also
                                 serve-wemm
