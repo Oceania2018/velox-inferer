@@ -345,7 +345,7 @@ where
                 t3.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            Some(velox_engine::Clip { model, tokenizer })
+            Some(velox_engine::Clip::new(model, tokenizer))
         }
         None => None,
     };
@@ -381,7 +381,7 @@ where
         Some(p) => {
             let t6 = Instant::now();
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
-            let mut model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
             if model.vision.is_some() {
                 return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
             }
@@ -394,16 +394,28 @@ where
                 t6.elapsed().as_secs_f64(),
                 in_use(&b)
             );
-            // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
-            // below (attention pool) leaves room for it to come back.
-            if velox_engine::side_park_idle().is_some() {
-                model.park(&b)?;
-            }
             Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
     };
-    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank };
+    // --flexglue-artifact: FlexGlue (velox import-flexglue) for /v1/image-match. "none" or empty:
+    // not loaded.
+    let matcher = match a.get("flexglue-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let t = Instant::now();
+            let fa = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let model = velox_models::flexglue::FlexGlue::load(&b, &fa)?;
+            eprintln!(
+                "flexglue loaded ({:.2} GB) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                t.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(velox_engine::Matcher::new(model, "flexglue".into()))
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank, matcher };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
@@ -413,7 +425,7 @@ where
 pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -> Result<velox_engine::Multimodal<B>> {
     let t = Instant::now();
     let art = Artifact::open(path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
-    let mut model = velox_models::wemm::Wemm::load(b, &art)?;
+    let model = velox_models::wemm::Wemm::load(b, &art)?;
     let tokenizer = velox_frontend::wemm::WemmTokenizer::from_artifact(&art)?;
     let id = a
         .get(&format!("{prefix}model-id"))
@@ -427,10 +439,6 @@ pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -
         t.elapsed().as_secs_f64(),
         in_use(b)
     );
-    // On demand: it waits in system RAM, so the memory sizing of a chat model leaves room for it.
-    if velox_engine::side_park_idle().is_some() {
-        model.park(b, false)?;
-    }
     let cap = a.parse(&format!("{prefix}max-image-tokens"), 1024usize)?;
     Ok(velox_engine::Multimodal::new(model, tokenizer, id, cap)?)
 }
@@ -551,6 +559,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         "rerank-artifact",
         "text-rerank-artifact",
         "wemm-artifact",
+        "flexglue-artifact",
         "asr-gguf",
     ]
     .iter()

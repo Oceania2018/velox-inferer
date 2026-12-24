@@ -26,6 +26,7 @@ use velox_core::{
 
 pub mod portable;
 mod dspine2;
+mod flexglue;
 pub use dspine2::table as dspine2_table;
 mod timing;
 
@@ -3744,6 +3745,10 @@ impl Backend for CudaBackend {
             Err(Error::Unsupported(_)) => dspine2::run(op),
             r => r,
         })
+    }
+
+    fn flexglue(&self, op: velox_core::flexglue::FlexOp<'_, CudaBuffer>) -> Result<()> {
+        self.timed(op.name(), || flexglue::run(op))
     }
 
     fn prev_gate(

@@ -321,6 +321,15 @@ pub trait ChatEngine: Send + Sync {
     ) -> Result<EmbedOutcome, ApiError> {
         Err(ApiError::not_implemented("no multimodal embedding model loaded"))
     }
+    /// The name of the image matching model, when one is loaded ([`Self::match_images`]).
+    fn matcher(&self) -> Option<&str> {
+        None
+    }
+    /// Points that show the same spot in both images of each pair (indexes into `images`, encoded
+    /// files), at most `max_points` per pair.
+    fn match_images(&self, _images: &[&[u8]], _pairs: &[(usize, usize)], _max_points: usize) -> Result<MatchOutcome, ApiError> {
+        Err(ApiError::not_implemented("no image matching model loaded"))
+    }
     /// Tokens one input may have at most (0 without an embedding model).
     fn embed_max_tokens(&self) -> usize {
         0
@@ -394,6 +403,18 @@ pub enum MultimodalInput<'a> {
     Image(&'a [u8]),
     /// A WAV file.
     Audio(&'a [u8]),
+}
+
+/// [`ChatEngine::match_images`]'s answer.
+#[derive(Clone, Debug, Default)]
+pub struct MatchOutcome {
+    /// Width and height of each image.
+    pub sizes: Vec<(usize, usize)>,
+    /// Per pair, matches `[x0, y0, x1, y1]` in pixels of its first and second image.
+    pub points: Vec<Vec<[f32; 4]>>,
+    pub decode_ms: f64,
+    /// The model's time, queue included.
+    pub model_ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -741,6 +762,10 @@ const MAX_MM_IMAGE_BYTES: usize = 20 << 20;
 const MAX_MM_CLIPS: usize = 16;
 const MAX_MM_AUDIO_BYTES: usize = 24 << 20;
 const MAX_MM_INSTRUCTION: usize = 4000;
+/// Images and pairs of one `/v1/image-match` request, and points per pair (its default too).
+const MAX_MATCH_IMAGES: usize = 64;
+const MAX_MATCH_PAIRS: usize = 256;
+const MAX_MATCH_POINTS: usize = 1500;
 
 fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>> {
     let mut line = String::new();
@@ -1028,6 +1053,17 @@ impl Server {
                 r
             }
             ("POST", "/v1/embeddings") if self.embeds() => self.embeddings(w, &req.body),
+            ("POST", "/v1/image-match") if self.engine.matcher().is_some() => {
+                let t = Instant::now();
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                match self.image_match(&req.body) {
+                    Ok(v) => respond_json(w, 200, &v),
+                    Err(e) => {
+                        self.count_error(&e, t);
+                        respond_json(w, e.status, &e.body())
+                    }
+                }
+            }
             ("POST", "/v1/systemone") if self.engine.scores() => {
                 let r = self.systemone(w, &req.content_type, &req.body);
                 let _ = w.flush();
@@ -1069,6 +1105,9 @@ impl Server {
             }
             (_, "/v1/systemone") if self.engine.scores() => {
                 respond_json(w, 405, &json!({"error": "method not allowed"}))
+            }
+            (_, "/v1/image-match") if self.engine.matcher().is_some() => {
+                respond_json(w, 405, &ApiError::invalid("method not allowed").body())
             }
             (_, "/v1/embeddings") if self.embeds() => {
                 respond_json(w, 405, &ApiError::invalid("method not allowed").body())
@@ -2800,6 +2839,61 @@ impl Server {
             req.questions.remove(i);
         }
         Ok((o.tokens, pairs))
+    }
+
+    /// `POST /v1/image-match`: `images` (base64 or data URLs), `pairs` of indexes into them and
+    /// `max_points` per pair (default and cap [`MAX_MATCH_POINTS`]). Answers each pair's matching
+    /// points as `[x0, y0, x1, y1]` in pixels. They are candidates: a geometric check (how many
+    /// agree on one fundamental matrix) tells whether two photos show the same place.
+    fn image_match(&self, body: &[u8]) -> Result<Value, ApiError> {
+        let req: Value =
+            serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
+        let n = req["images"].as_array().map_or(0, Vec::len);
+        if n == 0 || n > MAX_MATCH_IMAGES {
+            return Err(ApiError::invalid(format!("images must hold 1 to {MAX_MATCH_IMAGES} base64 images")));
+        }
+        let pairs: Vec<(usize, usize)> = req["pairs"]
+            .as_array()
+            .filter(|p| (1..=MAX_MATCH_PAIRS).contains(&p.len()))
+            .and_then(|p| {
+                p.iter()
+                    .map(|x| {
+                        let at = |k: usize| x[k].as_u64().map(|v| v as usize).filter(|&v| v < n);
+                        (x.as_array()?.len() == 2).then_some((at(0)?, at(1)?))
+                    })
+                    .collect()
+            })
+            .ok_or_else(|| ApiError::invalid(format!("pairs must hold 1 to {MAX_MATCH_PAIRS} [i, j] indexes into images")))?;
+        let max_points = match req.get("max_points").filter(|v| !v.is_null()) {
+            None => MAX_MATCH_POINTS,
+            Some(v) => v
+                .as_u64()
+                .map(|v| v as usize)
+                .filter(|v| (1..=MAX_MATCH_POINTS).contains(v))
+                .ok_or_else(|| ApiError::invalid(format!("max_points must be an integer in [1, {MAX_MATCH_POINTS}]")))?,
+        };
+        let parts = systemone::parse_images(&req)?;
+        let images = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                systemone::image_bytes(p, &[], &[])
+                    .ok_or_else(|| ApiError::invalid(format!("images[{i}]: not readable as image data")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bytes: Vec<&[u8]> = images.iter().map(|b| &b[..]).collect();
+        let out = self.engine.match_images(&bytes, &pairs, max_points)?;
+        let cents = |v: f32| (f64::from(v) * 100.0).round() / 100.0;
+        Ok(json!({
+            "object": "list",
+            "model": self.engine.matcher(),
+            "images": out.sizes.iter().map(|(w, h)| json!({"width": w, "height": h})).collect::<Vec<_>>(),
+            "data": pairs.iter().zip(&out.points).map(|(&(i, j), points)| json!({
+                "pair": [i, j],
+                "points": points.iter().map(|p| p.map(cents)).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "timing": {"decode_ms": cents(out.decode_ms as f32), "model_ms": cents(out.model_ms as f32)},
+        }))
     }
 
     /// `/v1/embeddings` with the multimodal model: each item of `input` (a string, or

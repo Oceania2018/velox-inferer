@@ -9,6 +9,7 @@ pub mod backend;
 pub mod check;
 pub mod dspine2;
 pub mod error;
+pub mod flexglue;
 pub mod format;
 pub mod ggml;
 pub mod kv;

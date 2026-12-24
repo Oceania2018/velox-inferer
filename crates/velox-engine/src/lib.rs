@@ -13,6 +13,7 @@
 
 mod disk;
 mod embed;
+mod matching;
 mod prompt;
 mod sampling;
 mod slots;
@@ -27,7 +28,7 @@ use spec::{DFlashDrafter, DSpine2Drafter, Drafter, MtpDrafter};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,12 +48,14 @@ use velox_models::qwen3_5::{
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS,
 };
 use velox_serve::{
-    MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
+    MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
     RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
 use embed::WemmCall;
+use matching::MatchCall;
+pub use matching::Matcher;
 
 pub use embed::{EmbedEngine, Multimodal};
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
@@ -286,6 +289,10 @@ struct Lanes<B: Backend> {
     share: KvShare<B>,
     /// The chunk sets those caches draw from, created at startup (paged caches only).
     pool: Option<Arc<KvPool<B>>>,
+    /// Bytes the expert slots hold of parked side models' memory (see [`Core::settle_room`]).
+    lent_experts: usize,
+    /// The spare bytes [`Core::settle_room`] last fitted the loans to.
+    settled_for: usize,
 }
 
 /// Device checkpoint storage kept for reuse across lanes.
@@ -493,8 +500,16 @@ pub struct QwenEngine<B: Backend> {
 /// stage): FG-CLIP 2 and its tokenizer. It runs on the engine worker between forward calls, in
 /// the chat model's workspace memory.
 pub struct Clip<B: Backend> {
-    pub model: FgClip2<B>,
-    pub tokenizer: ClipTokenizer,
+    /// Written only to park it, by the worker.
+    model: RwLock<FgClip2<B>>,
+    tokenizer: ClipTokenizer,
+    last_use: Mutex<Instant>,
+}
+
+impl<B: Backend> Clip<B> {
+    pub fn new(model: FgClip2<B>, tokenizer: ClipTokenizer) -> Self {
+        Self { model: RwLock::new(model), tokenizer, last_use: Mutex::new(Instant::now()) }
+    }
 }
 
 /// A reranker served next to the chat model (System One rank and each_image noul judging):
@@ -515,13 +530,29 @@ impl<B: Backend> Reranker<B> {
     }
 }
 
-/// `VELOX_SIDE_PARK_IDLE_S` (default 900, 15 minutes; 0: off): side models that may wait in
-/// system RAM (the rerankers, the text embedding model, the in-process ASR) start there and come to device memory on their
-/// first use; after this many seconds without use they go back, freeing their device memory.
+/// `VELOX_SIDE_PARK_IDLE_S` (default 900, 15 minutes; 0: never): how long a side model (every
+/// model but the chat model and its drafter) stays in device memory unused. All of them start
+/// there, so the chat model's memory is sized with every one resident; then an unused one moves
+/// to system RAM, the chat model borrows its room ([`Core::settle_room`]), and its next request
+/// brings it back.
 pub fn side_park_idle() -> Option<Duration> {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let s = *N.get_or_init(|| env_count_or("VELOX_SIDE_PARK_IDLE_S", 900) as u64);
     (s > 0).then(|| Duration::from_secs(s))
+}
+
+/// Logs a side model's return to device memory; whether it came. One that did not still runs,
+/// reading its weights from system RAM.
+pub(crate) fn back(id: &str, since: Instant, r: Result<u64, CoreError>) -> bool {
+    match &r {
+        Ok(n) => eprintln!(
+            "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
+            *n as f64 / 1e9,
+            since.elapsed().as_secs_f64() * 1e3
+        ),
+        Err(e) => eprintln!("[side] {id} stays in system RAM: {e}"),
+    }
+    r.is_ok()
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -533,6 +564,8 @@ pub struct SideModels<B: Backend> {
     /// text score questions that ask for `"judge": "rerank"`.
     pub text_rerank: Option<Reranker<B>>,
     pub wemm: Option<Multimodal<B>>,
+    /// Matches before / after photos (`/v1/image-match`).
+    pub matcher: Option<Matcher<B>>,
 }
 
 /// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
@@ -572,6 +605,7 @@ struct Core<B: Backend> {
     dspine2: bool,
     clip: Option<Clip<B>>,
     wemm: Option<Multimodal<B>>,
+    matcher: Option<Matcher<B>>,
     rerank: Option<Reranker<B>>,
     text_rerank: Option<Reranker<B>>,
     fe: Frontend,
@@ -875,6 +909,7 @@ enum Msg {
     Slot(SlotCall),
     Clip(ClipCall),
     Wemm(WemmCall),
+    Match(MatchCall),
     Rerank(RerankCall),
 }
 
@@ -1615,7 +1650,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let side = SideModels { clip: None, wemm: None, rerank: None, text_rerank: None };
+        let side = SideModels { clip: None, wemm: None, rerank: None, text_rerank: None, matcher: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
@@ -1630,7 +1665,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, wemm, rerank, text_rerank } = side;
+        let SideModels { clip, wemm, rerank, text_rerank, matcher } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting (DSpine2 captures its own taps).
         let mtp_rows = dflash.is_none() && cfg.dspine2.is_none();
@@ -1836,6 +1871,8 @@ where
             spare: Vec::new(),
             share: KvShare::default(),
             pool: None,
+            lent_experts: 0,
+            settled_for: 0,
         };
         let slots = SlotBoard {
             status: Mutex::new(SlotStatus {
@@ -1854,6 +1891,7 @@ where
             dspine2: dsp2.is_some(),
             clip,
             wemm,
+            matcher,
             rerank,
             text_rerank,
             fe,
@@ -1892,6 +1930,16 @@ where
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
         });
+        {
+            let queue = Arc::downgrade(&queue);
+            velox_core::parked::set_waker(Some(Arc::new(move || {
+                if let Some(q) = queue.upgrade() {
+                    // Through the lock, so the worker is either before its check or asleep.
+                    drop(q.jobs.lock());
+                    q.cv.notify_all();
+                }
+            })));
+        }
         let worker = {
             let (core, queue) = (Arc::clone(&core), Arc::clone(&queue));
             std::thread::Builder::new()
@@ -2281,71 +2329,173 @@ impl<B: Backend> Core<B> {
     }
 
     /// Embeds a [`ClipCall`]'s text and images and answers it.
-    fn run_clip(&self, c: ClipCall) {
+    fn run_clip(&self, c: ClipCall, room: bool) {
         let r = match &self.clip {
             None => Err(CoreError::Unsupported("no image-text model loaded".into())),
-            Some(clip) => c
-                .ids
-                .iter()
-                .map(|ids| clip.model.encode_text(&self.b, ids))
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|t| {
-                    let refs: Vec<&ClipPatches> = c.images.iter().collect();
-                    Ok((t, clip.model.encode_images(&self.b, &refs)?))
-                }),
+            Some(clip) => {
+                *clip.last_use.lock().expect("clip lock") = Instant::now();
+                let mut model = clip.model.write().expect("clip lock");
+                if model.is_parked() && room {
+                    back("fgclip2", Instant::now(), model.unpark(&self.b));
+                }
+                c.ids
+                    .iter()
+                    .map(|ids| model.encode_text(&self.b, ids))
+                    .collect::<Result<Vec<_>, _>>()
+                    .and_then(|t| {
+                        let refs: Vec<&ClipPatches> = c.images.iter().collect();
+                        Ok((t, model.encode_images(&self.b, &refs)?))
+                    })
+            }
         };
         let _ = c.reply.send(r);
     }
 
-    /// Parks the rerankers and the embedding model unused for [`side_park_idle`]; the next time a
+    /// Parks the side models of this thread unused for [`side_park_idle`]; the next time a
     /// resident one would be, if any.
     fn park_idle_side(&self) -> Option<Instant> {
         let idle = side_park_idle()?;
+        let now = Instant::now();
         let mut next: Option<Instant> = None;
+        let mut at = |due: Instant| next = Some(next.map_or(due, |n| n.min(due)));
+        let parked = |id: &str, r: Result<u64, CoreError>| match r {
+            Ok(n) => eprintln!(
+                "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                idle.as_secs(),
+                n as f64 / 1e9
+            ),
+            Err(e) => eprintln!("[side] {id}: park failed: {e}"),
+        };
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
             let due = *r.last_use.lock().expect("reranker lock") + idle;
             let mut m = r.model.lock().expect("reranker lock");
-            if m.is_parked() {
-            } else if Instant::now() >= due {
-                match m.park(&self.b) {
-                    Ok(n) => eprintln!(
-                        "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
-                        r.id,
-                        idle.as_secs(),
-                        n as f64 / 1e9
-                    ),
-                    Err(e) => eprintln!("[side] {}: park failed: {e}", r.id),
-                }
-            } else {
-                next = Some(next.map_or(due, |n: Instant| n.min(due)));
+            match (m.is_parked(), now >= due) {
+                (true, _) => {}
+                (false, true) => parked(&r.id, m.park(&self.b)),
+                (false, false) => at(due),
+            }
+        }
+        if let Some(c) = &self.clip {
+            let due = *c.last_use.lock().expect("clip lock") + idle;
+            let mut m = c.model.write().expect("clip lock");
+            match (m.is_parked(), now >= due) {
+                (true, _) => {}
+                (false, true) => parked("fgclip2", m.park(&self.b)),
+                (false, false) => at(due),
+            }
+        }
+        if let Some(c) = &self.matcher {
+            let due = *c.last_use.lock().expect("matcher lock") + idle;
+            let mut m = c.model.lock().expect("matcher lock");
+            match (m.is_parked(), now >= due) {
+                (true, _) => {}
+                (false, true) => parked(&c.id, m.park(&self.b)),
+                (false, false) => at(due),
             }
         }
         if let Some(due) = self.wemm.as_ref().and_then(|w| w.park_idle(&self.b, idle, false)) {
-            next = Some(next.map_or(due, |n: Instant| n.min(due)));
+            at(due);
         }
         next
     }
 
+    /// Fits what the chat model borrows of parked side models' device memory to what is spare
+    /// now ([`velox_core::parked`]): expert slots (a MoE model) first, attention pool sets with
+    /// the rest. What a returning model needs comes out of free sets (idle lanes give theirs
+    /// back, their conversations resume from the context store), then the coldest experts; sets
+    /// of running requests stay.
+    fn settle_room(&self, st: &mut Lanes<B>, active: &[Active<B>]) {
+        let set = st.pool.as_ref().map_or(0, |p| p.per_set() * self.b.vm_chunk_len() * 4);
+        let sets_held = |st: &Lanes<B>| st.pool.as_ref().map_or(0, |p| p.extra());
+        let spare = velox_core::parked::spare() as usize;
+        // Nothing parked or claimed since the last look, unless a loan is still to be collected.
+        if spare == st.settled_for && !velox_core::parked::overdrawn() {
+            return;
+        }
+        st.settled_for = spare;
+        let before = (st.lent_experts, sets_held(st));
+        let report = |e: CoreError| eprintln!("[side] borrowed memory: {e}");
+        if before.0 + before.1 * set > spare {
+            let keep = spare.saturating_sub(st.lent_experts) / set.max(1);
+            if let Some(pool) = st.pool.clone() {
+                loop {
+                    let held = pool.resize_extra(&self.b, keep).unwrap_or_else(|e| {
+                        report(e);
+                        pool.extra()
+                    });
+                    if held <= keep {
+                        break;
+                    }
+                    let Some(j) = (0..st.lanes.len())
+                        .filter(|&j| active.iter().all(|a| a.lane != j) && st.lanes[j].session.kv_private_sets() > 1)
+                        .min_by_key(|&j| st.lanes[j].last_used)
+                    else {
+                        break;
+                    };
+                    if let Err(e) = self.release_lane(st, j) {
+                        report(e);
+                        break;
+                    }
+                }
+            }
+            let left = spare.saturating_sub(sets_held(st) * set);
+            if st.lent_experts > left {
+                match self.model.set_extra_expert_bytes(&self.b, &mut st.ws, left) {
+                    Ok(n) => st.lent_experts = n,
+                    Err(e) => report(e),
+                }
+            }
+        } else {
+            match self.model.set_extra_expert_bytes(&self.b, &mut st.ws, spare - before.1 * set) {
+                Ok(n) => st.lent_experts = n,
+                Err(e) => report(e),
+            }
+            if let Some(pool) = &st.pool {
+                let full = st.lanes.len() * st.lanes[0].session.kv_set_equiv(self.cfg.capacity);
+                let room = (spare.saturating_sub(st.lent_experts) / set.max(1)).min(full.saturating_sub(pool.sets() - pool.extra()));
+                if room > pool.extra() {
+                    if let Err(e) = pool.resize_extra(&self.b, room) {
+                        report(e);
+                    }
+                }
+            }
+        }
+        let now = (st.lent_experts, sets_held(st));
+        velox_core::parked::set_borrowed((now.0 + now.1 * set) as u64);
+        if now != before {
+            let gb = |x: usize| x as f64 / 1e9;
+            eprintln!(
+                "[side] the chat model borrows {:.2} GB (expert slots {:.2}, {} attention sets {:.2}) of {:.2} spare",
+                gb(now.0 + now.1 * set),
+                gb(now.0),
+                now.1,
+                gb(now.1 * set),
+                gb(spare)
+            );
+        }
+    }
+
+    /// Room for a parked side model of this thread to come back into (`need` bytes; 0: it is
+    /// resident), held until dropped. `None` when running requests keep too much of it: the model
+    /// then reads its weights from system RAM this time.
+    fn room_for(&self, st: &mut Lanes<B>, active: &[Active<B>], need: u64) -> Option<velox_core::parked::Claim> {
+        let claim = velox_core::parked::claim(need);
+        if velox_core::parked::overdrawn() {
+            self.settle_room(st, active);
+        }
+        claim.wait(Duration::ZERO).then_some(claim)
+    }
+
     /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
     /// reranker's vision activations map over.
-    fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
+    fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk], room: bool) {
         let model = if c.text { &self.text_rerank } else { &self.rerank };
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
                 let mut m = rr.model.lock().expect("reranker lock");
-                if m.is_parked() {
-                    let t = Instant::now();
-                    match m.unpark(&self.b) {
-                        Ok(n) => eprintln!(
-                            "[side] {} back in device memory ({:.2} GB) in {:.1} ms",
-                            rr.id,
-                            n as f64 / 1e9,
-                            t.elapsed().as_secs_f64() * 1e3
-                        ),
-                        // Still runs, reading its weights from system RAM.
-                        Err(e) => eprintln!("[side] {} stays in system RAM: {e}", rr.id),
-                    }
+                if m.is_parked() && room {
+                    back(&rr.id, Instant::now(), m.unpark(&self.b));
                 }
                 *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
@@ -2519,24 +2669,28 @@ impl<B: Backend> Core<B> {
         }
         if let Some(c) = &self.clip {
             let t = Instant::now();
-            c.model.reserve(b, ws.scratch_chunks())?;
-            let side = c.model.cfg.pos_side;
+            let model = c.model.read().expect("clip lock");
+            model.reserve(b, ws.scratch_chunks())?;
+            let side = model.cfg.pos_side;
             let p = ClipPatches {
-                data: vec![0u8; side * side * c.model.cfg.patch_features()],
+                data: vec![0u8; side * side * model.cfg.patch_features()],
                 gh: side,
                 gw: side,
             };
-            c.model.encode_images(b, &[&p, &p])?;
-            let (ids, _, _) = c.tokenizer.encode("warm-up", c.model.cfg.text_len)?;
-            c.model.encode_text(b, &ids)?;
+            model.encode_images(b, &[&p, &p])?;
+            let (ids, _, _) = c.tokenizer.encode("warm-up", model.cfg.text_len)?;
+            model.encode_text(b, &ids)?;
             eprintln!(
                 "warm-up: fgclip2 ({:.0} MB of weights) in {:.1} ms",
-                c.model.bytes as f64 / 1e6,
+                model.bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
         if let Some(w) = &self.wemm {
-            w.warm_up(b, ws.scratch_chunks(), false)?;
+            w.warm_up(b, ws.scratch_chunks())?;
+        }
+        if let Some(m) = &self.matcher {
+            m.warm_up(b, ws.scratch_chunks())?;
         }
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
             let mut m = r.model.lock().expect("reranker lock");
@@ -2583,10 +2737,6 @@ impl<B: Backend> Core<B> {
                 m.host_bytes as f64 / 1e6,
                 t.elapsed().as_secs_f64() * 1e3
             );
-            if side_park_idle().is_some() {
-                let n = m.park(b)?;
-                eprintln!("[side] {} waits in system RAM until used ({:.2} GB of device memory free)", r.id, n as f64 / 1e9);
-            }
         }
         b.synchronize()?;
         for lane in lanes.iter_mut() {
@@ -3034,6 +3184,7 @@ impl<B: Backend> Core<B> {
         let mut active: Vec<Active<B>> = Vec::new();
         let mut clip_calls: Vec<ClipCall> = Vec::new();
         let mut wemm_calls: Vec<WemmCall> = Vec::new();
+        let mut match_calls: Vec<MatchCall> = Vec::new();
         let mut rerank_calls: Vec<RerankCall> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
@@ -3044,7 +3195,10 @@ impl<B: Backend> Core<B> {
         let mut calls: Vec<SlotCall> = Vec::new();
         let mut outbox = SlotOutbox::new();
         let mut board: Option<Vec<SlotHold>> = None;
-        let idle = |q: &mut VecDeque<Msg>| q.is_empty() && !queue.stop.load(Ordering::SeqCst);
+        // Woken too when a side model on another thread (ASR) wants its memory back.
+        let idle = |q: &mut VecDeque<Msg>| {
+            q.is_empty() && !queue.stop.load(Ordering::SeqCst) && !velox_core::parked::overdrawn()
+        };
         let mut mem_logged = Instant::now();
         let mut published: Option<Instant> = None;
         // Drafter context pages kept ready: a new conversation's captures save two windows, so
@@ -3066,6 +3220,9 @@ impl<B: Backend> Core<B> {
                 self.publish(&st);
             }
             st.store.feed(&self.b, &st.lanes[0].session, draft);
+            if velox_core::parked::overdrawn() {
+                self.settle_room(&mut st, &active);
+            }
             settle_slots(&mut slots, &active, &mut outbox);
             // New requests; while idle, pin context-store storage between them.
             loop {
@@ -3078,6 +3235,7 @@ impl<B: Backend> Core<B> {
                             Msg::Slot(c) => calls.push(c),
                             Msg::Clip(c) => clip_calls.push(c),
                             Msg::Wemm(c) => wemm_calls.push(c),
+                            Msg::Match(c) => match_calls.push(c),
                             Msg::Rerank(c) => rerank_calls.push(c),
                         }
                     }
@@ -3085,15 +3243,30 @@ impl<B: Backend> Core<B> {
                     // Between forward calls, with the queue released: a coarse stage is a few
                     // tens of milliseconds and its caller is waiting on it.
                     for c in clip_calls.drain(..) {
-                        self.run_clip(c);
+                        let need = self.clip.as_ref().map_or(0, |m| m.model.read().expect("clip lock").parked_bytes());
+                        let room = self.room_for(&mut st, &active, need);
+                        self.run_clip(c, room.is_some());
                     }
                     for c in wemm_calls.drain(..) {
                         if let Some(w) = &self.wemm {
-                            w.run(&self.b, c, st.ws.scratch_chunks());
+                            let room = self.room_for(&mut st, &active, w.parked_bytes(&c));
+                            w.run(&self.b, c, st.ws.scratch_chunks(), room.is_some());
                         }
                     }
                     for c in rerank_calls.drain(..) {
-                        self.run_rerank(c, st.ws.scratch_chunks());
+                        let model = if c.text { &self.text_rerank } else { &self.rerank };
+                        let need = model
+                            .as_ref()
+                            .map_or(0, |r| r.model.lock().expect("reranker lock").parked_bytes(&self.b));
+                        let room = self.room_for(&mut st, &active, need);
+                        self.run_rerank(c, st.ws.scratch_chunks(), room.is_some());
+                    }
+                    for c in match_calls.drain(..) {
+                        if let Some(m) = &self.matcher {
+                            let need = m.model.lock().expect("matcher lock").parked_bytes();
+                            let room = self.room_for(&mut st, &active, need);
+                            m.run(&self.b, c, st.ws.scratch_chunks(), room.is_some());
+                        }
                     }
                     break;
                 }
@@ -3115,15 +3288,17 @@ impl<B: Backend> Core<B> {
                     self.publish(&st);
                     self.publish_slots(&slots, &active, waiting.len(), &mut board);
                     send_slot_answers(&mut outbox);
-                    let q = queue.jobs.lock().expect("queue lock");
                     // Woken for the next hold expiry too, so a lapsed hold is released (and
                     // reported) on time while no request comes, and for the window image cache's
                     // next lapse, so an idle server frees it.
                     let lapse = self.window_images.lock().expect("window image cache lock").sweep();
-                    let next = [slots.next_deadline(), lapse, self.park_idle_side()]
+                    let parks = self.park_idle_side();
+                    self.settle_room(&mut st, &active);
+                    let next = [slots.next_deadline(), lapse, parks]
                         .into_iter()
                         .flatten()
                         .min();
+                    let q = queue.jobs.lock().expect("queue lock");
                     match next {
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
@@ -6368,17 +6543,20 @@ where
         let Some(clip) = self.core.clip.as_ref() else {
             return self.multimodal_coarse(queries, images, max_patches);
         };
+        let (text_len, patch) = {
+            let m = clip.model.read().expect("clip lock");
+            (m.cfg.text_len, m.cfg.patch)
+        };
         let t0 = Instant::now();
         let mut ids = Vec::with_capacity(queries.len());
         let (mut used, mut truncated) = (Vec::new(), Vec::new());
         for q in queries {
-            let (i, u, t) = clip.tokenizer.encode(q, clip.model.cfg.text_len).map_err(core)?;
+            let (i, u, t) = clip.tokenizer.encode(q, text_len).map_err(core)?;
             ids.push(i);
             used.push(u);
             truncated.push(t);
         }
         // Decode and preprocess on several threads (a 256x256 JPEG is ~1 ms).
-        let patch = clip.model.cfg.patch;
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(1, 16)
@@ -6427,9 +6605,10 @@ where
             .recv()
             .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
             .map_err(core)?;
+        let model = clip.model.read().expect("clip lock");
         let logits = texts
             .iter()
-            .map(|text| feats.iter().map(|f| clip.model.logit(f, text)).collect())
+            .map(|text| feats.iter().map(|f| model.logit(f, text)).collect())
             .collect();
         Ok(CoarseOutcome {
             logits,
@@ -6462,6 +6641,27 @@ where
                 .lock()
                 .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
                 .push_back(Msg::Wemm(call));
+            self.queue.cv.notify_one();
+            Ok(())
+        })
+    }
+
+    fn matcher(&self) -> Option<&str> {
+        self.core.matcher.as_ref().map(|m| m.id.as_str())
+    }
+
+    fn match_images(&self, images: &[&[u8]], pairs: &[(usize, usize)], max_points: usize) -> Result<MatchOutcome, ApiError> {
+        let m = self
+            .core
+            .matcher
+            .as_ref()
+            .ok_or_else(|| ApiError::not_implemented("no image matching model loaded"))?;
+        m.match_images(images, pairs, max_points, &|call| {
+            self.queue
+                .jobs
+                .lock()
+                .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+                .push_back(Msg::Match(call));
             self.queue.cv.notify_one();
             Ok(())
         })
