@@ -352,7 +352,8 @@ pub fn import_flexglue(a: &Args) -> Result<ExitCode> {
             .filter(|n| (1..=9).contains(n))
             .ok_or_else(|| Error::Config(format!("--layers must be 1 to 9, got '{v}'")))?,
     };
-    let r = velox_models::qwen3_5::hf::import_flexglue(dir, layers, output, &mut |line| eprintln!("[import] {line}"))?;
+    let fp8 = velox_models::qwen3_5::hf::FlexGlueFp8::parse(a.get("fp8").unwrap_or("matcher"))?;
+    let r = velox_models::qwen3_5::hf::import_flexglue(dir, layers, fp8, output, &mut |line| eprintln!("[import] {line}"))?;
     println!(
         "wrote {} ({:.2} GB; {} objects, {} bindings); structure ok",
         output.display(),
