@@ -1610,6 +1610,70 @@ fn embeddings_go_to_the_multimodal_model() {
     assert_eq!(post(json!({"input": [[1, 2]]})).0, 400);
 }
 
+/// FG-CLIP ([`NoReranker`]) and the multimodal model together.
+struct ClipAndMultimodal(NoReranker);
+
+impl ChatEngine for ClipAndMultimodal {
+    fn architecture(&self) -> &str {
+        "ClipAndMultimodal"
+    }
+
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        self.0.generate(req, emit)
+    }
+
+    fn scores(&self) -> bool {
+        true
+    }
+
+    fn score(&self, queries: &[ScoreQuery<'_>]) -> Result<Vec<ScoreOutcome>, ApiError> {
+        self.0.score(queries)
+    }
+
+    fn relevance(&self) -> bool {
+        true
+    }
+
+    fn relevance_coarse(&self, queries: &[&str], images: &[&[u8]], n: usize) -> Result<CoarseOutcome, ApiError> {
+        self.0.relevance_coarse(queries, images, n)
+    }
+
+    fn multimodal(&self) -> Option<MultimodalInfo<'_>> {
+        OnlyMultimodal.multimodal().map(|m| MultimodalInfo { id: "toy-mm", ..m })
+    }
+
+    fn embed_multimodal(
+        &self,
+        inputs: &[MultimodalInput<'_>],
+        instruction: &str,
+        max_image_tokens: usize,
+        truncate: bool,
+    ) -> Result<EmbedOutcome, ApiError> {
+        OnlyMultimodal.embed_multimodal(inputs, instruction, max_image_tokens, truncate)
+    }
+}
+
+#[test]
+fn with_both_models_fgclip_orders_images_and_the_multimodal_one_judges_texts() {
+    let _serial = SEEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = start(Box::new(ClipAndMultimodal(NoReranker(Reranking { calls }, 0))));
+    let ask = |b: Value| -> Value {
+        let (s, out) = http(port, "POST", "/v1/systemone", &b.to_string());
+        assert_eq!(s, 200, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    // FG-CLIP's logits are no cosines: they must not reach the multimodal model's calibration.
+    let images: Vec<String> = (0..40).map(|i| format!("iVBORw0KGgo{i:03}A=")).collect();
+    let v = ask(json!({"state": "photos", "images": images, "questions": {"q":
+        {"type": "noul", "instructions": "a dog", "each_image": true, "judge": "rerank"}}}));
+    assert_eq!(v["answers"]["q"]["pipeline"]["mode"], "clip27", "{v}");
+    let v = ask(json!({"state": "a leak", "questions": {"q":
+        {"type": "score", "instructions": "a leak", "criteria": ["no", "yes"], "judge": "rerank"}}}));
+    assert_eq!(v["usage"]["output_tokens"], 1, "{v}");
+    assert_eq!(v["answers"]["q"]["judge"], "rerank", "{v}");
+}
+
 #[test]
 fn pipeline_anchor_opts_an_image_question_into_the_chat_model_route() {
     let port = start(Box::new(OnlyMultimodal));
