@@ -323,7 +323,6 @@ where
     // before its compose file is updated must still start: warn and go on without them.
     for (flag, model) in [
         ("embed-artifact", "Qwen3-Embedding"),
-        ("text-rerank-artifact", "Qwen3-Reranker"),
     ] {
         if a.get(flag).is_some_and(|p| !is_none_path(p)) {
             eprintln!(
@@ -376,7 +375,35 @@ where
         }
         None => None,
     };
-    let side = velox_engine::SideModels { clip, wemm, rerank };
+    // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), the judge of System
+    // One's text score questions that ask for "rerank". "none" or empty: none.
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let t6 = Instant::now();
+            let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let mut model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            if model.vision.is_some() {
+                return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
+            }
+            let tokenizer = velox_frontend::rerank::RerankTokenizer::from_artifact(&ra)?;
+            let id = ra.name().map(String::from).unwrap_or_else(|| "text-reranker".into());
+            eprintln!(
+                "{id} loaded ({:.2} GB on the device, {:.2} GB in system RAM) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                model.host_bytes as f64 / 1e9,
+                t6.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
+            // below (attention pool) leaves room for it to come back.
+            if velox_engine::side_park_idle().is_some() {
+                model.park(&b)?;
+            }
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
@@ -522,6 +549,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         "draft-artifact",
         "clip-artifact",
         "rerank-artifact",
+        "text-rerank-artifact",
         "wemm-artifact",
         "asr-gguf",
     ]

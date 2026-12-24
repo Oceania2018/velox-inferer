@@ -529,12 +529,17 @@ pub struct SideModels<B: Backend> {
     /// Orders images for System One and embeds them for `/v1/embeddings` (before `wemm` does).
     pub clip: Option<Clip<B>>,
     pub rerank: Option<Reranker<B>>,
+    /// The text-only reranker (Qwen3-Reranker, `--text-rerank-artifact`): judges System One's
+    /// text score questions that ask for `"judge": "rerank"`.
+    pub text_rerank: Option<Reranker<B>>,
     pub wemm: Option<Multimodal<B>>,
 }
 
 /// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
 /// into `images`, each distinct image once, so the model encodes it once).
 struct RerankCall {
+    /// The text reranker's pairs (else the VL reranker's).
+    text: bool,
     pairs: Vec<(Vec<u32>, Vec<usize>)>,
     images: Arc<Vec<ImagePatches>>,
     reply: mpsc::Sender<Result<Vec<f32>, CoreError>>,
@@ -568,6 +573,7 @@ struct Core<B: Backend> {
     clip: Option<Clip<B>>,
     wemm: Option<Multimodal<B>>,
     rerank: Option<Reranker<B>>,
+    text_rerank: Option<Reranker<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -1523,7 +1529,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let side = SideModels { clip: None, wemm: None, rerank: None };
+        let side = SideModels { clip: None, wemm: None, rerank: None, text_rerank: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
@@ -1538,7 +1544,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, wemm, rerank } = side;
+        let SideModels { clip, wemm, rerank, text_rerank } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting (DSpine2 captures its own taps).
         let mtp_rows = dflash.is_none() && cfg.dspine2.is_none();
@@ -1762,6 +1768,7 @@ where
             clip,
             wemm,
             rerank,
+            text_rerank,
             fe,
             cfg,
             special,
@@ -2207,7 +2214,7 @@ impl<B: Backend> Core<B> {
     fn park_idle_side(&self) -> Option<Instant> {
         let idle = side_park_idle()?;
         let mut next: Option<Instant> = None;
-        if let Some(r) = &self.rerank {
+        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
             let due = *r.last_use.lock().expect("reranker lock") + idle;
             let mut m = r.model.lock().expect("reranker lock");
             if m.is_parked() {
@@ -2234,7 +2241,8 @@ impl<B: Backend> Core<B> {
     /// Scores a [`RerankCall`]'s pairs and answers it. `shared`: the chat workspace's chunks the
     /// reranker's vision activations map over.
     fn run_rerank(&self, c: RerankCall, shared: &[B::Chunk]) {
-        let r = match &self.rerank {
+        let model = if c.text { &self.text_rerank } else { &self.rerank };
+        let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
                 let mut m = rr.model.lock().expect("reranker lock");
@@ -2442,7 +2450,7 @@ impl<B: Backend> Core<B> {
         if let Some(w) = &self.wemm {
             w.warm_up(b, ws.scratch_chunks(), false)?;
         }
-        if let Some(r) = &self.rerank {
+        for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
             let mut m = r.model.lock().expect("reranker lock");
             if m.is_parked() {
                 m.unpark(b)?;
@@ -5898,12 +5906,9 @@ where
     B::Buffer: Send + Sync,
     B::Chunk: Send + Sync,
 {
-    /// [`ChatEngine::rerank`] on the VL reranker.
-    fn rerank_on(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
-        let r = self
-            .core
-            .rerank
-            .as_ref()
+    /// [`ChatEngine::rerank`] on the VL reranker, or (`text`) on the text reranker.
+    fn rerank_on(&self, text: bool, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        let r = if text { self.core.text_rerank.as_ref() } else { self.core.rerank.as_ref() }
             .ok_or_else(|| ApiError::not_implemented("no reranker loaded"))?;
 
         let t0 = Instant::now();
@@ -5990,7 +5995,7 @@ where
                 .jobs
                 .lock()
                 .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
-                .push_back(Msg::Rerank(RerankCall { pairs: call, images: patches.clone(), reply: tx }));
+                .push_back(Msg::Rerank(RerankCall { text, pairs: call, images: patches.clone(), reply: tx }));
             self.queue.cv.notify_one();
             scores.extend(
                 rx.recv()
@@ -6383,7 +6388,15 @@ where
     }
 
     fn rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
-        self.rerank_on(groups)
+        self.rerank_on(false, groups)
+    }
+
+    fn text_reranker(&self) -> Option<&str> {
+        self.core.text_rerank.as_ref().map(|r| r.id.as_str())
+    }
+
+    fn text_rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
+        self.rerank_on(true, groups)
     }
 
     fn load(&self) -> Option<EngineLoad> {

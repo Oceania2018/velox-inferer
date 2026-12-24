@@ -13,7 +13,7 @@ measurements taken then.
 
 ## The side models (2026-12-24)
 
-Two models can order images and texts before the chat model judges them:
+Beside the chat model, any of these can be loaded:
 
 - FG-CLIP 2 (`--clip-artifact`) orders images. The FG-CLIP sections below describe it as it runs.
 - WeMM-Embedding (`--wemm-artifact`) orders texts, and images when FG-CLIP 2 is not loaded: it then
@@ -23,10 +23,12 @@ Two models can order images and texts before the chat model judges them:
   is calibrated from its anchors with `VELOX_WEMM_ANCHOR_SLOPE` (default 80; see "The anchored
   route with WeMM").
 
-With FG-CLIP 2 alone there is no text prefilter (every candidate is judged), and `"judge":
-"rerank"` on a text question is answered by the chat model. WeMM in a process of its own
-(`velox serve-wemm`) serves `/v1/embeddings` only: System One does not call it. Qwen3-Embedding and
-the text reranker (Qwen3-Reranker) are gone; where the text below says the embedding model, WeMM
+- The text reranker (Qwen3-Reranker, `--text-rerank-artifact`) judges text `score` questions that
+  ask for `"judge": "rerank"`, before WeMM does (see "Text score questions on the text reranker").
+
+Without WeMM there is no text prefilter (every candidate is judged); without the text reranker too,
+`"judge": "rerank"` on a text question is answered by the chat model. WeMM in a process of its own
+(`velox serve-wemm`) serves `/v1/embeddings` only: System One does not call it. Qwen3-Embedding is gone; where the text below says the embedding model, WeMM
 embeds. The thresholds and measurements for texts were taken with the old models and have not been
 refitted.
 
