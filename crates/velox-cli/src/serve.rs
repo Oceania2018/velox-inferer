@@ -322,9 +322,7 @@ where
     // The models WeMM replaced. Older compose files still pass their paths, and a node that rebuilds
     // before its compose file is updated must still start: warn and go on without them.
     for (flag, model) in [
-        ("clip-artifact", "FG-CLIP 2"),
         ("embed-artifact", "Qwen3-Embedding"),
-        ("text-rerank-artifact", "Qwen3-Reranker"),
     ] {
         if a.get(flag).is_some_and(|p| !is_none_path(p)) {
             eprintln!(
@@ -332,33 +330,29 @@ where
             );
         }
     }
+    // --clip-artifact: FG-CLIP 2 (velox import-fgclip2) for System One
+    // prefilter and image embeddings.
+    // "none" or empty: no image-text model (compose passes the flag unconditionally).
+    let clip = match a.get("clip-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let t3 = Instant::now();
+            let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let model = velox_models::fgclip2::FgClip2::load(&b, &ca)?;
+            let tokenizer = velox_frontend::clip::ClipTokenizer::from_artifact(&ca)?;
+            eprintln!(
+                "fgclip2 loaded ({:.2} GB) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                t3.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(velox_engine::Clip { model, tokenizer })
+        }
+        None => None,
+    };
     // --wemm-artifact: WeMM-Embedding (velox import-wemm) for /v1/embeddings, text and images.
     // "none" or empty: not loaded.
     let wemm = match a.get("wemm-artifact").filter(|p| !is_none_path(p)) {
-        Some(p) => {
-            let t = Instant::now();
-            let wa = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
-            let mut model = velox_models::wemm::Wemm::load(&b, &wa)?;
-            let tokenizer = velox_frontend::wemm::WemmTokenizer::from_artifact(&wa)?;
-            let id = a
-                .get("wemm-model-id")
-                .map(String::from)
-                .or_else(|| wa.name().map(String::from))
-                .unwrap_or_else(|| "multimodal-embedding".into());
-            eprintln!(
-                "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used) in {:.1}s{}",
-                model.bytes as f64 / 1e9,
-                model.table_bytes as f64 / 1e9,
-                t.elapsed().as_secs_f64(),
-                in_use(&b)
-            );
-            // On demand: it waits in system RAM, so the memory sizing below leaves room for it.
-            if velox_engine::side_park_idle().is_some() {
-                model.park(&b, false)?;
-            }
-            let cap = a.parse("wemm-max-image-tokens", 1024usize)?;
-            Some(velox_engine::Multimodal::new(model, tokenizer, id, cap)?)
-        }
+        Some(p) => Some(load_wemm(&b, p, a, "wemm-")?),
         None => None,
     };
     // --rerank-artifact: Qwen3-VL-Reranker (velox import-qwen3-vl-reranker) judging System One
@@ -381,14 +375,68 @@ where
         }
         None => None,
     };
-    let side = velox_engine::SideModels { wemm, rerank };
+    // --text-rerank-artifact: Qwen3-Reranker (velox import-qwen3-reranker), the judge of System
+    // One's text score questions that ask for "rerank". "none" or empty: none.
+    let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
+        Some(p) => {
+            let t6 = Instant::now();
+            let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
+            let mut model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
+            if model.vision.is_some() {
+                return Err(Error::Config(format!("{p}: --text-rerank-artifact takes a text reranker (import-qwen3-reranker)")));
+            }
+            let tokenizer = velox_frontend::rerank::RerankTokenizer::from_artifact(&ra)?;
+            let id = ra.name().map(String::from).unwrap_or_else(|| "text-reranker".into());
+            eprintln!(
+                "{id} loaded ({:.2} GB on the device, {:.2} GB in system RAM) in {:.1}s{}",
+                model.bytes as f64 / 1e9,
+                model.host_bytes as f64 / 1e9,
+                t6.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            // On demand (VELOX_SIDE_PARK_IDLE_S): it waits in system RAM, so the memory sizing
+            // below (attention pool) leaves room for it to come back.
+            if velox_engine::side_park_idle().is_some() {
+                model.park(&b)?;
+            }
+            Some(velox_engine::Reranker::new(model, tokenizer, id))
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
 }
 
+/// WeMM-Embedding from `path`, with `--{prefix}model-id` and `--{prefix}max-image-tokens`.
+pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -> Result<velox_engine::Multimodal<B>> {
+    let t = Instant::now();
+    let art = Artifact::open(path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
+    let mut model = velox_models::wemm::Wemm::load(b, &art)?;
+    let tokenizer = velox_frontend::wemm::WemmTokenizer::from_artifact(&art)?;
+    let id = a
+        .get(&format!("{prefix}model-id"))
+        .map(String::from)
+        .or_else(|| art.name().map(String::from))
+        .unwrap_or_else(|| "multimodal-embedding".into());
+    eprintln!(
+        "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used) in {:.1}s{}",
+        model.bytes as f64 / 1e9,
+        model.table_bytes as f64 / 1e9,
+        t.elapsed().as_secs_f64(),
+        in_use(b)
+    );
+    // On demand: it waits in system RAM, so the memory sizing of a chat model leaves room for it.
+    if velox_engine::side_park_idle().is_some() {
+        model.park(b, false)?;
+    }
+    let cap = a.parse(&format!("{prefix}max-image-tokens"), 1024usize)?;
+    Ok(velox_engine::Multimodal::new(model, tokenizer, id, cap)?)
+}
+
 /// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
-fn is_none_path(p: &str) -> bool {
+pub(crate) fn is_none_path(p: &str) -> bool {
     p.is_empty() || std::path::Path::new(p).file_name().is_some_and(|n| n == "none")
 }
 
@@ -499,7 +547,9 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         "ple-artifact",
         "vision-artifact",
         "draft-artifact",
+        "clip-artifact",
         "rerank-artifact",
+        "text-rerank-artifact",
         "wemm-artifact",
         "asr-gguf",
     ]
@@ -522,7 +572,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
 }
 
 /// The last component of `path` (the whole path when it has none).
-fn file_name(path: &std::path::Path) -> String {
+pub(crate) fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
