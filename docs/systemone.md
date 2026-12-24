@@ -26,7 +26,7 @@ Beside the chat model, any of these can be loaded:
 - The text reranker (Qwen3-Reranker, `--text-rerank-artifact`) judges text `score` questions that
   ask for `"judge": "rerank"`, before WeMM does (see "Text score questions on the text reranker").
 
-The text prefilter runs on the text reranker, else on WeMM; with neither every candidate is judged; without the text reranker too,
+The text prefilter runs on the text reranker, else on WeMM; with neither, every candidate is judged and
 `"judge": "rerank"` on a text question is answered by the chat model. WeMM in a process of its own
 (`velox serve-wemm`) serves `/v1/embeddings` only: System One does not call it. Qwen3-Embedding is gone; where the text below says the embedding model, WeMM
 embeds. The thresholds and measurements for texts were taken with the old models and have not been
