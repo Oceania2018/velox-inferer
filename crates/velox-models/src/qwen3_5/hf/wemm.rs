@@ -200,7 +200,10 @@ pub fn import_wemm(
         progress(&format!("layer {}/{}", i + 1, c.layers.len()));
         let src = format!("{TEXT}layers.{i}");
         let dst = format!("{COMPONENT}/layers/{i}");
+        // The checkpoint stores the attention and GDN matrices in BF16.
+        b.requantize_fp8 = true;
         block_mixer(&mut b, &c, kind, &src, &dst)?;
+        b.requantize_fp8 = false;
         let s = |n: &str| format!("{src}.mlp.{n}_proj.weight");
         let d = |n: &str| format!("{dst}/mlp/{n}");
         if b.get(&s("gate"))?.dtype == "F8_E4M3" {
@@ -258,6 +261,7 @@ pub fn import_wemm(
         "converter": "velox import-wemm",
         "hf": { "dir": name, "architectures": v.get("architectures") },
         "ffn": format!("{ffn:?}").to_lowercase(),
+        "requantized_fp8": { "attention": true, "gdn": true },
     });
     let w = write_artifact(&st, b, components, json!({ "name": name }), provenance, out, progress)?;
     Ok(ImportReport {

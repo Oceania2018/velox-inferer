@@ -371,6 +371,9 @@ struct Builder<'a> {
     uses: Vec<Value>,
     /// Activation-divisor objects by value bits (many experts share one).
     divisors: HashMap<u32, String>,
+    /// While set, [`Self::stacked`] re-encodes BF16 matrices of more than 64 rows as FP8 rows
+    /// (FP8 activations allowed). Lossy.
+    requantize_fp8: bool,
 }
 
 fn tensor_entry(shape: Value, format: &str, layout: &str) -> Map<String, Value> {
@@ -390,6 +393,7 @@ impl<'a> Builder<'a> {
             bindings: Map::new(),
             uses: Vec::new(),
             divisors: HashMap::new(),
+            requantize_fp8: false,
         }
     }
 
@@ -589,8 +593,59 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// [`Self::stacked`] with BF16 sources encoded as FP8 rows. `false` (nothing written) for
+    /// sources that are not all BF16 and for small matrices (the GDN's a / b projections, which
+    /// set the recurrence's decay and gain).
+    fn stacked_requantized(&mut self, id: &str, srcs: &[RowSrc], parts: &[Part]) -> Result<bool> {
+        let mut total = 0;
+        for s in srcs {
+            let t = self.get(&s.weight)?;
+            if t.dtype != "BF16" {
+                return Ok(false);
+            }
+            total += t.matrix().0;
+        }
+        if total <= 64 {
+            return Ok(false);
+        }
+        let (mut x, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+        for s in srcs {
+            let rows_total = self.get(&s.weight)?.matrix().0;
+            let (v, cols) = qwen3_embed::read_rows(self, &s.weight, 0, rows_total)?;
+            if k != 0 && cols != k {
+                return Err(Error::Config(format!("{id}: {} has {cols} columns", s.weight)));
+            }
+            k = cols;
+            let rows: Vec<u64> = match &s.sel {
+                Sel::All => (0..rows_total).collect(),
+                Sel::Range(a, b) => (*a..*b).collect(),
+                Sel::Perm(p) => p.iter().map(|&r| u64::from(r)).collect(),
+            };
+            let cols = cols as usize;
+            for &r in &rows {
+                let at = r as usize * cols;
+                let row = v.get(at..at + cols);
+                let row = row.ok_or_else(|| Error::Config(format!("{id}: row {r} past {}", s.weight)))?;
+                x.extend_from_slice(row);
+            }
+            n += rows.len() as u64;
+        }
+        let oid = self.push(
+            format!("hf/{id}"),
+            tensor_entry(json!([n, k]), "fp8_e4m3fn_row_bf16", "row_scale_v1"),
+            vec![Piece::Data(qwen3_embed::encode_fp8_rows(&x, n as usize, k as usize))],
+        );
+        for &part in parts {
+            self.bind(&oid, (n, k), part, &Policy::A8);
+        }
+        Ok(true)
+    }
+
     /// Rows of BF16 or row-scaled FP8 tensors stacked into one object `id`, bound as `parts`.
     fn stacked(&mut self, id: &str, srcs: &[RowSrc], parts: &[Part]) -> Result<()> {
+        if self.requantize_fp8 && self.stacked_requantized(id, srcs, parts)? {
+            return Ok(());
+        }
         let mut fp8: Option<bool> = None;
         let mut k0: Option<u64> = None;
         let mut code_pieces = Vec::new();
