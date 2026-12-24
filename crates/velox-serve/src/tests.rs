@@ -1785,3 +1785,52 @@ fn system_one_runs_on_the_multimodal_model_alone() {
         assert!((v["answers"]["q"]["images"][0]["noul"].as_f64().unwrap() - p).abs() < 1e-9, "{v}");
     }
 }
+
+struct Matching;
+
+impl ChatEngine for Matching {
+    fn architecture(&self) -> &str {
+        "Matching"
+    }
+
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+        Err(ApiError::not_implemented("matching only"))
+    }
+
+    fn matcher(&self) -> Option<&str> {
+        Some("toy-match")
+    }
+
+    fn match_images(&self, images: &[&[u8]], pairs: &[(usize, usize)], max_points: usize) -> Result<MatchOutcome, ApiError> {
+        Ok(MatchOutcome {
+            sizes: images.iter().map(|b| (b.len(), 1)).collect(),
+            points: pairs.iter().map(|&(i, j)| vec![[i as f32, 0.126, j as f32, 1.0]; max_points]).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn image_match_checks_the_request_and_answers_per_pair() {
+    let port = start(Box::new(Matching));
+    let post = |body: Value| http(port, "POST", "/v1/image-match", &body.to_string());
+    let images = json!(["data:image/jpeg;base64,AAAA", "data:image/jpeg;base64,AAAAAAAA"]);
+    let (s, out) = post(json!({"images": images, "pairs": [[0, 1], [1, 0]], "max_points": 2}));
+    assert_eq!(s, 200, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["model"], "toy-match");
+    assert_eq!(v["images"][1], json!({"width": 6, "height": 1}));
+    assert_eq!(v["data"][1], json!({"pair": [1, 0], "points": [[1.0, 0.13, 0.0, 1.0], [1.0, 0.13, 0.0, 1.0]]}));
+    for bad in [
+        json!({"pairs": [[0, 1]]}),
+        json!({"images": images}),
+        json!({"images": images, "pairs": [[0, 2]]}),
+        json!({"images": images, "pairs": [[0, 1, 1]]}),
+        json!({"images": images, "pairs": [[0, 1]], "max_points": 0}),
+    ] {
+        assert_eq!(post(bad.clone()).0, 400, "{bad}");
+    }
+    assert_eq!(http(port, "GET", "/v1/image-match", "").0, 405);
+    // No model: no route.
+    assert_eq!(http(start(Box::new(Embedding)), "POST", "/v1/image-match", "{}").0, 404);
+}

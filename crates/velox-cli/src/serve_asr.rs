@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use velox_core::{Backend, Error, Result};
@@ -316,6 +316,9 @@ fn anchor(draft: &[u32], ids: &[u32], from: usize) -> Option<usize> {
 
 #[allow(clippy::too_many_arguments)]
 /// Parks the ASR weights (see `Qwen3Asr::park`) and drops the graphs that read them.
+/// How long a request waits for the parked weights' device memory ([`velox_core::parked`]).
+const ROOM_WAIT: Duration = Duration::from_millis(500);
+
 fn park<B: Backend>(b: &B, m: &mut Qwen3Asr<B>, why: &str) {
     match m.park(b).and_then(|n| b.forget_graphs().map(|_| n)) {
         Ok(n) => eprintln!("[side] asr to system RAM {why} ({:.2} GB of device memory free)", n as f64 / 1e9),
@@ -337,9 +340,8 @@ fn engine<B: Backend>(
     b.bind_thread()?;
     let t0 = Instant::now();
     let mut m = Qwen3Asr::load(b, text, mmproj)?;
-    // VELOX_SIDE_PARK_IDLE_S: the weights wait in system RAM (parked once warmed up, before the
-    // chat model sizes its memory) and come back on the first request; idle that long, they go
-    // back.
+    // VELOX_SIDE_PARK_IDLE_S: resident from the start, so the chat model sizes its memory beside
+    // them; idle that long, the weights go to system RAM until the next request.
     let park_idle = velox_engine::side_park_idle();
     let mut last_use = Instant::now();
     let mut bw = BatchWorkspace::new(b, &m)?;
@@ -439,7 +441,14 @@ fn engine<B: Backend>(
             last_use = Instant::now();
             if m.is_parked() && serving {
                 let t = Instant::now();
-                match m.unpark(b).and_then(|n| b.forget_graphs().map(|_| n)) {
+                // The chat model may be using the room; it gives it back between two steps. When
+                // it cannot, this batch reads the weights from system RAM.
+                let claim = velox_core::parked::claim(m.parked_bytes(b));
+                let back = match claim.wait(ROOM_WAIT) {
+                    true => m.unpark(b),
+                    false => Err(Error::Backend("no device memory free yet".into())),
+                };
+                match back.and_then(|n| b.forget_graphs().map(|_| n)) {
                     Ok(n) => eprintln!(
                         "[side] asr back in device memory ({:.2} GB) in {:.1} ms",
                         n as f64 / 1e9,
@@ -518,9 +527,7 @@ fn engine<B: Backend>(
             if !serving && warm_left == 0 && waiting.is_empty() {
                 serving = true;
                 eprintln!("warmed up in {:.1?}", t_warm.elapsed());
-                if park_idle.is_some() {
-                    park(b, &mut m, "until used");
-                }
+                last_use = Instant::now();
                 let _ = ready.send(Ok(()));
             }
             continue;

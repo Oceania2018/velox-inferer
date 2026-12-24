@@ -186,6 +186,11 @@ impl<B: Backend> Qwen3VlRerank<B> {
         self.text.park(b)
     }
 
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self, b: &B) -> u64 {
+        self.text.parked_bytes(b)
+    }
+
     /// [`Qwen3Embed::unpark`] of the decoder.
     pub fn unpark(&mut self, b: &B) -> Result<u64> {
         self.text.unpark(b)

@@ -20,7 +20,7 @@ use velox_serve::{
     ApiError, ChatEngine, Delta, EmbedOutcome, MultimodalInfo, MultimodalInput, Outcome, MIN_IMAGE_TOKENS,
 };
 
-use crate::{core, side_park_idle};
+use crate::{back, core, side_park_idle};
 
 /// The multimodal embedding model behind `/v1/embeddings`: WeMM-Embedding, its tokenizer and name.
 /// Next to a chat model it runs on the engine worker between forward calls, its activations over
@@ -76,23 +76,19 @@ impl<B: Backend> Multimodal<B> {
         MultimodalInfo { id: &self.id, max_image_tokens: self.max_image_tokens }
     }
 
+    /// Device memory `c` will bring back ([`Self::run`]).
+    pub(crate) fn parked_bytes(&self, c: &WemmCall) -> u64 {
+        self.model.lock().expect("wemm lock").parked_bytes(c.has_audio())
+    }
+
     /// Embeds a [`WemmCall`]'s inputs and answers it. `shared`: another model's workspace chunks
     /// the activations map over (empty: they get their own memory).
-    pub(crate) fn run(&self, b: &B, c: WemmCall, shared: &[B::Chunk]) {
+    /// `room`: its device memory is free for it to come back into, if it is parked.
+    pub(crate) fn run(&self, b: &B, c: WemmCall, shared: &[B::Chunk], room: bool) {
         let mut m = self.model.lock().expect("wemm lock");
-        let audio = c.items.iter().any(|x| !x.mel.is_empty());
-        if m.is_parked() || (audio && m.is_audio_parked()) {
-            let t = Instant::now();
-            match m.unpark(b, audio) {
-                Ok(n) => eprintln!(
-                    "[side] {} back in device memory ({:.2} GB) in {:.1} ms",
-                    self.id,
-                    n as f64 / 1e9,
-                    t.elapsed().as_secs_f64() * 1e3
-                ),
-                // Still runs, reading its weights from system RAM.
-                Err(err) => eprintln!("[side] {} stays in system RAM: {err}", self.id),
-            }
+        let audio = c.has_audio();
+        if room && (m.is_parked() || (audio && m.is_audio_parked())) {
+            back(&self.id, Instant::now(), m.unpark(b, audio));
         }
         *self.last_use.lock().expect("wemm lock") = Instant::now();
         if audio {
@@ -164,9 +160,8 @@ impl<B: Backend> Multimodal<B> {
         next
     }
 
-    /// Runs the largest passes, so requests allocate nothing later; then parks the weights when
-    /// they are to wait in system RAM ([`side_park_idle`]).
-    pub(crate) fn warm_up(&self, b: &B, shared: &[B::Chunk], drop_workspace: bool) -> Result<(), CoreError> {
+    /// Runs the largest passes, so requests allocate nothing later.
+    pub(crate) fn warm_up(&self, b: &B, shared: &[B::Chunk]) -> Result<(), CoreError> {
         let mut m = self.model.lock().expect("wemm lock");
         // Audio too, once: the pass below sizes its activations.
         let audio = m.audio.is_some();
@@ -200,10 +195,9 @@ impl<B: Backend> Multimodal<B> {
             m.bytes as f64 / 1e6,
             t.elapsed().as_secs_f64() * 1e3
         );
-        if side_park_idle().is_some() {
-            let n = m.park(b, drop_workspace)?;
-            eprintln!("[side] {} waits in system RAM until used ({:.2} GB of device memory free)", self.id, n as f64 / 1e9);
-        } else {
+        // With idle parking every weight starts resident ([`side_park_idle`]); without it the
+        // rarely used audio tower waits in system RAM instead of staying for good.
+        if side_park_idle().is_none() {
             m.park_audio(b)?;
         }
         Ok(())
@@ -437,6 +431,12 @@ pub(crate) struct WemmCall {
     reply: mpsc::Sender<Result<Vec<Vec<f32>>, CoreError>>,
 }
 
+impl WemmCall {
+    fn has_audio(&self) -> bool {
+        self.items.iter().any(|x| !x.mel.is_empty())
+    }
+}
+
 /// WeMM-Embedding on its own (`velox serve-wemm`): `/v1/embeddings` without a chat model. One
 /// worker thread owns the device; requests reach it through a channel.
 pub struct EmbedEngine<B: Backend> {
@@ -460,7 +460,7 @@ where
         let worker = std::thread::Builder::new()
             .name("wemm-engine".into())
             .spawn(move || {
-                let ready = b.bind_thread().and_then(|()| model.warm_up(&b, &[], true));
+                let ready = b.bind_thread().and_then(|()| model.warm_up(&b, &[]));
                 let ok = ready.is_ok();
                 let _ = ready_tx.send(ready);
                 if ok {
@@ -490,7 +490,7 @@ fn serve_calls<B: Backend>(b: &B, model: &Multimodal<B>, rx: &mpsc::Receiver<Wem
                 Err(_) => return,
             },
         };
-        model.run(b, call, &[]);
+        model.run(b, call, &[], true);
     }
 }
 

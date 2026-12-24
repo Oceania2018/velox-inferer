@@ -20,6 +20,7 @@ use velox_core::rng::counter_uniform;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
 
+use crate::parking::Parking;
 use crate::qwen3_5::{vision_alloc_over as alloc_over, Loader, WDesc};
 
 pub(crate) const DEPTHS: [usize; 4] = [3, 3, 27, 3];
@@ -136,6 +137,7 @@ struct Ws<B: Backend> {
 
 pub struct FlexGlue<B: Backend> {
     parents: Vec<B::Buffer>,
+    parking: Parking<B>,
     params: Vec<B::Buffer>,
     down: Vec<(Lin, Norm)>,
     stages: Vec<Vec<Block>>,
@@ -184,6 +186,29 @@ fn load_ffn<B: Backend>(l: &mut Loader<'_, B>, p: &str) -> Result<Ffn> {
 }
 
 impl<B: Backend> FlexGlue<B> {
+    /// Whether the weight matrices wait in system RAM.
+    pub fn is_parked(&self) -> bool {
+        !self.parking.is_empty()
+    }
+
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self) -> u64 {
+        self.parking.bytes()
+    }
+
+    /// Moves the weight matrices to pinned system RAM; returns the device bytes freed. The model
+    /// still runs, reading them over PCIe.
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        let freed = self.parking.park(b, &mut self.parents)?;
+        b.release_unused_memory()?;
+        Ok(freed)
+    }
+
+    /// Brings them back to device memory; returns the bytes allocated.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        self.parking.unpark(b, &mut self.parents)
+    }
+
     pub fn load(b: &B, art: &Artifact) -> Result<Self> {
         let comp = art
             .components()
@@ -267,6 +292,7 @@ impl<B: Backend> FlexGlue<B> {
         let (parents, params, bytes) = loader.finish();
         Ok(FlexGlue {
             parents,
+            parking: Parking::new(),
             params,
             down,
             stages,

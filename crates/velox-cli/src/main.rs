@@ -235,6 +235,7 @@ COMMANDS:
                                 and System One's prefilters (images: when FG-CLIP 2 is not loaded); see also
                                 serve-wemm
                                 (--wemm-model-id; --wemm-max-image-tokens, default 1024)
+      --flexglue-artifact <.vi> FlexGlue (import-flexglue): POST /v1/image-match
       --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
                                 \"rerank\" per question; default VELOX_SYSTEMONE_JUDGE=chat|rerank, unset:

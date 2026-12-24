@@ -106,6 +106,10 @@ pub struct ExpertCache<B: Backend> {
     tail_out: usize,
     /// Bytes of one chunk of `slots` (0 without virtual memory).
     chunk_bytes: usize,
+    /// Slots the pool was made with: its address range holds no more.
+    made: usize,
+    /// Chunks and slots of the pool without [`Self::set_extra`]'s (fixed at its first call).
+    own: Option<(usize, usize)>,
     /// Slots [`Self::shrink`] keeps past the lendable ones, so the tail can still be lent.
     pub reserve: usize,
 }
@@ -159,6 +163,8 @@ impl<B: Backend> ExpertCache<B> {
             lent: false,
             tail_out: 0,
             chunk_bytes: vm * 4,
+            made: capacity,
+            own: None,
             reserve: 0,
         })
     }
@@ -526,6 +532,59 @@ impl<B: Backend> ExpertCache<B> {
         self.owner.truncate(keep);
         self.capacity = keep;
         Ok(freed)
+    }
+
+    /// Resizes the pool to its own slots plus those `extra` more bytes hold (0: its own again), up
+    /// to the capacity it was made with. Growing maps new chunks past the end, free slots the next
+    /// updates fill; it stops early when the device has no more. Shrinking moves the tail's hot
+    /// experts into colder slots first. Returns the extra bytes held now. Errors while tail chunks
+    /// are lent.
+    pub fn set_extra(&mut self, b: &B, extra: usize) -> Result<usize> {
+        if self.chunks.is_empty() || self.chunk_bytes == 0 || self.slot_bytes == 0 {
+            return Ok(0);
+        }
+        if self.tail_out > 0 {
+            return Err(Error::Shape("expert cache: resize with tail chunks lent".into()));
+        }
+        let (own, own_slots) = *self.own.get_or_insert((self.chunks.len(), self.capacity));
+        let most = (self.made * self.slot_bytes).div_ceil(self.chunk_bytes);
+        let want = (own + extra / self.chunk_bytes).min(most).max(own);
+        let slots = |chunks: usize| match chunks == own {
+            true => own_slots,
+            false => (chunks * self.chunk_bytes / self.slot_bytes).clamp(own_slots, self.made),
+        };
+        if want < self.chunks.len() {
+            let keep = slots(want);
+            let mut dirty = self.keep_hot_tail(b, keep)?;
+            for o in &mut self.owner[keep..] {
+                if let Some((l, e)) = o.take() {
+                    self.host_map[l][e] = UNMAPPED;
+                    dirty[l] = true;
+                }
+            }
+            for (l, d) in dirty.iter().enumerate() {
+                if *d {
+                    self.write_map(b, l)?;
+                }
+            }
+            // Nothing queued may read a chunk once it is gone.
+            b.synchronize()?;
+            while self.chunks.len() > want {
+                b.unmap_chunk(&mut self.slots, self.chunks.len() - 1)?;
+                self.chunks.pop();
+            }
+            self.owner.truncate(keep);
+            self.capacity = keep;
+        } else {
+            while self.chunks.len() < want {
+                let Ok(c) = b.alloc_chunk() else { break };
+                b.map_chunk(&mut self.slots, self.chunks.len(), &c)?;
+                self.chunks.push(c);
+            }
+            self.capacity = slots(self.chunks.len());
+            self.owner.resize(self.capacity, None);
+        }
+        Ok((self.chunks.len() - own) * self.chunk_bytes)
     }
 
     /// Layer `l`'s selection counters, for `moe_route`.
