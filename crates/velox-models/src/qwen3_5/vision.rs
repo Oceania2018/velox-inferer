@@ -99,6 +99,17 @@ fn vision_fp8() -> bool {
     std::env::var("VELOX_VISION_FP8").is_ok_and(|v| v == "1")
 }
 
+/// Patches from which the chat model's tower runs fused: `VELOX_VISION_FP8_MIN_ROWS`, default 3072.
+/// Below that its GEMMs have too few row tiles to fill the GPU and the stored per-op weights are
+/// faster (RTX 5090, one 256x256 image: 7 vs 23 ms; one 768x768: 29 vs 41 ms; 16 x 256x256 = 3840
+/// rows: 38 vs 18 ms).
+fn fused_min_rows() -> usize {
+    std::env::var("VELOX_VISION_FP8_MIN_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3072)
+}
+
 struct VLayer {
     norm1: (usize, usize),
     norm2: (usize, usize),
@@ -130,6 +141,8 @@ pub struct Qwen35Vision<B: Backend> {
     layers: Vec<VLayer>,
     /// The layers' FP8 matrices when the stack runs fused (empty: per-op, as stored).
     fused: Vec<FusedLayer>,
+    /// Patches from which a batch runs on the fused stack.
+    fused_min: usize,
     merger_norm: (usize, usize),
     merger_fc1: (WDesc, usize),
     merger_fc2: (WDesc, usize),
@@ -272,12 +285,15 @@ mod copy_tests {
 
 impl<B: Backend> Qwen35Vision<B> {
     pub fn load(b: &B, art: &Artifact, text_hidden: usize) -> Result<Self> {
-        Self::load_with(b, art, text_hidden, vision_fp8())
+        Self::load_with(b, art, text_hidden, vision_fp8().then(fused_min_rows))
     }
 
-    /// [`Self::load`] with the fused FP8 stack chosen by the caller (`fp8`) instead of
-    /// `VELOX_VISION_FP8`.
-    pub fn load_with(b: &B, art: &Artifact, text_hidden: usize, fp8: bool) -> Result<Self> {
+    /// [`Self::load`] with the fused FP8 stack chosen by the caller instead of the environment:
+    /// `None` runs every batch per op on the stored weights, `Some(min)` runs batches of at least
+    /// `min` patches fused. With `Some(0)` every batch is fused and the layers' stored matrices
+    /// are not uploaded.
+    pub fn load_with(b: &B, art: &Artifact, text_hidden: usize, fused_min: Option<usize>) -> Result<Self> {
+        let always_fused = fused_min == Some(0);
         let cv = art
             .components()
             .get("vision")
@@ -304,6 +320,14 @@ impl<B: Backend> Qwen35Vision<B> {
         )?;
         let pos_table =
             l.host_param("vision/position_embedding", cfg.pos_side * cfg.pos_side * h)?;
+        let layer_lin = |l: &mut Loader<'_, B>, w: &str, bias: &str, rows: usize| {
+            if always_fused {
+                // The fused stack's own matrix: the stored one would never be read.
+                Ok((l.matrix_fp8(w)?, l.param(bias, rows)?))
+            } else {
+                lin(l, w, bias, rows)
+            }
+        };
         let mut layers = Vec::with_capacity(cfg.depth);
         for n in 0..cfg.depth {
             let p = |s: &str| format!("vision/layers/{n}/{s}");
@@ -316,20 +340,20 @@ impl<B: Backend> Qwen35Vision<B> {
                     l.param(&p("norm2_weight"), h)?,
                     l.param(&p("norm2_bias"), h)?,
                 ),
-                q: lin(&mut l, &p("attention/query"), &p("attention/query_bias"), h)?,
-                k: lin(&mut l, &p("attention/key"), &p("attention/key_bias"), h)?,
-                v: lin(&mut l, &p("attention/value"), &p("attention/value_bias"), h)?,
-                out: lin(
+                q: layer_lin(&mut l, &p("attention/query"), &p("attention/query_bias"), h)?,
+                k: layer_lin(&mut l, &p("attention/key"), &p("attention/key_bias"), h)?,
+                v: layer_lin(&mut l, &p("attention/value"), &p("attention/value_bias"), h)?,
+                out: layer_lin(
                     &mut l,
                     &p("attention/output"),
                     &p("attention/output_bias"),
                     h,
                 )?,
-                fc1: lin(&mut l, &p("mlp/fc1"), &p("mlp/fc1_bias"), i)?,
-                fc2: lin(&mut l, &p("mlp/fc2"), &p("mlp/fc2_bias"), h)?,
+                fc1: layer_lin(&mut l, &p("mlp/fc1"), &p("mlp/fc1_bias"), i)?,
+                fc2: layer_lin(&mut l, &p("mlp/fc2"), &p("mlp/fc2_bias"), h)?,
             });
         }
-        let fused = if fp8 {
+        let fused = if fused_min.is_some() {
             (0..cfg.depth)
                 .map(|n| {
                     let p = |s: &str| format!("vision/layers/{n}/{s}");
@@ -382,6 +406,7 @@ impl<B: Backend> Qwen35Vision<B> {
             patch,
             layers,
             fused,
+            fused_min: fused_min.unwrap_or(usize::MAX),
             merger_norm,
             merger_fc1,
             merger_fc2,
@@ -412,19 +437,9 @@ impl<B: Backend> Qwen35Vision<B> {
         }
     }
 
-    /// Whether `n` patches run on the fused stack: it has FP8 layers and the batch has at least
-    /// `VELOX_VISION_FP8_MIN_ROWS` patches (default 3072). Below that its GEMMs have too few row
-    /// tiles to fill the GPU and the stored per-op weights are faster (RTX 5090, one 256x256
-    /// image: 7 vs 23 ms; one 768x768: 29 vs 41 ms; 16 x 256x256 = 3840 rows: 38 vs 18 ms).
+    /// Whether `n` patches run on the fused stack.
     fn fused_for(&self, n: usize) -> bool {
-        static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let min = *MIN_ROWS.get_or_init(|| {
-            std::env::var("VELOX_VISION_FP8_MIN_ROWS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3072)
-        });
-        !self.fused.is_empty() && n >= min
+        !self.fused.is_empty() && n >= self.fused_min
     }
 
     /// The fused stack's geometry for `n` patches of `count` images.
