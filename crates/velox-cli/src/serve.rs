@@ -399,13 +399,8 @@ where
         None => None,
     };
     // --flexglue-artifact: FlexGlue (velox import-flexglue) for /v1/image-match. "none" or empty:
-    // not loaded; nor when the file is not there (compose names it on every machine, and only
-    // those that hold the weights serve it).
+    // not loaded.
     let matcher = match a.get("flexglue-artifact").filter(|p| !is_none_path(p)) {
-        Some(p) if !std::path::Path::new(p).exists() => {
-            eprintln!("flexglue: no {p}, /v1/image-match is off");
-            None
-        }
         Some(p) => {
             let t = Instant::now();
             let fa = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
