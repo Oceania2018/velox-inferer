@@ -96,12 +96,16 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
         );
         ok &= at(0.95) < 1.0;
     }
+    // Medians: the card may be shared with a server.
     let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
-        let t = Instant::now();
-        for _ in 0..10 {
+        let mut ms = Vec::new();
+        for _ in 0..60 {
+            let t = Instant::now();
             f()?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        Ok(t.elapsed().as_secs_f64() * 100.0)
+        ms.sort_by(f64::total_cmp);
+        Ok(ms[ms.len() / 2])
     };
     let d = time(&mut || model.describe(b, &inputs[0]).map(drop))?;
     let mut n = 0;
