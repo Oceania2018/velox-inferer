@@ -1181,6 +1181,21 @@ fn preamble_tokens(req: &Value) -> Option<usize> {
     }
 }
 
+/// How many windows a scoring pass of `cap` rows takes when the windows of several questions run
+/// together, `longest` rows each (their question included), if that is fewer passes than a job
+/// per question: its prompt's pass, then its windows' (`per_question`: how many, their rows).
+fn merged_windows(cap: usize, longest: usize, per_question: &[(usize, usize)]) -> Option<usize> {
+    // Two more rows a window: its n-gram context in Qwen4's PLE lookup.
+    let per_pass = |rows: usize| (cap / (rows + 2)).max(1);
+    if per_question.len() < 2 {
+        return None;
+    }
+    let windows: usize = per_question.iter().map(|q| q.0).sum();
+    let together = 1 + windows.div_ceil(per_pass(longest));
+    let apart: usize = per_question.iter().map(|&(n, rows)| 1 + n.div_ceil(per_pass(rows))).sum();
+    (together < apart).then(|| per_pass(longest))
+}
+
 /// What a scoring request scores once its prompt is in the lane (see `Core::finish_prefill`).
 struct Scoring {
     /// Ids whose log-probabilities are read after the prompt's last token, or after each window.
@@ -5620,6 +5635,7 @@ impl<B: Backend> Core<B> {
                 // and its windows only the image and the answer format, instead of every window
                 // repeating its question after the request's shared state. The jobs run one after
                 // another from the state's checkpoint (`fork` below).
+                let mut merged = false;
                 let groups: Vec<Vec<usize>> = if imaged {
                     let mut gs: Vec<Vec<usize>> = Vec::new();
                     for &i in &plain {
@@ -5633,7 +5649,29 @@ impl<B: Backend> Core<B> {
                             None => gs.push(vec![i]),
                         }
                     }
-                    if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
+                    // Qwen4 takes a pass for a job's prompt and more for its windows, and a pass
+                    // of 85 rows costs what one of 800 does (its launches): the questions'
+                    // windows go together, each repeating its question, when that is fewer passes.
+                    let rows = |g: &Vec<usize>, from: usize| {
+                        g.iter().map(|&i| qs[i].p.ids.len() - from).max().unwrap_or(0)
+                    };
+                    let per_question: Vec<(usize, usize)> = gs
+                        .iter()
+                        .map(|g| (g.len(), rows(g, one_image(g[0]).expect("checked above").start)))
+                        .collect();
+                    let together = self
+                        .model
+                        .cfg
+                        .qwen4
+                        .is_some()
+                        .then(|| merged_windows(self.score_cap, longest, &per_question))
+                        .flatten();
+                    if let Some(per_pass) = together {
+                        // A job per pass, all from the shared prefix, so other requests' steps
+                        // still run between them.
+                        merged = true;
+                        plain.chunks(per_pass).map(<[usize]>::to_vec).collect()
+                    } else if gs.len() > 1 && gs.iter().all(|g| g.len() > 1) {
                         gs
                     } else {
                         vec![plain.clone()]
@@ -5643,7 +5681,7 @@ impl<B: Backend> Core<B> {
                 };
                 for group in &groups {
                     let group = &group[..];
-                    let gfork = if groups.len() > 1 {
+                    let gfork = if groups.len() > 1 && !merged {
                         group
                             .iter()
                             .map(|&i| {
@@ -6761,6 +6799,17 @@ mod tests {
         let out = param_walk(&order, &pieces);
         assert_eq!((out[3], out[4]), (7, CLOSE));
         assert_eq!((out[9], out[10]), (9, CLOSE));
+    }
+
+    #[test]
+    fn questions_share_passes_when_that_takes_fewer() {
+        // Seven descriptions of eight images: 4 passes of 14 windows and the prefix's, not 14.
+        assert_eq!(merged_windows(2048, 140, &[(8, 80); 7]), Some(14));
+        // One question has nothing to share with, and long questions fill passes by repeating.
+        assert_eq!(merged_windows(2048, 140, &[(8, 80)]), None);
+        assert_eq!(merged_windows(2048, 1500, &[(8, 80); 2]), None);
+        // A window as long as the pass still gets one.
+        assert_eq!(merged_windows(2048, 2048, &[(1, 80); 3]), Some(1));
     }
 
     #[test]
