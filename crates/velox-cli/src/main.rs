@@ -130,7 +130,7 @@ COMMANDS:
   import-flexglue         FlexGlue release weights re-saved as float32 safetensors -> a standalone .vi with
                           the flexglue component (serve --flexglue-artifact)
       --dir <dir> --output <.vi> [--layers <n>] (matcher layers kept; default 6)
-                          [--fp8 none|matcher|backbone|layers|all] (FP8 matrices; default none)
+                          [--fp8 none|matcher|backbone|layers|all] (FP8 matrices; default matcher)
   flexglue-check          FlexGlue against dumped PyTorch tensors, and a timing
       --artifact <.vi> --ref <dir>
   clip-check              FG-CLIP 2 against a PyTorch reference, and a vision-tower timing
