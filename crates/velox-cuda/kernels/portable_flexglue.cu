@@ -18,37 +18,6 @@ __global__ void fg_unfold_kernel(const float* __restrict__ x, float* __restrict_
     }
 }
 
-__global__ void fg_dwconv7_kernel(const float* __restrict__ x, const float* __restrict__ weight,
-                                  const float* __restrict__ bias, float* __restrict__ out, int h, int w, int dim) {
-    const long long len = static_cast<long long>(h) * w * dim;
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
-         i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const int o = static_cast<int>(i / dim), d = static_cast<int>(i % dim), y = o / w, xx = o % w;
-        float acc = bias[d];
-        for (int ky = 0; ky < 7; ky++) {
-            const int sy = y + ky - 3;
-            if (sy < 0 || sy >= h) continue;
-            const int lo = xx < 3 ? 3 - xx : 0, hi = w - xx < 4 ? w - xx + 3 : 7;
-            for (int kx = lo; kx < hi; kx++)
-                acc += x[(static_cast<long long>(sy) * w + xx + kx - 3) * dim + d] * weight[(ky * 7 + kx) * dim + d];
-        }
-        out[i] = acc;
-    }
-}
-
-__global__ void fg_scale_add_kernel(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ gamma,
-                                    long long len, int dim) {
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
-         i += static_cast<long long>(gridDim.x) * blockDim.x)
-        x[i] += gamma[i % dim] * y[i];
-}
-
-__global__ void fg_relu_kernel(float* x, long long len) {
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
-         i += static_cast<long long>(gridDim.x) * blockDim.x)
-        x[i] = fmaxf(x[i], 0.0f);
-}
-
 // The two cells around `u` (cell units, centers at integers) on an axis of `n`, clamped, and the
 // weight of the second.
 __device__ __forceinline__ void fg_axis(float u, int n, int* i0, int* i1, float* f) {
@@ -94,15 +63,112 @@ __global__ void fg_sample_kernel(const float* __restrict__ x, const float* __res
     }
 }
 
-__global__ void fg_rotary_kernel(float* __restrict__ x, const float* __restrict__ cs, long long pairs, int heads,
-                                 int half) {
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < pairs;
+// The layer norm of a row held in shared memory, one block per row, as layer_norm_kernel computes it.
+struct FgNorm {
+    float mean, inv;
+};
+
+__device__ __forceinline__ FgNorm fg_row_norm(const float* v, int dim, float eps, float* scratch) {
+    float s = 0.0f, ss = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) s += v[d];
+    const float mean = velox_block_sum(s, scratch) / dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) ss += (v[d] - mean) * (v[d] - mean);
+    return {mean, rsqrtf(velox_block_sum(ss, scratch) / dim + eps)};
+}
+
+#define FG_MAX_NORM 1024
+
+__global__ void fg_dwconv7_norm_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                                       const float* __restrict__ bias, const float* __restrict__ nw,
+                                       const float* __restrict__ nb, float eps, float* __restrict__ out, int h, int w,
+                                       int dim) {
+    __shared__ float scratch[VELOX_WARP], v[FG_MAX_NORM];
+    const int o = blockIdx.x, y = o / w, xx = o % w;
+    const int lo = xx < 3 ? 3 - xx : 0, hi = w - xx < 4 ? w - xx + 3 : 7;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float acc = bias[d];
+        for (int ky = 0; ky < 7; ky++) {
+            const int sy = y + ky - 3;
+            if (sy < 0 || sy >= h) continue;
+            for (int kx = lo; kx < hi; kx++)
+                acc += x[(static_cast<long long>(sy) * w + xx + kx - 3) * dim + d] * weight[(ky * 7 + kx) * dim + d];
+        }
+        v[d] = acc;
+    }
+    __syncthreads();
+    const FgNorm n = fg_row_norm(v, dim, eps, scratch);
+    float* row = out + static_cast<long long>(o) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) row[d] = (v[d] - n.mean) * n.inv * nw[d] + nb[d];
+}
+
+__global__ void fg_residual_kernel(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ bias,
+                                   const float* __restrict__ gamma, long long len, int dim) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < len;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const long long row = i / (heads * half);
-        const float* e = cs + (row * half + i % half) * 2;
-        const float a = x[2 * i], b = x[2 * i + 1];
-        x[2 * i] = a * e[0] - b * e[1];
-        x[2 * i + 1] = b * e[0] + a * e[1];
+        const int d = static_cast<int>(i % dim);
+        const float v = y[i] + bias[d];
+        x[i] += gamma ? gamma[d] * v : v;
+    }
+}
+
+// One block per row, one warp per head. head_dim is a multiple of the warp, so the two values of
+// a rotated pair sit in neighbouring lanes.
+__global__ void fg_heads_kernel(const float* __restrict__ x, int cols, const float* __restrict__ bias,
+                                const float* __restrict__ nw, const float* __restrict__ nb, float eps,
+                                const float* __restrict__ cs, int shift, float* __restrict__ out, int rows, int head_dim) {
+    const int r = blockIdx.x, head = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    const int to = r + shift < rows ? r + shift : r + shift - rows, dim = blockDim.x / VELOX_WARP * head_dim;
+    const float* src = x + static_cast<long long>(r) * cols + head * head_dim;
+    const float* bs = bias + head * head_dim;
+    float* dst = out + static_cast<long long>(to) * dim + head * head_dim;
+    float mean = 0.0f, inv = 1.0f;
+    if (nw) {
+        float s = 0.0f, ss = 0.0f;
+        for (int i = lane; i < head_dim; i += VELOX_WARP) s += src[i] + bs[i];
+        mean = velox_warp_sum(s) / head_dim;
+        for (int i = lane; i < head_dim; i += VELOX_WARP) {
+            const float d = src[i] + bs[i] - mean;
+            ss += d * d;
+        }
+        inv = rsqrtf(velox_warp_sum(ss) / head_dim + eps);
+    }
+    for (int i = lane; i < head_dim; i += VELOX_WARP) {
+        float v = src[i] + bs[i];
+        if (nw) v = (v - mean) * inv * nw[i] + nb[i];
+        if (cs) {
+            const float* e = cs + static_cast<long long>(r) * head_dim + (i & ~1);
+            const float other = __shfl_xor_sync(0xffffffffu, v, 1);
+            v = i & 1 ? v * e[0] + other * e[1] : v * e[0] - other * e[1];
+        }
+        dst[i] = v;
+    }
+}
+
+__global__ void fg_concat_norm_kernel(const float* __restrict__ x, const float* __restrict__ y,
+                                      const float* __restrict__ bias, const float* __restrict__ nw,
+                                      const float* __restrict__ nb, float eps, float* __restrict__ out, int dim) {
+    __shared__ float scratch[VELOX_WARP], v[FG_MAX_NORM];
+    const long long at = static_cast<long long>(blockIdx.x) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) v[d] = y[at + d] + bias[d];
+    __syncthreads();
+    const FgNorm n = fg_row_norm(v, dim, eps, scratch);
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        out[2 * at + d] = x[at + d];
+        out[2 * at + dim + d] = (v[d] - n.mean) * n.inv * nw[d] + nb[d];
+    }
+}
+
+__global__ void fg_norm_act_kernel(const float* __restrict__ x, const float* __restrict__ bias,
+                                   const float* __restrict__ nw, const float* __restrict__ nb, float eps, int gelu,
+                                   float* __restrict__ out, int dim) {
+    __shared__ float scratch[VELOX_WARP], v[FG_MAX_NORM];
+    const long long at = static_cast<long long>(blockIdx.x) * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) v[d] = x[at + d] + bias[d];
+    __syncthreads();
+    const FgNorm n = fg_row_norm(v, dim, eps, scratch);
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float u = (v[d] - n.mean) * n.inv * nw[d] + nb[d];
+        out[at + d] = gelu ? 0.5f * u * (1.0f + erff(u * 0.70710678118654752f)) : fmaxf(u, 0.0f);
     }
 }
 
@@ -208,15 +274,36 @@ VELOX_API int velox_flexglue_unfold(const float* x, float* out, int h, int w, in
     return velox_launch_status();
 }
 
-VELOX_API int velox_flexglue_dwconv7(const float* x, const float* weight, const float* bias, float* out, int h, int w,
-                                     int dim) {
-    fg_dwconv7_kernel<<<velox_grid_1d(static_cast<long long>(h) * w * dim, 256), 256>>>(x, weight, bias, out, h, w, dim);
+// A block per row: 256 threads, fewer when the row is shorter.
+static inline int fg_row_block(int dim) { return dim < 256 ? (dim + VELOX_WARP - 1) / VELOX_WARP * VELOX_WARP : 256; }
+
+VELOX_API int velox_flexglue_dwconv7_norm(const float* x, const float* weight, const float* bias, const float* nw,
+                                          const float* nb, float eps, float* out, int h, int w, int dim) {
+    fg_dwconv7_norm_kernel<<<h * w, fg_row_block(dim)>>>(x, weight, bias, nw, nb, eps, out, h, w, dim);
     return velox_launch_status();
 }
 
-VELOX_API int velox_flexglue_scale_add(float* x, const float* y, const float* gamma, int rows, int dim) {
+VELOX_API int velox_flexglue_residual(float* x, const float* y, const float* bias, const float* gamma, int rows, int dim) {
     const long long len = static_cast<long long>(rows) * dim;
-    fg_scale_add_kernel<<<velox_grid_1d(len, 256), 256>>>(x, y, gamma, len, dim);
+    fg_residual_kernel<<<velox_grid_1d(len, 256), 256>>>(x, y, bias, gamma, len, dim);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_flexglue_heads(const float* x, int cols, const float* bias, const float* nw, const float* nb,
+                                   float eps, const float* cs, int shift, float* out, int rows, int heads, int head_dim) {
+    fg_heads_kernel<<<rows, heads * VELOX_WARP>>>(x, cols, bias, nw, nb, eps, cs, shift, out, rows, head_dim);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_flexglue_concat_norm(const float* x, const float* y, const float* bias, const float* nw,
+                                         const float* nb, float eps, float* out, int rows, int dim) {
+    fg_concat_norm_kernel<<<rows, fg_row_block(dim)>>>(x, y, bias, nw, nb, eps, out, dim);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_flexglue_norm_act(const float* x, const float* bias, const float* nw, const float* nb, float eps,
+                                      int gelu, float* out, int rows, int dim) {
+    fg_norm_act_kernel<<<rows, fg_row_block(dim)>>>(x, bias, nw, nb, eps, gelu, out, dim);
     return velox_launch_status();
 }
 
@@ -225,19 +312,8 @@ VELOX_API int velox_flexglue_upsample_add(float* x, const float* y, int h, int w
     return velox_launch_status();
 }
 
-VELOX_API int velox_flexglue_rotary(float* x, const float* cs, int rows, int heads, int head_dim) {
-    const long long pairs = static_cast<long long>(rows) * heads * head_dim / 2;
-    fg_rotary_kernel<<<velox_grid_1d(pairs, 256), 256>>>(x, cs, pairs, heads, head_dim / 2);
-    return velox_launch_status();
-}
-
 VELOX_API int velox_flexglue_normalize(float* x, int rows, int dim) {
     fg_normalize_kernel<<<rows, 64>>>(x, dim);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_flexglue_relu(float* x, long long len) {
-    fg_relu_kernel<<<velox_grid_1d(len, 256), 256>>>(x, len);
     return velox_launch_status();
 }
 
