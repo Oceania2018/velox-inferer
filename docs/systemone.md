@@ -26,7 +26,7 @@ Beside the chat model, any of these can be loaded:
 - The text reranker (Qwen3-Reranker, `--text-rerank-artifact`) judges text `score` questions that
   ask for `"judge": "rerank"`, before WeMM does (see "Text score questions on the text reranker").
 
-Without WeMM there is no text prefilter (every candidate is judged); without the text reranker too,
+The text prefilter runs on the text reranker, else on WeMM; with neither, every candidate is judged and
 `"judge": "rerank"` on a text question is answered by the chat model. WeMM in a process of its own
 (`velox serve-wemm`) serves `/v1/embeddings` only: System One does not call it. Qwen3-Embedding is gone; where the text below says the embedding model, WeMM
 embeds. The thresholds and measurements for texts were taken with the old models and have not been
@@ -195,13 +195,15 @@ and one output token per pair. Other questions of the request go to the chat mod
 ### Request-level `prefilter`
 
 `"prefilter": {query?, top_k (1..64), min_score?, instruction?}` at the top of a request without
-images ranks its text score questions with the embedding model (`--embed-artifact`), as the rank
-prefilter did: the query (default: the state) as `Instruct: {instruction}\nQuery:{query}`, each
-question's instructions as the document, by cosine. The `top_k` most similar (cosine at least
-`min_score`, in [-1, 1]) are judged (by the reranker or the chat model); the others answer
+images ranks its text score questions with the text reranker (`--text-rerank-artifact`): the
+query (default: the state), each question's instructions as the document, by P(yes). Without the
+text reranker WeMM ranks them by cosine. The `top_k` best (score at least `min_score`: a
+probability from the reranker, a cosine in [-1, 1] from WeMM) are judged (by the reranker or the
+chat model); the others answer
 `{"type": "score", "skipped": "prefilter"}`. Every ranked question's answer has
-`coarse: {score, rank}`, and the response has `prefilter: {judged, candidates, query_tokens,
-query_truncated}` (or `"unavailable"` without the embedding model: every question is judged). A
+`coarse: {score, rank}`, and the response has `prefilter: {judged, candidates, score}` with
+`score` `"probability"` (and the reranker's `model` and `tokens`) or `"cosine"` (and
+`query_tokens`, `query_truncated`), or `"unavailable"` with neither model: every question is judged. A
 request with images, or a `prefilter` on a single non-each_image question, is a 400.
 
 ## Reranker (extension)
