@@ -165,6 +165,12 @@ above: the system turn is written even when empty. llama-server drops it without
 - `VELOX_ASR_PHASES=1` prints, whenever the engine goes idle, wall time admitting (encode +
   prefill) vs decoding by rows fed (sequences plus draft tokens), and draft tokens fed / accepted. At 16 requests admission was 75% of the time before the
   split-K and encoder changes.
+- On cards with up to 40 GiB, the encoder layers' matrices (0.32 GB) stay in system RAM and pass
+  through a one-layer device window; larger cards keep them on the device.
+  `VELOX_ASR_ENCODER_HOST` overrides it (1: system RAM, 0: device). An encode reads each once, so it costs one PCIe copy per admitted group. RTX 5090, 320 clips: 0.29 GiB less device
+  memory; p50 52 -> 61 ms alone, 144 -> 190 ms at 8 requests, 227 -> 294 ms at 16; transcripts of
+  requests sent one at a time are identical. The token embedding cannot move the same way: it is
+  also the output head, which every decode step reads in full.
 - The encoder's scratch (im2col columns, conv activations, the residual stream, q / k / v, FFN)
   lives in a grow-only workspace, and the mel image and multi-clip positions are written into it
   with `write_at`: allocating and freeing ~16 buffers per encode cost more than the kernels on short
