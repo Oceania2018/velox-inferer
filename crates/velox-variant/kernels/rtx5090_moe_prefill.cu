@@ -884,6 +884,16 @@ int pf_columns(int rows) { return rows >= 512 ? 128 : rows >= 128 ? 64 : 32; }
 
 // Scratch layout (byte offsets, 256-aligned): grouping, packed input and product planes (rows
 // padded to kPfRowPad), the [pairs, H] contributions.
+// Contributions go straight into y with float atomics unless VELOX_MOE_ATOMIC=0 (see
+// velox_5090_moe_prefill); only the deterministic path needs the [pairs, H] rows in the scratch.
+static bool pf_atomic() {
+    static const bool atomic = [] {
+        const char* e = getenv("VELOX_MOE_ATOMIC");
+        return e == nullptr || e[0] != '0';
+    }();
+    return atomic;
+}
+
 struct PfScratch {
     long long hist, counts, offsets, cursors, jobs, job_experts, job_columns, assignments, packed_routes;
     long long in_codes, in_scales, prod_codes, prod_scales, out, total;
@@ -914,7 +924,8 @@ struct PfScratch {
         in_scales = take(prows * (kPfHidden / 16));
         prod_codes = take(prows * (kPfWidth / 2));
         prod_scales = take(prows * (kPfWidth / 16));
-        out = take(4 * pairs * kPfHidden);
+        // 256 MiB at 4096 rows x k 8: left out on the default atomic path.
+        out = take(pf_atomic() ? 0 : 4 * pairs * kPfHidden);
         total = at;
     }
 };
@@ -1196,10 +1207,7 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     // trip and no pf_sum (cold 32K Qwen4 prefill 1,221 -> 1,149 ms; 12-session CUA replay 1022 / 915
     // / 407 valid / same tool / clicks vs 1024 / 907 / 402). The summation order, so the last bits,
     // vary by run. VELOX_MOE_ATOMIC=0: the deterministic per-pair rows and pf_sum.
-    static const bool atomic = [] {
-        const char* e = getenv("VELOX_MOE_ATOMIC");
-        return e == nullptr || e[0] != '0';
-    }();
+    const bool atomic = pf_atomic();
     a.out = atomic ? y : out;
     a.atomic_k = atomic ? k : 0;
     // add: y already holds what the sum goes onto (the gated shared expert): no clearing pass.
