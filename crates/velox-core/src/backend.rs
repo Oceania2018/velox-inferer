@@ -2625,6 +2625,29 @@ pub trait Backend {
     ) -> Result<()> {
         Err(crate::Error::Unsupported("copy_within".into()))
     }
+    /// Fills window `slot` (below 4) ahead of its use: each of `srcs` whole into its `dsts`, beside
+    /// the queued work where the backend can. The copies start after the work queued before the
+    /// slot's last [`Self::window_done`]; work that reads the window follows
+    /// [`Self::window_wait`]. Slots belong to the calling thread. Default: copies in stream order.
+    fn window_fill(
+        &self,
+        _slot: usize,
+        srcs: &[&Self::Buffer],
+        dsts: &mut [Self::Buffer],
+    ) -> Result<()> {
+        for (src, dst) in srcs.iter().zip(dsts) {
+            self.copy(src, 0, dst, 0, self.len(src))?;
+        }
+        Ok(())
+    }
+    /// Work queued from here on starts after the last [`Self::window_fill`] of `slot`.
+    fn window_wait(&self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
+    /// The work queued so far is the last to read window `slot` as it is.
+    fn window_done(&self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
     /// Several independent copies into `dsts` (written ranges must not overlap each other or a
     /// source), in stream order with other work but in any order among themselves: one submission
     /// for many small copies, such as a checkpoint's per-layer buffers going to system RAM.

@@ -80,6 +80,15 @@ mod ffi {
         pub fn velox_cuda_fence_record(e: *mut *mut c_void) -> i32;
         pub fn velox_cuda_fence_wait(e: *mut c_void) -> i32;
         pub fn velox_cuda_dtod(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn velox_cuda_window_fill(
+            slot: i32,
+            dsts: *const *mut c_void,
+            srcs: *const *const c_void,
+            sizes: *const usize,
+            count: usize,
+        ) -> i32;
+        pub fn velox_cuda_window_wait(slot: i32) -> i32;
+        pub fn velox_cuda_window_done(slot: i32) -> i32;
         pub fn velox_cuda_synchronize() -> i32;
         pub fn velox_cuda_error_string(code: i32) -> *const c_char;
         pub fn velox_cuda_runtime_version(v: *mut i32) -> i32;
@@ -4916,6 +4925,50 @@ impl Backend for CudaBackend {
         self.staged("copy", || {
             self.kernels.copy(src, src_offset, dst, dst_offset, len)
         })
+    }
+
+    fn window_fill(
+        &self,
+        slot: usize,
+        srcs: &[&CudaBuffer],
+        dsts: &mut [CudaBuffer],
+    ) -> Result<()> {
+        if slot > 3 || srcs.len() != dsts.len() || srcs.iter().zip(&*dsts).any(|(s, d)| s.len > d.len) {
+            return Err(Error::Shape("window_fill: slot or buffer sizes".into()));
+        }
+        let to: Vec<*mut std::ffi::c_void> = dsts.iter().map(|d| d.ptr.cast()).collect();
+        let from: Vec<*const std::ffi::c_void> = srcs.iter().map(|s| s.ptr.cast_const().cast()).collect();
+        let sizes: Vec<usize> = srcs.iter().map(|s| s.len * 4).collect();
+        // SAFETY: extents checked above; the three arrays outlive the call, which only queues
+        // copies between buffers the caller keeps alive until the stream drains.
+        status(
+            unsafe {
+                ffi::velox_cuda_window_fill(
+                    slot as i32,
+                    to.as_ptr(),
+                    from.as_ptr(),
+                    sizes.as_ptr(),
+                    sizes.len(),
+                )
+            },
+            "window fill",
+        )
+    }
+
+    fn window_wait(&self, slot: usize) -> Result<()> {
+        if slot > 3 {
+            return Err(Error::Shape("window_wait: slot".into()));
+        }
+        // SAFETY: no pointers; stream-ordered.
+        status(unsafe { ffi::velox_cuda_window_wait(slot as i32) }, "window wait")
+    }
+
+    fn window_done(&self, slot: usize) -> Result<()> {
+        if slot > 3 {
+            return Err(Error::Shape("window_done: slot".into()));
+        }
+        // SAFETY: no pointers; stream-ordered.
+        status(unsafe { ffi::velox_cuda_window_done(slot as i32) }, "window done")
     }
 
     fn copy_within(

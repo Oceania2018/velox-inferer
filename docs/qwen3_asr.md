@@ -165,6 +165,23 @@ above: the system turn is written even when empty. llama-server drops it without
 - `VELOX_ASR_PHASES=1` prints, whenever the engine goes idle, wall time admitting (encode +
   prefill) vs decoding by rows fed (sequences plus draft tokens), and draft tokens fed / accepted. At 16 requests admission was 75% of the time before the
   split-K and encoder changes.
+- On cards with up to 40 GiB, the encoder layers' matrices (0.32 GB) stay in system RAM and pass
+  through a two-layer device window, each copied in on a side stream while the layer before it runs; larger cards keep them on the device.
+  `VELOX_ASR_ENCODER_HOST` overrides it (1: system RAM, 0: device). An encode reads each once, so it costs one PCIe copy per admitted group. RTX 5090, 320 clips: 0.29 GiB less device
+  memory; p50 52 -> 55 ms alone, 144 -> 157 ms at 8 requests, 227 -> 254 ms at 16 (61 / 190 / 294 with the
+  copies in stream order); transcripts of
+  requests sent one at a time are identical. The token embedding cannot move the same way: it is
+  also the output head, which every decode step reads in full.
+- `VELOX_ASR_DECODER_WINDOW_MIB` (unset or 0: off) caps the device memory of the decoder's matrices,
+  embedding included: the first layers that fit stay on the device, the rest pass through a two-layer
+  window in every pass, without static graphs. Only for cards that need the memory more than the
+  speed. RTX 5090, 1.7B Q8_0, 320 clips, transcripts of requests sent one at a time identical:
+
+  | | off | 704 (5 layers stay) | 512 (1 layer stays) |
+  |---|---|---|---|
+  | device memory in use | 28.02 GiB | 26.97 GiB | 26.79 GiB |
+  | p50, 1 / 8 / 16 requests | 58 / 168 / 253 ms | 408 / 671 / 947 ms | 468 / 763 / 1,045 ms |
+  | chat decode beside 4 ASR requests | ~170 tok/s | ~52 tok/s | not measured |
 - The encoder's scratch (im2col columns, conv activations, the residual stream, q / k / v, FFN)
   lives in a grow-only workspace, and the mel image and multi-clip positions are written into it
   with `write_at`: allocating and freeing ~16 buffers per encode cost more than the kernels on short
