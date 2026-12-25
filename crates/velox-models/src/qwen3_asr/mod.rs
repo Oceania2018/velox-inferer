@@ -20,7 +20,7 @@ pub use config::{
     is_stop, AsrConfig, ASR_TEXT, AUDIO_END, AUDIO_PAD, AUDIO_START, ENDOFTEXT, IM_END, IM_START,
 };
 use mel::MelFrontend;
-use weights::{DecWeights, EncWeights, Files, Linear};
+use weights::{DecWeights, EncWeights, EncWindow, Files, Linear};
 
 pub struct Qwen3Asr<B: Backend> {
     pub cfg: AsrConfig,
@@ -111,17 +111,16 @@ pub struct EncWorkspace<B: Backend> {
     out: Grow<B>,
     /// Capacity of the embeddings last handed out (what [`Qwen3Asr::recycle_audio`] gives back).
     out_cap: usize,
-    /// One layer's matrices on the device, refilled for every layer, when the layers stay in
-    /// system RAM ([`EncWeights::layers_on_host`]).
-    window: Option<Vec<B::Buffer>>,
+    /// Where the layers' matrices pass through the device when they stay in system RAM.
+    window: Option<EncWindow<B>>,
 }
 
 /// Cards with more device memory than this keep the encoder on the device by default.
 const ENCODER_HOST_MAX_DEVICE_BYTES: usize = 40 << 30;
 
-/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a one-layer
-/// device window. An encode reads each of them once, so it costs one PCIe copy of them per
-/// admitted group; the decoder reads its own every step and stays on the device.
+/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a two-layer
+/// device window ([`EncWindow`]). An encode reads each of them once, so it costs one PCIe copy of
+/// them per admitted group, most of it beside the kernels; the decoder reads its own every step and stays on the device.
 ///
 /// `setting` is `VELOX_ASR_ENCODER_HOST` (1: system RAM, 0: device). Unset or empty, the card
 /// decides: memory is only worth the copy where it is short.
@@ -315,15 +314,7 @@ impl<B: Backend> Qwen3Asr<B> {
             b.mem_info().map(|(_, total)| total),
         );
         let (enc, eb) = weights::load_encoder(b, &files, &cfg, on_host)?;
-        let window = match enc.layers.first() {
-            Some(l) if enc.layers_on_host => Some(
-                l.linears()
-                    .iter()
-                    .map(|m| b.alloc(b.len(&m.w.buf)))
-                    .collect::<Result<Vec<_>>>()?,
-            ),
-            _ => None,
-        };
+        let window = if enc.layers_on_host { Some(EncWindow::new(b, &enc.layers)?) } else { None };
         let (dec, db) = weights::load_decoder(b, &files, &cfg)?;
         let per = EncConfig::chunk_tokens(cfg.enc.chunk_frames);
         let pos = b.upload(&chunk_positions(POS_CHUNKS, per, cfg.enc.d))?;
@@ -564,6 +555,11 @@ impl<B: Backend> Qwen3Asr<B> {
             .lock()
             .map_err(|_| Error::Backend("encoder workspace poisoned".into()))?;
         let ws = &mut *guard;
+        // The first two layers come in while the conv stack runs.
+        if let Some(w) = ws.window.as_mut() {
+            w.fill(b, &self.enc.layers, 0)?;
+            w.fill(b, &self.enc.layers, 1)?;
+        }
         let counts = self.conv_stack(b, clips, ws)?;
         let n: usize = counts.iter().sum();
         let (d, hd) = (e.d, e.head_dim());
@@ -617,8 +613,9 @@ impl<B: Backend> Qwen3Asr<B> {
             pool_rows: n,
             kv: KvFormat::F32,
         };
-        for l in &self.enc.layers {
-            let [wq, wk, wv, wo, w1, w2] = l.views(b, ws.window.as_mut())?;
+        for (i, l) in self.enc.layers.iter().enumerate() {
+            let win = ws.window.as_ref().map(|w| w.layer(b, i)).transpose()?;
+            let [wq, wk, wv, wo, w1, w2] = l.views(win);
             b.layer_norm(x, &l.ln1.0, &l.ln1.1, hbuf, n, d, e.ln_eps)?;
             Self::linear_at(b, hbuf, &l.q, &wq, q, n)?;
             Self::linear_at(b, hbuf, &l.k, &wk, k, n)?;
@@ -630,6 +627,9 @@ impl<B: Backend> Qwen3Asr<B> {
             Self::linear_at(b, hbuf, &l.fc1, &w1, f, n)?;
             b.gelu(f, n * e.ffn, GeluKind::Erf)?;
             Self::linear_at(b, f, &l.fc2, &w2, o, n)?;
+            if let Some(w) = ws.window.as_mut() {
+                w.next(b, &self.enc.layers, i)?;
+            }
             b.add(x, o, n * d)?;
             if let Some(t) = tr.as_mut() {
                 let mut host = vec![0f32; n * d];
