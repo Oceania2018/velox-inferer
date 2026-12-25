@@ -11,6 +11,7 @@ mod drafter;
 mod flexglue;
 mod generate;
 mod openocr;
+mod serve_ocr;
 mod profile;
 mod prompt_debug;
 mod qwen4;

@@ -287,15 +287,16 @@ fn pages<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
             ))
         })
         .collect::<Result<_>>()?;
+    let turn = a.get("turn").is_some();
     for (_, image) in &images {
-        model.read(b, image)?; // warm-up
+        model.read(b, image, turn)?; // warm-up
     }
     let mut times = Vec::new();
     let mut results = serde_json::Map::new();
     let mut boxes = 0;
     for (name, image) in &images {
         let start = Instant::now();
-        let lines = model.read(b, image)?;
+        let lines = model.read(b, image, turn)?;
         let ms = start.elapsed().as_secs_f64() * 1e3;
         times.push(ms);
         boxes += lines.len();

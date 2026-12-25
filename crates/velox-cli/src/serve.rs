@@ -506,6 +506,16 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         side.push(std::sync::Arc::new(tts));
     }
 
+    // --ocr-model-dir (and --ocr-model-id): OpenOCR v2 on its own engine thread, answering POST
+    // /ocr/recognize/json. Also loaded before the chat engine.
+    if let Some(dir) = a.get("ocr-model-dir").filter(|p| !is_none_path(p)) {
+        let t = Instant::now();
+        let id = a.get("ocr-model-id").unwrap_or("openocr-v2");
+        let ocr = crate::serve_ocr::OcrService::start(crate::select::backend(a)?, dir.into(), id.into())?;
+        eprintln!("{id} ready in {:.1}s (beside the chat model)", t.elapsed().as_secs_f64());
+        side.push(std::sync::Arc::new(ocr));
+    }
+
     let engine: Box<dyn ChatEngine> =
         if architecture == DENSE_ARCHITECTURE
             || architecture == MOE_ARCHITECTURE

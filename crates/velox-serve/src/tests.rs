@@ -1465,6 +1465,42 @@ fn side_model_answers_requests_that_name_it() {
     assert_eq!(ids, ["m", "asr"]);
 }
 
+/// A side model that reads "text".
+struct Reader;
+
+impl SideService for Reader {
+    fn model_id(&self) -> &str {
+        "ocr"
+    }
+
+    fn chat(&self, _request: &Value) -> Result<Value, ApiError> {
+        Err(ApiError::invalid("reads images"))
+    }
+
+    fn ocr(&self, request: &[u8]) -> Option<(u16, Value)> {
+        Some(match request {
+            b"{}" => (422, json!({"detail": "no image"})),
+            _ => (200, json!({"results": [[]], "image_count": 1})),
+        })
+    }
+}
+
+#[test]
+fn ocr_requests_go_to_the_side_model_that_reads() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = Config { model_id: "m".into(), max_concurrency: 1, info: vec![] };
+    let server = Server::with_side(cfg, Box::new(Scripted), vec![Arc::new(Echo), Arc::new(Reader)]);
+    std::thread::spawn(move || server.serve(listener));
+
+    let (status, body) = http(port, "POST", "/ocr/recognize/json", r#"{"image":"x"}"#);
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["image_count"], 1);
+    let (status, body) = http(port, "POST", "/ocr/recognize/json", "{}");
+    assert_eq!(status, 422);
+    assert!(body.contains("detail"));
+}
+
 /// A side model whose engine has stopped.
 struct Stopped;
 

@@ -14,6 +14,7 @@ pub struct Rgb {
 pub enum Filter {
     Bilinear,
     Bicubic,
+    Lanczos,
 }
 
 impl Filter {
@@ -21,6 +22,7 @@ impl Filter {
         match self {
             Filter::Bilinear => 1.0,
             Filter::Bicubic => 2.0,
+            Filter::Lanczos => 3.0,
         }
     }
 
@@ -28,6 +30,15 @@ impl Filter {
         let x = x.abs();
         match self {
             Filter::Bilinear => (1.0 - x).max(0.0),
+            Filter::Lanczos => {
+                let sinc = |v: f64| if v == 0.0 { 1.0 } else { v.sin() / v };
+                let v = x * std::f64::consts::PI;
+                if x < 3.0 {
+                    sinc(v) * sinc(v / 3.0)
+                } else {
+                    0.0
+                }
+            }
             Filter::Bicubic => {
                 const A: f64 = -0.5;
                 if x < 1.0 {

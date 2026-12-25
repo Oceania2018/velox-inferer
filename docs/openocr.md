@@ -1,0 +1,30 @@
+# OpenOCR v2
+
+`velox serve --ocr-model-dir <dir> [--ocr-model-id pp-ocr-v6]` reads text in images beside the chat
+model, on its own engine thread in the same process. `<dir>` holds the `det` and `rec_ctc`
+directories of [Yesianrohn/OpenOCRv2](https://huggingface.co/Yesianrohn/OpenOCRv2) (Apache-2.0).
+
+## API
+
+`POST /ocr/recognize/json`, the JSON API of the PP-OCRv6 service it can replace:
+
+    {"image": "<base64, optionally a data: URL>", "use_angle_cls": true}
+    -> {"results": [[{"box": [[x,y],[x,y],[x,y],[x,y]], "text": "...", "confidence": 0.98}]],
+        "processing_time": 0.19, "image_count": 1}
+
+- PNG, JPEG, BMP, TIFF and WebP. Images over 4 MP are shrunk; boxes are in original pixels.
+- `use_angle_cls` (default true) also reads doubtful lines upside down.
+- `lang`, `use_gpu`, `det_db_thresh`, `det_db_box_thresh`, `rec_batch_num` and `model_tier` are
+  accepted and ignored.
+- Errors are `{"detail": "..."}`: 400 for a bad image, 422 for a bad request, 500 otherwise.
+- One page is read at a time; other requests queue.
+
+## Memory
+
+About 120 MB of weights and up to 0.5 GB of activations per page (FP32). The activations come
+out of the memory the chat engine leaves free (`--vram-headroom-mib`).
+
+## Checks
+
+`velox openocr-det-check` and `velox openocr-check` compare both networks with reference outputs;
+`velox openocr-run` times the pipeline over a folder of RGB pages.

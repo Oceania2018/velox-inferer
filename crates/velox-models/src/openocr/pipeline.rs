@@ -19,6 +19,8 @@ const STD: [f32; 3] = [58.395, 57.12, 57.375];
 const LADDER: [(usize, usize); 4] = [(64, 64), (96, 48), (112, 40), (128, 32)];
 const MAX_RATIO: usize = 20;
 const BATCH: usize = 8;
+/// With turning on, a line read below this score is also read upside down.
+const UPRIGHT_SCORE: f32 = 0.8;
 
 /// A recognized region.
 #[derive(Clone, Debug)]
@@ -43,10 +45,32 @@ impl<B: Backend> OpenOcr<B> {
     }
 
     /// Every region of `image` in top-left order with its text (empty when nothing readable).
-    pub fn read(&self, b: &B, image: &Rgb) -> Result<Vec<Line>> {
+    /// With `turn`, doubtful lines are also read upside down and the surer reading is kept.
+    pub fn read(&self, b: &B, image: &Rgb, turn: bool) -> Result<Vec<Line>> {
         let regions = self.detect(b, image)?;
-        let crops: Vec<Rgb> = in_parallel(&regions, |r| model_input(image, r));
-        // Crops of one size run together.
+        let mut crops: Vec<Rgb> = in_parallel(&regions, |r| model_input(image, r));
+        let mut texts = self.recognize(b, &crops)?;
+        if turn {
+            let doubtful: Vec<usize> = (0..texts.len()).filter(|&i| texts[i].1 < UPRIGHT_SCORE).collect();
+            for &i in &doubtful {
+                crops[i] = crops[i].rotate_left().rotate_left();
+            }
+            let turned: Vec<Rgb> = doubtful.iter().map(|&i| crops[i].clone()).collect();
+            for (&i, other) in doubtful.iter().zip(self.recognize(b, &turned)?) {
+                if !other.0.is_empty() && other.1 > texts[i].1 {
+                    texts[i] = other;
+                }
+            }
+        }
+        Ok(regions
+            .into_iter()
+            .zip(texts)
+            .map(|(region, (text, score))| Line { region, text, score })
+            .collect())
+    }
+
+    /// Each crop's text and score; crops of one size run together.
+    fn recognize(&self, b: &B, crops: &[Rgb]) -> Result<Vec<(String, f32)>> {
         let mut shapes: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (i, crop) in crops.iter().enumerate() {
             shapes.entry((crop.height, crop.width)).or_default().push(i);
@@ -56,12 +80,7 @@ impl<B: Backend> OpenOcr<B> {
             for batch in members.chunks(BATCH) {
                 let pixels: Vec<f32> = batch
                     .iter()
-                    .flat_map(|&i| {
-                        crops[i]
-                            .data
-                            .iter()
-                            .map(|&v| (f32::from(v) / 255.0 - 0.5) / 0.5)
-                    })
+                    .flat_map(|&i| crops[i].data.iter().map(|&v| (f32::from(v) / 255.0 - 0.5) / 0.5))
                     .collect();
                 let columns = self.rec.forward(b, &pixels, batch.len(), height, width)?;
                 for (&i, steps) in batch.iter().zip(&columns) {
@@ -69,15 +88,7 @@ impl<B: Backend> OpenOcr<B> {
                 }
             }
         }
-        Ok(regions
-            .into_iter()
-            .zip(texts)
-            .map(|(region, (text, score))| Line {
-                region,
-                text,
-                score,
-            })
-            .collect())
+        Ok(texts)
     }
 
     pub fn detect(&self, b: &B, image: &Rgb) -> Result<Vec<Region>> {
@@ -121,6 +132,17 @@ impl<B: Backend> OpenOcr<B> {
             (image.width, image.height),
         ))
     }
+}
+
+/// `image` shrunk (Lanczos) to at most `max_pixels`, and the factor it was scaled by.
+pub fn cap_pixels(image: Rgb, max_pixels: usize) -> (Rgb, f64) {
+    let pixels = image.width * image.height;
+    if pixels <= max_pixels {
+        return (image, 1.0);
+    }
+    let scale = (max_pixels as f64 / pixels as f64).sqrt();
+    let side = |v: usize| ((v as f64 * scale) as usize).max(1);
+    (image.resize(side(image.width), side(image.height), Filter::Lanczos), scale)
 }
 
 /// A region's crop, turned upright if tall, resized to its aspect ratio's input size.
