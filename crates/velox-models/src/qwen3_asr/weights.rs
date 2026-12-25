@@ -76,6 +76,35 @@ pub struct EncLayer<B: Backend> {
     pub fc2: Linear<B>,
 }
 
+impl<B: Backend> EncLayer<B> {
+    /// The six projections, in the order of [`Self::views`] and of an encoder window's buffers.
+    pub fn linears(&self) -> [&Linear<B>; 6] {
+        [&self.q, &self.k, &self.v, &self.out, &self.fc1, &self.fc2]
+    }
+
+    /// Weight views of [`Self::linears`]: the layer's own matrices, or, with a window, copies
+    /// made into it here. The copies run in stream order, so a window may be refilled for the
+    /// next layer while this one's kernels are still queued.
+    pub fn views<'a>(
+        &'a self,
+        b: &B,
+        window: Option<&'a mut Vec<B::Buffer>>,
+    ) -> Result<[WeightView<'a, B::Buffer>; 6]> {
+        let own = self.linears();
+        let Some(win) = window else {
+            return Ok(own.map(|l| l.w.view()));
+        };
+        for (l, dst) in own.iter().zip(win.iter_mut()) {
+            b.copy(&l.w.buf, 0, dst, 0, b.len(&l.w.buf))?;
+        }
+        let win: &'a Vec<B::Buffer> = win;
+        Ok(std::array::from_fn(|i| {
+            let w = &own[i].w;
+            WeightView::full(&win[i], w.format, w.rows, w.k).with_act(w.act)
+        }))
+    }
+}
+
 pub struct EncWeights<B: Backend> {
     /// Conv kernels `[480, 9 * cin]` (F32) in `im2col_3x3s2` column order `(ky * 3 + kx) * cin +
     /// ci`, and their biases.
@@ -84,6 +113,9 @@ pub struct EncWeights<B: Backend> {
     /// reads NHWC conv output after a `[freq, time]` transpose.
     pub conv_out: Mat<B>,
     pub layers: Vec<EncLayer<B>>,
+    /// The layers' matrices are in system RAM: every encode copies them to the device one layer
+    /// at a time (see [`EncLayer::views`]).
+    pub layers_on_host: bool,
     pub ln_post: (B::Buffer, B::Buffer),
     pub proj1: Linear<B>,
     pub proj2: Linear<B>,
@@ -169,6 +201,8 @@ struct Loader<'a, B: Backend> {
     b: &'a B,
     g: &'a Gguf,
     bytes: u64,
+    /// Quantized matrices go to system RAM instead of device memory, and are not in `bytes`.
+    host: bool,
 }
 
 impl<B: Backend> Loader<'_, B> {
@@ -248,6 +282,14 @@ impl<B: Backend> Loader<'_, B> {
         })
     }
 
+    fn blocks(&mut self, data: &[u8]) -> Result<B::Buffer> {
+        if self.host {
+            return self.b.upload_bytes_host(data);
+        }
+        self.bytes += data.len() as u64;
+        self.b.upload_bytes(data)
+    }
+
     fn vector(&mut self, name: &str, len: usize) -> Result<B::Buffer> {
         let v = self.values(name)?;
         if v.len() != len {
@@ -286,14 +328,8 @@ impl<B: Backend> Loader<'_, B> {
                     .then(|| q8_0_to_q8g32(&bytes, rows, k))
                     .flatten();
                 match converted {
-                    Some(rs) => {
-                        self.bytes += rs.len() as u64;
-                        (self.b.upload_bytes(&rs)?, WeightFormat::Q8G32)
-                    }
-                    None => {
-                        self.bytes += bytes.len() as u64;
-                        (self.b.upload_bytes(&bytes)?, f)
-                    }
+                    Some(rs) => (self.blocks(&rs)?, WeightFormat::Q8G32),
+                    None => (self.blocks(&bytes)?, f),
                 }
             }
         };
@@ -356,14 +392,8 @@ impl<B: Backend> Loader<'_, B> {
                     .then(|| q8_0_to_q8g32(&bytes, rows, k))
                     .flatten();
                 match converted {
-                    Some(rs) => {
-                        self.bytes += rs.len() as u64;
-                        (self.b.upload_bytes(&rs)?, WeightFormat::Q8G32)
-                    }
-                    None => {
-                        self.bytes += bytes.len() as u64;
-                        (self.b.upload_bytes(&bytes)?, f)
-                    }
+                    Some(rs) => (self.blocks(&rs)?, WeightFormat::Q8G32),
+                    None => (self.blocks(&bytes)?, f),
                 }
             }
         };
@@ -440,12 +470,19 @@ impl<B: Backend> Loader<'_, B> {
     }
 }
 
-/// Loads the audio tower; returns the weights and their device bytes.
-pub fn load_encoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(EncWeights<B>, u64)> {
+/// Loads the audio tower, its layers' quantized matrices in system RAM with `layers_on_host`;
+/// returns the weights and their device bytes.
+pub fn load_encoder<B: Backend>(
+    b: &B,
+    f: &Files,
+    c: &AsrConfig,
+    layers_on_host: bool,
+) -> Result<(EncWeights<B>, u64)> {
     let mut l = Loader {
         b,
         g: &f.mmproj,
         bytes: 0,
+        host: false,
     };
     let e = &c.enc;
     let conv = |l: &mut Loader<'_, B>, i: usize, cin: usize| -> Result<(Mat<B>, B::Buffer)> {
@@ -467,6 +504,7 @@ pub fn load_encoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(EncW
     })?;
     let (d, ff) = (e.d, e.ffn);
     let mut layers = Vec::with_capacity(e.layers);
+    l.host = layers_on_host;
     for n in 0..e.layers {
         let p = |s: &str| format!("a.blk.{n}.{s}");
         let lin = |l: &mut Loader<'_, B>, s: &str, rows: usize, k: usize| {
@@ -488,6 +526,7 @@ pub fn load_encoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(EncW
             fc2: lin(&mut l, "ffn_down", d, ff)?,
         });
     }
+    l.host = false;
     let ln_post = (
         l.vector("a.post_ln.weight", d)?,
         l.vector("a.post_ln.bias", d)?,
@@ -505,6 +544,7 @@ pub fn load_encoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(EncW
             conv,
             conv_out,
             layers,
+            layers_on_host,
             ln_post,
             proj1,
             proj2,
@@ -519,6 +559,7 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
         b,
         g: &f.text,
         bytes: 0,
+        host: false,
     };
     let t = &c.dec;
     let (h, hd) = (t.hidden, t.head_dim);
