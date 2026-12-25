@@ -856,6 +856,10 @@ __global__ void __launch_bounds__(C::THREADS, 1)
                     else mma_fp8(acc[mt][nt], af[mt], bf[nt][0], bf[nt][1]);
                 }
         }
+        // The arrive lets thread 0 refill this stage: every read of it must have finished. Without the
+        // fence nvcc issues the arrive while the last ldmatrix are in flight (its wait mask is empty),
+        // and the refill overwrites them when other kernels slow the SM down.
+        __threadfence_block();
         __syncwarp();
         if (lane == 0) mbar_arrive(&s.empty[st]);
     }
