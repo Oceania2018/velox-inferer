@@ -383,14 +383,14 @@ VELOX_API int velox_cuda_dtod(void* dst, const void* src, size_t bytes) {
     return static_cast<int>(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, 0));
 }
 
-// Two windows filled beside the queued work (Backend::window_fill), per thread: one side stream,
+// Windows filled beside the queued work (Backend::window_fill), per thread: one side stream,
 // and per window the event its last fill ends with and the one its last reader ends with.
 struct VeloxWindows {
     cudaStream_t stream = nullptr;
-    cudaEvent_t filled[2] = {nullptr, nullptr}, done[2] = {nullptr, nullptr};
+    cudaEvent_t filled[4] = {}, done[4] = {};
     cudaError_t init() {
         if (stream != nullptr) return cudaSuccess;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (filled[i] == nullptr)
                 if (cudaError_t e = cudaEventCreateWithFlags(&filled[i], cudaEventDisableTiming)) return e;
             if (done[i] == nullptr)
