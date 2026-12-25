@@ -718,6 +718,17 @@ impl<B: Backend> Session<B> {
         self.paging.as_ref().and_then(|pg| pg.stream.as_ref())
     }
 
+    /// Warm-up only: moves the first index to host memory, so steps at any position take the
+    /// streamed path. False (nothing changes) for a session that never streams.
+    pub fn stream_first(&mut self, b: &B) -> Result<bool> {
+        let (Some(st), Some(pg)) = (self.stream(), self.paging.as_ref()) else {
+            return Ok(false);
+        };
+        let pos = st.window + self.chunk_rows(pg.chunk, 0).1;
+        self.stream_to(b, pos)?;
+        Ok(true)
+    }
+
     /// Before a step whose first row is `pos`: moves the K/V rows of every index the window
     /// leaves behind to host memory, returning its chunks. Unbacked such indices (warm-up, a
     /// restore) get index-cache chunks only. Synchronizes when it copies anything.
