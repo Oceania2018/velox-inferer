@@ -2581,6 +2581,103 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    fn conv2d(&mut self, shape: velox_core::Conv2dShape, bias: bool) -> Result<()> {
+        let x = self.rng.vec(shape.in_len(), 1.0);
+        let w = self.rng.vec(shape.weight_len(), 0.1);
+        let bv = self.rng.vec(shape.c_out, 1.0);
+        let want = velox_core::conv2d_host(&x, &w, bias.then_some(&bv[..]), shape);
+        let (xd, wd, bd) = (self.b.upload(&x)?, self.b.upload(&w)?, self.b.upload(&bv)?);
+        let mut yd = self.b.alloc(shape.out_len())?;
+        self.b
+            .conv2d(&xd, &wd, bias.then_some(&bd), &mut yd, shape)?;
+        let got = fetch(self.b, &yd, shape.out_len())?;
+        self.record(
+            format!("conv2d {shape:?} bias={bias}"),
+            Some(Op::Conv2d),
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
+    fn max_pool2d(&mut self, shape: velox_core::Conv2dShape) -> Result<()> {
+        let x: Vec<f32> = self
+            .rng
+            .vec(shape.in_len(), 1.0)
+            .iter()
+            .map(|v| v.abs())
+            .collect();
+        let want = velox_core::max_pool2d_host(&x, shape);
+        let xd = self.b.upload(&x)?;
+        let mut yd = self.b.alloc(shape.out_len())?;
+        self.b.max_pool2d(&xd, &mut yd, shape)?;
+        let got = fetch(self.b, &yd, shape.out_len())?;
+        self.record(
+            format!("max_pool2d {shape:?}"),
+            Some(Op::MaxPool2d),
+            &got,
+            &want,
+            0.0,
+        );
+        Ok(())
+    }
+
+    fn upsample_bilinear(&mut self, shape: velox_core::UpsampleShape) -> Result<()> {
+        let x = self
+            .rng
+            .vec(shape.images * shape.h * shape.w * shape.c, 1.0);
+        let want = velox_core::upsample_bilinear_host(&x, shape);
+        let xd = self.b.upload(&x)?;
+        let mut yd = self.b.alloc(want.len())?;
+        self.b.upsample_bilinear(&xd, &mut yd, shape)?;
+        let got = fetch(self.b, &yd, want.len())?;
+        self.record(
+            format!("upsample_bilinear {shape:?}"),
+            Some(Op::UpsampleBilinear),
+            &got,
+            &want,
+            1e-5,
+        );
+        Ok(())
+    }
+
+    fn deform_sample(&mut self, shape: velox_core::DeformShape) -> Result<()> {
+        let x = self.rng.vec(shape.h * shape.w * shape.c, 1.0);
+        // Offsets of several pixels, so samples also fall outside the map.
+        let offsets = self.rng.vec(shape.h * shape.w * 27 * shape.groups, 3.0);
+        let want = velox_core::deform_sample_host(&x, &offsets, shape);
+        let (xd, od) = (self.b.upload(&x)?, self.b.upload(&offsets)?);
+        let mut yd = self.b.alloc(want.len())?;
+        self.b.deform_sample(&xd, &od, &mut yd, shape)?;
+        let got = fetch(self.b, &yd, want.len())?;
+        self.record(
+            format!("deform_sample {shape:?}"),
+            Some(Op::DeformSample),
+            &got,
+            &want,
+            1e-5,
+        );
+        Ok(())
+    }
+
+    fn activate(&mut self, f: velox_core::Activation, n: usize) -> Result<()> {
+        let x = self.rng.vec(n, 8.0);
+        let want: Vec<f32> = x.iter().map(|&v| f.apply(v)).collect();
+        let xd = self.b.upload(&x)?;
+        let mut yd = self.b.alloc(n)?;
+        self.b.activate(&xd, &mut yd, f, n)?;
+        let got = fetch(self.b, &yd, n)?;
+        self.record(
+            format!("activate {f:?} n={n}"),
+            Some(Op::Activate),
+            &got,
+            &want,
+            1e-6,
+        );
+        Ok(())
+    }
+
     fn im2col_3x3s2(&mut self, images: usize, h: usize, w: usize, c: usize) -> Result<()> {
         let shape = velox_core::Im2colShape { images, h, w, c };
         let x = self.rng.vec(shape.in_len(), 1.0);
@@ -5581,6 +5678,110 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.causal_seqs(&[1, 63, 64, 65, 130, 3, 300], 16, 8, 128)?;
     s.causal_seqs(&[33, 1, 97], 4, 1, 64)?;
     s.causal_seqs(&[5, 40], 6, 2, 96)?;
+    // conv2d: the OCR shapes (7x7 depthwise, 3x3 strides (2,2) / (2,1) / (1,1)), grouped, one
+    // pixel, and a kernel reaching past the image.
+    for (images, h, w, c_in, c_out, k, stride, pad, groups, bias) in [
+        (
+            2usize,
+            8,
+            33,
+            128,
+            128,
+            [7usize, 7],
+            [1usize, 1],
+            [3usize, 3],
+            128usize,
+            true,
+        ),
+        (3, 32, 100, 3, 64, [3, 3], [2, 2], [1, 1], 1, false),
+        (1, 16, 40, 128, 256, [3, 3], [2, 1], [1, 1], 1, true),
+        (2, 9, 11, 24, 40, [3, 3], [1, 1], [1, 1], 1, true),
+        (1, 10, 12, 16, 32, [3, 3], [1, 1], [1, 1], 2, false),
+        (1, 1, 1, 5, 7, [1, 1], [1, 1], [0, 0], 1, true),
+        (1, 2, 3, 4, 4, [7, 7], [1, 1], [3, 3], 4, false),
+    ] {
+        let shape = velox_core::Conv2dShape {
+            images,
+            h,
+            w,
+            c_in,
+            c_out,
+            kernel: k,
+            stride,
+            pad,
+            pad_end: pad,
+            groups,
+        };
+        s.conv2d(shape, bias)?;
+    }
+    // Trailing padding alone, as the detector's stem pads.
+    let tail = velox_core::Conv2dShape {
+        images: 1,
+        h: 9,
+        w: 7,
+        c_in: 8,
+        c_out: 4,
+        kernel: [2, 2],
+        stride: [1, 1],
+        pad: [0, 0],
+        pad_end: [1, 1],
+        groups: 1,
+    };
+    s.conv2d(tail, true)?;
+    // The CUDA tiled kernel (channels in fours): partial pixel and channel tiles, two images, groups.
+    let fours = velox_core::Conv2dShape {
+        images: 2,
+        h: 11,
+        w: 13,
+        c_in: 8,
+        c_out: 6,
+        kernel: [3, 3],
+        stride: [2, 2],
+        pad: [1, 1],
+        pad_end: [1, 1],
+        groups: 1,
+    };
+    s.conv2d(fours, true)?;
+    s.conv2d(
+        velox_core::Conv2dShape {
+            c_out: 1,
+            stride: [1, 1],
+            ..fours
+        },
+        false,
+    )?;
+    s.conv2d(
+        velox_core::Conv2dShape {
+            c_out: 8,
+            groups: 2,
+            ..fours
+        },
+        true,
+    )?;
+    s.max_pool2d(velox_core::Conv2dShape {
+        c_out: 8,
+        groups: 8,
+        ..tail
+    })?;
+    for (images, h, w, c) in [(1, 100, 100, 256), (2, 3, 5, 3), (1, 1, 1, 2)] {
+        s.upsample_bilinear(velox_core::UpsampleShape {
+            images,
+            h,
+            w,
+            c,
+            scale: 4,
+        })?;
+    }
+    for (h, w, c, groups) in [(20, 24, 128, 2), (5, 3, 6, 2), (1, 1, 4, 1)] {
+        s.deform_sample(velox_core::DeformShape { h, w, c, groups })?;
+    }
+    for f in [
+        velox_core::Activation::Relu,
+        velox_core::Activation::Hardswish,
+        velox_core::Activation::Sigmoid,
+    ] {
+        s.activate(f, 4099)?;
+    }
     s.im2col_3x3s2(2, 128, 100, 1)?;
     s.im2col_3x3s2(3, 64, 50, 480)?;
     s.im2col_3x3s2(1, 32, 13, 480)?;

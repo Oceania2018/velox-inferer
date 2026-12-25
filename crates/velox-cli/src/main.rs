@@ -10,6 +10,7 @@ mod vision_requant;
 mod drafter;
 mod flexglue;
 mod generate;
+mod openocr;
 mod profile;
 mod prompt_debug;
 mod qwen4;
@@ -340,6 +341,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-fgclip2") => weights::import_fgclip2(a),
         Some("import-flexglue") => weights::import_flexglue(a),
         Some("flexglue-check") => flexglue::run(a),
+        Some("openocr-check") => openocr::run(a),
+        Some("openocr-run") => openocr::run_pages(a),
+        Some("openocr-det-check") => openocr::run_det(a),
         Some("clip-check") => clip::run(a),
         Some("import-wemm") => weights::import_wemm(a),
         Some("wemm-check") => wemm::run(a),

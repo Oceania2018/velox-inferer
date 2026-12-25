@@ -867,6 +867,103 @@ pub fn im2col_3x3s2(x: usize, y: usize, s: &crate::backend::Im2colShape) -> Resu
     need("im2col_3x3s2 y", y, n_out)
 }
 
+/// `conv2d`: a non-empty output, whole groups, and buffers that hold the shape.
+pub fn conv2d(
+    x: usize,
+    weight: usize,
+    bias: Option<usize>,
+    y: usize,
+    s: &crate::backend::Conv2dShape,
+) -> Result<()> {
+    if s.images == 0
+        || s.c_in == 0
+        || s.c_out == 0
+        || s.stride.contains(&0)
+        || s.kernel.contains(&0)
+    {
+        return Err(Error::Shape(format!("conv2d: empty shape {s:?}")));
+    }
+    if s.groups == 0 || s.c_in % s.groups != 0 || s.c_out % s.groups != 0 {
+        return Err(Error::Shape(format!(
+            "conv2d: channels do not split into the groups: {s:?}"
+        )));
+    }
+    if s.out_h() == 0 || s.out_w() == 0 {
+        return Err(Error::Shape(format!(
+            "conv2d: kernel larger than the padded input: {s:?}"
+        )));
+    }
+    need("conv2d x", x, product(&[s.images, s.h, s.w, s.c_in])?)?;
+    need(
+        "conv2d weight",
+        weight,
+        product(&[s.c_out, s.kernel[0], s.kernel[1], s.c_in / s.groups])?,
+    )?;
+    if let Some(b) = bias {
+        need("conv2d bias", b, s.c_out)?;
+    }
+    need(
+        "conv2d y",
+        y,
+        product(&[s.images, s.out_h(), s.out_w(), s.c_out])?,
+    )
+}
+
+/// `max_pool2d`: a depthwise window whose output is not empty.
+pub fn max_pool2d(x: usize, y: usize, s: &crate::backend::Conv2dShape) -> Result<()> {
+    if s.c_in != s.c_out || s.groups != s.c_in {
+        return Err(Error::Shape(format!("max_pool2d: not depthwise: {s:?}")));
+    }
+    conv2d(x, s.weight_len(), None, y, s)
+}
+
+/// `upsample_bilinear`: non-empty, and both buffers hold their images.
+pub fn upsample_bilinear(x: usize, y: usize, s: &crate::backend::UpsampleShape) -> Result<()> {
+    if s.images == 0 || s.h == 0 || s.w == 0 || s.c == 0 || s.scale == 0 {
+        return Err(Error::Shape(format!(
+            "upsample_bilinear: empty shape {s:?}"
+        )));
+    }
+    need(
+        "upsample_bilinear x",
+        x,
+        product(&[s.images, s.h, s.w, s.c])?,
+    )?;
+    need(
+        "upsample_bilinear y",
+        y,
+        product(&[s.images, s.h, s.scale, s.w, s.scale, s.c])?,
+    )
+}
+
+/// `deform_sample`: channels split into the groups and every buffer holds the map.
+pub fn deform_sample(
+    x: usize,
+    offsets: usize,
+    y: usize,
+    s: &crate::backend::DeformShape,
+) -> Result<()> {
+    if s.h == 0 || s.w == 0 || s.c == 0 || s.groups == 0 || s.c % s.groups != 0 {
+        return Err(Error::Shape(format!("deform_sample: bad shape {s:?}")));
+    }
+    need("deform_sample x", x, product(&[s.h, s.w, s.c])?)?;
+    need(
+        "deform_sample offsets",
+        offsets,
+        product(&[s.h, s.w, 27, s.groups])?,
+    )?;
+    need("deform_sample y", y, product(&[s.h, s.w, s.c, 9])?)
+}
+
+/// `activate`: `n` values in both buffers.
+pub fn activate(x: usize, y: usize, n: usize) -> Result<()> {
+    if n == 0 {
+        return Err(Error::Shape("activate: nothing to do".into()));
+    }
+    need("activate x", x, n)?;
+    need("activate y", y, n)
+}
+
 /// `transpose_heads`: `rows` rows of `a * b` heads of `dim` values in both buffers.
 pub fn transpose_heads(
     x: usize,

@@ -978,6 +978,54 @@ impl<B: Backend> Backend for Profiled<B> {
             self.inner.attention_prefix_seqs(q, k, v, out, seqs, s)
         })
     }
+    fn conv2d(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        bias: Option<&B::Buffer>,
+        y: &mut B::Buffer,
+        s: velox_core::Conv2dShape,
+    ) -> Result<()> {
+        self.time("conv2d", || self.inner.conv2d(x, weight, bias, y, s))
+    }
+    fn max_pool2d(
+        &self,
+        x: &B::Buffer,
+        y: &mut B::Buffer,
+        s: velox_core::Conv2dShape,
+    ) -> Result<()> {
+        self.time("max_pool2d", || self.inner.max_pool2d(x, y, s))
+    }
+    fn upsample_bilinear(
+        &self,
+        x: &B::Buffer,
+        y: &mut B::Buffer,
+        s: velox_core::UpsampleShape,
+    ) -> Result<()> {
+        self.time("upsample_bilinear", || {
+            self.inner.upsample_bilinear(x, y, s)
+        })
+    }
+    fn deform_sample(
+        &self,
+        x: &B::Buffer,
+        offsets: &B::Buffer,
+        y: &mut B::Buffer,
+        s: velox_core::DeformShape,
+    ) -> Result<()> {
+        self.time("deform_sample", || {
+            self.inner.deform_sample(x, offsets, y, s)
+        })
+    }
+    fn activate(
+        &self,
+        x: &B::Buffer,
+        y: &mut B::Buffer,
+        f: velox_core::Activation,
+        n: usize,
+    ) -> Result<()> {
+        self.time("activate", || self.inner.activate(x, y, f, n))
+    }
     fn im2col_3x3s2(
         &self,
         x: &B::Buffer,
