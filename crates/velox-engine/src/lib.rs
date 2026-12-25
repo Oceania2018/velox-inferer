@@ -2001,6 +2001,36 @@ fn largest_grid(max_px: u64) -> (usize, usize) {
     (rows * MERGE, tokens / rows * MERGE)
 }
 
+/// The depths [`Core::warm_long`] runs every decode step at: (at the end of the capacity, with K/V
+/// rows in host memory, prompt chunks). A session with rows there records graphs of its own, so
+/// the short depths come without them, as every request starts, and once with them.
+fn warm_depths(chunk: usize) -> [(bool, bool, [usize; 2]); 4] {
+    [
+        (true, false, [chunk, chunk]),
+        (false, true, [chunk, chunk]),
+        (false, false, [chunk, chunk]),
+        (false, false, [WARM_SHORT.min(chunk), 0]),
+    ]
+}
+
+/// Starts every lane over as a request does (see [`Session::stream_resume`]): rows an earlier
+/// warm-up step moved to host memory otherwise leave the lane on the streamed path, whose graphs
+/// no short request runs. With `streamed`, puts the first ones back there; false when a lane
+/// never streams.
+fn warm_place<B: Backend>(
+    b: &B,
+    lanes: &mut [Lane<B>],
+    streamed: bool,
+) -> Result<bool, CoreError> {
+    for lane in lanes.iter_mut() {
+        lane.session.stream_resume(b, 0)?;
+        if streamed && !lane.session.stream_first(b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// (window length, kept rows) pairs [`Core::warm_long`] verifies and commits: at long context
 /// every kept length of a full window, at short context every window length (the drafter adapts
 /// its block), all kept. Kept rows are never 0 on a request (the sampled token stays).
@@ -2794,11 +2824,10 @@ impl<B: Backend> Core<B> {
             // graphs of their own, and most requests start in them. There, every step a request
             // runs, each twice (the eager first run, then the recording), so none records for
             // the first time on a request.
-            for (long, fill) in [
-                (true, [chunk, chunk]),
-                (false, [chunk, chunk]),
-                (false, [WARM_SHORT.min(chunk), 0]),
-            ] {
+            for (long, streamed, fill) in warm_depths(chunk) {
+                if !warm_place(b, lanes, streamed)? {
+                    continue;
+                }
                 let rows = |cap: usize| {
                     if long {
                         cap
@@ -3023,11 +3052,10 @@ impl<B: Backend> Core<B> {
             }
             let chunk = self.cfg.chunk;
             let longest = DSPINE2_DRAFTS + 1;
-            for (long, fill) in [
-                (true, [chunk, chunk]),
-                (false, [chunk, chunk]),
-                (false, [WARM_SHORT.min(chunk), 0]),
-            ] {
+            for (long, streamed, fill) in warm_depths(chunk) {
+                if !warm_place(b, lanes, streamed)? {
+                    continue;
+                }
                 let rows = |cap: usize| {
                     if long {
                         cap
