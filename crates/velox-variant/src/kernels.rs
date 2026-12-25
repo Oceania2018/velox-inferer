@@ -2502,7 +2502,12 @@ impl CudaKernels for Rtx5090Kernels {
                     bank.experts as i32,
                 )
             };
-            return portable.max((bytes as usize).div_ceil(4));
+            // Native only: moe_experts refuses rather than run the portable kernel (pairs x
+            // (width + hidden) f32, 320 MiB at 4096 rows) when this kernel declines at run time.
+            if bytes > 0 {
+                return (bytes as usize).div_ceil(4);
+            }
+            return portable;
         }
         if moe_nvfp4(bank, rows) {
             // SAFETY: a pure size computation.
@@ -2913,7 +2918,16 @@ impl CudaKernels for Rtx5090Kernels {
                 },
                 "rtx5090 moe_experts (prefill)",
             );
+            // moe_scratch_len sized the scratch for this kernel only: the portable kernel would
+            // overrun a smaller buffer, so decline loudly instead.
             return or_fallback(r, || {
+                let need = portable::moe_scratch_len(bank, rows, k);
+                if scratch.len() < need {
+                    return Err(Error::Backend(format!(
+                        "rtx5090 moe prefill declined; portable needs {need} scratch slots, have {}",
+                        scratch.len()
+                    )));
+                }
                 portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
             });
         }
