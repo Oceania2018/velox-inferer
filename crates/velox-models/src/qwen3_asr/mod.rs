@@ -116,12 +116,20 @@ pub struct EncWorkspace<B: Backend> {
     window: Option<Vec<B::Buffer>>,
 }
 
-/// `VELOX_ASR_ENCODER_HOST` (default 1; 0: off): the encoder layers' matrices (~0.3 GB) stay in
-/// system RAM and pass through a one-layer device window. An encode reads each of them once, so
-/// it costs one PCIe copy of them per admitted group; the decoder reads its own every step and
-/// stays on the device.
-fn encoder_on_host() -> bool {
-    std::env::var("VELOX_ASR_ENCODER_HOST").map_or(true, |v| v.trim() != "0")
+/// Cards with more device memory than this keep the encoder on the device by default.
+const ENCODER_HOST_MAX_DEVICE_BYTES: usize = 40 << 30;
+
+/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a one-layer
+/// device window. An encode reads each of them once, so it costs one PCIe copy of them per
+/// admitted group; the decoder reads its own every step and stays on the device.
+///
+/// `setting` is `VELOX_ASR_ENCODER_HOST` (1: system RAM, 0: device). Unset or empty, the card
+/// decides: memory is only worth the copy where it is short.
+fn encoder_on_host(setting: Option<&str>, device_bytes: Option<usize>) -> bool {
+    match setting.map(str::trim) {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => device_bytes.is_some_and(|n| n <= ENCODER_HOST_MAX_DEVICE_BYTES),
+    }
 }
 
 impl<B: Backend> Default for EncWorkspace<B> {
@@ -302,7 +310,11 @@ impl<B: Backend> Qwen3Asr<B> {
     pub fn load(b: &B, text: &Path, mmproj: &Path) -> Result<Self> {
         let files = Files::open(text, mmproj)?;
         let cfg = AsrConfig::from_gguf(&files.text, &files.mmproj)?;
-        let (enc, eb) = weights::load_encoder(b, &files, &cfg, encoder_on_host())?;
+        let on_host = encoder_on_host(
+            std::env::var("VELOX_ASR_ENCODER_HOST").ok().as_deref(),
+            b.mem_info().map(|(_, total)| total),
+        );
+        let (enc, eb) = weights::load_encoder(b, &files, &cfg, on_host)?;
         let window = match enc.layers.first() {
             Some(l) if enc.layers_on_host => Some(
                 l.linears()
@@ -1651,6 +1663,18 @@ pub fn argmax(x: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_placement_follows_the_card_unless_set() {
+        let gib = |n: usize| Some(n << 30);
+        assert!(encoder_on_host(None, gib(24)));
+        assert!(encoder_on_host(Some(""), gib(32)));
+        assert!(!encoder_on_host(None, gib(48)));
+        assert!(!encoder_on_host(None, gib(96)));
+        assert!(!encoder_on_host(None, None));
+        assert!(encoder_on_host(Some("1"), gib(96)));
+        assert!(!encoder_on_host(Some("0"), gib(24)));
+    }
 
     #[test]
     fn drafts_accepted_up_to_the_first_miss() {
