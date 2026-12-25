@@ -4824,7 +4824,7 @@ impl Backend for CudaBackend {
         srcs: &[&CudaBuffer],
         dsts: &mut [CudaBuffer],
     ) -> Result<()> {
-        if slot > 1 || srcs.len() != dsts.len() || srcs.iter().zip(&*dsts).any(|(s, d)| s.len > d.len) {
+        if slot > 3 || srcs.len() != dsts.len() || srcs.iter().zip(&*dsts).any(|(s, d)| s.len > d.len) {
             return Err(Error::Shape("window_fill: slot or buffer sizes".into()));
         }
         let to: Vec<*mut std::ffi::c_void> = dsts.iter().map(|d| d.ptr.cast()).collect();
@@ -4847,7 +4847,7 @@ impl Backend for CudaBackend {
     }
 
     fn window_wait(&self, slot: usize) -> Result<()> {
-        if slot > 1 {
+        if slot > 3 {
             return Err(Error::Shape("window_wait: slot".into()));
         }
         // SAFETY: no pointers; stream-ordered.
@@ -4855,7 +4855,7 @@ impl Backend for CudaBackend {
     }
 
     fn window_done(&self, slot: usize) -> Result<()> {
-        if slot > 1 {
+        if slot > 3 {
             return Err(Error::Shape("window_done: slot".into()));
         }
         // SAFETY: no pointers; stream-ordered.
