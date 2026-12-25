@@ -13,7 +13,7 @@ use std::path::Path;
 use velox_core::backend::{
     AttnShape, GeluKind, Im2colShape, KvStoreShape, NormKind, PoolShape, QkvRopeShape, RopeShape,
 };
-use velox_core::{Backend, Error, KvFormat, Result, GRAPH_KV_BUCKET, GRAPH_STATIC};
+use velox_core::{Backend, Error, KvFormat, Result, WeightView, GRAPH_KV_BUCKET, GRAPH_STATIC};
 
 use config::EncConfig;
 pub use config::{
@@ -111,6 +111,25 @@ pub struct EncWorkspace<B: Backend> {
     out: Grow<B>,
     /// Capacity of the embeddings last handed out (what [`Qwen3Asr::recycle_audio`] gives back).
     out_cap: usize,
+    /// One layer's matrices on the device, refilled for every layer, when the layers stay in
+    /// system RAM ([`EncWeights::layers_on_host`]).
+    window: Option<Vec<B::Buffer>>,
+}
+
+/// Cards with more device memory than this keep the encoder on the device by default.
+const ENCODER_HOST_MAX_DEVICE_BYTES: usize = 40 << 30;
+
+/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a one-layer
+/// device window. An encode reads each of them once, so it costs one PCIe copy of them per
+/// admitted group; the decoder reads its own every step and stays on the device.
+///
+/// `setting` is `VELOX_ASR_ENCODER_HOST` (1: system RAM, 0: device). Unset or empty, the card
+/// decides: memory is only worth the copy where it is short.
+fn encoder_on_host(setting: Option<&str>, device_bytes: Option<usize>) -> bool {
+    match setting.map(str::trim) {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => device_bytes.is_some_and(|n| n <= ENCODER_HOST_MAX_DEVICE_BYTES),
+    }
 }
 
 impl<B: Backend> Default for EncWorkspace<B> {
@@ -132,6 +151,7 @@ impl<B: Backend> Default for EncWorkspace<B> {
             f: Grow::default(),
             out: Grow::default(),
             out_cap: 0,
+            window: None,
         }
     }
 }
@@ -175,7 +195,7 @@ fn chunk_positions(chunks: usize, per_chunk: usize, d: usize) -> Vec<f32> {
 }
 
 impl<B: Backend> Qwen3Asr<B> {
-    /// The weight matrices (encoder and decoder), in a fixed order.
+    /// The weight matrices (encoder and decoder) that live on the device, in a fixed order.
     fn mats_mut(&mut self) -> Vec<&mut B::Buffer> {
         let mut v: Vec<&mut B::Buffer> = Vec::new();
         let (enc, dec) = (&mut self.enc, &mut self.dec);
@@ -183,7 +203,8 @@ impl<B: Backend> Qwen3Asr<B> {
             v.push(&mut m.buf);
         }
         v.push(&mut enc.conv_out.buf);
-        for l in enc.layers.iter_mut() {
+        let layers = if enc.layers_on_host { &mut [][..] } else { &mut enc.layers[..] };
+        for l in layers {
             for lin in [&mut l.q, &mut l.k, &mut l.v, &mut l.out, &mut l.fc1, &mut l.fc2] {
                 v.push(&mut lin.w.buf);
             }
@@ -289,14 +310,27 @@ impl<B: Backend> Qwen3Asr<B> {
     pub fn load(b: &B, text: &Path, mmproj: &Path) -> Result<Self> {
         let files = Files::open(text, mmproj)?;
         let cfg = AsrConfig::from_gguf(&files.text, &files.mmproj)?;
-        let (enc, eb) = weights::load_encoder(b, &files, &cfg)?;
+        let on_host = encoder_on_host(
+            std::env::var("VELOX_ASR_ENCODER_HOST").ok().as_deref(),
+            b.mem_info().map(|(_, total)| total),
+        );
+        let (enc, eb) = weights::load_encoder(b, &files, &cfg, on_host)?;
+        let window = match enc.layers.first() {
+            Some(l) if enc.layers_on_host => Some(
+                l.linears()
+                    .iter()
+                    .map(|m| b.alloc(b.len(&m.w.buf)))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            _ => None,
+        };
         let (dec, db) = weights::load_decoder(b, &files, &cfg)?;
         let per = EncConfig::chunk_tokens(cfg.enc.chunk_frames);
         let pos = b.upload(&chunk_positions(POS_CHUNKS, per, cfg.enc.d))?;
         let dec_ws = std::sync::Mutex::new(DecWorkspace::new(b, &cfg)?);
         Ok(Qwen3Asr {
             dec_ws,
-            enc_ws: std::sync::Mutex::new(EncWorkspace::default()),
+            enc_ws: std::sync::Mutex::new(EncWorkspace { window, ..EncWorkspace::default() }),
             pos,
             pos_rows: POS_CHUNKS * per,
             cfg,
@@ -310,7 +344,19 @@ impl<B: Backend> Qwen3Asr<B> {
     }
 
     fn linear(b: &B, x: &B::Buffer, l: &Linear<B>, y: &mut B::Buffer, m: usize) -> Result<()> {
-        b.linear(x, &l.w.view(), y, m)?;
+        Self::linear_at(b, x, l, &l.w.view(), y, m)
+    }
+
+    /// [`Self::linear`] with `l`'s matrix read from `w`.
+    fn linear_at(
+        b: &B,
+        x: &B::Buffer,
+        l: &Linear<B>,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        m: usize,
+    ) -> Result<()> {
+        b.linear(x, w, y, m)?;
         if let Some(bias) = &l.bias {
             b.add_bias(y, bias, m, l.w.rows)?;
         }
@@ -572,17 +618,18 @@ impl<B: Backend> Qwen3Asr<B> {
             kv: KvFormat::F32,
         };
         for l in &self.enc.layers {
+            let [wq, wk, wv, wo, w1, w2] = l.views(b, ws.window.as_mut())?;
             b.layer_norm(x, &l.ln1.0, &l.ln1.1, hbuf, n, d, e.ln_eps)?;
-            Self::linear(b, hbuf, &l.q, q, n)?;
-            Self::linear(b, hbuf, &l.k, k, n)?;
-            Self::linear(b, hbuf, &l.v, v, n)?;
+            Self::linear_at(b, hbuf, &l.q, &wq, q, n)?;
+            Self::linear_at(b, hbuf, &l.k, &wk, k, n)?;
+            Self::linear_at(b, hbuf, &l.v, &wv, v, n)?;
             b.attention_ranges(q, k, v, attn, &ranges, shape)?;
-            Self::linear(b, attn, &l.out, o, n)?;
+            Self::linear_at(b, attn, &l.out, &wo, o, n)?;
             b.add(x, o, n * d)?;
             b.layer_norm(x, &l.ln2.0, &l.ln2.1, hbuf, n, d, e.ln_eps)?;
-            Self::linear(b, hbuf, &l.fc1, f, n)?;
+            Self::linear_at(b, hbuf, &l.fc1, &w1, f, n)?;
             b.gelu(f, n * e.ffn, GeluKind::Erf)?;
-            Self::linear(b, f, &l.fc2, o, n)?;
+            Self::linear_at(b, f, &l.fc2, &w2, o, n)?;
             b.add(x, o, n * d)?;
             if let Some(t) = tr.as_mut() {
                 let mut host = vec![0f32; n * d];
@@ -1616,6 +1663,18 @@ pub fn argmax(x: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_placement_follows_the_card_unless_set() {
+        let gib = |n: usize| Some(n << 30);
+        assert!(encoder_on_host(None, gib(24)));
+        assert!(encoder_on_host(Some(""), gib(32)));
+        assert!(!encoder_on_host(None, gib(48)));
+        assert!(!encoder_on_host(None, gib(96)));
+        assert!(!encoder_on_host(None, None));
+        assert!(encoder_on_host(Some("1"), gib(96)));
+        assert!(!encoder_on_host(Some("0"), gib(24)));
+    }
 
     #[test]
     fn drafts_accepted_up_to_the_first_miss() {
