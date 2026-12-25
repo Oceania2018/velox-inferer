@@ -383,6 +383,48 @@ VELOX_API int velox_cuda_dtod(void* dst, const void* src, size_t bytes) {
     return static_cast<int>(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, 0));
 }
 
+// Two windows filled beside the queued work (Backend::window_fill), per thread: one side stream,
+// and per window the event its last fill ends with and the one its last reader ends with.
+struct VeloxWindows {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t filled[2] = {nullptr, nullptr}, done[2] = {nullptr, nullptr};
+    cudaError_t init() {
+        if (stream != nullptr) return cudaSuccess;
+        for (int i = 0; i < 2; ++i) {
+            if (filled[i] == nullptr)
+                if (cudaError_t e = cudaEventCreateWithFlags(&filled[i], cudaEventDisableTiming)) return e;
+            if (done[i] == nullptr)
+                if (cudaError_t e = cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming)) return e;
+        }
+        return cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    }
+};
+static thread_local VeloxWindows t_windows;
+
+VELOX_API int velox_cuda_window_fill(int slot, void* const* dsts, const void* const* srcs, const size_t* sizes,
+                                     size_t count) {
+    VeloxWindows& w = t_windows;
+    if (cudaError_t e = w.init()) return static_cast<int>(e);
+    // An event never recorded counts as complete.
+    if (cudaError_t e = cudaStreamWaitEvent(w.stream, w.done[slot], 0)) return static_cast<int>(e);
+    for (size_t i = 0; i < count; ++i)
+        if (cudaError_t e = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, w.stream))
+            return static_cast<int>(e);
+    return static_cast<int>(cudaEventRecord(w.filled[slot], w.stream));
+}
+
+VELOX_API int velox_cuda_window_wait(int slot) {
+    VeloxWindows& w = t_windows;
+    if (cudaError_t e = w.init()) return static_cast<int>(e);
+    return static_cast<int>(cudaStreamWaitEvent(cudaStreamPerThread, w.filled[slot], 0));
+}
+
+VELOX_API int velox_cuda_window_done(int slot) {
+    VeloxWindows& w = t_windows;
+    if (cudaError_t e = w.init()) return static_cast<int>(e);
+    return static_cast<int>(cudaEventRecord(w.done[slot], cudaStreamPerThread));
+}
+
 // Many independent copies in one submission (CUDA 12.8+ batch API), on the per-thread stream.
 VELOX_API int velox_cuda_copy_batch(void* const* dsts, const void* const* srcs, const size_t* sizes, size_t count) {
     if (count == 0) return 0;

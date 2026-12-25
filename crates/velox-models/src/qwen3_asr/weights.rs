@@ -82,26 +82,69 @@ impl<B: Backend> EncLayer<B> {
         [&self.q, &self.k, &self.v, &self.out, &self.fc1, &self.fc2]
     }
 
-    /// Weight views of [`Self::linears`]: the layer's own matrices, or, with a window, copies
-    /// made into it here. The copies run in stream order, so a window may be refilled for the
-    /// next layer while this one's kernels are still queued.
-    pub fn views<'a>(
-        &'a self,
-        b: &B,
-        window: Option<&'a mut Vec<B::Buffer>>,
-    ) -> Result<[WeightView<'a, B::Buffer>; 6]> {
+    /// Weight views of [`Self::linears`]: the layer's own matrices, or the copies of them in
+    /// `window` ([`EncWindow`]).
+    pub fn views<'a>(&'a self, window: Option<&'a [B::Buffer]>) -> [WeightView<'a, B::Buffer>; 6] {
         let own = self.linears();
         let Some(win) = window else {
-            return Ok(own.map(|l| l.w.view()));
+            return own.map(|l| l.w.view());
         };
-        for (l, dst) in own.iter().zip(win.iter_mut()) {
-            b.copy(&l.w.buf, 0, dst, 0, b.len(&l.w.buf))?;
-        }
-        let win: &'a Vec<B::Buffer> = win;
-        Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             let w = &own[i].w;
             WeightView::full(&win[i], w.format, w.rows, w.k).with_act(w.act)
-        }))
+        })
+    }
+}
+
+/// Two layers' matrices on the device, for layers that stay in system RAM
+/// ([`EncWeights::layers_on_host`]): layer `i` is read from slot `i % 2` while the other slot is
+/// filled with the next one, so the copies run beside the kernels. An encode ends with the first
+/// two layers in place again, for the next one to start on.
+pub struct EncWindow<B: Backend> {
+    slots: [Vec<B::Buffer>; 2],
+    /// The layer each slot holds (or is being filled with).
+    held: [Option<usize>; 2],
+}
+
+impl<B: Backend> EncWindow<B> {
+    /// Buffers for two of `layers`, which all have the same shapes.
+    pub fn new(b: &B, layers: &[EncLayer<B>]) -> Result<Self> {
+        let slot = || -> Result<Vec<B::Buffer>> {
+            let first = layers.first().map(EncLayer::linears);
+            first.iter().flatten().map(|m| b.alloc(b.len(&m.w.buf))).collect()
+        };
+        Ok(EncWindow { slots: [slot()?, slot()?], held: [None; 2] })
+    }
+
+    /// Starts bringing `layer` in, unless it is there.
+    pub fn fill(&mut self, b: &B, layers: &[EncLayer<B>], layer: usize) -> Result<()> {
+        let (s, Some(l)) = (layer % 2, layers.get(layer)) else {
+            return Ok(());
+        };
+        if self.held[s] == Some(layer) {
+            return Ok(());
+        }
+        self.held[s] = None;
+        b.window_fill(s, &l.linears().map(|m| &m.w.buf), &mut self.slots[s])?;
+        self.held[s] = Some(layer);
+        Ok(())
+    }
+
+    /// `layer`'s matrices, for work queued from here on.
+    pub fn layer(&self, b: &B, layer: usize) -> Result<&[B::Buffer]> {
+        let s = layer % 2;
+        if self.held[s] != Some(layer) {
+            return Err(Error::Backend(format!("encoder window: layer {layer} is not in place")));
+        }
+        b.window_wait(s)?;
+        Ok(&self.slots[s])
+    }
+
+    /// After the last work on `layer` is queued: brings in the layer its slot serves next.
+    pub fn next(&mut self, b: &B, layers: &[EncLayer<B>], layer: usize) -> Result<()> {
+        b.window_done(layer % 2)?;
+        let after = if layer + 2 < layers.len() { layer + 2 } else { layer % 2 };
+        self.fill(b, layers, after)
     }
 }
 
