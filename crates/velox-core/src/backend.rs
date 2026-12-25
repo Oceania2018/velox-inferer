@@ -2422,7 +2422,7 @@ pub trait Backend {
     ) -> Result<()> {
         Err(crate::Error::Unsupported("copy_within".into()))
     }
-    /// Fills window `slot` (0 or 1) ahead of its use: each of `srcs` whole into its `dsts`, beside
+    /// Fills window `slot` (below 4) ahead of its use: each of `srcs` whole into its `dsts`, beside
     /// the queued work where the backend can. The copies start after the work queued before the
     /// slot's last [`Self::window_done`]; work that reads the window follows
     /// [`Self::window_wait`]. Slots belong to the calling thread. Default: copies in stream order.
