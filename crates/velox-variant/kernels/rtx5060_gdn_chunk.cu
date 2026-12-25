@@ -803,6 +803,9 @@ __global__ void __launch_bounds__((VT / 8 + 1) * 32)
                 mma_bf16(st[mi], a[0], a[1], a[2], a[3], b0, b1);
             }
         }
+        // The producer refills the slot after this arrive: every read of it must have finished (without
+        // the fence nvcc issues the arrive while the last ldmatrix are in flight, as in gemm_tma_kernel).
+        __threadfence_block();
         __syncwarp();
         if (lane == 0) ws_mbar_arrive(&sm.empty[slot]);
     };
