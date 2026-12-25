@@ -83,7 +83,7 @@ impl<B: Backend> EncLayer<B> {
     }
 
     /// Weight views of [`Self::linears`]: the layer's own matrices, or the copies of them in
-    /// `window` ([`EncWindow`]).
+    /// `window` ([`LayerWindow`]).
     pub fn views<'a>(&'a self, window: Option<&'a [B::Buffer]>) -> [WeightView<'a, B::Buffer>; 6] {
         let own = self.linears();
         let Some(win) = window else {
@@ -96,36 +96,63 @@ impl<B: Backend> EncLayer<B> {
     }
 }
 
-/// Two layers' matrices on the device, for layers that stay in system RAM
-/// ([`EncWeights::layers_on_host`]): layer `i` is read from slot `i % 2` while the other slot is
-/// filled with the next one, so the copies run beside the kernels. An encode ends with the first
-/// two layers in place again, for the next one to start on.
-pub struct EncWindow<B: Backend> {
+/// A layer whose matrices may stay in system RAM and pass through a [`LayerWindow`].
+pub trait StreamedLayer<B: Backend> {
+    /// The matrices to copy, in the order the layer's `views` takes them back.
+    fn mats(&self) -> Vec<&Mat<B>>;
+}
+
+impl<B: Backend> StreamedLayer<B> for EncLayer<B> {
+    fn mats(&self) -> Vec<&Mat<B>> {
+        self.linears().map(|l| &l.w).into()
+    }
+}
+
+/// Two layers' matrices on the device, for layers that stay in system RAM: layer `i` is read from
+/// slot `i % 2` while the other slot is filled with the next one, so the copies run beside the
+/// kernels. A pass ends with the first two layers on their way in again, for the next one to
+/// start on. Every method takes the same `layers`, the streamed ones only.
+pub struct LayerWindow<B: Backend> {
     slots: [Vec<B::Buffer>; 2],
     /// The layer each slot holds (or is being filled with).
     held: [Option<usize>; 2],
+    /// The backend's window slots `base` and `base + 1` ([`Backend::window_fill`]).
+    base: usize,
 }
 
-impl<B: Backend> EncWindow<B> {
+impl<B: Backend> LayerWindow<B> {
     /// Buffers for two of `layers`, which all have the same shapes.
-    pub fn new(b: &B, layers: &[EncLayer<B>]) -> Result<Self> {
+    pub fn new<L: StreamedLayer<B>>(b: &B, layers: &[L], base: usize) -> Result<Self> {
         let slot = || -> Result<Vec<B::Buffer>> {
-            let first = layers.first().map(EncLayer::linears);
-            first.iter().flatten().map(|m| b.alloc(b.len(&m.w.buf))).collect()
+            let first = layers.first().map(StreamedLayer::mats).unwrap_or_default();
+            first.iter().map(|m| b.alloc(b.len(&m.buf))).collect()
         };
-        Ok(EncWindow { slots: [slot()?, slot()?], held: [None; 2] })
+        Ok(LayerWindow { slots: [slot()?, slot()?], held: [None; 2], base })
     }
 
-    /// Starts bringing `layer` in, unless it is there.
-    pub fn fill(&mut self, b: &B, layers: &[EncLayer<B>], layer: usize) -> Result<()> {
+    /// Device bytes of the two slots.
+    pub fn bytes(&self, b: &B) -> u64 {
+        self.slots.iter().flatten().map(|m| 4 * b.len(m) as u64).sum()
+    }
+
+    /// Before a pass: starts bringing in the first two layers, unless they are there.
+    pub fn start<L: StreamedLayer<B>>(&mut self, b: &B, layers: &[L]) -> Result<()> {
+        self.fill(b, layers, 0)?;
+        self.fill(b, layers, 1)
+    }
+
+    fn fill<L: StreamedLayer<B>>(&mut self, b: &B, layers: &[L], layer: usize) -> Result<()> {
         let (s, Some(l)) = (layer % 2, layers.get(layer)) else {
             return Ok(());
         };
         if self.held[s] == Some(layer) {
             return Ok(());
         }
+        // Whatever is queued may still read the slot's last layer.
+        b.window_done(self.base + s)?;
         self.held[s] = None;
-        b.window_fill(s, &l.linears().map(|m| &m.w.buf), &mut self.slots[s])?;
+        let from: Vec<&B::Buffer> = l.mats().into_iter().map(|m| &m.buf).collect();
+        b.window_fill(self.base + s, &from, &mut self.slots[s])?;
         self.held[s] = Some(layer);
         Ok(())
     }
@@ -134,17 +161,22 @@ impl<B: Backend> EncWindow<B> {
     pub fn layer(&self, b: &B, layer: usize) -> Result<&[B::Buffer]> {
         let s = layer % 2;
         if self.held[s] != Some(layer) {
-            return Err(Error::Backend(format!("encoder window: layer {layer} is not in place")));
+            return Err(Error::Backend(format!("weight window: layer {layer} is not in place")));
         }
-        b.window_wait(s)?;
+        b.window_wait(self.base + s)?;
         Ok(&self.slots[s])
     }
 
     /// After the last work on `layer` is queued: brings in the layer its slot serves next.
-    pub fn next(&mut self, b: &B, layers: &[EncLayer<B>], layer: usize) -> Result<()> {
-        b.window_done(layer % 2)?;
+    pub fn next<L: StreamedLayer<B>>(&mut self, b: &B, layers: &[L], layer: usize) -> Result<()> {
         let after = if layer + 2 < layers.len() { layer + 2 } else { layer % 2 };
         self.fill(b, layers, after)
+    }
+
+    /// Before the slots are freed: work queued from here on (a synchronize) follows the fills.
+    pub fn settle(&self, b: &B) -> Result<()> {
+        b.window_wait(self.base)?;
+        b.window_wait(self.base + 1)
     }
 }
 
@@ -184,21 +216,57 @@ pub struct DecLayer<B: Backend> {
     pub down: Mat<B>,
 }
 
+impl<B: Backend> StreamedLayer<B> for DecLayer<B> {
+    fn mats(&self) -> Vec<&Mat<B>> {
+        vec![&self.qkv, &self.o, &self.gate_up, &self.down]
+    }
+}
+
+/// Where a pass reads a decoder layer's matrices ([`DecLayer::views`]).
+pub struct DecViews<'a, B: Backend> {
+    pub qkv: WeightView<'a, B::Buffer>,
+    pub o: WeightView<'a, B::Buffer>,
+    pub gate_up: WeightView<'a, B::Buffer>,
+    pub down: WeightView<'a, B::Buffer>,
+    qd: usize,
+    kvd: usize,
+    ffn: usize,
+}
+
+impl<'a, B: Backend> DecViews<'a, B> {
+    pub fn q(&self) -> WeightView<'a, B::Buffer> {
+        self.qkv.rows(0, self.qd)
+    }
+    pub fn k(&self) -> WeightView<'a, B::Buffer> {
+        self.qkv.rows(self.qd, self.kvd)
+    }
+    pub fn v(&self) -> WeightView<'a, B::Buffer> {
+        self.qkv.rows(self.qd + self.kvd, self.kvd)
+    }
+    pub fn gate(&self) -> WeightView<'a, B::Buffer> {
+        self.gate_up.rows(0, self.ffn)
+    }
+    pub fn up(&self) -> WeightView<'a, B::Buffer> {
+        self.gate_up.rows(self.ffn, self.ffn)
+    }
+}
+
 impl<B: Backend> DecLayer<B> {
-    pub fn q(&self) -> WeightView<'_, B::Buffer> {
-        self.qkv.view().rows(0, self.qd)
-    }
-    pub fn k(&self) -> WeightView<'_, B::Buffer> {
-        self.qkv.view().rows(self.qd, self.kvd)
-    }
-    pub fn v(&self) -> WeightView<'_, B::Buffer> {
-        self.qkv.view().rows(self.qd + self.kvd, self.kvd)
-    }
-    pub fn gate(&self) -> WeightView<'_, B::Buffer> {
-        self.gate_up.view().rows(0, self.ffn)
-    }
-    pub fn up(&self) -> WeightView<'_, B::Buffer> {
-        self.gate_up.view().rows(self.ffn, self.ffn)
+    /// The layer's own matrices, or the copies of them in `window` ([`LayerWindow`]).
+    pub fn views<'a>(&'a self, window: Option<&'a [B::Buffer]>) -> DecViews<'a, B> {
+        let at = |i: usize, m: &'a Mat<B>| match window {
+            Some(w) => WeightView::full(&w[i], m.format, m.rows, m.k).with_act(m.act),
+            None => m.view(),
+        };
+        DecViews {
+            qkv: at(0, &self.qkv),
+            o: at(1, &self.o),
+            gate_up: at(2, &self.gate_up),
+            down: at(3, &self.down),
+            qd: self.qd,
+            kvd: self.kvd,
+            ffn: self.ffn,
+        }
     }
 }
 
@@ -208,9 +276,17 @@ pub struct DecWeights<B: Backend> {
     pub norm: B::Buffer,
     /// The output projection; None when it is the token embedding (see [`Self::lm_head`]).
     pub output: Option<Mat<B>>,
+    /// Layers from this one on keep their matrices in system RAM and pass through a
+    /// [`LayerWindow`] in every pass (`layers.len()`: none do).
+    pub stream_from: usize,
 }
 
 impl<B: Backend> DecWeights<B> {
+    /// The layers whose matrices stay in system RAM.
+    pub fn streamed(&self) -> &[DecLayer<B>] {
+        &self.layers[self.stream_from..]
+    }
+
     /// The output projection: its own matrix, or the token embedding when they are tied.
     pub fn lm_head(&self) -> &Mat<B> {
         self.output.as_ref().unwrap_or(&self.embed)
@@ -322,6 +398,17 @@ impl<B: Backend> Loader<'_, B> {
                     "{name}: ggml type {other} as values"
                 )))
             }
+        })
+    }
+
+    /// Bytes of a quantized tensor as stored (0 for a float one, which [`Self::blocks`] never
+    /// takes).
+    fn size(&self, name: &str) -> Result<u64> {
+        let t = self.tensor(name)?;
+        let (k, rows) = extents(t);
+        Ok(match t.ggml_type {
+            0 | 1 | 30 => 0,
+            id => GgmlType::from_gguf_id(id).map_or(0, |g| (rows * g.row_bytes(k)) as u64),
         })
     }
 
@@ -597,7 +684,25 @@ pub fn load_encoder<B: Backend>(
 }
 
 /// Loads the text decoder; returns the weights and their device bytes.
-pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecWeights<B>, u64)> {
+/// The first layer to stream so that the decoder's matrices take at most `budget` device bytes:
+/// `fixed` for the embedding and output head, whole layers of `layer` bytes, and a window of two.
+/// Every pass reads every layer once, in order, so bytes past the window do most as layers that
+/// never move. `layers` when they all fit.
+fn stream_from(budget: u64, fixed: u64, layer: u64, layers: usize) -> usize {
+    if budget == 0 || fixed + layers as u64 * layer <= budget {
+        return layers;
+    }
+    (budget.saturating_sub(fixed + 2 * layer) / layer.max(1)) as usize
+}
+
+/// Loads the decoder with its matrices in at most `budget` bytes of device memory (0: all of them
+/// there; see [`stream_from`]); returns the weights and their device bytes, window excluded.
+pub fn load_decoder<B: Backend>(
+    b: &B,
+    f: &Files,
+    c: &AsrConfig,
+    budget: u64,
+) -> Result<(DecWeights<B>, u64)> {
     let mut l = Loader {
         b,
         g: &f.text,
@@ -608,8 +713,19 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
     let (h, hd) = (t.hidden, t.head_dim);
     let (qd, kvd) = (t.heads * hd, t.kv_heads * hd);
     let embed = l.matrix("token_embd.weight", t.vocab, h)?;
+    let tied = match f.text.tensor("output.weight") {
+        Some(o) => l.same(o, l.tensor("token_embd.weight")?)?,
+        None => true,
+    };
+    let fixed = l.bytes * if tied { 1 } else { 2 };
+    let first = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+        .iter()
+        .map(|s| l.size(&format!("blk.0.{s}.weight")))
+        .sum::<Result<u64>>()?;
+    let stream_from = stream_from(budget, fixed, first, t.layers);
     let mut layers = Vec::with_capacity(t.layers);
     for n in 0..t.layers {
+        l.host = n >= stream_from;
         let p = |s: &str| format!("blk.{n}.{s}.weight");
         layers.push(DecLayer {
             attn_norm: l.vector(&p("attn_norm"), h)?,
@@ -628,16 +744,12 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
             down: l.matrix(&p("ffn_down"), h, t.ffn)?,
         });
     }
+    l.host = false;
     let norm = l.vector("output_norm.weight", h)?;
     // Qwen3-ASR ties the output projection to the token embedding; converters still write
     // output.weight, byte for byte the same (Qwen3-ASR-1.7B Q8_0: 331 MB). One device copy
     // serves both: same matrix, so the same logits.
-    let output = match f.text.tensor("output.weight") {
-        Some(o) if !l.same(o, l.tensor("token_embd.weight")?)? => {
-            Some(l.matrix("output.weight", t.vocab, h)?)
-        }
-        _ => None,
-    };
+    let output = if tied { None } else { Some(l.matrix("output.weight", t.vocab, h)?) };
     let bytes = l.bytes;
     Ok((
         DecWeights {
@@ -645,6 +757,7 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
             layers,
             norm,
             output,
+            stream_from,
         },
         bytes,
     ))
@@ -654,6 +767,19 @@ pub fn load_decoder<B: Backend>(b: &B, f: &Files, c: &AsrConfig) -> Result<(DecW
 mod tests {
     use super::*;
     use velox_core::format::row_split_at;
+
+    #[test]
+    fn decoder_budget_keeps_whole_layers_and_a_window() {
+        // Qwen3-ASR-1.7B Q8_0, in MB: 331 fixed, 28 layers of 53.
+        assert_eq!(stream_from(0, 331, 53, 28), 28);
+        assert_eq!(stream_from(4000, 331, 53, 28), 28);
+        assert_eq!(stream_from(537, 331, 53, 28), 1);
+        assert_eq!(stream_from(1024, 331, 53, 28), 11);
+        // Below the least it can do: every layer streams.
+        assert_eq!(stream_from(100, 331, 53, 28), 0);
+        // One layer short of all: three layers share the window of two.
+        assert_eq!(stream_from(1814, 331, 53, 28), 25);
+    }
 
     #[test]
     fn q8_0_relayout_is_lossless() {
