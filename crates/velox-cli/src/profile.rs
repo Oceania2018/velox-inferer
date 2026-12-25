@@ -988,6 +988,16 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("conv2d", || self.inner.conv2d(x, weight, bias, y, s))
     }
+    fn conv2d_f16(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        bias: Option<&B::Buffer>,
+        y: &mut B::Buffer,
+        s: velox_core::Conv2dShape,
+    ) -> Result<()> {
+        self.time("conv2d_f16", || self.inner.conv2d_f16(x, weight, bias, y, s))
+    }
     fn max_pool2d(
         &self,
         x: &B::Buffer,

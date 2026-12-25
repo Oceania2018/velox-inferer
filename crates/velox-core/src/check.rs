@@ -867,6 +867,26 @@ pub fn im2col_3x3s2(x: usize, y: usize, s: &crate::backend::Im2colShape) -> Resu
     need("im2col_3x3s2 y", y, n_out)
 }
 
+/// `conv2d_f16`: a [`conv2d`] whose weight is packed two values per element, with channels per
+/// group in eights.
+pub fn conv2d_f16(
+    x: usize,
+    weight: usize,
+    bias: Option<usize>,
+    y: usize,
+    s: &crate::backend::Conv2dShape,
+) -> Result<()> {
+    conv2d(x, s.weight_len(), bias, y, s)?;
+    let (gin, gout) = (s.c_in / s.groups, s.c_out / s.groups);
+    if gin % 8 != 0 || (s.groups > 1 && gout % 4 != 0) {
+        return Err(Error::Shape(format!("conv2d_f16: channels per group: {s:?}")));
+    }
+    if weight < s.weight_len() / 2 {
+        return Err(Error::Shape(format!("conv2d_f16: {weight} packed values for {s:?}")));
+    }
+    Ok(())
+}
+
 /// `conv2d`: a non-empty output, whole groups, and buffers that hold the shape.
 pub fn conv2d(
     x: usize,

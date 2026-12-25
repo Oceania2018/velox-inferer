@@ -207,6 +207,15 @@ pub fn conv2d_host(x: &[f32], weight: &[f32], bias: Option<&[f32]>, s: Conv2dSha
     y
 }
 
+/// Host reference of [`Backend::conv2d_f16`]: [`conv2d_host`] over the binary16 roundings of the
+/// input and of `weight`.
+pub fn conv2d_f16_host(x: &[f32], weight: &[u16], bias: Option<&[f32]>, s: Conv2dShape) -> Vec<f32> {
+    let half = |v: &f32| crate::format::f16_to_f32(crate::format::f32_to_f16(*v));
+    let x: Vec<f32> = x.iter().map(half).collect();
+    let weight: Vec<f32> = weight.iter().map(|&w| crate::format::f16_to_f32(w)).collect();
+    conv2d_host(&x, &weight, bias, s)
+}
+
 /// Host reference of [`Backend::max_pool2d`]: the largest input value under each window of
 /// `shape` (depthwise: `c_in == c_out == groups`). Positions outside the image do not count, which
 /// equals zero padding for non-negative inputs.
@@ -3317,6 +3326,45 @@ pub trait Backend {
         self.synchronize()?;
         self.download(x, &mut host)?;
         let out = im2col_3x3s2_host(&host[..shape.in_len()], shape);
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// [`Backend::conv2d`] in FP16: `weight` holds packed binary16 values (in the same order), the
+    /// input is rounded to binary16, and sums and output stay FP32. Channels per group must be a
+    /// multiple of 8 (and of 4 on the output side when grouped). The default runs on the host.
+    fn conv2d_f16(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: Option<&Self::Buffer>,
+        y: &mut Self::Buffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        crate::check::conv2d_f16(
+            self.len(x),
+            self.len(weight),
+            bias.map(|b| self.len(b)),
+            self.len(y),
+            &shape,
+        )?;
+        self.synchronize()?;
+        let mut input = vec![0f32; self.len(x)];
+        self.download(x, &mut input)?;
+        let mut packed = vec![0f32; self.len(weight)];
+        self.download(weight, &mut packed)?;
+        let halves: Vec<u16> = packed
+            .iter()
+            .flat_map(|v| [v.to_bits() as u16, (v.to_bits() >> 16) as u16])
+            .collect();
+        let bias = match bias {
+            Some(b) => {
+                let mut host = vec![0f32; self.len(b)];
+                self.download(b, &mut host)?;
+                Some(host)
+            }
+            None => None,
+        };
+        let out = conv2d_f16_host(&input, &halves, bias.as_deref(), shape);
         let tmp = self.upload(&out)?;
         self.copy(&tmp, 0, y, 0, out.len())
     }

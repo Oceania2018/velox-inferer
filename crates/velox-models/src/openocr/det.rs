@@ -4,7 +4,9 @@
 use std::path::Path;
 
 use velox_core::backend::Copy2dShape;
-use velox_core::{Activation, Backend, Conv2dShape, DeformShape, Error, Result, UpsampleShape};
+use velox_core::{
+    Activation, Backend, Conv2dShape, DeformShape, Error, Result, UpsampleShape, WeightFormat,
+};
 
 use super::{Conv, Linear, Loader};
 
@@ -90,7 +92,7 @@ impl<B: Backend> Layer<B> {
                     groups: conv.groups,
                 };
                 let mut y = Map::alloc(b, shape.out_h(), shape.out_w(), shape.c_out)?;
-                b.conv2d(&x.buf, &conv.weight, conv.bias.as_ref(), &mut y.buf, shape)?;
+                conv.apply(b, &x.buf, &mut y.buf, shape)?;
                 Ok(y)
             }
         }
@@ -467,30 +469,12 @@ fn bn_layer<B: Backend>(
 ) -> Result<Layer<B>> {
     let mut weight = l.kernel(&format!("{name}.conv"), out, inp, [k, k], groups)?;
     let bias = fold(l, &format!("{name}.bn"), &mut weight, out)?;
-    let weight = l.b.upload(&weight)?;
     let bias = Some(l.b.upload(&bias)?);
     Ok(if k == 1 && groups == 1 {
-        Layer::Point(Linear {
-            weight,
-            bias,
-            out,
-            inp,
-        })
+        Layer::Point(Linear { format: WeightFormat::F32, weight: l.b.upload(&weight)?, bias, out, inp })
     } else {
-        let conv = Conv {
-            weight,
-            bias,
-            c_in: inp,
-            c_out: out,
-            kernel: [k, k],
-            groups,
-        };
-        Layer::Spatial {
-            conv,
-            stride,
-            pad,
-            pad_end,
-        }
+        let conv = l.convolution(&weight, bias, inp, out, [k, k], groups)?;
+        Layer::Spatial { conv, stride, pad, pad_end }
     })
 }
 
@@ -502,21 +486,12 @@ fn plain_layer<B: Backend>(
     inp: usize,
     k: usize,
 ) -> Result<Layer<B>> {
-    let conv = l.conv(name, out, inp, [k, k], 1, true)?;
     Ok(if k == 1 {
-        Layer::Point(Linear {
-            weight: conv.weight,
-            bias: conv.bias,
-            out,
-            inp,
-        })
+        let weight = l.b.upload(&l.kernel(name, out, inp, [1, 1], 1)?)?;
+        let bias = Some(l.upload(&format!("{name}.bias"), &[out])?);
+        Layer::Point(Linear { format: WeightFormat::F32, weight, bias, out, inp })
     } else {
-        Layer::Spatial {
-            conv,
-            stride: 1,
-            pad: k / 2,
-            pad_end: k / 2,
-        }
+        Layer::Spatial { conv: l.conv(name, out, inp, [k, k], 1, true)?, stride: 1, pad: k / 2, pad_end: k / 2 }
     })
 }
 
@@ -531,6 +506,7 @@ fn load_adapter<B: Backend>(
         let mut weight = l.read(&format!("{at}.{conv}.weight"), &[out, inp, 1, 1])?;
         let bias = fold(l, &format!("{at}.{bn}"), &mut weight, out)?;
         Ok(Layer::Point(Linear {
+            format: WeightFormat::F32,
             weight: l.b.upload(&weight)?,
             bias: Some(l.b.upload(&bias)?),
             out,
@@ -544,6 +520,7 @@ fn load_adapter<B: Backend>(
         reduce: pointwise("reduce", "bn1", narrow, channels)?,
         offsets: plain_layer(l, &format!("{at}.dcn.conv_offset"), 54, narrow, 3)?,
         deform: Linear {
+            format: WeightFormat::F32,
             weight: l.b.upload(&weight)?,
             bias: Some(l.b.upload(&bias)?),
             out: narrow,

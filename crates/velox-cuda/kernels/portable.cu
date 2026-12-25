@@ -1,6 +1,7 @@
 // Portable kernels: correct on every supported NVIDIA architecture, simple rather than fast.
 // They are the fallback for any op a hardware branch has not tuned yet, so a feature added on main
 // works on every branch immediately. Shapes are validated on the Rust side before launch.
+#include <cuda_fp16.h>
 #include <math.h>
 
 #include <mutex>
@@ -1593,6 +1594,74 @@ __global__ void conv2d_tiled_kernel(const float* __restrict__ x, const float* __
     }
 }
 
+__global__ void cast_f16_kernel(const float* __restrict__ x, __half* __restrict__ y, long long n) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x)
+        y[i] = __float2half_rn(x[i]);
+}
+
+// Eight binary16 values from one 16-byte load, as two float4.
+__device__ __forceinline__ void load_eight(const __half* p, float4& low, float4& high) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    const float2 a = __half22float2(h[0]), b = __half22float2(h[1]), c = __half22float2(h[2]), d = __half22float2(h[3]);
+    low = make_float4(a.x, a.y, b.x, b.y);
+    high = make_float4(c.x, c.y, d.x, d.y);
+}
+
+// conv2d_tiled_kernel over binary16 inputs and weights, eight channels a step, FP32 sums.
+__global__ void conv2d_f16_kernel(const __half* __restrict__ x, const __half* __restrict__ w,
+                                  const float* __restrict__ bias, float* __restrict__ y, long long pixels, int h,
+                                  int wid, int cin, int cout, int kh, int kw, int sh, int sw, int ph, int pw, int gin,
+                                  int gout, int ho, int wo) {
+    const long long columns = (cout + 3) / 4, n = (pixels + 3) / 4 * columns;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long first = i / columns * 4;
+        const int co0 = static_cast<int>(i % columns) * 4;
+        const int group = co0 / gout * gin;
+        long long img[4];
+        int ox[4], oy[4], co[4];
+        for (int p = 0; p < 4; ++p) {
+            const long long pixel = min(first + p, pixels - 1);
+            ox[p] = static_cast<int>(pixel % wo);
+            oy[p] = static_cast<int>((pixel / wo) % ho);
+            img[p] = pixel / (static_cast<long long>(wo) * ho);
+            co[p] = min(co0 + p, cout - 1);
+        }
+        float acc[4][4] = {};
+        for (int ky = 0; ky < kh; ++ky) {
+            for (int kx = 0; kx < kw; ++kx) {
+                const __half* src[4];
+                for (int p = 0; p < 4; ++p) {
+                    const int iy = oy[p] * sh + ky - ph, ix = ox[p] * sw + kx - pw;
+                    src[p] = iy < 0 || iy >= h || ix < 0 || ix >= wid
+                                 ? nullptr
+                                 : x + ((img[p] * h + iy) * wid + ix) * cin + group;
+                }
+                const __half* tap[4];
+                for (int q = 0; q < 4; ++q) tap[q] = w + (static_cast<long long>(co[q] * kh + ky) * kw + kx) * gin;
+                for (int c = 0; c < gin; c += 8) {
+                    float4 a[4][2], b[4][2];
+                    for (int p = 0; p < 4; ++p) {
+                        a[p][0] = a[p][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (src[p]) load_eight(src[p] + c, a[p][0], a[p][1]);
+                    }
+                    for (int q = 0; q < 4; ++q) load_eight(tap[q] + c, b[q][0], b[q][1]);
+                    for (int p = 0; p < 4; ++p)
+                        for (int q = 0; q < 4; ++q)
+                            for (int k = 0; k < 2; ++k)
+                                acc[p][q] += a[p][k].x * b[q][k].x + a[p][k].y * b[q][k].y + a[p][k].z * b[q][k].z +
+                                             a[p][k].w * b[q][k].w;
+                }
+            }
+        }
+        for (int p = 0; p < 4 && first + p < pixels; ++p)
+            for (int q = 0; q < 4 && co0 + q < cout; ++q)
+                y[(first + p) * cout + co0 + q] = acc[p][q] + (bias ? bias[co0 + q] : 0.0f);
+    }
+}
+
 __global__ void max_pool2d_kernel(const float* __restrict__ x, float* __restrict__ y, long long n, int h, int w,
                                   int c, int kh, int kw, int sh, int sw, int ph, int pw, int ho, int wo) {
     for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
@@ -1862,6 +1931,21 @@ VELOX_API int velox_portable_conv2d(const float* x, const float* w, const float*
         conv2d_kernel<<<velox_grid_1d(n, 256), 256>>>(x, w, bias, y, n, h, wid, cin, cout, kh, kw, sh, sw, ph, pw,
                                                       gin, gout, ho, wo);
     }
+    return velox_launch_status();
+}
+
+// `scratch` holds the input's images * h * wid * cin values in binary16.
+VELOX_API int velox_portable_conv2d_f16(const float* x, const void* w, const float* bias, float* y, void* scratch,
+                                        int images, int h, int wid, int cin, int cout, int kh, int kw, int sh, int sw,
+                                        int ph, int pw, int groups, int ho, int wo) {
+    const long long in = static_cast<long long>(images) * h * wid * cin;
+    const long long pixels = static_cast<long long>(images) * ho * wo, tiles = (pixels + 3) / 4 * ((cout + 3) / 4);
+    if (tiles == 0) return 0;
+    __half* half = static_cast<__half*>(scratch);
+    cast_f16_kernel<<<velox_grid_1d(in, 256), 256>>>(x, half, in);
+    conv2d_f16_kernel<<<velox_grid_1d(tiles, 256), 256>>>(half, static_cast<const __half*>(w), bias, y, pixels, h, wid,
+                                                          cin, cout, kh, kw, sh, sw, ph, pw, cin / groups,
+                                                          cout / groups, ho, wo);
     return velox_launch_status();
 }
 

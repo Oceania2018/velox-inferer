@@ -24,7 +24,7 @@ pub mod state;
 pub mod variant;
 
 pub use backend::{
-    conv2d_host, deform_sample_host, graph_kv_index, graph_kv_keys, max_pool2d_host, ple_ctl_word,
+    conv2d_f16_host, conv2d_host, deform_sample_host, graph_kv_index, graph_kv_keys, max_pool2d_host, ple_ctl_word,
     ple_hash_ctl, ple_head_index, upsample_bilinear_host, ActPolicy, ActQuant, Activation,
     AttnPrecision, AttnShape, Backend, BackendKind, Conv2dShape, ConvShape, CopySpec, DeformShape,
     DilatedConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind,

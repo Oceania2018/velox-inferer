@@ -2063,6 +2063,26 @@ extern "C" {
         w: i32,
         c: i32,
     ) -> i32;
+    fn velox_portable_conv2d_f16(
+        x: *const f32,
+        w: *const c_void,
+        bias: *const f32,
+        y: *mut f32, scratch: *mut c_void,
+        images: i32,
+        h: i32,
+        wid: i32,
+        cin: i32,
+        cout: i32,
+        kh: i32,
+        kw: i32,
+        sh: i32,
+        sw: i32,
+        ph: i32,
+        pw: i32,
+        groups: i32,
+        ho: i32,
+        wo: i32,
+    ) -> i32;
     fn velox_portable_conv2d(
         x: *const f32,
         w: *const f32,
@@ -2644,6 +2664,46 @@ pub fn conv2d(
                 w.as_ptr(),
                 bias.map_or(std::ptr::null(), |b| b.as_ptr()),
                 y.as_mut_ptr(),
+                dim("images", s.images)?,
+                dim("h", s.h)?,
+                dim("w", s.w)?,
+                dim("c_in", s.c_in)?,
+                dim("c_out", s.c_out)?,
+                dim("kh", s.kernel[0])?,
+                dim("kw", s.kernel[1])?,
+                dim("sh", s.stride[0])?,
+                dim("sw", s.stride[1])?,
+                dim("ph", s.pad[0])?,
+                dim("pw", s.pad[1])?,
+                dim("groups", s.groups)?,
+                dim("out_h", s.out_h())?,
+                dim("out_w", s.out_w())?,
+            )
+        },
+        "portable conv2d",
+    )
+}
+
+/// [`conv2d`] in FP16; the input is rounded into a scratch buffer first.
+pub fn conv2d_f16(
+    x: &CudaBuffer,
+    w: &CudaBuffer,
+    bias: Option<&CudaBuffer>,
+    y: &mut CudaBuffer,
+    s: Conv2dShape,
+) -> Result<()> {
+    check::conv2d_f16(x.len(), w.len(), bias.map(|b| b.len()), y.len(), &s)?;
+    let dim = |name, v| to_i32(name, v);
+    let mut scratch = CudaBuffer::new(s.in_len().div_ceil(2))?;
+    // SAFETY: every buffer holds the shape's values (checked); a null bias means none.
+    status(
+        unsafe {
+            velox_portable_conv2d_f16(
+                x.as_ptr(),
+                w.as_ptr().cast(),
+                bias.map_or(std::ptr::null(), |b| b.as_ptr()),
+                y.as_mut_ptr(),
+                scratch.as_mut_ptr().cast(),
                 dim("images", s.images)?,
                 dim("h", s.h)?,
                 dim("w", s.w)?,

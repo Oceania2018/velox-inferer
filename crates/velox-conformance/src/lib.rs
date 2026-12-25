@@ -2581,6 +2581,26 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    fn conv2d_f16(&mut self, shape: velox_core::Conv2dShape, bias: bool) -> Result<()> {
+        let x = self.rng.vec(shape.in_len(), 1.0);
+        let w: Vec<u16> = self.rng.vec(shape.weight_len(), 0.1).into_iter().map(velox_core::format::f32_to_f16).collect();
+        let bv = self.rng.vec(shape.c_out, 1.0);
+        let want = velox_core::conv2d_f16_host(&x, &w, bias.then_some(&bv[..]), shape);
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (xd, wd, bd) = (self.b.upload(&x)?, self.b.upload_bytes(&bytes)?, self.b.upload(&bv)?);
+        let mut yd = self.b.alloc(shape.out_len())?;
+        self.b.conv2d_f16(&xd, &wd, bias.then_some(&bd), &mut yd, shape)?;
+        let got = fetch(self.b, &yd, shape.out_len())?;
+        self.record(
+            format!("conv2d_f16 {shape:?} bias={bias}"),
+            Some(Op::Conv2dF16),
+            &got,
+            &want,
+            1e-4,
+        );
+        Ok(())
+    }
+
     fn conv2d(&mut self, shape: velox_core::Conv2dShape, bias: bool) -> Result<()> {
         let x = self.rng.vec(shape.in_len(), 1.0);
         let w = self.rng.vec(shape.weight_len(), 0.1);
@@ -5758,6 +5778,12 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         },
         true,
     )?;
+    // FP16: partial pixel and channel tiles, two images, groups, one output channel.
+    s.conv2d_f16(velox_core::Conv2dShape { c_out: 6, ..fours }, true)?;
+    s.conv2d_f16(velox_core::Conv2dShape { c_out: 1, stride: [1, 1], ..fours }, false)?;
+    s.conv2d_f16(velox_core::Conv2dShape { c_in: 16, c_out: 8, groups: 2, ..fours }, true)?;
+    s.conv2d_f16(velox_core::Conv2dShape { images: 1, h: 40, w: 56, c_in: 96, c_out: 96, ..fours }, true)?;
+    s.conv2d_f16(velox_core::Conv2dShape { c_in: 8, c_out: 4, ..tail }, true)?;
     s.max_pool2d(velox_core::Conv2dShape {
         c_out: 8,
         groups: 8,

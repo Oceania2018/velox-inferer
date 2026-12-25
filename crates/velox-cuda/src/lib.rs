@@ -657,6 +657,17 @@ pub trait CudaKernels: Send + Sync {
         portable::conv2d(x, w, bias, y, shape)
     }
 
+    fn conv2d_f16(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        portable::conv2d_f16(x, w, bias, y, shape)
+    }
+
     fn max_pool2d(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Conv2dShape) -> Result<()> {
         portable::max_pool2d(x, y, shape)
     }
@@ -3249,6 +3260,18 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::conv2d(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
         self.staged("conv2d", || self.kernels.conv2d(x, weight, bias, y, shape))
+    }
+
+    fn conv2d_f16(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        check::conv2d_f16(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
+        self.staged("conv2d_f16", || self.kernels.conv2d_f16(x, weight, bias, y, shape))
     }
 
     fn max_pool2d(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Conv2dShape) -> Result<()> {

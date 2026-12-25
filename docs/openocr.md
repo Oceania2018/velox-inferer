@@ -21,7 +21,9 @@ directories of [Yesianrohn/OpenOCRv2](https://huggingface.co/Yesianrohn/OpenOCRv
 
 ## Memory
 
-About 120 MB of weights and up to 0.5 GB of activations per page (FP32). The activations come
+The dense convolutions run in FP16 (`conv2d_f16`), the recognizer's linear layers in BF16, the
+rest in FP32 (BF16 linear layers in the detector move its polygons). About 80 MB of weights and
+up to 0.35 GB of activations per page, which come
 out of the memory the chat engine leaves free (`--vram-headroom-mib`).
 
 ## Checks

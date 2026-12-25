@@ -10,13 +10,16 @@ pub mod rec_ctc;
 use std::path::Path;
 
 use velox_core::backend::{ActPolicy, WeightView};
+use velox_core::format::{f32_to_bf16, f32_to_f16};
 use velox_core::{Backend, Conv2dShape, Error, Result, WeightFormat};
 
 use crate::qwen3_5::hf::SafeTensors;
 
-/// A dense layer's `[out, in]` matrix and optional bias on the device.
+/// A dense layer's `[out, in]` matrix and optional FP32 bias on the device.
 struct Linear<B: Backend> {
     weight: B::Buffer,
+    /// F32 (the detector: BF16 moves its polygons) or BF16 (the recognizer).
+    format: WeightFormat,
     bias: Option<B::Buffer>,
     out: usize,
     inp: usize,
@@ -27,7 +30,7 @@ impl<B: Backend> Linear<B> {
     fn run(&self, b: &B, x: &B::Buffer, y: &mut B::Buffer, rows: usize) -> Result<()> {
         let view = WeightView {
             buf: &self.weight,
-            format: WeightFormat::F32,
+            format: self.format,
             parent_rows: self.out,
             k: self.inp,
             row_begin: 0,
@@ -51,6 +54,8 @@ struct Conv<B: Backend> {
     c_out: usize,
     kernel: [usize; 2],
     groups: usize,
+    /// `weight` is packed FP16 (see [`Backend::conv2d_f16`]); else FP32.
+    half: bool,
 }
 
 impl<B: Backend> Conv<B> {
@@ -78,8 +83,16 @@ impl<B: Backend> Conv<B> {
             pad_end: pad,
             groups: self.groups,
         };
-        b.conv2d(x, &self.weight, self.bias.as_ref(), y, shape)?;
+        self.apply(b, x, y, shape)?;
         Ok((shape.out_h(), shape.out_w()))
+    }
+
+    fn apply(&self, b: &B, x: &B::Buffer, y: &mut B::Buffer, shape: Conv2dShape) -> Result<()> {
+        if self.half {
+            b.conv2d_f16(x, &self.weight, self.bias.as_ref(), y, shape)
+        } else {
+            b.conv2d(x, &self.weight, self.bias.as_ref(), y, shape)
+        }
     }
 }
 
@@ -112,9 +125,37 @@ impl<'a, B: Backend> Loader<'a, B> {
         self.b.upload(&self.read(name, shape)?)
     }
 
+    /// A matrix stored BF16.
+    fn matrix(&self, values: &[f32]) -> Result<B::Buffer> {
+        let bytes: Vec<u8> = values.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        self.b.upload_bytes(&bytes)
+    }
+
+    /// A convolution from its values in [`Conv2dShape`] order: FP16 where the channels per group
+    /// come in eights (dense convolutions), else FP32 (depthwise ones and the RGB stem).
+    fn convolution(
+        &self,
+        values: &[f32],
+        bias: Option<B::Buffer>,
+        c_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        groups: usize,
+    ) -> Result<Conv<B>> {
+        let half = (c_in / groups) % 8 == 0 && (groups == 1 || (c_out / groups) % 4 == 0);
+        let weight = if half {
+            let bytes: Vec<u8> = values.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect();
+            self.b.upload_bytes(&bytes)?
+        } else {
+            self.b.upload(values)?
+        };
+        Ok(Conv { weight, bias, c_in, c_out, kernel, groups, half })
+    }
+
     fn linear(&self, name: &str, out: usize, inp: usize, bias: bool) -> Result<Linear<B>> {
         Ok(Linear {
-            weight: self.upload(&format!("{name}.weight"), &[out, inp])?,
+            format: WeightFormat::Bf16,
+            weight: self.matrix(&self.read(&format!("{name}.weight"), &[out, inp])?)?,
             bias: bias
                 .then(|| self.upload(&format!("{name}.bias"), &[out]))
                 .transpose()?,
@@ -152,16 +193,10 @@ impl<'a, B: Backend> Loader<'a, B> {
         groups: usize,
         bias: bool,
     ) -> Result<Conv<B>> {
-        Ok(Conv {
-            weight: self.b.upload(&self.kernel(name, c_out, c_in, k, groups)?)?,
-            bias: bias
-                .then(|| self.upload(&format!("{name}.bias"), &[c_out]))
-                .transpose()?,
-            c_in,
-            c_out,
-            kernel: k,
-            groups,
-        })
+        let bias = bias
+            .then(|| self.upload(&format!("{name}.bias"), &[c_out]))
+            .transpose()?;
+        self.convolution(&self.kernel(name, c_out, c_in, k, groups)?, bias, c_in, c_out, k, groups)
     }
 
     /// A bias-free convolution followed by batch norm (inference statistics), as one layer.
@@ -193,13 +228,6 @@ impl<'a, B: Backend> Loader<'a, B> {
             *v *= scale[i / per_out];
         }
         let bias: Vec<f32> = (0..c_out).map(|c| beta[c] - mean[c] * scale[c]).collect();
-        Ok(Conv {
-            weight: self.b.upload(&weight)?,
-            bias: Some(self.b.upload(&bias)?),
-            c_in,
-            c_out,
-            kernel: k,
-            groups,
-        })
+        self.convolution(&weight, Some(self.b.upload(&bias)?), c_in, c_out, k, groups)
     }
 }

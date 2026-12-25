@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use velox_core::backend::{FullAttnShape, GeluKind, NormKind, RopeLayout, RopePosShape};
-use velox_core::{Activation, Backend, Error, Result};
+use velox_core::{Activation, Backend, Error, Result, WeightFormat};
 
 use super::{Conv, Linear, Loader};
 
@@ -196,7 +196,8 @@ impl<B: Backend> OpenOcrRecCtc<B> {
             .collect();
         let bs: Vec<f32> = source.iter().map(|&s| bias[s]).collect();
         Ok(Linear {
-            weight: l.b.upload(&w)?,
+            format: WeightFormat::Bf16,
+            weight: l.matrix(&w)?,
             bias: Some(l.b.upload(&bs)?),
             out: rows,
             inp: dim,
@@ -282,6 +283,7 @@ impl<B: Backend> OpenOcrRecCtc<B> {
             c_out: dim,
             kernel: [h, 1],
             groups: dim,
+            half: false,
         };
         mean.run(b, &s.x, &mut s.a, images, (h, w), [1, 1], [0, 0])?;
         let columns = images * w;
