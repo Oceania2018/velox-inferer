@@ -135,6 +135,15 @@ impl<B: Backend> Backend for Profiled<B> {
     fn upload_bytes_host(&self, data: &[u8]) -> Result<B::Buffer> {
         self.inner.upload_bytes_host(data)
     }
+    fn window_fill(&self, slot: usize, srcs: &[&B::Buffer], dsts: &mut [B::Buffer]) -> Result<()> {
+        self.time("window_fill", || self.inner.window_fill(slot, srcs, dsts))
+    }
+    fn window_wait(&self, slot: usize) -> Result<()> {
+        self.inner.window_wait(slot)
+    }
+    fn window_done(&self, slot: usize) -> Result<()> {
+        self.inner.window_done(slot)
+    }
     fn copy_batch(
         &self,
         dsts: &mut [&mut B::Buffer],
