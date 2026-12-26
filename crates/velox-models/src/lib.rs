@@ -6,6 +6,7 @@ pub mod experts;
 pub mod ggml_extra;
 pub mod fgclip2;
 pub mod flexglue;
+pub mod openocr;
 mod parking;
 pub mod qwen3_5;
 pub mod qwen3_asr;
