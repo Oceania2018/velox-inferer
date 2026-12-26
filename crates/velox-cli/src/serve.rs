@@ -431,11 +431,14 @@ pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -
     let art = Artifact::open(path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
     let model = velox_models::wemm::Wemm::load(b, &art)?;
     let tokenizer = velox_frontend::wemm::WemmTokenizer::from_artifact(&art)?;
+    // Model ids are lowercase everywhere (Floxi routes them by name): the artifact's own name
+    // (e.g. "WeMM-Embedding-Omni-0.9B") and a --model-id flag are both lowercased.
     let id = a
         .get(&format!("{prefix}model-id"))
         .map(String::from)
         .or_else(|| art.name().map(String::from))
-        .unwrap_or_else(|| "multimodal-embedding".into());
+        .unwrap_or_else(|| "multimodal-embedding".into())
+        .to_ascii_lowercase();
     eprintln!(
         "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used) in {:.1}s{}",
         model.bytes as f64 / 1e9,

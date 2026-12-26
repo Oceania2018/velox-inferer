@@ -3120,7 +3120,8 @@ impl Server {
                 None => false,
             };
             let wanted = match req.get("model").filter(|m| !m.is_null()) {
-                Some(m) => m.as_str() == Some(info.id),
+                // Case-insensitive: a node that still advertises a mixed-case id answers the lowercase one.
+                Some(m) => m.as_str().is_some_and(|m| m.eq_ignore_ascii_case(info.id)),
                 None => has_image || self.engine.embedder().is_none(),
             };
             if wanted {
@@ -3143,7 +3144,7 @@ impl Server {
             .ok_or_else(|| ApiError::invalid("no embedding model is loaded"))?
             .to_string();
         if let Some(m) = req.get("model").filter(|m| !m.is_null()) {
-            if m.as_str() != Some(id.as_str()) {
+            if !m.as_str().is_some_and(|m| m.eq_ignore_ascii_case(&id)) {
                 return Err(ApiError {
                     status: 404,
                     kind: "invalid_request_error",
