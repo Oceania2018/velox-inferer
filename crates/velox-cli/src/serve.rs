@@ -172,6 +172,10 @@ where
         },
         // --vram-headroom-mib N (default 1024, as ninfer): device memory left free at startup.
         vram_headroom: a.parse::<usize>("vram-headroom-mib", 1024)? << 20,
+        side_request_bytes: a
+            .get("ocr-model-dir")
+            .filter(|p| !is_none_path(p))
+            .map_or(0, |_| crate::serve_ocr::REQUEST_BYTES),
         // --vram-budget-mib N: device memory in use (every process, as nvidia-smi counts) once
         // started, graph budget included; the attention pool gets the rest. Overrides the headroom.
         vram_budget: match a.get("vram-budget-mib") {
@@ -507,6 +511,16 @@ pub fn run(a: &Args) -> Result<ExitCode> {
             t.elapsed().as_secs_f64()
         );
         side.push(std::sync::Arc::new(tts));
+    }
+
+    // --ocr-model-dir (and --ocr-model-id): OpenOCR v2 on its own engine thread, answering POST
+    // /ocr/recognize/json. Also loaded before the chat engine.
+    if let Some(dir) = a.get("ocr-model-dir").filter(|p| !is_none_path(p)) {
+        let t = Instant::now();
+        let id = a.get("ocr-model-id").unwrap_or("openocr-v2");
+        let ocr = crate::serve_ocr::OcrService::start(crate::select::backend(a)?, dir.into(), id.into())?;
+        eprintln!("{id} ready in {:.1}s (beside the chat model)", t.elapsed().as_secs_f64());
+        side.push(std::sync::Arc::new(ocr));
     }
 
     let engine: Box<dyn ChatEngine> =
