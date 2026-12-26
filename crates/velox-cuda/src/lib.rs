@@ -12,12 +12,13 @@ use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
-    ActQuant, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, ConvShape,
-    Copy2dShape, CopySpec, DilatedConvShape, DynConvShape, ExpertBank, FullAttnShape,
-    GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape, HcPreShape, Im2colShape,
-    KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
-    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopePosShape, RopeShape,
-    RowGateShape, StoreRowsShape, WeightView, GRAPH_STATIC,
+    ActQuant, Activation, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape,
+    Conv2dShape, ConvShape, Copy2dShape, CopySpec, DeformShape, DilatedConvShape, DynConvShape,
+    ExpertBank, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape,
+    HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind,
+    NormRopePart, NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
+    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, UpsampleShape,
+    WeightView, GRAPH_STATIC,
 };
 use velox_core::backend::{MoeSharedDown, ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
@@ -652,6 +653,55 @@ pub trait CudaKernels: Send + Sync {
     /// back to the per-step ops).
     fn dspine2(&self, _op: &mut velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
         Err(Error::Unsupported("dspine2: no tuned kernel".into()))
+    }
+
+    fn conv2d(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        portable::conv2d(x, w, bias, y, shape)
+    }
+
+    fn conv2d_f16(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        portable::conv2d_f16(x, w, bias, y, shape)
+    }
+
+    fn max_pool2d(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Conv2dShape) -> Result<()> {
+        portable::max_pool2d(x, y, shape)
+    }
+
+    fn upsample_bilinear(
+        &self,
+        x: &CudaBuffer,
+        y: &mut CudaBuffer,
+        shape: UpsampleShape,
+    ) -> Result<()> {
+        portable::upsample_bilinear(x, y, shape)
+    }
+
+    fn deform_sample(
+        &self,
+        x: &CudaBuffer,
+        offsets: &CudaBuffer,
+        y: &mut CudaBuffer,
+        shape: DeformShape,
+    ) -> Result<()> {
+        portable::deform_sample(x, offsets, y, shape)
+    }
+
+    fn activate(&self, x: &CudaBuffer, y: &mut CudaBuffer, f: Activation, n: usize) -> Result<()> {
+        portable::activate(x, y, f, n)
     }
 
     fn matmul(
@@ -3207,6 +3257,65 @@ impl Backend for CudaBackend {
         self.staged("transpose_heads", || {
             self.kernels.transpose_heads(x, y, rows, a, b, dim)
         })
+    }
+
+    fn conv2d(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        check::conv2d(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
+        self.staged("conv2d", || self.kernels.conv2d(x, weight, bias, y, shape))
+    }
+
+    fn conv2d_f16(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: Option<&CudaBuffer>,
+        y: &mut CudaBuffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        check::conv2d_f16(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
+        self.staged("conv2d_f16", || self.kernels.conv2d_f16(x, weight, bias, y, shape))
+    }
+
+    fn max_pool2d(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Conv2dShape) -> Result<()> {
+        check::max_pool2d(x.len, y.len, &shape)?;
+        self.staged("max_pool2d", || self.kernels.max_pool2d(x, y, shape))
+    }
+
+    fn upsample_bilinear(
+        &self,
+        x: &CudaBuffer,
+        y: &mut CudaBuffer,
+        shape: UpsampleShape,
+    ) -> Result<()> {
+        check::upsample_bilinear(x.len, y.len, &shape)?;
+        self.staged("upsample_bilinear", || {
+            self.kernels.upsample_bilinear(x, y, shape)
+        })
+    }
+
+    fn deform_sample(
+        &self,
+        x: &CudaBuffer,
+        offsets: &CudaBuffer,
+        y: &mut CudaBuffer,
+        shape: DeformShape,
+    ) -> Result<()> {
+        check::deform_sample(x.len, offsets.len, y.len, &shape)?;
+        self.staged("deform_sample", || {
+            self.kernels.deform_sample(x, offsets, y, shape)
+        })
+    }
+
+    fn activate(&self, x: &CudaBuffer, y: &mut CudaBuffer, f: Activation, n: usize) -> Result<()> {
+        check::activate(x.len, y.len, n)?;
+        self.staged("activate", || self.kernels.activate(x, y, f, n))
     }
 
     fn im2col_3x3s2(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Im2colShape) -> Result<()> {

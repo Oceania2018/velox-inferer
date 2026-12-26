@@ -176,6 +176,32 @@ pub fn align256(x: usize) -> usize {
     x.div_ceil(256) * 256
 }
 
+/// `v` as IEEE binary16, rounded to nearest, ties to even.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude >= 0x7f80_0000 {
+        // Infinity, or a quiet NaN.
+        return sign | if magnitude > 0x7f80_0000 { 0x7e00 } else { 0x7c00 };
+    }
+    if magnitude >= 0x477f_f000 {
+        return sign | 0x7c00; // rounds past the largest finite half
+    }
+    let exponent = (magnitude >> 23) as i32 - 127;
+    let (significand, drop) = if exponent >= -14 {
+        // Normal: rebias the exponent; a rounding carry moves into it.
+        (magnitude - (112 << 23), 13)
+    } else if exponent >= -25 {
+        ((magnitude & 0x007f_ffff) | 0x0080_0000, (-1 - exponent) as u32)
+    } else {
+        return sign;
+    };
+    let half = 1u32 << (drop - 1);
+    let rounded = (significand + half - 1 + ((significand >> drop) & 1)) >> drop;
+    sign | rounded as u16
+}
+
 /// IEEE binary16 to f32 (exact).
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
