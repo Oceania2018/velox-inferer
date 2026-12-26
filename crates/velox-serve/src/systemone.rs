@@ -700,6 +700,20 @@ pub fn from_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<(Value, Vec<
 
 /// `(name, content)` of each part of a `multipart/form-data` body.
 pub fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String, &'a [u8])>, ApiError> {
+    let parts = multipart_files(body, boundary)?;
+    Ok(parts.into_iter().map(|p| (p.name, p.data)).collect())
+}
+
+/// One part of a `multipart/form-data` body.
+pub struct Part<'a> {
+    pub name: String,
+    /// Set for a file field.
+    pub filename: Option<String>,
+    pub data: &'a [u8],
+}
+
+/// Every part of a `multipart/form-data` body.
+pub fn multipart_files<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, ApiError> {
     let bad = || bad_request("malformed multipart body");
     let delim = format!("--{boundary}").into_bytes();
     let find = |hay: &[u8], needle: &[u8], from: usize| -> Option<usize> {
@@ -718,21 +732,19 @@ pub fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<(String
         at += if body.get(at..at + 2) == Some(b"\r\n") { 2 } else { 0 };
         let head_end = find(body, b"\r\n\r\n", at).ok_or_else(bad)?;
         let head = String::from_utf8_lossy(&body[at..head_end]);
-        let name = head
-            .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("content-disposition"))
-            .and_then(|l| {
-                l.split(';').find_map(|p| {
-                    let (k, v) = p.split_once('=')?;
-                    (k.trim() == "name").then(|| v.trim().trim_matches('"').to_string())
-                })
+        let disposition = head.lines().find(|l| l.to_ascii_lowercase().starts_with("content-disposition"));
+        let param = |key: &str| {
+            disposition?.split(';').find_map(|p| {
+                let (k, v) = p.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
             })
-            .unwrap_or_default();
+        };
+        let (name, filename) = (param("name").unwrap_or_default(), param("filename"));
         let start = head_end + 4;
         let mut close = delim.clone();
         close.splice(0..0, *b"\r\n");
         let end = find(body, &close, start).ok_or_else(bad)?;
-        out.push((name, &body[start..end]));
+        out.push(Part { name, filename, data: &body[start..end] });
         at = end + close.len();
     }
 }

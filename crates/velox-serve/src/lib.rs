@@ -85,6 +85,12 @@ pub trait SideService: Send + Sync {
     fn ocr(&self, _request: &[u8]) -> Option<(u16, Value)> {
         None
     }
+
+    /// Answers the OCR service's `multipart/form-data` uploads: `POST /ocr/recognize/upload`
+    /// (`single`, one `file`) and `POST /ocr/recognize` (any number of `images`).
+    fn ocr_form(&self, _content_type: &str, _body: &[u8], _single: bool) -> Option<(u16, Value)> {
+        None
+    }
     /// Answers one OpenAI `POST /v1/audio/speech` request: the audio bytes and their content
     /// type. `None` when this model does not synthesize speech.
     fn speech(&self, _request: &Value) -> Option<Result<(Vec<u8>, &'static str), ApiError>> {
@@ -1083,6 +1089,13 @@ impl Server {
                 Some((status, body)) => respond_json(w, status, &body),
                 None => respond_json(w, 404, &json!({"detail": "no OCR model is served here"})),
             },
+            ("POST", path @ ("/ocr/recognize" | "/ocr/recognize/upload")) => {
+                let single = path.ends_with("/upload");
+                match self.side.iter().find_map(|s| s.ocr_form(&req.content_type, &req.body, single)) {
+                    Some((status, body)) => respond_json(w, status, &body),
+                    None => respond_json(w, 404, &json!({"detail": "no OCR model is served here"})),
+                }
+            }
             ("POST", "/v1/slots/reserve") => self.slot_reserve(w, &req.body),
             ("POST", "/v1/slots/release") => self.slot_release(w, &req.body),
             ("GET", "/v1/slots") => match self.engine.slot_status() {

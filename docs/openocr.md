@@ -12,6 +12,10 @@ directories of [Yesianrohn/OpenOCRv2](https://huggingface.co/Yesianrohn/OpenOCRv
     -> {"results": [[{"box": [[x,y],[x,y],[x,y],[x,y]], "text": "...", "confidence": 0.98}]],
         "processing_time": 0.19, "image_count": 1}
 
+The service's `multipart/form-data` uploads work too: `POST /ocr/recognize/upload` (one `file`;
+answers `{"filename", "texts", "details", "processing_time"}`) and `POST /ocr/recognize` (any
+number of `images`; answers like the JSON API, one list of regions an image).
+
 - PNG, JPEG, BMP, TIFF and WebP. Images over 4 MP are shrunk; boxes are in original pixels.
 - `use_angle_cls` (default true) also reads doubtful lines upside down.
 - `lang`, `use_gpu`, `det_db_thresh`, `det_db_box_thresh`, `rec_batch_num` and `model_tier` are

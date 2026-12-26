@@ -1477,6 +1477,10 @@ impl SideService for Reader {
         Err(ApiError::invalid("reads images"))
     }
 
+    fn ocr_form(&self, _content_type: &str, _body: &[u8], single: bool) -> Option<(u16, Value)> {
+        Some((200, json!({"single": single})))
+    }
+
     fn ocr(&self, request: &[u8]) -> Option<(u16, Value)> {
         Some(match request {
             b"{}" => (422, json!({"detail": "no image"})),
@@ -1499,6 +1503,11 @@ fn ocr_requests_go_to_the_side_model_that_reads() {
     let (status, body) = http(port, "POST", "/ocr/recognize/json", "{}");
     assert_eq!(status, 422);
     assert!(body.contains("detail"));
+    for (path, single) in [("/ocr/recognize/upload", true), ("/ocr/recognize", false)] {
+        let (status, body) = http(port, "POST", path, "");
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["single"], single);
+    }
 }
 
 /// A side model whose engine has stopped.

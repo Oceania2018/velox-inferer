@@ -1,6 +1,6 @@
 //! OpenOCR v2 beside the chat model, behind the JSON API of the PP-OCRv6 service it replaces
-//! (`POST /ocr/recognize/json`): the same request fields, response shape, size cap, reading
-//! order and `{"detail": ...}` errors.
+//! (`POST /ocr/recognize/json`, and the uploads `/ocr/recognize/upload` and `/ocr/recognize`):
+//! the same request fields, response shapes, size cap, reading order and `{"detail": ...}` errors.
 //!
 //! Request threads parse and decode the image; one engine thread owns the model and reads one
 //! page at a time.
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use velox_core::{Backend, Error, Result};
 use velox_models::openocr::image::Rgb;
 use velox_models::openocr::pipeline::{cap_pixels, Line, OpenOcr};
+use velox_serve::systemone::{multipart_boundary, multipart_files};
 
 use crate::select::Selected;
 
@@ -71,8 +72,14 @@ impl OcrService {
         let encoded = request["image"].as_str().ok_or((422, "field 'image' must be a base64 string".to_string()))?;
         let turn = request["use_angle_cls"].as_bool().unwrap_or(true);
         let (image, scale) = decode(encoded).map_err(|m| (400, m))?;
-        let (width, height) = (image.width, image.height);
+        let regions = self.read(image, scale, turn)?;
+        Ok(json!({"results": [regions], "processing_time": started.elapsed().as_secs_f64(), "image_count": 1}))
+    }
 
+    /// One decoded page's regions, read on the engine thread.
+    fn read(&self, image: Rgb, scale: f64, turn: bool) -> std::result::Result<Vec<Value>, (u16, String)> {
+        let started = Instant::now();
+        let (width, height) = (image.width, image.height);
         let stopped = || (500, "OCR failed: the engine stopped".to_string());
         let (reply, result) = mpsc::channel();
         let sent = self.tx.lock().map_err(|_| stopped())?.send(Job { image, turn, reply });
@@ -80,9 +87,54 @@ impl OcrService {
         let lines = result.recv().map_err(|_| stopped())?.map_err(|e| (500, format!("OCR failed: {e}")))?;
 
         let regions = results(lines, scale);
+        let millis = started.elapsed().as_secs_f64() * 1e3;
+        eprintln!("ocr {width}x{height}: {} regions in {millis:.0} ms", regions.len());
+        Ok(regions)
+    }
+
+    fn recognize_form(&self, content_type: &str, body: &[u8], single: bool) -> std::result::Result<Value, (u16, String)> {
+        let started = Instant::now();
+        let form = Form::parse(content_type, body, single).map_err(|m| (422, m))?;
+        let mut pages = Vec::with_capacity(form.files.len());
+        for (name, bytes) in &form.files {
+            let (image, scale) = decode_bytes(bytes).map_err(|m| (400, format!("Failed to read image ({name}): {m}")))?;
+            pages.push(self.read(image, scale, form.turn)?);
+        }
         let seconds = started.elapsed().as_secs_f64();
-        eprintln!("ocr {width}x{height}: {} regions in {:.0} ms", regions.len(), seconds * 1e3);
-        Ok(json!({"results": [regions], "processing_time": seconds, "image_count": 1}))
+        if !single {
+            return Ok(json!({"results": pages, "processing_time": seconds, "image_count": form.files.len()}));
+        }
+        let details = pages.pop().unwrap_or_default();
+        let texts: Vec<Value> = details.iter().map(|r| r["text"].clone()).collect();
+        Ok(json!({"filename": form.files[0].0, "texts": texts, "details": details, "processing_time": seconds}))
+    }
+}
+
+/// An upload's image files, as `(filename, bytes)`, and its `use_angle_cls` field.
+struct Form<'a> {
+    files: Vec<(String, &'a [u8])>,
+    turn: bool,
+}
+
+impl<'a> Form<'a> {
+    fn parse(content_type: &str, body: &'a [u8], single: bool) -> std::result::Result<Self, String> {
+        let boundary = multipart_boundary(content_type).ok_or("expected a multipart/form-data body")?;
+        let field = if single { "file" } else { "images" };
+        let mut form = Form { files: Vec::new(), turn: true };
+        for part in multipart_files(body, &boundary).map_err(|_| "malformed multipart body")? {
+            if part.name == field {
+                let name = part.filename.filter(|n| !n.is_empty()).ok_or(format!("field '{field}' must be a file"))?;
+                form.files.push((name, part.data));
+            } else if part.name == "use_angle_cls" {
+                let value = String::from_utf8_lossy(part.data).trim().to_ascii_lowercase();
+                form.turn = !matches!(value.as_str(), "false" | "0" | "off" | "no");
+            }
+        }
+        if form.files.is_empty() || (single && form.files.len() > 1) {
+            let count = if single { "one" } else { "at least one" };
+            return Err(format!("expected {count} '{field}' file"));
+        }
+        Ok(form)
     }
 }
 
@@ -92,12 +144,17 @@ fn decode(encoded: &str) -> std::result::Result<(Rgb, f64), String> {
     if bytes.is_empty() {
         return Err("Empty image payload".into());
     }
+    decode_bytes(&bytes)
+}
+
+/// An encoded image file, capped like [`decode`].
+fn decode_bytes(bytes: &[u8]) -> std::result::Result<(Rgb, f64), String> {
     let failed = |e: Error| format!("Failed to decode image: {e}");
-    let (w, h) = velox_frontend::image::image_dimensions(&bytes).map_err(failed)?;
+    let (w, h) = velox_frontend::image::image_dimensions(bytes).map_err(failed)?;
     if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
         return Err(format!("Failed to decode image: {w}x{h} exceeds {MAX_DECODE_PIXELS} pixels"));
     }
-    let (data, width, height) = velox_frontend::image::decode_bytes(&bytes).map_err(failed)?;
+    let (data, width, height) = velox_frontend::image::decode_bytes(bytes).map_err(failed)?;
     Ok(cap_pixels(Rgb { width, height, data }, MAX_PIXELS))
 }
 
@@ -176,6 +233,13 @@ impl velox_serve::SideService for OcrService {
         })
     }
 
+    fn ocr_form(&self, content_type: &str, body: &[u8], single: bool) -> Option<(u16, Value)> {
+        Some(match self.recognize_form(content_type, body, single) {
+            Ok(body) => (200, body),
+            Err((status, detail)) => (status, json!({"detail": detail})),
+        })
+    }
+
     fn lost(&self) -> Option<String> {
         self.engine.is_finished().then(|| "the OCR engine stopped".to_string())
     }
@@ -183,7 +247,30 @@ impl velox_serve::SideService for OcrService {
 
 #[cfg(test)]
 mod tests {
-    use super::reading_order;
+    use super::{reading_order, Form};
+
+    fn body(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = String::new();
+        for (disposition, value) in parts {
+            out += &format!("--x\r\nContent-Disposition: form-data; {disposition}\r\n\r\n{value}\r\n");
+        }
+        (out + "--x--\r\n").into_bytes()
+    }
+
+    #[test]
+    fn reads_an_uploads_files_and_angle_flag() {
+        let kind = "multipart/form-data; boundary=x";
+        let sent = body(&[
+            ("name=\"images\"; filename=\"a.png\"", "A"),
+            ("name=\"use_angle_cls\"", "False"),
+            ("name=\"images\"; filename=\"b.png\"", "B"),
+        ]);
+        let form = Form::parse(kind, &sent, false).unwrap();
+        assert_eq!(form.files, [("a.png".to_string(), &b"A"[..]), ("b.png".to_string(), &b"B"[..])]);
+        assert!(!form.turn);
+        assert!(Form::parse(kind, &sent, true).is_err(), "no 'file' field");
+        assert!(Form::parse("application/json", &sent, false).is_err());
+    }
 
     #[test]
     fn orders_a_row_left_to_right_despite_small_height_differences() {
