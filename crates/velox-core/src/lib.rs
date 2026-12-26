@@ -24,14 +24,15 @@ pub mod state;
 pub mod variant;
 
 pub use backend::{
-    graph_kv_index, graph_kv_keys, ple_ctl_word, ple_hash_ctl, ple_head_index, ActPolicy, ActQuant,
-    AttnPrecision, AttnShape, Backend, BackendKind, ConvShape, CopySpec, DilatedConvShape,
-    ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineIn,
-    HcCombineShape, HcPreShape, Im2colShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape,
-    NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PoolShape, PrevGateShape, QkvRopeShape,
-    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
-    RowGateShape, KvGatherShape, StoreRowsShape, VitLayer, VitRope, VitShape, WeightView, GRAPH_KV_BUCKET,
-    GRAPH_STATIC,
+    conv2d_f16_host, conv2d_host, deform_sample_host, graph_kv_index, graph_kv_keys, max_pool2d_host, ple_ctl_word,
+    ple_hash_ctl, ple_head_index, upsample_bilinear_host, ActPolicy, ActQuant, Activation,
+    AttnPrecision, AttnShape, Backend, BackendKind, Conv2dShape, ConvShape, CopySpec, DeformShape,
+    DilatedConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind,
+    HcCombineIn, HcCombineShape, HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst,
+    LinearPart, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PoolShape,
+    PrevGateShape, QkvRopeShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout,
+    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, UpsampleShape, VitLayer, VitRope,
+    VitShape, WeightView, GRAPH_KV_BUCKET, GRAPH_STATIC,
 };
 pub use error::{device_lost, mark_device_lost, Error, Result};
 pub use format::WeightFormat;

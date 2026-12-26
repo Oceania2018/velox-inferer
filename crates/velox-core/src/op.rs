@@ -75,7 +75,13 @@ pub enum Op {
     SnakeBeta,
     SampleTo,
     RepetitionPenaltyIds,
+    Conv2d,
+    Conv2dF16,
+    Activate,
     KvGather,
+    MaxPool2d,
+    UpsampleBilinear,
+    DeformSample,
 }
 
 impl Op {
@@ -148,7 +154,12 @@ impl Op {
         Op::SnakeBeta,
         Op::SampleTo,
         Op::RepetitionPenaltyIds,
+        Op::Conv2d,
+        Op::Activate,
         Op::KvGather,
+        Op::MaxPool2d,
+        Op::UpsampleBilinear,
+        Op::DeformSample,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -222,6 +233,12 @@ impl Op {
             Op::SampleTo => "sample_to",
             Op::RepetitionPenaltyIds => "repetition_penalty_ids",
             Op::KvGather => "kv_gather",
+            Op::Conv2d => "conv2d",
+            Op::Conv2dF16 => "conv2d_f16",
+            Op::Activate => "activate",
+            Op::MaxPool2d => "max_pool2d",
+            Op::UpsampleBilinear => "upsample_bilinear",
+            Op::DeformSample => "deform_sample",
         }
     }
 }
