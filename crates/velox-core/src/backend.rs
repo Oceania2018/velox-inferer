@@ -133,6 +133,209 @@ pub struct ConvShape {
     pub row0: usize,
 }
 
+/// A 2-D convolution over NHWC images. The weight is `[c_out, kh, kw, c_in / groups]` (f32), so
+/// its innermost run lines up with a pixel's channels. `groups == c_in == c_out` is depthwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv2dShape {
+    pub images: usize,
+    pub h: usize,
+    pub w: usize,
+    pub c_in: usize,
+    pub c_out: usize,
+    /// `[height, width]`, as are `stride`, `pad` (zero padding before the first row / column) and
+    /// `pad_end` (after the last).
+    pub kernel: [usize; 2],
+    pub stride: [usize; 2],
+    pub pad: [usize; 2],
+    pub pad_end: [usize; 2],
+    pub groups: usize,
+}
+
+impl Conv2dShape {
+    /// Output height; 0 when the kernel does not fit the padded input.
+    pub fn out_h(&self) -> usize {
+        (self.h + self.pad[0] + self.pad_end[0])
+            .checked_sub(self.kernel[0])
+            .map_or(0, |d| d / self.stride[0].max(1) + 1)
+    }
+    pub fn out_w(&self) -> usize {
+        (self.w + self.pad[1] + self.pad_end[1])
+            .checked_sub(self.kernel[1])
+            .map_or(0, |d| d / self.stride[1].max(1) + 1)
+    }
+    pub fn in_len(&self) -> usize {
+        self.images * self.h * self.w * self.c_in
+    }
+    pub fn out_len(&self) -> usize {
+        self.images * self.out_h() * self.out_w() * self.c_out
+    }
+    pub fn weight_len(&self) -> usize {
+        self.c_out * self.kernel[0] * self.kernel[1] * (self.c_in / self.groups.max(1))
+    }
+}
+
+/// Host reference of [`Backend::conv2d`], accumulating in f64.
+pub fn conv2d_host(x: &[f32], weight: &[f32], bias: Option<&[f32]>, s: Conv2dShape) -> Vec<f32> {
+    let (ho, wo) = (s.out_h(), s.out_w());
+    let (gin, gout) = (s.c_in / s.groups, s.c_out / s.groups);
+    let [kh, kw] = s.kernel;
+    let mut y = vec![0f32; s.out_len()];
+    for (i, out) in y.iter_mut().enumerate() {
+        let (pixel, co) = (i / s.c_out, i % s.c_out);
+        let (ox, oy, image) = (pixel % wo, pixel / wo % ho, pixel / (wo * ho));
+        let mut acc = bias.map_or(0.0, |b| f64::from(b[co]));
+        for ky in 0..kh {
+            let iy = (oy * s.stride[0] + ky) as isize - s.pad[0] as isize;
+            if iy < 0 || iy >= s.h as isize {
+                continue;
+            }
+            for kx in 0..kw {
+                let ix = (ox * s.stride[1] + kx) as isize - s.pad[1] as isize;
+                if ix < 0 || ix >= s.w as isize {
+                    continue;
+                }
+                let src =
+                    ((image * s.h + iy as usize) * s.w + ix as usize) * s.c_in + co / gout * gin;
+                let tap = ((co * kh + ky) * kw + kx) * gin;
+                for c in 0..gin {
+                    acc += f64::from(x[src + c]) * f64::from(weight[tap + c]);
+                }
+            }
+        }
+        *out = acc as f32;
+    }
+    y
+}
+
+/// Host reference of [`Backend::conv2d_f16`]: [`conv2d_host`] over the binary16 roundings of the
+/// input and of `weight`.
+pub fn conv2d_f16_host(x: &[f32], weight: &[u16], bias: Option<&[f32]>, s: Conv2dShape) -> Vec<f32> {
+    let half = |v: &f32| crate::format::f16_to_f32(crate::format::f32_to_f16(*v));
+    let x: Vec<f32> = x.iter().map(half).collect();
+    let weight: Vec<f32> = weight.iter().map(|&w| crate::format::f16_to_f32(w)).collect();
+    conv2d_host(&x, &weight, bias, s)
+}
+
+/// Host reference of [`Backend::max_pool2d`]: the largest input value under each window of
+/// `shape` (depthwise: `c_in == c_out == groups`). Positions outside the image do not count, which
+/// equals zero padding for non-negative inputs.
+pub fn max_pool2d_host(x: &[f32], s: Conv2dShape) -> Vec<f32> {
+    let (ho, wo, c) = (s.out_h(), s.out_w(), s.c_in);
+    let mut y = vec![0f32; s.out_len()];
+    for (i, out) in y.iter_mut().enumerate() {
+        let (pixel, ch) = (i / c, i % c);
+        let (ox, oy, image) = (pixel % wo, pixel / wo % ho, pixel / (wo * ho));
+        let mut best = f32::NEG_INFINITY;
+        for ky in 0..s.kernel[0] {
+            for kx in 0..s.kernel[1] {
+                let iy = (oy * s.stride[0] + ky) as isize - s.pad[0] as isize;
+                let ix = (ox * s.stride[1] + kx) as isize - s.pad[1] as isize;
+                if iy >= 0 && iy < s.h as isize && ix >= 0 && ix < s.w as isize {
+                    best = best.max(x[((image * s.h + iy as usize) * s.w + ix as usize) * c + ch]);
+                }
+            }
+        }
+        *out = best;
+    }
+    y
+}
+
+/// Bilinear upsampling of NHWC images by a whole factor, sampling at pixel centres
+/// (`align_corners = false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpsampleShape {
+    pub images: usize,
+    pub h: usize,
+    pub w: usize,
+    pub c: usize,
+    pub scale: usize,
+}
+
+/// The two source positions of output position `i` of `len` input positions, and the second's
+/// weight.
+fn upsample_tap(i: usize, scale: usize, len: usize) -> (usize, usize, f32) {
+    let p = ((i as f32 + 0.5) / scale as f32 - 0.5).max(0.0);
+    let lo = (p as usize).min(len - 1);
+    (lo, (lo + 1).min(len - 1), p - lo as f32)
+}
+
+/// Host reference of [`Backend::upsample_bilinear`].
+pub fn upsample_bilinear_host(x: &[f32], s: UpsampleShape) -> Vec<f32> {
+    let (ho, wo) = (s.h * s.scale, s.w * s.scale);
+    let mut y = vec![0f32; s.images * ho * wo * s.c];
+    for (i, out) in y.iter_mut().enumerate() {
+        let (pixel, c) = (i / s.c, i % s.c);
+        let (ox, oy, image) = (pixel % wo, pixel / wo % ho, pixel / (wo * ho));
+        let (y0, y1, fy) = upsample_tap(oy, s.scale, s.h);
+        let (x0, x1, fx) = upsample_tap(ox, s.scale, s.w);
+        let at = |yy: usize, xx: usize| x[((image * s.h + yy) * s.w + xx) * s.c + c];
+        let top = at(y0, x0) * (1.0 - fx) + at(y0, x1) * fx;
+        let bottom = at(y1, x0) * (1.0 - fx) + at(y1, x1) * fx;
+        *out = top * (1.0 - fy) + bottom * fy;
+    }
+    y
+}
+
+/// The sampling half of a modulated deformable 3x3 convolution over one `h x w x c` map whose
+/// channels split into `groups` sharing their offsets. `offsets` is `[h, w, 27 * groups]`: for each
+/// group and tap a `(dy, dx)` pair, then one modulation logit per group and tap. The output is
+/// `[h, w, 9 * c]` with channel `ci`, tap `k` in column `ci * 9 + k`, so the convolution itself is
+/// a `linear` over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeformShape {
+    pub h: usize,
+    pub w: usize,
+    pub c: usize,
+    pub groups: usize,
+}
+
+/// Host reference of [`Backend::deform_sample`].
+pub fn deform_sample_host(x: &[f32], offsets: &[f32], s: DeformShape) -> Vec<f32> {
+    let (per, stride) = (s.c / s.groups, 27 * s.groups);
+    let mut y = vec![0f32; s.h * s.w * s.c * 9];
+    for (i, out) in y.iter_mut().enumerate() {
+        let (pixel, column) = (i / (s.c * 9), i % (s.c * 9));
+        let (ci, k) = (column / 9, column % 9);
+        let g = ci / per;
+        let o = &offsets[pixel * stride..][..stride];
+        let py = (pixel / s.w) as f32 + (k / 3) as f32 - 1.0 + o[(g * 9 + k) * 2];
+        let px = (pixel % s.w) as f32 + (k % 3) as f32 - 1.0 + o[(g * 9 + k) * 2 + 1];
+        let at = |yy: f32, xx: f32| {
+            if yy >= 0.0 && yy < s.h as f32 && xx >= 0.0 && xx < s.w as f32 {
+                x[(yy as usize * s.w + xx as usize) * s.c + ci]
+            } else {
+                0.0
+            }
+        };
+        let (y0, x0) = (py.floor(), px.floor());
+        let (fy, fx) = (py - y0, px - x0);
+        let top = at(y0, x0) * (1.0 - fx) + at(y0, x0 + 1.0) * fx;
+        let bottom = at(y0 + 1.0, x0) * (1.0 - fx) + at(y0 + 1.0, x0 + 1.0) * fx;
+        let mask = Activation::Sigmoid.apply(o[18 * s.groups + g * 9 + k]);
+        *out = (top * (1.0 - fy) + bottom * fy) * mask;
+    }
+    y
+}
+
+/// Elementwise functions of [`Backend::activate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Relu,
+    /// `x * clamp(x + 3, 0, 6) / 6`
+    Hardswish,
+    Sigmoid,
+}
+
+impl Activation {
+    pub fn apply(self, x: f32) -> f32 {
+        match self {
+            Activation::Relu => x.max(0.0),
+            Activation::Hardswish => x * (x + 3.0).clamp(0.0, 6.0) / 6.0,
+            Activation::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+        }
+    }
+}
+
 /// Gated DeltaNet over `tokens` steps.
 ///
 /// `qkv` rows are `[q (k_heads·k_dim) | k (k_heads·k_dim) | v (v_heads·v_dim)]`; `ab` rows are
@@ -3148,6 +3351,131 @@ pub trait Backend {
         let out = im2col_3x3s2_host(&host[..shape.in_len()], shape);
         let tmp = self.upload(&out)?;
         self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// [`Backend::conv2d`] in FP16: `weight` holds packed binary16 values (in the same order), the
+    /// input is rounded to binary16, and sums and output stay FP32. Channels per group must be a
+    /// multiple of 8 (and of 4 on the output side when grouped). The default runs on the host.
+    fn conv2d_f16(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: Option<&Self::Buffer>,
+        y: &mut Self::Buffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        crate::check::conv2d_f16(
+            self.len(x),
+            self.len(weight),
+            bias.map(|b| self.len(b)),
+            self.len(y),
+            &shape,
+        )?;
+        self.synchronize()?;
+        let mut input = vec![0f32; self.len(x)];
+        self.download(x, &mut input)?;
+        let mut packed = vec![0f32; self.len(weight)];
+        self.download(weight, &mut packed)?;
+        let halves: Vec<u16> = packed
+            .iter()
+            .flat_map(|v| [v.to_bits() as u16, (v.to_bits() >> 16) as u16])
+            .collect();
+        let bias = match bias {
+            Some(b) => {
+                let mut host = vec![0f32; self.len(b)];
+                self.download(b, &mut host)?;
+                Some(host)
+            }
+            None => None,
+        };
+        let out = conv2d_f16_host(&input, &halves, bias.as_deref(), shape);
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// 2-D convolution; see [`Conv2dShape`]. The default runs on the host.
+    fn conv2d(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        bias: Option<&Self::Buffer>,
+        y: &mut Self::Buffer,
+        shape: Conv2dShape,
+    ) -> Result<()> {
+        crate::check::conv2d(
+            self.len(x),
+            self.len(weight),
+            bias.map(|b| self.len(b)),
+            self.len(y),
+            &shape,
+        )?;
+        let fetch = |b: &Self::Buffer| -> Result<Vec<f32>> {
+            let mut h = vec![0f32; self.len(b)];
+            self.download(b, &mut h)?;
+            Ok(h)
+        };
+        self.synchronize()?;
+        let (xh, wh, bh) = (fetch(x)?, fetch(weight)?, bias.map(fetch).transpose()?);
+        let out = conv2d_host(&xh, &wh, bh.as_deref(), shape);
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// Max pooling over the windows of `shape`; see [`max_pool2d_host`]. The default runs on the
+    /// host.
+    fn max_pool2d(&self, x: &Self::Buffer, y: &mut Self::Buffer, shape: Conv2dShape) -> Result<()> {
+        crate::check::max_pool2d(self.len(x), self.len(y), &shape)?;
+        let mut h = vec![0f32; self.len(x)];
+        self.synchronize()?;
+        self.download(x, &mut h)?;
+        let tmp = self.upload(&max_pool2d_host(&h, shape))?;
+        self.copy(&tmp, 0, y, 0, shape.out_len())
+    }
+    /// Bilinear upsampling; see [`UpsampleShape`]. The default runs on the host.
+    fn upsample_bilinear(
+        &self,
+        x: &Self::Buffer,
+        y: &mut Self::Buffer,
+        shape: UpsampleShape,
+    ) -> Result<()> {
+        crate::check::upsample_bilinear(self.len(x), self.len(y), &shape)?;
+        let mut h = vec![0f32; self.len(x)];
+        self.synchronize()?;
+        self.download(x, &mut h)?;
+        let out = upsample_bilinear_host(&h, shape);
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// Deformable sampling; see [`DeformShape`]. The default runs on the host.
+    fn deform_sample(
+        &self,
+        x: &Self::Buffer,
+        offsets: &Self::Buffer,
+        y: &mut Self::Buffer,
+        shape: DeformShape,
+    ) -> Result<()> {
+        crate::check::deform_sample(self.len(x), self.len(offsets), self.len(y), &shape)?;
+        let mut xh = vec![0f32; self.len(x)];
+        let mut oh = vec![0f32; self.len(offsets)];
+        self.synchronize()?;
+        self.download(x, &mut xh)?;
+        self.download(offsets, &mut oh)?;
+        let out = deform_sample_host(&xh, &oh, shape);
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, out.len())
+    }
+    /// `y[i] = f(x[i])` for the first `n` values. The default runs on the host.
+    fn activate(
+        &self,
+        x: &Self::Buffer,
+        y: &mut Self::Buffer,
+        f: Activation,
+        n: usize,
+    ) -> Result<()> {
+        crate::check::activate(self.len(x), self.len(y), n)?;
+        let mut h = vec![0f32; self.len(x)];
+        self.synchronize()?;
+        self.download(x, &mut h)?;
+        let out: Vec<f32> = h[..n].iter().map(|&v| f.apply(v)).collect();
+        let tmp = self.upload(&out)?;
+        self.copy(&tmp, 0, y, 0, n)
     }
     /// Strided 2-D copy between (or within non-overlapping parts of) buffers; see [`Copy2dShape`].
     fn copy2d(&self, src: &Self::Buffer, dst: &mut Self::Buffer, shape: Copy2dShape) -> Result<()>;

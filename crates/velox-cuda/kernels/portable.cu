@@ -1,6 +1,7 @@
 // Portable kernels: correct on every supported NVIDIA architecture, simple rather than fast.
 // They are the fallback for any op a hardware branch has not tuned yet, so a feature added on main
 // works on every branch immediately. Shapes are validated on the Rust side before launch.
+#include <cuda_fp16.h>
 #include <math.h>
 
 #include <mutex>
@@ -1515,6 +1516,231 @@ __global__ void im2col_3x3s2_kernel(const float* __restrict__ x, float* __restri
 }  // namespace
 
 namespace {
+// Direct convolution (velox_core::Conv2dShape): one thread per output value. No intermediate
+// patch matrix, so a large feature map costs no extra device memory.
+__global__ void conv2d_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
+                              float* __restrict__ y, long long n, int h, int wid, int cin, int cout, int kh, int kw,
+                              int sh, int sw, int ph, int pw, int gin, int gout, int ho, int wo) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long pixel = i / cout;
+        const int co = static_cast<int>(i % cout), ox = static_cast<int>(pixel % wo),
+                  oy = static_cast<int>((pixel / wo) % ho);
+        const long long img = pixel / (static_cast<long long>(wo) * ho);
+        float acc = bias ? bias[co] : 0.0f;
+        for (int ky = 0; ky < kh; ++ky) {
+            const int iy = oy * sh + ky - ph;
+            if (iy < 0 || iy >= h) continue;
+            for (int kx = 0; kx < kw; ++kx) {
+                const int ix = ox * sw + kx - pw;
+                if (ix < 0 || ix >= wid) continue;
+                const float* src = x + ((img * h + iy) * wid + ix) * cin + co / gout * gin;
+                const float* tap = w + (static_cast<long long>(co * kh + ky) * kw + kx) * gin;
+                for (int c = 0; c < gin; ++c) acc += src[c] * tap[c];
+            }
+        }
+        y[i] = acc;
+    }
+}
+
+// The same convolution for channel counts in fours: each thread computes a tile of 4 output
+// pixels x 4 output channels, so every loaded input and weight value is used four times.
+__global__ void conv2d_tiled_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                    const float* __restrict__ bias, float* __restrict__ y, long long pixels, int h,
+                                    int wid, int cin, int cout, int kh, int kw, int sh, int sw, int ph, int pw, int gin,
+                                    int gout, int ho, int wo) {
+    const long long columns = (cout + 3) / 4, n = (pixels + 3) / 4 * columns;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long first = i / columns * 4;
+        const int co0 = static_cast<int>(i % columns) * 4;
+        // Channels past the last repeat it; their sums are not stored. All four share one group.
+        const int group = co0 / gout * gin;
+        long long img[4];
+        int ox[4], oy[4], co[4];
+        for (int p = 0; p < 4; ++p) {
+            const long long pixel = min(first + p, pixels - 1);
+            ox[p] = static_cast<int>(pixel % wo);
+            oy[p] = static_cast<int>((pixel / wo) % ho);
+            img[p] = pixel / (static_cast<long long>(wo) * ho);
+            co[p] = min(co0 + p, cout - 1);
+        }
+        float acc[4][4] = {};
+        for (int ky = 0; ky < kh; ++ky) {
+            for (int kx = 0; kx < kw; ++kx) {
+                const float4* src[4];
+                for (int p = 0; p < 4; ++p) {
+                    const int iy = oy[p] * sh + ky - ph, ix = ox[p] * sw + kx - pw;
+                    src[p] = iy < 0 || iy >= h || ix < 0 || ix >= wid
+                                 ? nullptr
+                                 : reinterpret_cast<const float4*>(x + ((img[p] * h + iy) * wid + ix) * cin + group);
+                }
+                const float4* tap[4];
+                for (int q = 0; q < 4; ++q)
+                    tap[q] = reinterpret_cast<const float4*>(w + (static_cast<long long>(co[q] * kh + ky) * kw + kx) * gin);
+                for (int c = 0; c < gin / 4; ++c) {
+                    float4 a[4], b[4];
+                    for (int p = 0; p < 4; ++p) a[p] = src[p] ? src[p][c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    for (int q = 0; q < 4; ++q) b[q] = tap[q][c];
+                    for (int p = 0; p < 4; ++p)
+                        for (int q = 0; q < 4; ++q)
+                            acc[p][q] += a[p].x * b[q].x + a[p].y * b[q].y + a[p].z * b[q].z + a[p].w * b[q].w;
+                }
+            }
+        }
+        for (int p = 0; p < 4 && first + p < pixels; ++p)
+            for (int q = 0; q < 4 && co0 + q < cout; ++q)
+                y[(first + p) * cout + co0 + q] = acc[p][q] + (bias ? bias[co0 + q] : 0.0f);
+    }
+}
+
+__global__ void cast_f16_kernel(const float* __restrict__ x, __half* __restrict__ y, long long n) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x)
+        y[i] = __float2half_rn(x[i]);
+}
+
+// Eight binary16 values from one 16-byte load, as two float4.
+__device__ __forceinline__ void load_eight(const __half* p, float4& low, float4& high) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    const float2 a = __half22float2(h[0]), b = __half22float2(h[1]), c = __half22float2(h[2]), d = __half22float2(h[3]);
+    low = make_float4(a.x, a.y, b.x, b.y);
+    high = make_float4(c.x, c.y, d.x, d.y);
+}
+
+// conv2d_tiled_kernel over binary16 inputs and weights, eight channels a step, FP32 sums.
+__global__ void conv2d_f16_kernel(const __half* __restrict__ x, const __half* __restrict__ w,
+                                  const float* __restrict__ bias, float* __restrict__ y, long long pixels, int h,
+                                  int wid, int cin, int cout, int kh, int kw, int sh, int sw, int ph, int pw, int gin,
+                                  int gout, int ho, int wo) {
+    const long long columns = (cout + 3) / 4, n = (pixels + 3) / 4 * columns;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long first = i / columns * 4;
+        const int co0 = static_cast<int>(i % columns) * 4;
+        const int group = co0 / gout * gin;
+        long long img[4];
+        int ox[4], oy[4], co[4];
+        for (int p = 0; p < 4; ++p) {
+            const long long pixel = min(first + p, pixels - 1);
+            ox[p] = static_cast<int>(pixel % wo);
+            oy[p] = static_cast<int>((pixel / wo) % ho);
+            img[p] = pixel / (static_cast<long long>(wo) * ho);
+            co[p] = min(co0 + p, cout - 1);
+        }
+        float acc[4][4] = {};
+        for (int ky = 0; ky < kh; ++ky) {
+            for (int kx = 0; kx < kw; ++kx) {
+                const __half* src[4];
+                for (int p = 0; p < 4; ++p) {
+                    const int iy = oy[p] * sh + ky - ph, ix = ox[p] * sw + kx - pw;
+                    src[p] = iy < 0 || iy >= h || ix < 0 || ix >= wid
+                                 ? nullptr
+                                 : x + ((img[p] * h + iy) * wid + ix) * cin + group;
+                }
+                const __half* tap[4];
+                for (int q = 0; q < 4; ++q) tap[q] = w + (static_cast<long long>(co[q] * kh + ky) * kw + kx) * gin;
+                for (int c = 0; c < gin; c += 8) {
+                    float4 a[4][2], b[4][2];
+                    for (int p = 0; p < 4; ++p) {
+                        a[p][0] = a[p][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (src[p]) load_eight(src[p] + c, a[p][0], a[p][1]);
+                    }
+                    for (int q = 0; q < 4; ++q) load_eight(tap[q] + c, b[q][0], b[q][1]);
+                    for (int p = 0; p < 4; ++p)
+                        for (int q = 0; q < 4; ++q)
+                            for (int k = 0; k < 2; ++k)
+                                acc[p][q] += a[p][k].x * b[q][k].x + a[p][k].y * b[q][k].y + a[p][k].z * b[q][k].z +
+                                             a[p][k].w * b[q][k].w;
+                }
+            }
+        }
+        for (int p = 0; p < 4 && first + p < pixels; ++p)
+            for (int q = 0; q < 4 && co0 + q < cout; ++q)
+                y[(first + p) * cout + co0 + q] = acc[p][q] + (bias ? bias[co0 + q] : 0.0f);
+    }
+}
+
+__global__ void max_pool2d_kernel(const float* __restrict__ x, float* __restrict__ y, long long n, int h, int w,
+                                  int c, int kh, int kw, int sh, int sw, int ph, int pw, int ho, int wo) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long pixel = i / c;
+        const int ch = static_cast<int>(i % c), ox = static_cast<int>(pixel % wo),
+                  oy = static_cast<int>((pixel / wo) % ho);
+        const long long img = pixel / (static_cast<long long>(wo) * ho);
+        float best = -INFINITY;
+        for (int ky = 0; ky < kh; ++ky)
+            for (int kx = 0; kx < kw; ++kx) {
+                const int iy = oy * sh + ky - ph, ix = ox * sw + kx - pw;
+                if (iy >= 0 && iy < h && ix >= 0 && ix < w) best = fmaxf(best, x[((img * h + iy) * w + ix) * c + ch]);
+            }
+        y[i] = best;
+    }
+}
+
+__global__ void upsample_bilinear_kernel(const float* __restrict__ x, float* __restrict__ y, long long n, int h,
+                                         int w, int c, int scale) {
+    const int ho = h * scale, wo = w * scale;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long pixel = i / c;
+        const int ch = static_cast<int>(i % c), ox = static_cast<int>(pixel % wo),
+                  oy = static_cast<int>((pixel / wo) % ho);
+        const long long img = pixel / (static_cast<long long>(wo) * ho);
+        const float py = fmaxf((oy + 0.5f) / scale - 0.5f, 0.0f), px = fmaxf((ox + 0.5f) / scale - 0.5f, 0.0f);
+        const int y0 = min(static_cast<int>(py), h - 1), x0 = min(static_cast<int>(px), w - 1);
+        const int y1 = min(y0 + 1, h - 1), x1 = min(x0 + 1, w - 1);
+        const float fy = py - y0, fx = px - x0;
+        const float* base = x + img * h * w * c + ch;
+        const float top = base[(static_cast<long long>(y0) * w + x0) * c] * (1.0f - fx) +
+                          base[(static_cast<long long>(y0) * w + x1) * c] * fx;
+        const float bottom = base[(static_cast<long long>(y1) * w + x0) * c] * (1.0f - fx) +
+                             base[(static_cast<long long>(y1) * w + x1) * c] * fx;
+        y[i] = top * (1.0f - fy) + bottom * fy;
+    }
+}
+
+__global__ void deform_sample_kernel(const float* __restrict__ x, const float* __restrict__ offsets,
+                                     float* __restrict__ y, long long n, int h, int w, int c, int groups) {
+    const int per = c / groups, columns = c * 9;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long pixel = i / columns;
+        const int column = static_cast<int>(i % columns), ci = column / 9, k = column % 9, g = ci / per;
+        const float* o = offsets + pixel * 27 * groups;
+        const float py = static_cast<float>(pixel / w) + (k / 3) - 1 + o[(g * 9 + k) * 2];
+        const float px = static_cast<float>(pixel % w) + (k % 3) - 1 + o[(g * 9 + k) * 2 + 1];
+        const float y0 = floorf(py), x0 = floorf(px), fy = py - y0, fx = px - x0;
+        float v[4];
+        for (int t = 0; t < 4; ++t) {
+            const float yy = y0 + (t >> 1), xx = x0 + (t & 1);
+            v[t] = (yy >= 0.0f && yy < h && xx >= 0.0f && xx < w)
+                       ? x[(static_cast<long long>(yy) * w + static_cast<int>(xx)) * c + ci]
+                       : 0.0f;
+        }
+        const float top = v[0] * (1.0f - fx) + v[1] * fx, bottom = v[2] * (1.0f - fx) + v[3] * fx;
+        const float mask = 1.0f / (1.0f + expf(-o[18 * groups + g * 9 + k]));
+        y[i] = (top * (1.0f - fy) + bottom * fy) * mask;
+    }
+}
+
+__global__ void activate_kernel(const float* __restrict__ x, float* __restrict__ y, long long n, int f) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float v = x[i];
+        if (f == 0)
+            y[i] = fmaxf(v, 0.0f);
+        else if (f == 1)
+            y[i] = v * fminf(fmaxf(v + 3.0f, 0.0f), 6.0f) / 6.0f;
+        else
+            y[i] = 1.0f / (1.0f + expf(-v));
+    }
+}
+}  // namespace
+
+namespace {
 // Row r of k / v ([rows, row] f32) to pool row dst[r] (velox_core::Backend::kv_scatter).
 __global__ void kv_scatter_kernel(const float* __restrict__ k, const float* __restrict__ v, float* __restrict__ kp,
                                   float* __restrict__ vp, const uint32_t* __restrict__ dst, int rows, int row) {
@@ -1688,6 +1914,65 @@ VELOX_API int velox_portable_im2col_3x3s2(const float* x, float* y, int images, 
     const long long n = static_cast<long long>(images) * ((h + 1) / 2) * ((w + 1) / 2) * 9 * c;
     if (n == 0) return 0;
     im2col_3x3s2_kernel<<<velox_grid_1d(n, 256), 256>>>(x, y, images, h, w, c);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_conv2d(const float* x, const float* w, const float* bias, float* y, int images, int h,
+                                    int wid, int cin, int cout, int kh, int kw, int sh, int sw, int ph, int pw,
+                                    int groups, int ho, int wo) {
+    const long long n = static_cast<long long>(images) * ho * wo * cout;
+    if (n == 0) return 0;
+    const int gin = cin / groups, gout = cout / groups;
+    if (cin % 4 == 0 && gin % 4 == 0 && (groups == 1 || gout % 4 == 0)) {
+        const long long pixels = static_cast<long long>(images) * ho * wo, tiles = (pixels + 3) / 4 * ((cout + 3) / 4);
+        conv2d_tiled_kernel<<<velox_grid_1d(tiles, 256), 256>>>(x, w, bias, y, pixels, h, wid, cin, cout, kh, kw, sh,
+                                                                sw, ph, pw, gin, gout, ho, wo);
+    } else {
+        conv2d_kernel<<<velox_grid_1d(n, 256), 256>>>(x, w, bias, y, n, h, wid, cin, cout, kh, kw, sh, sw, ph, pw,
+                                                      gin, gout, ho, wo);
+    }
+    return velox_launch_status();
+}
+
+// `scratch` holds the input's images * h * wid * cin values in binary16.
+VELOX_API int velox_portable_conv2d_f16(const float* x, const void* w, const float* bias, float* y, void* scratch,
+                                        int images, int h, int wid, int cin, int cout, int kh, int kw, int sh, int sw,
+                                        int ph, int pw, int groups, int ho, int wo) {
+    const long long in = static_cast<long long>(images) * h * wid * cin;
+    const long long pixels = static_cast<long long>(images) * ho * wo, tiles = (pixels + 3) / 4 * ((cout + 3) / 4);
+    if (tiles == 0) return 0;
+    __half* half = static_cast<__half*>(scratch);
+    cast_f16_kernel<<<velox_grid_1d(in, 256), 256>>>(x, half, in);
+    conv2d_f16_kernel<<<velox_grid_1d(tiles, 256), 256>>>(half, static_cast<const __half*>(w), bias, y, pixels, h, wid,
+                                                          cin, cout, kh, kw, sh, sw, ph, pw, cin / groups,
+                                                          cout / groups, ho, wo);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_max_pool2d(const float* x, float* y, int images, int h, int w, int c, int kh, int kw,
+                                        int sh, int sw, int ph, int pw, int ho, int wo) {
+    const long long n = static_cast<long long>(images) * ho * wo * c;
+    max_pool2d_kernel<<<velox_grid_1d(n, 256), 256>>>(x, y, n, h, w, c, kh, kw, sh, sw, ph, pw, ho, wo);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_upsample_bilinear(const float* x, float* y, int images, int h, int w, int c,
+                                               int scale) {
+    const long long n = static_cast<long long>(images) * h * scale * w * scale * c;
+    upsample_bilinear_kernel<<<velox_grid_1d(n, 256), 256>>>(x, y, n, h, w, c, scale);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_deform_sample(const float* x, const float* offsets, float* y, int h, int w, int c,
+                                           int groups) {
+    const long long n = static_cast<long long>(h) * w * c * 9;
+    deform_sample_kernel<<<velox_grid_1d(n, 256), 256>>>(x, offsets, y, n, h, w, c, groups);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_portable_activate(const float* x, float* y, long long n, int f) {
+    if (n == 0) return 0;
+    activate_kernel<<<velox_grid_1d(n, 256), 256>>>(x, y, n, f);
     return velox_launch_status();
 }
 

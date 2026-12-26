@@ -8,11 +8,12 @@ use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
-    AttnShape, BlockAttnShape, ConvShape, Copy2dShape, DilatedConvShape, DynConvShape, ExpertBank,
-    ExpertMatrix, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, HcPreShape,
-    Im2colShape, KvGatherShape, KvStoreShape, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape,
-    PrevGateShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape,
-    RopeShape, RowGateShape, StoreRowsShape, WeightView,
+    Activation, AttnShape, BlockAttnShape, Conv2dShape, ConvShape, Copy2dShape, DeformShape,
+    DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer,
+    GdnShape, GeluKind, HcCombineShape, HcPreShape, Im2colShape, KvGatherShape, KvStoreShape,
+    MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PrevGateShape,
+    QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
+    RowGateShape, StoreRowsShape, UpsampleShape, WeightView,
 };
 use velox_core::check::{self, to_i32};
 use velox_core::kv::{hadamard_norm, KvFormat};
@@ -2062,6 +2063,81 @@ extern "C" {
         w: i32,
         c: i32,
     ) -> i32;
+    fn velox_portable_conv2d_f16(
+        x: *const f32,
+        w: *const c_void,
+        bias: *const f32,
+        y: *mut f32, scratch: *mut c_void,
+        images: i32,
+        h: i32,
+        wid: i32,
+        cin: i32,
+        cout: i32,
+        kh: i32,
+        kw: i32,
+        sh: i32,
+        sw: i32,
+        ph: i32,
+        pw: i32,
+        groups: i32,
+        ho: i32,
+        wo: i32,
+    ) -> i32;
+    fn velox_portable_conv2d(
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        y: *mut f32,
+        images: i32,
+        h: i32,
+        wid: i32,
+        cin: i32,
+        cout: i32,
+        kh: i32,
+        kw: i32,
+        sh: i32,
+        sw: i32,
+        ph: i32,
+        pw: i32,
+        groups: i32,
+        ho: i32,
+        wo: i32,
+    ) -> i32;
+    fn velox_portable_max_pool2d(
+        x: *const f32,
+        y: *mut f32,
+        images: i32,
+        h: i32,
+        w: i32,
+        c: i32,
+        kh: i32,
+        kw: i32,
+        sh: i32,
+        sw: i32,
+        ph: i32,
+        pw: i32,
+        ho: i32,
+        wo: i32,
+    ) -> i32;
+    fn velox_portable_upsample_bilinear(
+        x: *const f32,
+        y: *mut f32,
+        images: i32,
+        h: i32,
+        w: i32,
+        c: i32,
+        scale: i32,
+    ) -> i32;
+    fn velox_portable_deform_sample(
+        x: *const f32,
+        offsets: *const f32,
+        y: *mut f32,
+        h: i32,
+        w: i32,
+        c: i32,
+        groups: i32,
+    ) -> i32;
+    fn velox_portable_activate(x: *const f32, y: *mut f32, n: i64, f: i32) -> i32;
     fn velox_portable_transpose_heads(
         x: *const f32,
         y: *mut f32,
@@ -2568,6 +2644,166 @@ pub fn im2col_3x3s2(x: &CudaBuffer, y: &mut CudaBuffer, s: Im2colShape) -> Resul
             )
         },
         "portable im2col_3x3s2",
+    )
+}
+
+pub fn conv2d(
+    x: &CudaBuffer,
+    w: &CudaBuffer,
+    bias: Option<&CudaBuffer>,
+    y: &mut CudaBuffer,
+    s: Conv2dShape,
+) -> Result<()> {
+    check::conv2d(x.len(), w.len(), bias.map(|b| b.len()), y.len(), &s)?;
+    let dim = |name, v| to_i32(name, v);
+    // SAFETY: every buffer holds the shape's values (checked); a null bias means none.
+    status(
+        unsafe {
+            velox_portable_conv2d(
+                x.as_ptr(),
+                w.as_ptr(),
+                bias.map_or(std::ptr::null(), |b| b.as_ptr()),
+                y.as_mut_ptr(),
+                dim("images", s.images)?,
+                dim("h", s.h)?,
+                dim("w", s.w)?,
+                dim("c_in", s.c_in)?,
+                dim("c_out", s.c_out)?,
+                dim("kh", s.kernel[0])?,
+                dim("kw", s.kernel[1])?,
+                dim("sh", s.stride[0])?,
+                dim("sw", s.stride[1])?,
+                dim("ph", s.pad[0])?,
+                dim("pw", s.pad[1])?,
+                dim("groups", s.groups)?,
+                dim("out_h", s.out_h())?,
+                dim("out_w", s.out_w())?,
+            )
+        },
+        "portable conv2d",
+    )
+}
+
+/// [`conv2d`] in FP16; the input is rounded into a scratch buffer first.
+pub fn conv2d_f16(
+    x: &CudaBuffer,
+    w: &CudaBuffer,
+    bias: Option<&CudaBuffer>,
+    y: &mut CudaBuffer,
+    s: Conv2dShape,
+) -> Result<()> {
+    check::conv2d_f16(x.len(), w.len(), bias.map(|b| b.len()), y.len(), &s)?;
+    let dim = |name, v| to_i32(name, v);
+    let mut scratch = CudaBuffer::new(s.in_len().div_ceil(2))?;
+    // SAFETY: every buffer holds the shape's values (checked); a null bias means none.
+    status(
+        unsafe {
+            velox_portable_conv2d_f16(
+                x.as_ptr(),
+                w.as_ptr().cast(),
+                bias.map_or(std::ptr::null(), |b| b.as_ptr()),
+                y.as_mut_ptr(),
+                scratch.as_mut_ptr().cast(),
+                dim("images", s.images)?,
+                dim("h", s.h)?,
+                dim("w", s.w)?,
+                dim("c_in", s.c_in)?,
+                dim("c_out", s.c_out)?,
+                dim("kh", s.kernel[0])?,
+                dim("kw", s.kernel[1])?,
+                dim("sh", s.stride[0])?,
+                dim("sw", s.stride[1])?,
+                dim("ph", s.pad[0])?,
+                dim("pw", s.pad[1])?,
+                dim("groups", s.groups)?,
+                dim("out_h", s.out_h())?,
+                dim("out_w", s.out_w())?,
+            )
+        },
+        "portable conv2d",
+    )
+}
+
+pub fn max_pool2d(x: &CudaBuffer, y: &mut CudaBuffer, s: Conv2dShape) -> Result<()> {
+    check::max_pool2d(x.len(), y.len(), &s)?;
+    // SAFETY: both buffers hold the shape's values (checked).
+    status(
+        unsafe {
+            velox_portable_max_pool2d(
+                x.as_ptr(),
+                y.as_mut_ptr(),
+                to_i32("images", s.images)?,
+                to_i32("h", s.h)?,
+                to_i32("w", s.w)?,
+                to_i32("c", s.c_in)?,
+                to_i32("kh", s.kernel[0])?,
+                to_i32("kw", s.kernel[1])?,
+                to_i32("sh", s.stride[0])?,
+                to_i32("sw", s.stride[1])?,
+                to_i32("ph", s.pad[0])?,
+                to_i32("pw", s.pad[1])?,
+                to_i32("out_h", s.out_h())?,
+                to_i32("out_w", s.out_w())?,
+            )
+        },
+        "portable max_pool2d",
+    )
+}
+
+pub fn upsample_bilinear(x: &CudaBuffer, y: &mut CudaBuffer, s: UpsampleShape) -> Result<()> {
+    check::upsample_bilinear(x.len(), y.len(), &s)?;
+    // SAFETY: both buffers hold the shape's values (checked).
+    status(
+        unsafe {
+            velox_portable_upsample_bilinear(
+                x.as_ptr(),
+                y.as_mut_ptr(),
+                to_i32("images", s.images)?,
+                to_i32("h", s.h)?,
+                to_i32("w", s.w)?,
+                to_i32("c", s.c)?,
+                to_i32("scale", s.scale)?,
+            )
+        },
+        "portable upsample_bilinear",
+    )
+}
+
+pub fn deform_sample(
+    x: &CudaBuffer,
+    offsets: &CudaBuffer,
+    y: &mut CudaBuffer,
+    s: DeformShape,
+) -> Result<()> {
+    check::deform_sample(x.len(), offsets.len(), y.len(), &s)?;
+    // SAFETY: every buffer holds the shape's values (checked).
+    status(
+        unsafe {
+            velox_portable_deform_sample(
+                x.as_ptr(),
+                offsets.as_ptr(),
+                y.as_mut_ptr(),
+                to_i32("h", s.h)?,
+                to_i32("w", s.w)?,
+                to_i32("c", s.c)?,
+                to_i32("groups", s.groups)?,
+            )
+        },
+        "portable deform_sample",
+    )
+}
+
+pub fn activate(x: &CudaBuffer, y: &mut CudaBuffer, f: Activation, n: usize) -> Result<()> {
+    check::activate(x.len(), y.len(), n)?;
+    let f = match f {
+        Activation::Relu => 0,
+        Activation::Hardswish => 1,
+        Activation::Sigmoid => 2,
+    };
+    // SAFETY: both buffers hold `n` values (checked).
+    status(
+        unsafe { velox_portable_activate(x.as_ptr(), y.as_mut_ptr(), n as i64, f) },
+        "portable activate",
     )
 }
 

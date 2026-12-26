@@ -165,7 +165,16 @@ pub fn decode_data_url(url: &str) -> Result<(Vec<u8>, usize, usize)> {
     decode_bytes(&bytes)
 }
 
-/// Decodes an encoded image file (PNG or JPEG) into RGB8 with its width and height.
+/// The bytes of standard base64, with or without a `data:<mime>;base64,` prefix.
+pub fn decode_base64(text: &str) -> Result<Vec<u8>> {
+    let payload = text.split_once(',').map_or(text, |(_, p)| p).trim();
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| Error::Config(format!("base64: {e}")))
+}
+
+/// Decodes an encoded image file (PNG, JPEG, BMP, TIFF or WebP) into RGB8 with its width and
+/// height.
 pub fn decode_bytes(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| Error::Config(format!("image decode: {e}")))?
