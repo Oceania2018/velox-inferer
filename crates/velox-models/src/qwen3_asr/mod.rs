@@ -20,7 +20,7 @@ pub use config::{
     is_stop, AsrConfig, ASR_TEXT, AUDIO_END, AUDIO_PAD, AUDIO_START, ENDOFTEXT, IM_END, IM_START,
 };
 use mel::MelFrontend;
-use weights::{DecWeights, EncWeights, Files, Linear};
+use weights::{DecWeights, EncWeights, Files, LayerWindow, Linear, StreamedLayer};
 
 pub struct Qwen3Asr<B: Backend> {
     pub cfg: AsrConfig,
@@ -34,6 +34,9 @@ pub struct Qwen3Asr<B: Backend> {
     dec_ws: std::sync::Mutex<DecWorkspace<B>>,
     /// The encoder's scratch, reused by every encode (see [`EncWorkspace`]).
     enc_ws: std::sync::Mutex<EncWorkspace<B>>,
+    /// The streamed decoder layers' window ([`DecWeights::streamed`]); `None` without such layers,
+    /// and while parked (they are then read from system RAM in place).
+    dec_window: std::sync::Mutex<Option<LayerWindow<B>>>,
     pub bytes: u64,
     /// Pinned copies of the weight matrices ([`Self::park`]), kept across [`Self::unpark`].
     host_copies: Vec<Option<B::Buffer>>,
@@ -111,17 +114,28 @@ pub struct EncWorkspace<B: Backend> {
     out: Grow<B>,
     /// Capacity of the embeddings last handed out (what [`Qwen3Asr::recycle_audio`] gives back).
     out_cap: usize,
-    /// One layer's matrices on the device, refilled for every layer, when the layers stay in
-    /// system RAM ([`EncWeights::layers_on_host`]).
-    window: Option<Vec<B::Buffer>>,
+    /// Where the layers' matrices pass through the device when they stay in system RAM.
+    window: Option<LayerWindow<B>>,
+}
+
+fn poisoned() -> Error {
+    Error::Backend("weight window poisoned".into())
+}
+
+/// `VELOX_ASR_DECODER_WINDOW_MIB` (default 0: off): device memory the decoder's matrices may take,
+/// the embedding (also the output head) included. Layers past it stay in system RAM and are copied
+/// in by every pass, so a decode step takes as long as PCIe needs for them.
+fn decoder_budget() -> u64 {
+    let v = std::env::var("VELOX_ASR_DECODER_WINDOW_MIB");
+    v.ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
 }
 
 /// Cards with more device memory than this keep the encoder on the device by default.
 const ENCODER_HOST_MAX_DEVICE_BYTES: usize = 40 << 30;
 
-/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a one-layer
-/// device window. An encode reads each of them once, so it costs one PCIe copy of them per
-/// admitted group; the decoder reads its own every step and stays on the device.
+/// Whether the encoder layers' matrices (~0.3 GB) stay in system RAM and pass through a two-layer
+/// device window ([`LayerWindow`]). An encode reads each of them once, so it costs one PCIe copy of
+/// them per admitted group, most of it beside the kernels; the decoder reads its own every step and stays on the device.
 ///
 /// `setting` is `VELOX_ASR_ENCODER_HOST` (1: system RAM, 0: device). Unset or empty, the card
 /// decides: memory is only worth the copy where it is short.
@@ -212,7 +226,7 @@ impl<B: Backend> Qwen3Asr<B> {
         v.push(&mut enc.proj1.w.buf);
         v.push(&mut enc.proj2.w.buf);
         v.push(&mut dec.embed.buf);
-        for l in dec.layers.iter_mut() {
+        for l in dec.layers[..dec.stream_from].iter_mut() {
             for m in [&mut l.qkv, &mut l.o, &mut l.gate_up, &mut l.down] {
                 v.push(&mut m.buf);
             }
@@ -236,8 +250,8 @@ impl<B: Backend> Qwen3Asr<B> {
             return Ok(0);
         }
         b.synchronize()?;
+        let mut freed = self.close_windows(b)?;
         let mut copies = std::mem::take(&mut self.host_copies);
-        let mut freed = 0u64;
         {
             let mats = self.mats_mut();
             copies.resize_with(mats.len(), || None);
@@ -276,7 +290,8 @@ impl<B: Backend> Qwen3Asr<B> {
         if !self.parked {
             return 0;
         }
-        self.mats_mut().into_iter().map(|m| 4 * b.len(m) as u64).sum()
+        let mats: u64 = self.mats_mut().into_iter().map(|m| 4 * b.len(m) as u64).sum();
+        mats + self.window_bytes(b)
     }
 
     /// Brings the parked weight matrices back to device memory; returns the bytes allocated. On
@@ -291,9 +306,9 @@ impl<B: Backend> Qwen3Asr<B> {
         for &len in &lens {
             devs.push(b.alloc(len)?);
         }
+        let mut bytes = self.open_windows(b)?;
         let mut copies = std::mem::take(&mut self.host_copies);
         copies.resize_with(lens.len(), || None);
-        let mut bytes = 0u64;
         for ((buf, mut dev), copy) in self.mats_mut().into_iter().zip(devs).zip(copies.iter_mut()) {
             let len = b.len(buf);
             b.copy(buf, 0, &mut dev, 0, len)?;
@@ -315,22 +330,21 @@ impl<B: Backend> Qwen3Asr<B> {
             b.mem_info().map(|(_, total)| total),
         );
         let (enc, eb) = weights::load_encoder(b, &files, &cfg, on_host)?;
-        let window = match enc.layers.first() {
-            Some(l) if enc.layers_on_host => Some(
-                l.linears()
-                    .iter()
-                    .map(|m| b.alloc(b.len(&m.w.buf)))
-                    .collect::<Result<Vec<_>>>()?,
-            ),
-            _ => None,
-        };
-        let (dec, db) = weights::load_decoder(b, &files, &cfg)?;
+        let (dec, db) = weights::load_decoder(b, &files, &cfg, decoder_budget())?;
+        if !dec.streamed().is_empty() {
+            eprintln!(
+                "asr decoder: {} of {} layers stay in system RAM and pass through a two-layer window",
+                dec.streamed().len(),
+                dec.layers.len()
+            );
+        }
         let per = EncConfig::chunk_tokens(cfg.enc.chunk_frames);
         let pos = b.upload(&chunk_positions(POS_CHUNKS, per, cfg.enc.d))?;
         let dec_ws = std::sync::Mutex::new(DecWorkspace::new(b, &cfg)?);
-        Ok(Qwen3Asr {
+        let mut m = Qwen3Asr {
             dec_ws,
-            enc_ws: std::sync::Mutex::new(EncWorkspace { window, ..EncWorkspace::default() }),
+            enc_ws: std::sync::Mutex::new(EncWorkspace::default()),
+            dec_window: std::sync::Mutex::new(None),
             pos,
             pos_rows: POS_CHUNKS * per,
             cfg,
@@ -340,7 +354,45 @@ impl<B: Backend> Qwen3Asr<B> {
             bytes: eb + db,
             host_copies: Vec::new(),
             parked: false,
-        })
+        };
+        m.open_windows(b)?;
+        Ok(m)
+    }
+
+    /// Allocates the weight windows of the layers in system RAM; returns their bytes.
+    fn open_windows(&mut self, b: &B) -> Result<u64> {
+        let enc = match self.enc.layers_on_host {
+            true => Some(LayerWindow::new(b, &self.enc.layers, 0)?),
+            false => None,
+        };
+        let dec = match self.dec.streamed() {
+            [] => None,
+            l => Some(LayerWindow::new(b, l, 2)?),
+        };
+        let bytes = enc.iter().chain(&dec).map(|w| w.bytes(b)).sum();
+        self.enc_ws.get_mut().map_err(|_| poisoned())?.window = enc;
+        *self.dec_window.get_mut().map_err(|_| poisoned())? = dec;
+        Ok(bytes)
+    }
+
+    /// Frees the weight windows; returns their bytes. Passes then read the layers in place.
+    fn close_windows(&mut self, b: &B) -> Result<u64> {
+        let enc = self.enc_ws.get_mut().map_err(|_| poisoned())?.window.take();
+        let dec = self.dec_window.get_mut().map_err(|_| poisoned())?.take();
+        let mut bytes = 0;
+        for w in enc.iter().chain(&dec) {
+            w.settle(b)?;
+            bytes += w.bytes(b);
+        }
+        b.synchronize()?;
+        Ok(bytes)
+    }
+
+    /// Bytes [`Self::open_windows`] would take.
+    fn window_bytes(&self, b: &B) -> u64 {
+        let two = |m: Vec<&weights::Mat<B>>| 2 * m.iter().map(|m| 4 * b.len(&m.buf) as u64).sum::<u64>();
+        let enc = self.enc.layers.first().filter(|_| self.enc.layers_on_host);
+        enc.map_or(0, |l| two(l.mats())) + self.dec.streamed().first().map_or(0, |l| two(l.mats()))
     }
 
     fn linear(b: &B, x: &B::Buffer, l: &Linear<B>, y: &mut B::Buffer, m: usize) -> Result<()> {
@@ -564,6 +616,10 @@ impl<B: Backend> Qwen3Asr<B> {
             .lock()
             .map_err(|_| Error::Backend("encoder workspace poisoned".into()))?;
         let ws = &mut *guard;
+        // The first two layers come in while the conv stack runs.
+        if let Some(w) = ws.window.as_mut() {
+            w.start(b, &self.enc.layers)?;
+        }
         let counts = self.conv_stack(b, clips, ws)?;
         let n: usize = counts.iter().sum();
         let (d, hd) = (e.d, e.head_dim());
@@ -617,8 +673,9 @@ impl<B: Backend> Qwen3Asr<B> {
             pool_rows: n,
             kv: KvFormat::F32,
         };
-        for l in &self.enc.layers {
-            let [wq, wk, wv, wo, w1, w2] = l.views(b, ws.window.as_mut())?;
+        for (i, l) in self.enc.layers.iter().enumerate() {
+            let win = ws.window.as_ref().map(|w| w.layer(b, i)).transpose()?;
+            let [wq, wk, wv, wo, w1, w2] = l.views(win);
             b.layer_norm(x, &l.ln1.0, &l.ln1.1, hbuf, n, d, e.ln_eps)?;
             Self::linear_at(b, hbuf, &l.q, &wq, q, n)?;
             Self::linear_at(b, hbuf, &l.k, &wk, k, n)?;
@@ -630,6 +687,9 @@ impl<B: Backend> Qwen3Asr<B> {
             Self::linear_at(b, hbuf, &l.fc1, &w1, f, n)?;
             b.gelu(f, n * e.ffn, GeluKind::Erf)?;
             Self::linear_at(b, f, &l.fc2, &w2, o, n)?;
+            if let Some(w) = ws.window.as_mut() {
+                w.next(b, &self.enc.layers, i)?;
+            }
             b.add(x, o, n * d)?;
             if let Some(t) = tr.as_mut() {
                 let mut host = vec![0f32; n * d];
@@ -843,11 +903,18 @@ impl<B: Backend> Qwen3Asr<B> {
             pos0,
             theta: t.rope_theta,
         };
+        let mut window = self.dec_window.lock().map_err(|_| poisoned())?;
+        let (from, streamed) = (self.dec.stream_from, self.dec.streamed());
+        if let Some(w) = window.as_mut() {
+            w.start(b, streamed)?;
+        }
         for (li, l) in self.dec.layers.iter().enumerate() {
+            let held = window.as_ref().filter(|_| li >= from);
+            let m = l.views(held.map(|w| w.layer(b, li - from)).transpose()?);
             b.rms_norm(&ws.x, &l.attn_norm, &mut ws.hb, n, h, eps, NormKind::Plain)?;
-            b.linear(&ws.hb, &l.q(), &mut ws.q, n)?;
-            b.linear(&ws.hb, &l.k(), &mut ws.k, n)?;
-            b.linear(&ws.hb, &l.v(), &mut ws.v, n)?;
+            b.linear(&ws.hb, &m.q(), &mut ws.q, n)?;
+            b.linear(&ws.hb, &m.k(), &mut ws.k, n)?;
+            b.linear(&ws.hb, &m.v(), &mut ws.v, n)?;
             b.rms_norm_groups(&ws.q, &l.q_norm, &mut ws.qn, n, t.heads, hd, eps)?;
             b.rms_norm_groups(&ws.k, &l.k_norm, &mut ws.kn, n, t.kv_heads, hd, eps)?;
             b.rope(&mut ws.qn, rope(t.heads))?;
@@ -879,7 +946,7 @@ impl<B: Backend> Qwen3Asr<B> {
                     kv: KvFormat::F32,
                 },
             )?;
-            b.linear(&ws.attn, &l.o.view(), &mut ws.o, n)?;
+            b.linear(&ws.attn, &m.o, &mut ws.o, n)?;
             b.add_rms_norm(
                 &mut ws.x,
                 &ws.o,
@@ -890,10 +957,13 @@ impl<B: Backend> Qwen3Asr<B> {
                 eps,
                 NormKind::Plain,
             )?;
-            b.linear(&ws.hb, &l.gate(), &mut ws.g, n)?;
-            b.linear(&ws.hb, &l.up(), &mut ws.u, n)?;
+            b.linear(&ws.hb, &m.gate(), &mut ws.g, n)?;
+            b.linear(&ws.hb, &m.up(), &mut ws.u, n)?;
             b.silu_mul(&mut ws.g, &ws.u, n * t.ffn)?;
-            b.linear(&ws.g, &l.down.view(), &mut ws.o, n)?;
+            b.linear(&ws.g, &m.down, &mut ws.o, n)?;
+            if let Some(w) = window.as_mut().filter(|_| li >= from) {
+                w.next(b, streamed, li - from)?;
+            }
             b.add(&mut ws.x, &ws.o, n * h)?;
         }
         s.pos += n;
@@ -953,13 +1023,22 @@ impl<B: Backend> Qwen3Asr<B> {
         Ok(())
     }
 
+    /// [`Backend::graph`], unless the pass streams layers: a recording cannot wait for the copies
+    /// beside it, so such a pass launches its kernels one by one.
+    fn recorded(&self, b: &B, key: u64, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        match self.dec.streamed() {
+            [] => b.graph(key, f),
+            _ => f(),
+        }
+    }
+
     /// One greedy decode step from the id in `ws.next_id`, recorded as a static graph (one
     /// recording per KV bucket serves every session and position).
     pub fn step(&self, b: &B, s: &mut Session<B>, ws: &mut DecWorkspace<B>) -> Result<()> {
         let kv = s.pos + 1;
         let key =
             GRAPH_DECODE | GRAPH_STATIC | ((kv.div_ceil(GRAPH_KV_BUCKET) as u64) & 0xffff) << 24;
-        b.graph(key, &mut || self.pass(b, s, ws, Ids::Slot, None))
+        self.recorded(b, key, &mut || self.pass(b, s, ws, Ids::Slot, None))
     }
 
     /// Greedy transcription: prompt prefill, then one token per step until `<|im_end|>` or
@@ -1325,7 +1404,7 @@ impl<B: Backend> Qwen3Asr<B> {
             | GRAPH_STATIC
             | (rows as u64) << 8
             | ((kv.div_ceil(GRAPH_KV_BUCKET) as u64) & 0xffff) << 24;
-        b.graph(key, &mut || {
+        self.recorded(b, key, &mut || {
             self.batch_pass(
                 b, pool, &row_ids, &positions, &dst, &ranges, None, None, ws, bw,
             )
@@ -1425,9 +1504,16 @@ impl<B: Backend> Qwen3Asr<B> {
             eps,
             NormKind::Plain,
         )?;
+        let mut window = self.dec_window.lock().map_err(|_| poisoned())?;
+        let (from, streamed) = (self.dec.stream_from, self.dec.streamed());
+        if let Some(w) = window.as_mut() {
+            w.start(b, streamed)?;
+        }
         for (li, l) in layers.iter().enumerate() {
+            let held = window.as_ref().filter(|_| li >= from);
+            let m = l.views(held.map(|w| w.layer(b, li - from)).transpose()?);
             // One GEMV for q | k | v, then one kernel: per-head norms, rotary, K / V into the pool.
-            b.linear(&ws.hb, &l.qkv.view(), &mut ws.qkv, n)?;
+            b.linear(&ws.hb, &m.qkv, &mut ws.qkv, n)?;
             debug_assert_eq!(l.qkv.rows, qkv_cols);
             b.qk_norm_rope_kv(
                 &ws.qkv,
@@ -1448,7 +1534,7 @@ impl<B: Backend> Qwen3Asr<B> {
                 ranges,
                 shape,
             )?;
-            b.linear(&ws.attn, &l.o.view(), &mut ws.o, n)?;
+            b.linear(&ws.attn, &m.o, &mut ws.o, n)?;
             b.add_rms_norm(
                 &mut ws.x,
                 &ws.o,
@@ -1460,9 +1546,12 @@ impl<B: Backend> Qwen3Asr<B> {
                 NormKind::Plain,
             )?;
             // One GEMV for gate | up, then SwiGLU over its halves.
-            b.linear(&ws.hb, &l.gate_up.view(), &mut ws.gu, n)?;
+            b.linear(&ws.hb, &m.gate_up, &mut ws.gu, n)?;
             b.swiglu(&ws.gu, n, gu_cols, 0, t.ffn, t.ffn, &mut ws.g)?;
-            b.linear(&ws.g, &l.down.view(), &mut ws.o, n)?;
+            b.linear(&ws.g, &m.down, &mut ws.o, n)?;
+            if let Some(w) = window.as_mut().filter(|_| li >= from) {
+                w.next(b, streamed, li - from)?;
+            }
             // The residual add fused with the next norm (the next layer's, or the final one when
             // every row needs logits).
             match (layers.get(li + 1), last) {
