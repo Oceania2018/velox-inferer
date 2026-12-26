@@ -55,7 +55,7 @@ impl OcrService {
                     Selected::Cuda(b) => engine(&b, &dir, rx, &ready_tx),
                 };
                 if let Err(e) = r {
-                    eprintln!("ocr engine stopped: {e}");
+                    eprintln!("[ocr] engine stopped: {e}");
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -88,7 +88,7 @@ impl OcrService {
 
         let regions = results(lines, scale);
         let millis = started.elapsed().as_secs_f64() * 1e3;
-        eprintln!("ocr {width}x{height}: {} regions in {millis:.0} ms", regions.len());
+        eprintln!("[ocr] {width}x{height}: {} regions in {millis:.0} ms", regions.len());
         Ok(regions)
     }
 
