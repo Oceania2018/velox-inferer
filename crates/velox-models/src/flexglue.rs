@@ -210,6 +210,10 @@ impl<B: Backend> FlexGlue<B> {
     }
 
     pub fn load(b: &B, art: &Artifact) -> Result<Self> {
+        b.in_weight_memory(|| Self::load_inner(b, art))
+    }
+
+    fn load_inner(b: &B, art: &Artifact) -> Result<Self> {
         let comp = art
             .components()
             .get("flexglue")

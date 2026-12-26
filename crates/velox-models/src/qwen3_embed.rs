@@ -194,6 +194,10 @@ impl<B: Backend> Qwen3Embed<B> {
     /// and `{prefix}/final_norm`. Other models built on the Qwen3 decoder (the reranker) load it
     /// this way.
     pub fn load_from(b: &B, art: &Artifact, config: &Value, prefix: &str) -> Result<Self> {
+        b.in_weight_memory(|| Self::load_from_inner(b, art, config, prefix))
+    }
+
+    fn load_from_inner(b: &B, art: &Artifact, config: &Value, prefix: &str) -> Result<Self> {
         let cfg = EmbedConfig::from_json(config)?;
         let (h, hd) = (cfg.hidden, cfg.head_dim);
         let mut l = Loader::new(b, art);
@@ -327,6 +331,10 @@ impl<B: Backend> Qwen3Embed<B> {
     /// Brings parked weight matrices back to device memory (keeping their pinned copies for the
     /// next [`Self::park`]); returns the bytes allocated.
     pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        b.in_weight_memory(|| self.unpark_inner(b))
+    }
+
+    fn unpark_inner(&mut self, b: &B) -> Result<u64> {
         let mut bytes = 0u64;
         // A matrix leaves the parked list only once it is back: on failure the rest stay parked.
         while let Some(&i) = self.parked.last() {
