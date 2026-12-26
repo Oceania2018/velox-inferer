@@ -286,6 +286,61 @@ static unsigned long long velox_pool_reserved() {
 
 static size_t velox_pool_max_bytes() { return velox_pool().max_bytes; }
 
+// Weights that leave the device while requests are served (a parked side model's) have a pool of
+// their own: freed in the request pool, they left holes between live blocks that counted against
+// VELOX_POOL_KEEP_MIB, so request buffers went back to the driver after every use.
+static thread_local bool t_weight_memory = false;
+
+static std::atomic<cudaMemPool_t> g_weight_pool{nullptr};
+
+static cudaMemPool_t velox_weight_pool() {
+    static const cudaMemPool_t made = [] {
+        cudaMemPool_t pool = nullptr;
+        cudaMemPoolProps props = {};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.location.type = cudaMemLocationTypeDevice;
+        unsigned long long unlimited = ~0ULL;
+        if (cudaGetDevice(&props.location.id) != cudaSuccess || cudaMemPoolCreate(&pool, &props) != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "cuda: no memory pool for model weights; they share the request pool\n");
+            return static_cast<cudaMemPool_t>(nullptr);
+        }
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &unlimited);
+        g_weight_pool = pool;
+        return pool;
+    }();
+    return made;
+}
+
+// Every unused byte of the weight pool back to the driver. Returns whether anything went.
+static bool velox_weight_pool_trim() {
+    const cudaMemPool_t pool = g_weight_pool;
+    if (!pool) return false;
+    unsigned long long reserved = 0, used = 0;
+    if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess ||
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (reserved <= used) return false;
+    cudaMemPoolTrimTo(pool, used);
+    cudaGetLastError();
+    return true;
+}
+
+// Sets whether this thread's pooled allocations are model weights; returns the previous setting.
+// Leaving the outermost scope gives back what loading used only for a while.
+VELOX_API int velox_cuda_weight_memory(int on) {
+    const bool before = t_weight_memory;
+    t_weight_memory = on != 0;
+    if (before && !on && g_weight_pool) {
+        cudaStreamSynchronize(cudaStreamPerThread);
+        cudaGetLastError();
+        velox_weight_pool_trim();
+    }
+    return before;
+}
+
 // The pool's unused memory back to the driver (all of it, or all but `keep` bytes). Returns
 // whether anything could be released.
 static bool velox_pool_trim(unsigned long long keep) {
@@ -311,7 +366,8 @@ static bool velox_pool_give_back() {
     // This thread's pending frees (a device-wide wait fails while another engine thread captures).
     cudaStreamSynchronize(cudaStreamPerThread);
     cudaGetLastError();
-    return velox_pool_trim(0);
+    const bool weights = velox_weight_pool_trim();
+    return velox_pool_trim(0) || weights;
 }
 
 // Zeroed device memory, from the stream-ordered pool when small enough (`*from_pool` = 1), else
@@ -320,12 +376,18 @@ VELOX_API int velox_cuda_malloc_pooled(void** ptr, size_t bytes, int* from_pool)
     *from_pool = 0;
     size_t max_bytes = velox_pool_max_bytes();
     if (max_bytes && bytes <= max_bytes) {
-        if (cudaMallocAsync(ptr, bytes, 0) == cudaSuccess) {
+        const cudaMemPool_t weights = t_weight_memory ? velox_weight_pool() : nullptr;
+        const cudaError_t e = weights ? cudaMallocFromPoolAsync(ptr, bytes, weights, 0) : cudaMallocAsync(ptr, bytes, 0);
+        if (e == cudaSuccess) {
             *from_pool = 1;
-            if (g_pool_ahead) {
+            if (g_pool_ahead && !weights) {
                 const unsigned long long now = velox_pool_reserved();
-                if (now > g_pool_seen.exchange(now))
-                    std::fprintf(stderr, "[slow alloc] buffer pool grew to %llu MiB for a %.1f MiB buffer\n", now >> 20, bytes / 1048576.0);
+                if (now > g_pool_seen.exchange(now)) {
+                    unsigned long long used = 0;
+                    if (cudaMemPoolGetAttribute(velox_pool().pool, cudaMemPoolAttrUsedMemCurrent, &used) != cudaSuccess) cudaGetLastError();
+                    std::fprintf(stderr, "[slow alloc] buffer pool grew to %llu MiB (%llu MiB in use) for a %.1f MiB buffer\n",
+                                 now >> 20, used >> 20, bytes / 1048576.0);
+                }
             }
             return static_cast<int>(cudaMemsetAsync(*ptr, 0, bytes, 0));
         }
@@ -356,6 +418,7 @@ VELOX_API int velox_cuda_pool_release() {
     cudaStreamSynchronize(cudaStreamPerThread);
     cudaGetLastError();
     velox_pool_trim(g_pool_ahead);
+    velox_weight_pool_trim();
     return 0;
 }
 

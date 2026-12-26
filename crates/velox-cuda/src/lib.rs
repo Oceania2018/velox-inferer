@@ -69,6 +69,7 @@ mod ffi {
         pub fn velox_cuda_malloc_pooled(ptr: *mut *mut c_void, bytes: usize, from_pool: *mut i32) -> i32;
         pub fn velox_cuda_free_pooled(ptr: *mut c_void) -> i32;
         pub fn velox_cuda_pool_release() -> i32;
+        pub fn velox_cuda_weight_memory(on: i32) -> i32;
         pub fn velox_cuda_htod(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn velox_cuda_dtoh(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn velox_cuda_htod_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -3005,6 +3006,20 @@ impl Backend for CudaBackend {
                 Some((both, _, _)) => self.linear_act(&both, m),
                 None => self.linear_act(gate, m),
             })
+    }
+
+    fn in_weight_memory<T>(&self, load: impl FnOnce() -> T) -> T {
+        /// Restores the thread's setting, also when `load` panics.
+        struct Scope(i32);
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                // SAFETY: plain value argument.
+                unsafe { ffi::velox_cuda_weight_memory(self.0) };
+            }
+        }
+        // SAFETY: plain value argument.
+        let _scope = Scope(unsafe { ffi::velox_cuda_weight_memory(1) });
+        load()
     }
 
     fn release_unused_memory(&self) -> Result<()> {
