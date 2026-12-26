@@ -19,6 +19,8 @@ const CONV_BLOCKS: [usize; 3] = [6, 2, 0];
 /// Strides of the convolution that ends stages 0 and 1.
 const DOWN_STRIDE: [[usize; 2]; 2] = [[1, 1], [2, 1]];
 const NECK: usize = 256;
+/// Columns the head scores at a time (19 MB of scores for the 19685 characters).
+const HEAD_COLUMNS: usize = 256;
 const EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10000.0;
 
@@ -289,10 +291,16 @@ impl<B: Backend> OpenOcrRecCtc<B> {
         let columns = images * w;
         self.neck.run(b, &s.a, &mut s.c, columns)?;
         b.activate(&s.c, &mut s.d, Activation::Hardswish, columns * NECK)?;
+        // The head scores every character of every column, so it takes the columns in slices.
         let classes = self.characters.len();
-        let mut logits = b.alloc(columns * classes)?;
-        self.head.run(b, &s.d, &mut logits, columns)?;
-        let steps = best_classes(b, &logits, columns, classes)?;
+        let mut logits = b.alloc(columns.min(HEAD_COLUMNS) * classes)?;
+        let mut steps = Vec::with_capacity(columns);
+        for first in (0..columns).step_by(HEAD_COLUMNS) {
+            let n = HEAD_COLUMNS.min(columns - first);
+            b.copy(&s.d, first * NECK, &mut s.c, 0, n * NECK)?;
+            self.head.run(b, &s.c, &mut logits, n)?;
+            steps.extend(best_classes(b, &logits, n, classes)?);
+        }
         Ok(steps.chunks(w).map(<[CtcStep]>::to_vec).collect())
     }
 

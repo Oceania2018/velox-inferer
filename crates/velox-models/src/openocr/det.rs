@@ -102,7 +102,10 @@ impl<B: Backend> Layer<B> {
 struct DenseBlock<B: Backend> {
     /// A light layer is a pointwise then a depthwise layer; a plain one has no second half.
     layers: Vec<(Layer<B>, Option<Layer<B>>)>,
-    squeeze: Layer<B>,
+    /// The 1x1 convolution over the input and every layer's output side by side, as one matrix
+    /// per part (the first carries the bias): each output is added in as it is made, so the
+    /// concatenation never exists.
+    squeeze: Vec<Linear<B>>,
     excite: Layer<B>,
 }
 
@@ -194,20 +197,9 @@ impl<B: Backend> OpenOcrDet<B> {
                         (bn_layer(&l, &q, mid, c_in, k, 1, 1, k / 2, k / 2)?, None)
                     });
                 }
-                let total = block_in + LAYERS * mid;
                 dense.push(DenseBlock {
                     layers,
-                    squeeze: bn_layer(
-                        &l,
-                        &format!("{p}.aggregation.0"),
-                        out / 2,
-                        total,
-                        1,
-                        1,
-                        1,
-                        0,
-                        0,
-                    )?,
+                    squeeze: load_squeeze(&l, &format!("{p}.aggregation.0"), out / 2, block_in, mid)?,
                     excite: bn_layer(
                         &l,
                         &format!("{p}.aggregation.1"),
@@ -378,32 +370,60 @@ fn place<B: Backend>(b: &B, src: &Map<B>, dst: &mut Map<B>, at: usize) -> Result
     b.copy2d(&src.buf, &mut dst.buf, shape)
 }
 
-/// Every layer's output concatenated after the input, then squeezed.
+/// The 1x1 convolution over the input and every layer's output, then the excitation.
 fn run_block<B: Backend>(b: &B, block: &DenseBlock<B>, input: &Map<B>) -> Result<Map<B>> {
-    let mid = match &block.layers[0] {
-        (_, Some(Layer::Spatial { conv, .. })) | (Layer::Spatial { conv, .. }, None) => conv.c_out,
-        (Layer::Point(linear), _) => linear.out,
-        _ => return Err(Error::Config("openocr det: malformed dense block".into())),
-    };
-    let mut all = Map::<B>::alloc(b, input.h, input.w, input.c + block.layers.len() * mid)?;
-    place(b, input, &mut all, 0)?;
-    let mut at = input.c;
+    let rows = input.h * input.w;
+    let mut sum = Map::<B>::alloc(b, input.h, input.w, block.squeeze[0].out)?;
+    block.squeeze[0].run(b, &input.buf, &mut sum.buf, rows)?;
+    let mut part = Map::<B>::alloc(b, input.h, input.w, sum.c)?;
     let mut last: Option<Map<B>> = None;
-    for (first, second) in &block.layers {
+    for ((first, second), squeeze) in block.layers.iter().zip(&block.squeeze[1..]) {
         let x = last.as_ref().unwrap_or(input);
         let mut y = first.run(b, x)?;
         if let Some(second) = second {
             y = second.run(b, &y)?;
         }
         let y = y.relu(b)?;
-        place(b, &y, &mut all, at)?;
-        at += y.c;
+        squeeze.run(b, &y.buf, &mut part.buf, rows)?;
+        b.add(&mut sum.buf, &part.buf, part.len())?;
         last = Some(y);
     }
-    drop(last);
-    let x = block.squeeze.run(b, &all)?.relu(b)?;
-    drop(all);
+    drop((last, part));
+    let x = sum.relu(b)?;
     block.excite.run(b, &x)?.relu(b)
+}
+
+/// `<name>.conv` (1x1) and `<name>.bn`, its columns split into the block's input and one part
+/// per layer.
+fn load_squeeze<B: Backend>(
+    l: &Loader<'_, B>,
+    name: &str,
+    out: usize,
+    block_in: usize,
+    mid: usize,
+) -> Result<Vec<Linear<B>>> {
+    let total = block_in + LAYERS * mid;
+    let mut weight = l.kernel(&format!("{name}.conv"), out, total, [1, 1], 1)?;
+    let mut bias = Some(l.b.upload(&fold(l, &format!("{name}.bn"), &mut weight, out)?)?);
+    let mut at = 0;
+    std::iter::once(block_in)
+        .chain([mid; LAYERS])
+        .map(|inp| {
+            let columns: Vec<f32> = weight
+                .chunks(total)
+                .flat_map(|row| &row[at..at + inp])
+                .copied()
+                .collect();
+            at += inp;
+            Ok(Linear {
+                format: WeightFormat::F32,
+                weight: l.b.upload(&columns)?,
+                bias: bias.take(),
+                out,
+                inp,
+            })
+        })
+        .collect()
 }
 
 fn run_adapter<B: Backend>(b: &B, a: &Adapter<B>, x: Map<B>) -> Result<Map<B>> {

@@ -23,8 +23,10 @@ directories of [Yesianrohn/OpenOCRv2](https://huggingface.co/Yesianrohn/OpenOCRv
 
 The dense convolutions run in FP16 (`conv2d_f16`), the recognizer's linear layers in BF16, the
 rest in FP32 (BF16 linear layers in the detector move its polygons). About 80 MB of weights and
-up to 0.35 GB of activations per page, which come
-out of the memory the chat engine leaves free (`--vram-headroom-mib`).
+up to 0.35 GB of activations per page. With
+`--ocr-model-dir` the chat engine leaves 512 MiB for pages unallocated, on top of
+`--vram-headroom-mib` or inside `--vram-budget-mib`: its attention pool or expert slots are that much
+smaller. With `--kv-capacity` set the pool has that size regardless, so leave the room yourself.
 
 ## Checks
 

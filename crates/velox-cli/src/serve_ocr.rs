@@ -29,6 +29,10 @@ struct Job {
     reply: Sender<std::result::Result<Vec<Line>, String>>,
 }
 
+/// Device memory reading pages adds to the process (RTX 5090: 450 MiB over 30 pages, 323 MiB of
+/// it buffers at the detector's largest canvas): the chat engine leaves it unallocated (`EngineConfig::side_request_bytes`).
+pub(crate) const REQUEST_BYTES: usize = 512 << 20;
+
 pub(crate) struct OcrService {
     tx: Mutex<Sender<Job>>,
     model_id: String,
@@ -135,6 +139,9 @@ fn engine<B: Backend>(b: &B, dir: &std::path::Path, rx: Receiver<Job>, ready: &S
     // A blank page compiles and sizes the detector's path before the first request.
     let blank = Rgb { width: 1600, height: 1200, data: vec![255; 1600 * 1200 * 3] };
     model.read(b, &blank, true)?;
+    // The warm-up's buffers go back to the device, so that the chat engine, sizing its memory
+    // next, counts the weights once and a page's buffers once (REQUEST_BYTES).
+    b.release_unused_memory()?;
     let _ = ready.send(Ok(()));
     for job in rx {
         // A bug met on one page must not end the thread, which would end the process.

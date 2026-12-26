@@ -172,6 +172,10 @@ where
         },
         // --vram-headroom-mib N (default 1024, as ninfer): device memory left free at startup.
         vram_headroom: a.parse::<usize>("vram-headroom-mib", 1024)? << 20,
+        side_request_bytes: a
+            .get("ocr-model-dir")
+            .filter(|p| !is_none_path(p))
+            .map_or(0, |_| crate::serve_ocr::REQUEST_BYTES),
         // --vram-budget-mib N: device memory in use (every process, as nvidia-smi counts) once
         // started, graph budget included; the attention pool gets the rest. Overrides the headroom.
         vram_budget: match a.get("vram-budget-mib") {
