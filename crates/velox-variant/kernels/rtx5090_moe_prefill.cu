@@ -1000,6 +1000,9 @@ struct PfStageLayer {
 struct PfStage {
     std::mutex mu;
     bool reserved = false, failed = false;
+    // The buffers are the first slots of the expert cache; `active`: they are the tier's now
+    // (velox_5090_moe_stage_lend), not holding cached experts. Buffers of its own: always active.
+    bool in_slots = false, active = true;
     int experts = 0;
     long long record_bytes = 0;
     uint8_t* buf[2] = {nullptr, nullptr};
@@ -1048,7 +1051,7 @@ const uint8_t* pf_stage_layer(const uint8_t* records, const float* map, const in
                               long long record_bytes, int rows) {
     PfStage& s = pf_stage_state();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (!s.reserved || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
+    if (!s.reserved || !s.active || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
     auto it = s.layers.find(map);
     if (it == s.layers.end())
         it = s.layers.emplace(map, PfStageLayer{static_cast<unsigned>(s.layers.size() + 1), records, nullptr}).first;
@@ -1086,8 +1089,9 @@ const uint8_t* pf_stage_layer(const uint8_t* records, const float* map, const in
 // Reserves the staging tier for experts in system RAM (pinned, mapped) at prefill widths:
 // two device buffers of `experts` records. 1 when the tier serves `records` (now or from an
 // earlier call with the same shape), 0 otherwise. Call before sizing workspaces: the buffers are
-// device memory the budget must see.
-VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record_bytes, int experts) {
+// device memory the budget must see. `slots` non-null: the buffers are the first 2 x `experts`
+// records there instead (lent by the expert cache); 2 when they were placed so.
+VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record_bytes, int experts, uint8_t* slots) {
     if (!pf_stage_enabled() || !pf_is_host_mapped(records) || record_bytes % 16 != 0 || experts <= 0 ||
         experts > kPfMaxExperts)
         return 0;
@@ -1100,7 +1104,11 @@ VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     bool ok = true;
     for (int b = 0; b < 2 && ok; ++b) {
-        ok = cudaMalloc(&s.buf[b], bytes) == cudaSuccess && cudaMalloc(&s.tags[b], experts * sizeof(unsigned)) == cudaSuccess &&
+        if (slots != nullptr)
+            s.buf[b] = slots + b * bytes;
+        else
+            ok = cudaMalloc(&s.buf[b], bytes) == cudaSuccess;
+        ok = ok && cudaMalloc(&s.tags[b], experts * sizeof(unsigned)) == cudaSuccess &&
              cudaMemset(s.tags[b], 0, experts * sizeof(unsigned)) == cudaSuccess &&
              cudaEventCreateWithFlags(&s.ready[b], cudaEventDisableTiming) == cudaSuccess;
     }
@@ -1109,7 +1117,7 @@ VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record
     if (!ok) {
         cudaGetLastError();
         for (int b = 0; b < 2; ++b) {
-            if (s.buf[b]) cudaFree(s.buf[b]);
+            if (s.buf[b] && slots == nullptr) cudaFree(s.buf[b]);
             if (s.tags[b]) cudaFree(s.tags[b]);
             s.buf[b] = nullptr;
             s.tags[b] = nullptr;
@@ -1120,11 +1128,32 @@ VELOX_API int velox_5090_moe_stage_reserve(const void* records, long long record
         return 0;
     }
     s.reserved = true;
+    s.in_slots = slots != nullptr;
     s.experts = experts;
     s.record_bytes = record_bytes;
-    fprintf(stderr, "moe prefill staging: 2 x %d records (%.1f MiB device) for experts in system RAM\n", experts,
-            2.0 * bytes / 1048576.0);
-    return 1;
+    fprintf(stderr, "moe prefill staging: 2 x %d records (%.1f MiB %s) for experts in system RAM\n", experts,
+            2.0 * bytes / 1048576.0, s.in_slots ? "lent by the expert slots" : "device");
+    return s.in_slots ? 2 : 1;
+}
+
+// Buffers lent by the expert slots: lend 1 hands them to the tier (no map names those slots any
+// more), 0 gives them back. Stream-ordered: work queued before either call still sees the old
+// owner's bytes, and a prefetch in flight on the side stream lands before the slots are reused.
+VELOX_API int velox_5090_moe_stage_lend(int lend) {
+    PfStage& s = pf_stage_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.reserved || !s.in_slots || s.active == (lend != 0)) return 0;
+    for (int b = 0; b < 2; ++b) {
+        if (s.pending[b]) {
+            if (cudaError_t e = cudaStreamWaitEvent(cudaStreamPerThread, s.ready[b], 0)) return static_cast<int>(e);
+            s.pending[b] = false;
+        }
+        // Whatever the tags name was (or is about to be) overwritten.
+        if (cudaError_t e = cudaMemsetAsync(s.tags[b], 0, s.experts * sizeof(unsigned), cudaStreamPerThread))
+            return static_cast<int>(e);
+    }
+    s.active = lend != 0;
+    return 0;
 }
 
 // Bytes of scratch velox_5090_moe_prefill needs; 0 when it does not cover the shape.
