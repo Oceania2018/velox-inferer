@@ -297,6 +297,10 @@ impl<B: Backend> Qwen3Asr<B> {
     /// Brings the parked weight matrices back to device memory; returns the bytes allocated. On
     /// failure (no device memory) the model stays parked, still usable.
     pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        b.in_weight_memory(|| self.unpark_inner(b))
+    }
+
+    fn unpark_inner(&mut self, b: &B) -> Result<u64> {
         if !self.parked {
             return Ok(0);
         }
@@ -323,6 +327,10 @@ impl<B: Backend> Qwen3Asr<B> {
     }
 
     pub fn load(b: &B, text: &Path, mmproj: &Path) -> Result<Self> {
+        b.in_weight_memory(|| Self::load_inner(b, text, mmproj))
+    }
+
+    fn load_inner(b: &B, text: &Path, mmproj: &Path) -> Result<Self> {
         let files = Files::open(text, mmproj)?;
         let cfg = AsrConfig::from_gguf(&files.text, &files.mmproj)?;
         let on_host = encoder_on_host(

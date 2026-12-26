@@ -72,6 +72,10 @@ impl<B: Backend> Parking<B> {
     }
 
     pub(crate) fn unpark(&mut self, b: &B, parents: &mut [B::Buffer]) -> Result<u64> {
+        b.in_weight_memory(|| self.unpark_inner(b, parents))
+    }
+
+    fn unpark_inner(&mut self, b: &B, parents: &mut [B::Buffer]) -> Result<u64> {
         let mut bytes = 0u64;
         // A matrix leaves the parked list only once it is back: on failure the rest stay parked.
         while let Some(&i) = self.parked.last() {
