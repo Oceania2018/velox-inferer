@@ -2262,6 +2262,12 @@ pub trait Backend {
     fn release_unused_memory(&self) -> Result<()> {
         Ok(())
     }
+    /// Runs `load` with this thread's buffers in the memory set aside for model weights that can
+    /// leave the device while requests are served (a parked side model's), so that freeing them
+    /// leaves no holes among request buffers. Backends without a buffer cache just run it.
+    fn in_weight_memory<T>(&self, load: impl FnOnce() -> T) -> T {
+        load()
+    }
     /// Drops every recorded graph of this backend instance, so the next run of each step records
     /// again: for buffers a recorded step reads that have moved (a parked model back in device
     /// memory). Backends without graphs do nothing.
