@@ -166,6 +166,10 @@ pub struct EngineConfig {
     /// Device memory left unallocated at startup (paged caches; WDDM spills to system memory
     /// when the card fills, slowing every step several times).
     pub vram_headroom: usize,
+    /// Device memory services beside the chat model (OCR) take while they answer a request,
+    /// outside the engine's own buffers: the attention pool and the expert slots leave it
+    /// unallocated, under a headroom or a budget.
+    pub side_request_bytes: usize,
     /// Device memory recorded graphs may hold; past it the least recently run are released.
     pub graph_budget: usize,
     /// Experts in system RAM with automatically sized device slots: the attention pool must hold
@@ -2080,7 +2084,7 @@ impl<B: Backend> Core<B> {
         // Side models parked in system RAM (ASR, rerankers) take this back on their next use: it
         // stays free, like the headroom, so an unpark does not fill the card.
         let parked = velox_core::parked::bytes() as usize;
-        let headroom = cfg.vram_headroom + parked;
+        let headroom = cfg.vram_headroom + parked + cfg.side_request_bytes;
         // Auto-sized expert slots: measured now, after warm-up, the pool's shortfall comes out of
         // the coldest slots (the slots' addresses stay, so recorded graphs stay valid).
         if cfg.expert_kv_contexts > 0 && cfg.kv_capacity.is_none() && cfg.vram_budget.is_none() {
@@ -2132,8 +2136,8 @@ impl<B: Backend> Core<B> {
         let sets = match (cfg.kv_capacity, cfg.vram_budget, used, self.b.mem_info()) {
             (Some(tokens), ..) => tokens.div_ceil(rows_per_set.max(1)),
             (None, Some(budget), Some(used), _) => {
-                let room = budget.saturating_sub(used + graphs_to_come + SCRATCH_RESERVE + parked)
-                    / set_bytes.max(1);
+                let kept = used + graphs_to_come + SCRATCH_RESERVE + parked + cfg.side_request_bytes;
+                let room = budget.saturating_sub(kept) / set_bytes.max(1);
                 // One full-length request must always fit.
                 let floor = st.lanes[0].session.kv_set_equiv(cfg.capacity);
                 if room < floor {
@@ -2162,12 +2166,13 @@ impl<B: Backend> Core<B> {
         eprintln!(
             "memory budget: attention pool {sets} sets of {rows_per_set} rows ({} tokens, {:.2} GiB; \
              all lanes full: {full}), graphs up to {:.2} GiB ({graphs} recorded, {:.2} GiB); \
-             parked side models kept room for {:.2} GiB; in use now {}",
+             parked side models kept room for {:.2} GiB, side requests for {:.2} GiB; in use now {}",
             sets * rows_per_set,
             gib(sets * set_bytes),
             gib(cfg.graph_budget),
             gib(graph_bytes),
             gib(velox_core::parked::bytes() as usize),
+            gib(cfg.side_request_bytes),
             self.b
                 .device_in_use()
                 .map_or("unknown".into(), |u| format!("{:.2} GiB", gib(u)))
