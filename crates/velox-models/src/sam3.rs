@@ -18,7 +18,6 @@
 //!   attention shapes, 8 queries over 5184 keys and back, have no device op).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use serde_json::Value;
 use velox_core::backend::{
@@ -188,7 +187,6 @@ pub struct Sam3<B: Backend> {
     no_mem: B::Buffer,
     /// Device bytes of the weights and constant tables.
     pub bytes: u64,
-    ws: Mutex<Option<Ws<B>>>,
 }
 
 /// Rotary table of `positions` (x, y per token, fractional): per token `[cos(a_i), sin(a_i)]` for
@@ -466,7 +464,6 @@ impl<B: Backend> Sam3<B> {
             img_pe,
             no_mem,
             bytes: bytes + tables,
-            ws: Mutex::new(None),
         })
     }
 
@@ -521,15 +518,10 @@ impl<B: Backend> Sam3<B> {
         }
     }
 
-    /// Allocates the activations once (about 330 MB at 1008 px).
-    fn reserve(&self, b: &B) -> Result<()> {
-        let mut guard = self
-            .ws
-            .lock()
-            .map_err(|_| Error::Backend("sam3 workspace poisoned".into()))?;
-        if guard.is_some() {
-            return Ok(());
-        }
+    /// One run's activations (about 425 MB at 1008 px), freed when the run returns: on CUDA they
+    /// come from and go back to the memory pool (`VELOX_POOL_KEEP_MIB`), where other requests
+    /// reuse them.
+    fn workspace(&self, b: &B) -> Result<Ws<B>> {
         let c = &self.cfg;
         let (n, h, g, fpn) = (c.tokens(), c.hidden, c.grid(), c.fpn);
         let scratch = b
@@ -538,7 +530,7 @@ impl<B: Backend> Sam3<B> {
             .map(|&len| b.alloc(len))
             .collect::<Result<Vec<_>>>()?;
         let big = 16 * n * fpn; // [288^2, 256]
-        *guard = Some(Ws {
+        Ok(Ws {
             pixels: b.alloc(n * c.patch_k)?,
             x: b.alloc(n * h)?,
             scratch,
@@ -547,8 +539,7 @@ impl<B: Backend> Sam3<B> {
             s0: b.alloc(16 * g * g * fpn / 8)?,
             s1: b.alloc(4 * g * g * fpn / 4)?,
             keys: b.alloc(n * fpn)?,
-        });
-        Ok(())
+        })
     }
 
     /// Rows `ids[offset..offset + count]` of `table` (`[rows, width]`, f32) into `out`; ids past
@@ -623,12 +614,8 @@ impl<B: Backend> Sam3<B> {
                 pixels.len()
             )));
         }
-        self.reserve(b)?;
-        let mut guard = self
-            .ws
-            .lock()
-            .map_err(|_| Error::Backend("sam3 workspace poisoned".into()))?;
-        let ws = guard.as_mut().expect("reserved above");
+        let mut ws = self.workspace(b)?;
+        let ws = &mut ws;
         let t0 = std::time::Instant::now();
         let fetch = |b: &B,
                      name: &str,

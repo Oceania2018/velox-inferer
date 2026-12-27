@@ -572,7 +572,8 @@ pub struct SideModels<B: Backend> {
     /// Matches before / after photos (`/v1/image-match`).
     pub matcher: Option<Matcher<B>>,
     /// SAM 3.1's point path (`--sam3-artifact`): the aimed object's outline on
-    /// `POST /segment_measure`. Its weights and workspace are its own (~0.3 + ~0.4 GB).
+    /// `POST /segment_measure`. Its weights stay on the device (~0.3 GB); a run's ~0.43 GB of
+    /// activations come from the memory pool and go back to it.
     pub sam3: Option<Sam3<B>>,
 }
 
