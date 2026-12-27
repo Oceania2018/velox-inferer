@@ -130,6 +130,48 @@ pub fn distance(a: Point, b: Point) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// The share of the convex quad `small` that lies inside the convex quad `large`, 0 to 1.
+pub fn covered_share(small: &[Point; 4], large: &[Point; 4]) -> f32 {
+    let area = polygon_area(small).abs();
+    if area <= 0.0 {
+        return 0.0;
+    }
+    // Sutherland-Hodgman: clip `small` by each edge of `large`, whichever way `large` winds.
+    let winding = polygon_area(large).signum();
+    let mut inside = small.to_vec();
+    for e in 0..4 {
+        let (a, b) = (large[e], large[(e + 1) % 4]);
+        let mut clipped = Vec::with_capacity(inside.len() + 1);
+        for i in 0..inside.len() {
+            let (p, q) = (inside[i], inside[(i + 1) % inside.len()]);
+            let (dp, dq) = (cross(a, b, p) * winding, cross(a, b, q) * winding);
+            if dp >= 0.0 {
+                clipped.push(p);
+            }
+            if (dp >= 0.0) != (dq >= 0.0) {
+                let t = dp / (dp - dq);
+                clipped.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+            }
+        }
+        inside = clipped;
+        if inside.is_empty() {
+            return 0.0;
+        }
+    }
+    (polygon_area(&inside).abs() / area).min(1.0)
+}
+
+/// Signed area (shoelace).
+pub fn polygon_area(points: &[Point]) -> f32 {
+    (0..points.len())
+        .map(|i| {
+            let (p, q) = (points[i], points[(i + 1) % points.len()]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum::<f32>()
+        / 2.0
+}
+
 /// The minimum-area rectangle of `points` as TL, TR, BR, BL; `None` if it is under 2 pixels.
 fn quad(points: &[Point], bounds: Point) -> Option<[Point; 4]> {
     let mut corners = min_area_rect(&convex_hull(points))?;
@@ -210,6 +252,18 @@ fn min_area_rect(hull: &[Point]) -> Option<[Point; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measures_how_much_of_a_quad_another_covers() {
+        let large = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]];
+        let half = [[90.0, 0.0], [110.0, 0.0], [110.0, 20.0], [90.0, 20.0]];
+        let apart = [[0.0, 30.0], [10.0, 30.0], [10.0, 40.0], [0.0, 40.0]];
+        assert!((covered_share(&half, &large) - 0.5).abs() < 1e-3);
+        assert!((covered_share(&large, &large) - 1.0).abs() < 1e-3);
+        assert_eq!(covered_share(&apart, &large), 0.0);
+        let reversed = [large[0], large[3], large[2], large[1]];
+        assert!((covered_share(&half, &reversed) - 0.5).abs() < 1e-3);
+    }
 
     #[test]
     fn orders_a_rotated_rectangle_from_its_top_left() {
