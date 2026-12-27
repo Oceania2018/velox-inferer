@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# AVIF input, through the system's libdav1d (1.3 or newer).
+avif = ["image/avif-native"]
+
 [dependencies]
 velox-core.workspace = true
 velox-weights.workspace = true
