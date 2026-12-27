@@ -15,5 +15,6 @@ pub mod qwen3_tts;
 pub mod qwen3_vl_rerank;
 pub mod qwen4_exp;
 pub mod resize;
+pub mod sam3;
 pub mod wemm;
 pub mod wemm_audio;
