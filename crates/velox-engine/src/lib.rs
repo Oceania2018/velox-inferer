@@ -42,6 +42,7 @@ use velox_frontend::clip::ClipTokenizer;
 use velox_frontend::{parse_output, Frontend};
 use velox_models::fgclip2::{preprocess as clip_preprocess, ClipPatches, FgClip2};
 use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
+use velox_models::sam3::Sam3;
 use velox_models::qwen3_5::{
     prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
     DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
@@ -570,6 +571,19 @@ pub struct SideModels<B: Backend> {
     pub wemm: Option<Multimodal<B>>,
     /// Matches before / after photos (`/v1/image-match`).
     pub matcher: Option<Matcher<B>>,
+    /// SAM 3.1's point path (`--sam3-artifact`): the aimed object's outline on
+    /// `POST /segment_measure`. Its weights stay on the device (~0.3 GB); a run's ~0.43 GB of
+    /// activations come from the memory pool and go back to it.
+    pub sam3: Option<Sam3<B>>,
+}
+
+/// An image and a point for the worker to outline with [`Sam3`].
+struct Sam3Call {
+    rgb: Vec<u8>,
+    w: usize,
+    h: usize,
+    point: (f32, f32),
+    reply: mpsc::Sender<Result<Value, CoreError>>,
 }
 
 /// Pairs for the worker to score with [`Reranker`]: token ids and each pair's images (indexes
@@ -612,6 +626,7 @@ struct Core<B: Backend> {
     matcher: Option<Matcher<B>>,
     rerank: Option<Reranker<B>>,
     text_rerank: Option<Reranker<B>>,
+    sam3: Option<Sam3<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -915,6 +930,7 @@ enum Msg {
     Wemm(WemmCall),
     Match(MatchCall),
     Rerank(RerankCall),
+    Sam3(Sam3Call),
 }
 
 /// Request field `tool_preamble`: a request offering tools may write a short text before its
@@ -1654,7 +1670,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let side = SideModels { clip: None, wemm: None, rerank: None, text_rerank: None, matcher: None };
+        let side = SideModels { clip: None, wemm: None, rerank: None, text_rerank: None, matcher: None, sam3: None };
         Self::with_side_models(b, model, vision, dflash, side, fe, cfg)
     }
 
@@ -1669,7 +1685,7 @@ where
         fe: Frontend,
         cfg: EngineConfig,
     ) -> Result<Self, CoreError> {
-        let SideModels { clip, wemm, rerank, text_rerank, matcher } = side;
+        let SideModels { clip, wemm, rerank, text_rerank, matcher, sam3 } = side;
         let dflash = dflash.filter(|_| cfg.dflash_drafts > 0);
         // Chunks keep their rows only for MTP drafting (DSpine2 captures its own taps).
         let mtp_rows = dflash.is_none() && cfg.dspine2.is_none();
@@ -1898,6 +1914,7 @@ where
             matcher,
             rerank,
             text_rerank,
+            sam3,
             fe,
             cfg,
             special,
@@ -2361,6 +2378,15 @@ impl<B: Backend> Core<B> {
             eprintln!("[kv] lane {j} released {n} chunks to the pool");
         }
         Ok(())
+    }
+
+    /// Outlines a [`Sam3Call`]'s aimed object and answers it.
+    fn run_sam3(&self, c: Sam3Call) {
+        let r = match &self.sam3 {
+            None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
+            Some(m) => m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point),
+        };
+        let _ = c.reply.send(r);
     }
 
     /// Embeds a [`ClipCall`]'s text and images and answers it.
@@ -3219,6 +3245,7 @@ impl<B: Backend> Core<B> {
         let mut wemm_calls: Vec<WemmCall> = Vec::new();
         let mut match_calls: Vec<MatchCall> = Vec::new();
         let mut rerank_calls: Vec<RerankCall> = Vec::new();
+        let mut sam3_calls: Vec<Sam3Call> = Vec::new();
         // When a request of a token holding a lane was last waiting or running (see
         // LARGE_IMAGE_PATCHES): large-image outsiders keep out of the holder's way meanwhile.
         let mut holder_seen: Option<Instant> = None;
@@ -3270,6 +3297,7 @@ impl<B: Backend> Core<B> {
                             Msg::Wemm(c) => wemm_calls.push(c),
                             Msg::Match(c) => match_calls.push(c),
                             Msg::Rerank(c) => rerank_calls.push(c),
+                            Msg::Sam3(c) => sam3_calls.push(c),
                         }
                     }
                     drop(q);
@@ -3300,6 +3328,9 @@ impl<B: Backend> Core<B> {
                             let room = self.room_for(&mut st, &active, need);
                             m.run(&self.b, c, st.ws.scratch_chunks(), room.is_some());
                         }
+                    }
+                    for c in sam3_calls.drain(..) {
+                        self.run_sam3(c);
                     }
                     break;
                 }
@@ -6677,6 +6708,30 @@ where
             self.queue.cv.notify_one();
             Ok(())
         })
+    }
+
+    fn segmenter(&self) -> Option<&str> {
+        self.core.sam3.as_ref().map(|_| "sam3.1")
+    }
+
+    fn segment_point(&self, image: &str, point: (f32, f32)) -> Result<Value, ApiError> {
+        if self.core.sam3.is_none() {
+            return Err(ApiError::not_implemented("this engine has no segmentation model"));
+        }
+        // Decoded here, on the HTTP thread: the worker only runs the model.
+        let (rgb, w, h) =
+            decode_data_url(image).map_err(|e| ApiError::invalid(format!("image: {e}")))?;
+        let point = (point.0.clamp(0.0, 1.0), point.1.clamp(0.0, 1.0));
+        let (tx, rx) = mpsc::channel();
+        self.queue
+            .jobs
+            .lock()
+            .map_err(|_| core(CoreError::Backend("engine queue poisoned".into())))?
+            .push_back(Msg::Sam3(Sam3Call { rgb, w, h, point, reply: tx }));
+        self.queue.cv.notify_one();
+        rx.recv()
+            .map_err(|_| core(CoreError::Backend("engine worker stopped".into())))?
+            .map_err(core)
     }
 
     fn matcher(&self) -> Option<&str> {

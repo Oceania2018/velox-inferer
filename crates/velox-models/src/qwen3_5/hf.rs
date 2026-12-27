@@ -1670,6 +1670,7 @@ mod fgclip2;
 mod flexglue;
 mod qwen3_embed;
 mod qwen3_vl_rerank;
+mod sam3;
 mod wemm;
 pub(crate) use qwen3_embed::encode_fp8_rows;
 #[cfg(test)]
@@ -1681,6 +1682,7 @@ pub use fgclip2::{import_fgclip2, ClipQuant};
 pub use flexglue::{import_flexglue, FlexGlueFp8};
 pub use wemm::{import_wemm, WemmFfn};
 pub use qwen3_vl_rerank::{import_qwen3_reranker, import_qwen3_vl_reranker, RerankQuant};
+pub use sam3::{import_sam3, Sam3Quant, PATCH_K as SAM3_PATCH_K};
 
 /// The DFlash2 drafter (`dflash2/`): HF `DFlash2DraftModel` names to velox's bindings. All BF16
 /// as stored; norms are plain multipliers (Qwen3 RMSNorm). The context key / value projections
