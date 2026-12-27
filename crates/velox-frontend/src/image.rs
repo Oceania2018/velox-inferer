@@ -173,8 +173,8 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::Config(format!("base64: {e}")))
 }
 
-/// Decodes an encoded image file (PNG, JPEG, BMP, TIFF or WebP) into RGB8 with its width and
-/// height.
+/// Decodes an encoded image file (PNG, JPEG, BMP, TIFF or WebP; AVIF with the `avif` feature)
+/// into RGB8 with its width and height.
 pub fn decode_bytes(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| Error::Config(format!("image decode: {e}")))?
@@ -192,11 +192,31 @@ fn fnv(data: &[u8], seed: u64) -> u64 {
 /// Width and height of an encoded image, read from its header: to reject a huge one before
 /// decoding it.
 pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    // The AVIF decoder decodes the whole picture to learn its size; the container states it.
+    if is_avif(bytes) {
+        return avif_dimensions(bytes)
+            .ok_or_else(|| Error::Config("image header: AVIF without a size".into()));
+    }
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| Error::Config(format!("image header: {e}")))?
         .into_dimensions()
         .map_err(|e| Error::Config(format!("image header: {e}")))
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    bytes.get(4..8) == Some(b"ftyp") && matches!(bytes.get(8..12), Some(b"avif" | b"avis"))
+}
+
+/// The largest `ispe` (image spatial extents) property: the picture's, not a thumbnail's.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let word = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    // Type, version and flags, width, height.
+    bytes
+        .windows(16)
+        .filter(|w| &w[..4] == b"ispe")
+        .map(|w| (word(&w[8..12]), word(&w[12..16])))
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
 }
 
 /// The normalised value of each uint8: `bf16_rne(v / 127.5 - 1)`.
@@ -296,5 +316,22 @@ mod tests {
         assert_eq!((p.grid_h, p.grid_w, p.merged_tokens()), (4, 4, 4));
         assert_eq!(p.data.len(), 16 * 1536);
         assert!(p.data.iter().all(|&v| v == 1.0));
+    }
+}
+
+#[cfg(test)]
+mod avif_tests {
+    use super::*;
+
+    #[test]
+    fn reads_an_avif_size_from_its_container() {
+        let mut file = b"\0\0\0\x1cftypavif".to_vec();
+        for (w, h) in [(160u32, 90u32), (1920, 1080)] {
+            file.extend_from_slice(b"\0\0\0\x14ispe\0\0\0\0");
+            file.extend_from_slice(&w.to_be_bytes());
+            file.extend_from_slice(&h.to_be_bytes());
+        }
+        assert_eq!(image_dimensions(&file).unwrap(), (1920, 1080));
+        assert!(image_dimensions(b"\0\0\0\x1cftypavif").is_err());
     }
 }
