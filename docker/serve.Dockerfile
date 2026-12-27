@@ -11,6 +11,7 @@ ARG CUDA_VERSION=13.1.0
 
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential git \
+        pkg-config libdav1d-dev \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
@@ -40,10 +41,12 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     && touch target/.src.sha256 && LC_ALL=C sort target/.src.sha256 > /tmp/old.sha256 \
     && LC_ALL=C comm -13 /tmp/old.sha256 /tmp/new.sha256 | cut -c67- | tr '\n' '\0' | xargs -0 -r touch -- \
     && cp /tmp/new.sha256 target/.src.sha256 \
-    && cargo build --release --locked -p velox-cli --features velox-cli/cuda \
+    && cargo build --release --locked -p velox-cli --features velox-cli/cuda,velox-cli/avif \
     && cp target/release/velox /usr/local/bin/velox
 
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
+# AVIF input (`velox-cli/avif`).
+RUN apt-get update && apt-get install -y --no-install-recommends libdav1d7 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/velox /usr/local/bin/velox
 EXPOSE 8010
 # The CUDA image's entrypoint (license banner, driver checks) stays outermost.
