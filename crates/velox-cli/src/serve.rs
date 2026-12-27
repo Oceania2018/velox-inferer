@@ -267,6 +267,13 @@ where
         // capped at the prefill chunk. Raise it for requests with many questions.
         score_pass_rows: a.parse("score-pass-rows", 0)?,
     };
+    // --sam3-artifact <.vi|auto>; "none" or empty (the default): not loaded. Resolved before the
+    // models load, so a failed download stops the start early.
+    let sam3_path = a
+        .get("sam3-artifact")
+        .filter(|p| !p.is_empty() && *p != "none")
+        .map(crate::fetch::sam3_artifact)
+        .transpose()?;
     let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
     {
@@ -419,7 +426,27 @@ where
         }
         None => None,
     };
-    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank, matcher };
+    // SAM 3.1's point path (velox import-sam3) on POST /segment_measure.
+    let sam3 = match sam3_path {
+        Some(p) => {
+            let t7 = Instant::now();
+            let sa = Artifact::open(&p)
+                .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+            let m = velox_models::sam3::Sam3::load(&b, &sa)?;
+            // Warm-up: kernels load and its workspace is allocated before the first request.
+            let s = m.cfg.image;
+            m.run(&b, &vec![0f32; 3 * s * s], s as f32 / 2.0, s as f32 / 2.0, None)?;
+            eprintln!(
+                "sam3.1 loaded ({:.2} GB weights on the device, warmed) in {:.1}s{}",
+                m.bytes as f64 / 1e9,
+                t7.elapsed().as_secs_f64(),
+                in_use(&b)
+            );
+            Some(m)
+        }
+        None => None,
+    };
+    let side = velox_engine::SideModels { clip, wemm, rerank, text_rerank, matcher, sam3 };
     Ok(Box::new(QwenEngine::with_side_models(
         b, model, vision, dflash, side, fe, engine_cfg,
     )?))
