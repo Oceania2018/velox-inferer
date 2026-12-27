@@ -8,6 +8,7 @@ mod clip;
 mod vision_check;
 mod vision_requant;
 mod drafter;
+mod fetch;
 mod flexglue;
 mod generate;
 mod openocr;
@@ -17,6 +18,7 @@ mod prompt_debug;
 mod qwen4;
 mod rerank;
 mod replay;
+mod sam3;
 mod select;
 mod serve;
 mod serve_asr;
@@ -126,6 +128,12 @@ COMMANDS:
   import-dspine2         DSpine2 drafter checkpoint (Qwen4 DSpine2) -> a standalone .vi with the
                           dspine2 component (serve --draft-artifact)
       --dir <dir> --output <.vi> [--nvfp4 true|false] (NVFP4 matrices; default true)
+  import-sam3             SAM 3.1 native checkpoint (sam3.1_multiplex_fp16.safetensors) -> a .vi of its point
+                          path (--checkpoint <file> --output <.vi> [--quant nvfp4|bf16]
+                          [--keep-bf16 0,31,global,fc2,...: ViT layers / matrix kinds left in bf16])
+  sam3-check              SAM 3.1 against a PyTorch reference dump (--artifact <.vi> --ref <dir> [--runs N])
+  serve-sam3              SAM 3.1 point segmentation over HTTP (--artifact <.vi|auto> [--port 8021]): GET /health,
+                          POST /segment_measure {image, point}
   import-fgclip2          FG-CLIP 2 checkpoint (HF Fgclip2Model, float32) -> a standalone .vi with the
                           fgclip2 component (serve --clip-artifact)
       --dir <dir> --output <.vi> [--fp8 none|vision|all] (FP8 encoder layers; default all)
@@ -246,6 +254,9 @@ COMMANDS:
       --text-rerank-artifact <.vi>  Qwen3-Reranker (import-qwen3-reranker): judges System One text
                                 score questions asking for \"judge\": \"rerank\" (VELOX_TEXT_JUDGE=rerank:
                                 also those without \"judge\"); see docs/systemone.md
+      --sam3-artifact <.vi|auto> SAM 3.1 point segmentation (import-sam3) on POST /segment_measure,
+                                run on the engine worker between forward calls (default none;
+                                auto: downloaded on first use into VELOX_CACHE_DIR)
       --draft-window <n>        drafter context rows (at most its trained window; fewer: less VRAM;
                                 0: the trained window)
       --draft-vocab full|draft  DSpine proposal head: the target's full output head (full) or
@@ -337,6 +348,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         Some("import-dflash") => weights::import_dflash(a),
         Some("import-dspine") => weights::import_dspine(a),
         Some("import-dspine2") => weights::import_dspine2(a),
+        Some("import-sam3") => sam3::import(a),
+        Some("sam3-check") => sam3::check(a),
+        Some("serve-sam3") => sam3::serve(a),
         Some("vision-check") => vision_check::run(a),
         Some("vision-requant") => vision_requant::run(a),
         Some("import-fgclip2") => weights::import_fgclip2(a),
