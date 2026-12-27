@@ -376,6 +376,15 @@ pub trait ChatEngine: Send + Sync {
     fn text_rerank(&self, _groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
         Err(ApiError::not_implemented("this engine has no text reranker"))
     }
+    /// The name of the point segmentation model, when one is loaded ([`Self::segment_point`]).
+    fn segmenter(&self) -> Option<&str> {
+        None
+    }
+    /// The outline of the object at `point` (fractions of the image) in `image` (a data URL),
+    /// as depth-measure-service's `/segment_measure` answers it.
+    fn segment_point(&self, _image: &str, _point: (f32, f32)) -> Result<Value, ApiError> {
+        Err(ApiError::not_implemented("this engine has no segmentation model"))
+    }
 }
 
 /// One query of [`ChatEngine::rerank`] and its documents.
@@ -1026,6 +1035,10 @@ impl Server {
         }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => match self.lost() {
+                // `sam3_point`: depth-measure-service's flag, read by its clients.
+                None if self.engine.segmenter().is_some() => {
+                    respond_json(w, 200, &json!({"status": "ok", "ok": true, "sam3_point": true}))
+                }
                 None => respond_json(w, 200, &json!({"status": "ok"})),
                 Some(reason) => {
                     respond_json(w, 503, &json!({"status": "device_lost", "reason": reason}))
@@ -1066,6 +1079,9 @@ impl Server {
                 r
             }
             ("POST", "/v1/embeddings") if self.embeds() => self.embeddings(w, &req.body),
+            ("POST", "/segment_measure") if self.engine.segmenter().is_some() => {
+                self.segment(w, &req.body)
+            }
             ("POST", "/v1/image-match") if self.engine.matcher().is_some() => {
                 let t = Instant::now();
                 self.requests.fetch_add(1, Ordering::Relaxed);
@@ -3079,6 +3095,34 @@ impl Server {
             "model": model,
             "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
         }))
+    }
+
+    /// `POST /segment_measure` (depth-measure-service's API, outline only): `{image: data URL,
+    /// point: [x, y] in 0..1}` -> `{contour, iou, ious, area, partial, method, ms}`. A request
+    /// asking for `measure: true` is a 422: there is no depth model.
+    /// Kept out of the request and latency metrics, which describe the chat model.
+    fn segment(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+        let r = (|| {
+            let req: Value = serde_json::from_slice(body)
+                .map_err(|e| ApiError::invalid(format!("body is not JSON: {e}")))?;
+            if req["measure"].as_bool() == Some(true) {
+                return Err(ApiError {
+                    status: 422,
+                    kind: "invalid_request_error",
+                    code: "no_depth_model",
+                    message: "no depth model: send measure: false".into(),
+                });
+            }
+            let image = req["image"]
+                .as_str()
+                .ok_or_else(|| ApiError::invalid("'image' (a data URL) is required"))?;
+            let coord = |i: usize| req["point"][i].as_f64().unwrap_or(0.5) as f32;
+            self.engine.segment_point(image, (coord(0), coord(1)))
+        })();
+        match r {
+            Ok(v) => respond_json(w, 200, &v),
+            Err(e) => respond_json(w, e.status, &e.body()),
+        }
     }
 
     /// `POST /v1/embeddings` (OpenAI): `input` a string, an array of strings, an array of token
