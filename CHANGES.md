@@ -5,7 +5,12 @@ API, defaults, fixes). The server embeds this file: `GET /version` lists the lat
 `GET /changes` returns it whole, so a node shows what its build contains.
 
 Every PR to main that changes behaviour adds an entry at the top, in the PR itself:
-`## 2026-12-26 · #370 · feat(ocr): AVIF input and no repeated line pieces
+`## 2026-12-26 · #376 · fix(ocr): never drop a number or a surer reading as a repeat
+
+- The repeat removal of #370 could drop a correct `2.1` beside a line reading `21`. A number now has to
+  match the line exactly, and a near-match is dropped only if the line was read at least as surely.
+
+## 2026-12-26 · #370 · feat(ocr): AVIF input and no repeated line pieces
 
 - The service image reads AVIF (chat images and OCR), through the system's dav1d: the
   `velox-cli/avif` feature. Building it needs `libdav1d-dev` (1.3 or newer) and `pkg-config`.
