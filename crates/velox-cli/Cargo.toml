@@ -10,6 +10,7 @@ name = "velox"
 path = "src/main.rs"
 
 [features]
+avif = ["velox-frontend/avif"]
 cuda = ["dep:velox-cuda", "velox-variant/cuda", "velox-conformance/cuda"]
 
 [dependencies]
