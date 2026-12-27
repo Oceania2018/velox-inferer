@@ -45,8 +45,8 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     && cp target/release/velox /usr/local/bin/velox
 
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
-# AVIF input (`velox-cli/avif`).
-RUN apt-get update && apt-get install -y --no-install-recommends libdav1d7 && rm -rf /var/lib/apt/lists/*
+# AVIF input (`velox-cli/avif`); curl: weights downloaded on first use (`--sam3-artifact auto`).
+RUN apt-get update && apt-get install -y --no-install-recommends libdav1d7 curl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/velox /usr/local/bin/velox
 EXPOSE 8010
 # The CUDA image's entrypoint (license banner, driver checks) stays outermost.

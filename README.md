@@ -36,6 +36,57 @@ speculative decoding and up to 6 concurrent requests. Prefixes are reused from a
 is checked against the CPU oracle (`velox selftest`). velox replaces ninfer on a card only when
 the replay gate ([docs/performance.md](docs/performance.md)) shows no regression.
 
+## Side models
+
+`velox serve` can load small models next to the chat model, in the same process and on the same
+port, so they share one CUDA context and one memory budget. None is loaded unless its flag is
+given.
+
+| Model | Flag | API | Build its file | Device memory |
+|---|---|---|---|---|
+| FG-CLIP 2 (image-text) | `--clip-artifact <.vi>` | System One image `prefilter` | `import-fgclip2` | 0.19 GB |
+| WeMM-Embedding (text, image, audio) | `--wemm-artifact <.vi>` | `POST /v1/embeddings`, System One `prefilter` | `import-wemm` | 0.83 GB |
+| Qwen3-VL-Reranker | `--rerank-artifact <.vi>` | `POST /v1/systemone` (rank and image questions) | `import-qwen3-vl-reranker` | |
+| Qwen3-Reranker (text) | `--text-rerank-artifact <.vi>` | `POST /v1/systemone` (text score questions) | `import-qwen3-reranker` | 0.53 GB |
+| FlexGlue (image matching) | `--flexglue-artifact <.vi>` | `POST /v1/image-match` | `import-flexglue` | |
+| SAM 3.1 (point segmentation) | `--sam3-artifact <.vi\|auto>` | `POST /segment_measure` | `import-sam3` | 0.3 GB, plus 0.43 GB during a request |
+| Qwen3-ASR ([docs](docs/qwen3_asr.md)) | `--asr-gguf`, `--asr-mmproj`, `--asr-tokenizer` | `POST /v1/chat/completions` (`input_audio`, model `qwen3-asr-1.7b`) | GGUF, used as is | |
+| Qwen3-TTS ([docs](docs/qwen3_tts.md)) | `--tts-model-dir <dir>` | `POST /v1/audio/speech` | checkpoint directory, used as is | |
+| OpenOCR v2 ([docs](docs/openocr.md)) | `--ocr-model-dir <dir>` | `POST /ocr/recognize/json` | `det` and `rec_ctc` directories | 80 MB, plus up to 0.35 GB per page |
+
+The memory figures are the weights as loaded on an RTX 5090, except where a request's working
+memory is listed too; an empty cell has not been listed here. System One is described in
+[docs/systemone.md](docs/systemone.md).
+
+After `VELOX_SIDE_PARK_IDLE_S` seconds without a request (default 900; 0: never), a parked side
+model's weights move to system RAM and the chat model borrows the room. SAM 3.1 does not park:
+its weights stay on the device.
+
+### SAM 3.1
+
+An image and one foreground point give the outline of the object there:
+
+```bash
+velox serve --artifact <chat model .vi> --sam3-artifact auto
+# or on its own, without a chat model
+velox serve-sam3 --artifact auto --port 8021
+```
+
+`auto` downloads the NVFP4 file from
+[haiping/SAM3.1-velox](https://huggingface.co/haiping/SAM3.1-velox) on first use, with `curl`,
+into `VELOX_CACHE_DIR` (default: `~/.cache/velox`). In a container, point it at a mounted volume.
+A local `.vi` path works too. The weights are under Meta's SAM License.
+
+```
+POST /segment_measure
+{"image": "<data URL>", "point": [0.5, 0.5]}
+-> {"contour": [[x, y], ...], "iou": 0.97, "ious": [...], "area": 0.21, "partial": false, ...}
+```
+
+`point` and `contour` are fractions of the image's width and height. `GET /health` reports
+`"sam3_point": true` when the model is loaded. A request takes about 95 ms on an RTX 5090 with the
+`rtx-5090-32g` branch; `main`'s portable kernels are several times slower.
+
 ## Performance
 
 RTX 5090 32 GB, Qwen3.8-27B NVFP4 + DFlash2. The host has 63.4 GB RAM (WSL capped at 48 GB),
@@ -110,6 +161,7 @@ velox serve --artifact model.vi --port 8010
 - [Architecture](docs/architecture.md): crates, the three layers of hardware specificity, roadmap
 - [Hardware branches](docs/branching.md): the branch rule and the main-first feature workflow
 - [Weight files](docs/weights.md): `.vi` and `.ninfer`
+- [System One](docs/systemone.md), [ASR](docs/qwen3_asr.md), [TTS](docs/qwen3_tts.md), [OCR](docs/openocr.md)
 - [Performance gate](docs/performance.md): benchmarks and session replay
 - [Benchmark results](bench/README.md): dated runs
 - [Adding AMD](docs/adding-amd.md)
