@@ -141,7 +141,7 @@ impl<B: Backend> OpenOcr<B> {
 
 /// `lines` without the fragments the detector reports inside a longer line. Suppression by
 /// overlap keeps them (a fragment's IoU with its line is small); a fragment goes only if a larger
-/// line covers it and reads the same text, so no reading is lost.
+/// line covers it and reads the same text (see [`repeats`]).
 fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     let area = |l: &Line| geometry::polygon_area(&l.region.quad).abs();
     let letters = |l: &Line| -> Vec<char> {
@@ -158,7 +158,7 @@ fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     for i in order {
         let repeat = kept.iter().any(|&k| {
             geometry::covered_share(&lines[i].region.quad, &lines[k].region.quad) >= REPEAT_SHARE
-                && reads_within(&texts[i], &texts[k])
+                && repeats((&texts[i], lines[i].score), (&texts[k], lines[k].score))
         });
         if !repeat {
             kept.push(i);
@@ -173,8 +173,18 @@ fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
         .collect()
 }
 
-/// Whether `piece` occurs in `text`, allowing one wrong character in five.
-fn reads_within(piece: &[char], text: &[char]) -> bool {
+/// Whether dropping `piece` (its text and score) beside `line` loses no reading: `line` has the
+/// same text, or nearly (one character in five) and was read at least as surely. A number must
+/// match exactly, or a good `2.1` would give way to a `21` in the line.
+fn repeats(piece: (&[char], f32), line: (&[char], f32)) -> bool {
+    let errors = errors_within(piece.0, line.0);
+    let exact = errors == 0;
+    let close = errors <= piece.0.len() / 5 && piece.1 <= line.1;
+    exact || (close && !piece.0.iter().any(|c| c.is_numeric()))
+}
+
+/// The fewest character edits between `piece` and any stretch of `text`.
+fn errors_within(piece: &[char], text: &[char]) -> usize {
     // Edit distance of `piece` against the best-matching stretch of `text` (Sellers).
     let mut column: Vec<usize> = (0..=piece.len()).collect();
     let mut best = piece.len();
@@ -187,7 +197,7 @@ fn reads_within(piece: &[char], text: &[char]) -> bool {
         }
         best = best.min(column[piece.len()]);
     }
-    best <= piece.len() / 5
+    best
 }
 
 /// `image` shrunk (Lanczos) to at most `max_pixels`, and the factor it was scaled by.
@@ -262,8 +272,19 @@ mod tests {
             line(100.0, 160.0, "Spine"),
             line(200.0, 260.0, "23MF"),
             line(400.0, 460.0, "Spine"),
+            line(210.0, 250.0, "Sp.ne 2.1"),
         ];
         let left: Vec<String> = without_repeats(lines).into_iter().map(|l| l.text).collect();
-        assert_eq!(left, ["Duration DuraBase Spine Fin", "23MF", "Spine"]);
+        assert_eq!(left, ["Duration DuraBase Spine Fin", "23MF", "Spine", "Sp.ne 2.1"]);
+    }
+
+    #[test]
+    fn keeps_a_surer_reading_and_an_exact_number() {
+        let text = |s: &str| -> Vec<char> { s.chars().collect() };
+        let line = text("tla21duratuff");
+        assert!(repeats((&text("tla21"), 0.99), (&line, 0.5)));
+        assert!(!repeats((&text("tla2.1"), 0.4), (&line, 0.9)));
+        assert!(repeats((&text("durstuff"), 0.5), (&line, 0.9)));
+        assert!(!repeats((&text("durstuff"), 0.95), (&line, 0.9)));
     }
 }
