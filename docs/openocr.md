@@ -16,7 +16,9 @@ The service's `multipart/form-data` uploads work too: `POST /ocr/recognize/uploa
 answers `{"filename", "texts", "details", "processing_time"}`) and `POST /ocr/recognize` (any
 number of `images`; answers like the JSON API, one list of regions an image).
 
-- PNG, JPEG, BMP, TIFF and WebP. Images over 4 MP are shrunk; boxes are in original pixels.
+- A piece of a line that is also reported inside the whole line is left out.
+- PNG, JPEG, BMP, TIFF, WebP and AVIF (AVIF needs a build with the `velox-cli/avif` feature, as the
+  service image is). Images over 4 MP are shrunk; boxes are in original pixels.
 - `use_angle_cls` (default true) also reads doubtful lines upside down.
 - `lang`, `use_gpu`, `det_db_thresh`, `det_db_box_thresh`, `rec_batch_num` and `model_tier` are
   accepted and ignored.
