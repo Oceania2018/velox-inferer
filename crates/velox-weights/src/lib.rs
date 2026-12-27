@@ -123,7 +123,7 @@ pub const DRAFTER_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2"];
 /// Components served next to a chat model from an artifact of their own (`velox import-dspine`,
 /// `velox import-fgclip2`, `velox import-flexglue`, `velox import-qwen3-embedding`, `velox import-qwen3-vl-reranker`, `velox import-wemm`): an
 /// artifact holding only these needs no `text` component.
-pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2", "fgclip2", "flexglue", "qwen3_embed", "qwen3_vl_rerank", "wemm"];
+pub const SIDECAR_COMPONENTS: &[&str] = &["dflash2", "dspine", "dspine2", "fgclip2", "flexglue", "qwen3_embed", "qwen3_vl_rerank", "sam3", "wemm"];
 
 pub struct Artifact {
     pub path: PathBuf,
