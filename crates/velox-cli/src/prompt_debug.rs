@@ -59,7 +59,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         let mut images = Vec::new();
         for u in &urls {
             let (rgb, w, h) = decode_data_url(u)?;
-            images.push(preprocess(&rgb, w, h, min_px, max_px.min(image_cap))?);
+            images.push(preprocess(&rgb, w, h, min_px, max_px.min(image_cap))?.into());
         }
         let p = build_prompt(&ids, pad, &images).map_err(Error::Config)?;
         let shared = prev.iter().zip(&p.keys).take_while(|(x, y)| x == y).count();

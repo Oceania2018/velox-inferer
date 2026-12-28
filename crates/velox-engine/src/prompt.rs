@@ -2,7 +2,7 @@
 //! expanded to one token per merged patch, MRoPE (t, h, w) positions, and prefix-cache keys that
 //! distinguish different images behind identical placeholder ids.
 
-use velox_frontend::image::ImagePatches;
+use crate::Picture;
 
 /// One image's placeholder run in the expanded prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct Prompt {
 }
 
 /// Expands each `image_pad` id into the matching image's merged-token count (images in order).
-pub fn build(ids: &[u32], image_pad: u32, images: &[ImagePatches]) -> Result<Prompt, String> {
+pub fn build(ids: &[u32], image_pad: u32, images: &[Picture]) -> Result<Prompt, String> {
     let pads = ids.iter().filter(|&&t| t == image_pad).count();
     if pads != images.len() {
         return Err(format!(
@@ -90,14 +90,15 @@ pub fn build(ids: &[u32], image_pad: u32, images: &[ImagePatches]) -> Result<Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use velox_frontend::image::ImagePatches;
 
-    fn image(gh: usize, gw: usize, hash: u64) -> ImagePatches {
-        ImagePatches {
+    fn image(gh: usize, gw: usize, hash: u64) -> Picture {
+        Picture::from(ImagePatches {
             grid_h: gh,
             grid_w: gw,
             data: Default::default(),
             hash,
-        }
+        })
     }
 
     #[test]
