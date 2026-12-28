@@ -71,14 +71,27 @@ impl CacheReport {
     }
 }
 
+/// A move that waits for its expert's next miss ([`ExpertCache::update_lazy`]).
+struct Reserved {
+    slot: usize,
+    layer: usize,
+    expert: usize,
+    /// The resident the slot keeps until then.
+    victim: Option<(usize, usize)>,
+}
+
 pub struct ExpertCache<B: Backend> {
     slots: B::Buffer,
     pub slot_bytes: usize,
     pub capacity: usize,
     /// Per layer `[experts]`: the slot of each expert (i32 bits), or -1.
     maps: Vec<B::Buffer>,
-    /// Per layer `[experts]`: selections since the last update (f32).
+    /// Per layer `[4 experts]`: selections since the last update (f32), then the reservations'
+    /// flags and victims ([`Backend::fills_reserved_slots`]).
     counts: Vec<B::Buffer>,
+    /// Updates may reserve slots instead of copying experts ([`Self::set_lazy`]).
+    lazy: bool,
+    reserved: Vec<Reserved>,
     host_map: Vec<Vec<i32>>,
     /// (layer, expert) in each slot.
     owner: Vec<Option<(usize, usize)>>,
@@ -141,6 +154,8 @@ impl<B: Backend> ExpertCache<B> {
             (b.alloc(len)?, Vec::new())
         };
         Ok(ExpertCache {
+            lazy: false,
+            reserved: Vec::new(),
             slots,
             slot_bytes,
             capacity,
@@ -148,7 +163,7 @@ impl<B: Backend> ExpertCache<B> {
                 .map(|_| b.upload(&unmapped))
                 .collect::<Result<_>>()?,
             counts: (0..layers)
-                .map(|_| b.alloc(experts))
+                .map(|_| b.alloc(4 * experts))
                 .collect::<Result<_>>()?,
             host_map: vec![vec![UNMAPPED; experts]; layers],
             owner: vec![None; capacity],
@@ -190,6 +205,7 @@ impl<B: Backend> ExpertCache<B> {
         if self.lendable == 0 || self.lent == lend {
             return Ok(());
         }
+        self.settle(b)?;
         if lend {
             let mut dirty = vec![false; self.maps.len()];
             for o in &mut self.owner[..self.lendable] {
@@ -217,6 +233,21 @@ impl<B: Backend> ExpertCache<B> {
         (self.chunks.len() * self.chunk_bytes / self.slot_bytes).min(self.capacity)
     }
 
+    /// Lets updates reserve slots ([`Self::update_lazy`]) where `b` fills them for banks like
+    /// `rec`'s. Returns whether it ever does.
+    pub fn set_lazy(&mut self, b: &B, rec: &ExpertRecords<B>) -> bool {
+        self.lazy = self.capacity > 0
+            && b.device_address(&self.maps[0]).is_some()
+            && (1..=16).any(|rows| b.fills_reserved_slots(&self.bank(0, rec), rows));
+        self.lazy
+    }
+
+    /// Whether to update with [`Self::update_lazy`] before a step of `rows` rows: only a step that
+    /// can fill the reservations, or nothing would ever move.
+    pub fn lazy_at(&self, b: &B, rec: &ExpertRecords<B>, rows: usize) -> bool {
+        self.lazy && b.fills_reserved_slots(&self.bank(0, rec), rows)
+    }
+
     /// Whether [`Self::lend_tail_chunks`] can lend: the slots live in virtual memory.
     pub fn can_lend_tail(&self) -> bool {
         !self.chunks.is_empty() && self.chunk_bytes > 0
@@ -234,6 +265,7 @@ impl<B: Backend> ExpertCache<B> {
         if n == 0 {
             return Ok(Vec::new());
         }
+        self.settle(b)?;
         let left = self.chunks.len().saturating_sub(n);
         let usable = (left * self.chunk_bytes / self.slot_bytes.max(1)).min(self.capacity);
         if self.chunks.is_empty() || n > self.chunks.len() || usable < self.lendable {
@@ -507,6 +539,7 @@ impl<B: Backend> ExpertCache<B> {
         if self.tail_out > 0 {
             return Err(Error::Shape("expert cache: shrink with tail chunks lent".into()));
         }
+        self.settle(b)?;
         let mut dirty = vec![false; self.maps.len()];
         for i in keep..self.capacity {
             if let Some((l, e)) = self.owner[i].take() {
@@ -546,6 +579,7 @@ impl<B: Backend> ExpertCache<B> {
         if self.tail_out > 0 {
             return Err(Error::Shape("expert cache: resize with tail chunks lent".into()));
         }
+        self.settle(b)?;
         let (own, own_slots) = *self.own.get_or_insert((self.chunks.len(), self.capacity));
         let most = (self.made * self.slot_bytes).div_ceil(self.chunk_bytes);
         let want = (own + extra / self.chunk_bytes).min(most).max(own);
@@ -616,6 +650,7 @@ impl<B: Backend> ExpertCache<B> {
         steps: u64,
         score_reads: bool,
     ) -> Result<CacheReport> {
+        self.settle(b)?;
         let experts = self.host_map.first().map_or(0, Vec::len);
         let mut report = CacheReport::default();
         let zeros = vec![0f32; experts];
@@ -678,6 +713,7 @@ impl<B: Backend> ExpertCache<B> {
         steps: u64,
         score_reads: bool,
     ) -> Result<CacheReport> {
+        self.settle(b)?;
         let (nl, ne) = (self.counts.len(), self.host_map.first().map_or(0, Vec::len));
         if self.snap.is_none() {
             let host = b.alloc_host(nl * ne)?;
@@ -789,6 +825,141 @@ impl<B: Backend> ExpertCache<B> {
         };
         sn.pending = Some((fence, steps));
         Ok(report)
+    }
+
+    /// [`Self::update_steps`] without copying anything: a chosen move only reserves the slot, and
+    /// the backend copies the expert there when a step next misses it, which it would have copied
+    /// to its staging buffer anyway ([`Backend::fills_reserved_slots`]). The resident stays usable until then. Reservations
+    /// nothing used are dropped and chosen afresh.
+    pub fn update_lazy(&mut self, b: &B, max_moves: usize, steps: u64, score_reads: bool) -> Result<CacheReport> {
+        let ne = self.host_map.first().map_or(0, Vec::len);
+        let mut report = CacheReport::default();
+        let mut side = vec![vec![0f32; 2 * ne]; self.counts.len()];
+        b.synchronize()?;
+        let mut seen = Vec::new();
+        let mut dirty = vec![false; self.maps.len()];
+        for (l, row) in side.iter_mut().enumerate() {
+            b.download(&self.counts[l], row)?;
+            self.fold_layer(l, &row[..ne], steps, score_reads, &mut report, &mut seen);
+            dirty[l] = row.iter().any(|&c| c != 0.0);
+        }
+        if let Some(t) = &mut self.trace {
+            t.push(seen);
+        }
+        report.moves = self.land(|l, e| side[l][ne + e] != 0.0, &mut dirty);
+        let before = self.owner.clone();
+        let (moves, _) = self.plan(max_moves);
+        let mut maps: Vec<Option<Vec<f32>>> = vec![None; self.maps.len()];
+        let bits = |v: i32| f32::from_bits(v as u32);
+        // `plan` applied the evictions: undo them, the residents stay until their slot is filled.
+        for &(slot, layer, expert) in &moves {
+            let victim = before[slot];
+            self.owner[slot] = victim;
+            if let Some((l, e)) = victim {
+                self.host_map[l][e] = slot as i32;
+            }
+            dirty[layer] = true;
+            self.reserved.push(Reserved { slot, layer, expert, victim });
+        }
+        for (l, m) in maps.iter_mut().enumerate().filter(|(l, _)| dirty[*l]) {
+            *m = Some(self.host_map[l].iter().map(|&s| bits(s)).collect());
+        }
+        let mut sides: Vec<Vec<f32>> = dirty.iter().map(|&d| vec![0f32; if d { 4 * ne } else { 0 }]).collect();
+        for r in &self.reserved {
+            maps[r.layer].as_mut().expect("dirty layer")[r.expert] = bits(-2 - r.slot as i32);
+            if let Some((l, e)) = r.victim {
+                let at = b.device_address(&self.maps[l]).map_or(0, |a| a + 4 * e as u64);
+                sides[r.layer][2 * ne + 2 * r.expert] = f32::from_bits(at as u32);
+                sides[r.layer][2 * ne + 2 * r.expert + 1] = f32::from_bits((at >> 32) as u32);
+            }
+        }
+        for (l, m) in maps.iter().enumerate() {
+            if let Some(m) = m {
+                b.write_at(&mut self.maps[l], 0, m)?;
+                b.write_at(&mut self.counts[l], 0, &sides[l])?;
+            }
+        }
+        report.resident = self.owner.iter().filter(|o| o.is_some()).count();
+        Ok(report)
+    }
+
+    /// Ends every reservation: those whose slot was `filled` become residents (the kernel already
+    /// unmapped the old ones), the rest are dropped. `dirty`: the layers whose device map must be
+    /// written again. Returns the slots filled.
+    fn land(&mut self, filled: impl Fn(usize, usize) -> bool, dirty: &mut [bool]) -> usize {
+        let mut landed = 0;
+        for r in std::mem::take(&mut self.reserved) {
+            dirty[r.layer] = true;
+            if filled(r.layer, r.expert) {
+                if let Some((l, e)) = r.victim {
+                    self.host_map[l][e] = UNMAPPED;
+                }
+                self.host_map[r.layer][r.expert] = r.slot as i32;
+                self.owner[r.slot] = Some((r.layer, r.expert));
+                landed += 1;
+            }
+        }
+        landed
+    }
+
+    /// Ends every reservation and makes the device maps plain, before anything else moves experts
+    /// or takes slots away.
+    fn settle(&mut self, b: &B) -> Result<()> {
+        if self.reserved.is_empty() {
+            return Ok(());
+        }
+        let ne = self.host_map.first().map_or(0, Vec::len);
+        b.synchronize()?;
+        let mut flags = vec![Vec::new(); self.maps.len()];
+        for r in &self.reserved {
+            if flags[r.layer].is_empty() {
+                flags[r.layer] = vec![0f32; 2 * ne];
+                b.download(&self.counts[r.layer], &mut flags[r.layer])?;
+            }
+        }
+        let mut dirty = vec![false; self.maps.len()];
+        self.land(|l, e| flags[l][ne + e] != 0.0, &mut dirty);
+        let zeros = vec![0f32; 3 * ne];
+        for l in (0..dirty.len()).filter(|&l| dirty[l]) {
+            self.write_map(b, l)?;
+            // The counters before them stay for the next update.
+            b.write_at(&mut self.counts[l], ne, &zeros)?;
+        }
+        Ok(())
+    }
+
+    /// Compares every expert the device would read from a slot with its record in system RAM, and
+    /// that no slot serves two. Returns the slots compared and those that differ.
+    pub fn check_slots(&self, b: &B, layers: &[&ExpertRecords<B>]) -> Result<(usize, usize)> {
+        let ne = self.host_map.first().map_or(0, Vec::len);
+        b.synchronize()?;
+        let mut used = vec![false; self.capacity];
+        let (mut all, mut wrong) = (0, 0);
+        for (l, rec) in layers.iter().enumerate().take(self.maps.len()) {
+            let (mut map, mut side) = (vec![0f32; ne], vec![0f32; 2 * ne]);
+            b.download(&self.maps[l], &mut map)?;
+            b.download(&self.counts[l], &mut side)?;
+            let words = rec.record_bytes / 4;
+            let mut tmp = b.alloc(words)?;
+            let mut have = vec![0f32; words];
+            let records = b
+                .host_bytes(&rec.records)
+                .ok_or_else(|| Error::Config("check_slots: records the host cannot read".into()))?;
+            for e in 0..ne {
+                let slot = match map[e].to_bits() as i32 {
+                    v if v <= -2 && side[ne + e] != 0.0 => (-2 - v) as usize,
+                    v if v >= 0 => v as usize,
+                    _ => continue,
+                };
+                b.copy(&self.slots, slot * self.slot_bytes / 4, &mut tmp, 0, words)?;
+                b.download(&tmp, &mut have)?;
+                let want = &records[e * rec.record_bytes..][..rec.record_bytes];
+                let same = want.chunks_exact(4).zip(&have).all(|(w, h)| w == h.to_bits().to_le_bytes());
+                all += 1;
+                wrong += usize::from(!same || std::mem::replace(&mut used[slot], true));
+            }
+        }
+        Ok((all, wrong))
     }
 
     /// Writes the host maps of the `which` layers into the pinned staging at `base` and copies
@@ -1025,5 +1196,59 @@ mod tests {
             assert_eq!(c.owner[s], Some((0, e)));
             assert_eq!(held[s * words..][..words], data[e * words..][..words]);
         }
+    }
+
+    /// A lazy update only reserves slots: residents stay mapped until the kernel fills their slot
+    /// (played here), filled ones become residents, the rest are dropped.
+    #[test]
+    fn lazy_moves_wait_for_a_miss() {
+        let b = CpuBackend;
+        let (experts, words) = (8usize, 4usize);
+        let data: Vec<f32> = (0..experts * words).map(|i| i as f32).collect();
+        let m = ExpertMatrix {
+            offset: 0,
+            rows: 1,
+            k: words,
+            format: WeightFormat::F32,
+        };
+        let rec = ExpertRecords {
+            records: b.upload(&data).unwrap(),
+            record_bytes: words * 4,
+            gate: m,
+            up: m,
+            down: m,
+            on_device: false,
+            act: Default::default(),
+            down_act: Default::default(),
+        };
+        let mut c = ExpertCache::new(&b, 1, experts, words * 4, 2).unwrap();
+        let map = |c: &ExpertCache<CpuBackend>| -> Vec<i32> {
+            let mut v = vec![0f32; experts];
+            b.download(&c.maps[0], &mut v).unwrap();
+            v.iter().map(|v| v.to_bits() as i32).collect()
+        };
+        b.write_at(c.counts_mut(0), 0, &[2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        c.update_steps(&b, &[&rec], usize::MAX, u64::MAX, false).unwrap();
+        assert_eq!(map(&c)[..4], [0, 1, -1, -1]);
+        // 4 and 5 turn hot: both slots are reserved, and 0 and 1 stay.
+        b.write_at(c.counts_mut(0), 0, &[0.0, 0.0, 0.0, 0.0, 90.0, 80.0, 0.0, 0.0]).unwrap();
+        c.update_lazy(&b, usize::MAX, u64::MAX, false).unwrap();
+        assert_eq!(map(&c), [0, 1, -1, -1, -3, -2, -1, -1]);
+        assert_eq!(c.owner, [Some((0, 0)), Some((0, 1))]);
+        // The kernel stages 4 into slot 1: expert 1 loses it. 5 is not read.
+        b.write_at(&mut c.slots, words, &data[4 * words..5 * words]).unwrap();
+        b.write_at(&mut c.maps[0], 1, &[f32::from_bits(u32::MAX)]).unwrap();
+        b.write_at(&mut c.counts[0], experts + 4, &[1.0]).unwrap();
+        // Anything else that moves experts settles first: 4 is a resident, 5's move is dropped.
+        c.settle(&b).unwrap();
+        assert_eq!(map(&c), [0, -1, -1, -1, 1, -1, -1, -1]);
+        assert_eq!(c.host_map[0], map(&c));
+        assert_eq!(c.owner, [Some((0, 0)), Some((0, 4))]);
+        // The next update reserves the cold slot for 5 again; its counters restart.
+        let r = c.update_lazy(&b, usize::MAX, u64::MAX, false).unwrap();
+        assert_eq!((r.moves, map(&c)), (0, vec![0, -1, -1, -1, 1, -2, -1, -1]));
+        b.write_at(&mut c.counts[0], experts + 5, &[1.0]).unwrap();
+        assert_eq!(c.update_lazy(&b, 0, u64::MAX, false).unwrap().moves, 1);
+        assert_eq!(map(&c), [-1, -1, -1, -1, 1, 0, -1, -1]);
     }
 }

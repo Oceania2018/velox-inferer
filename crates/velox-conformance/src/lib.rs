@@ -1079,6 +1079,99 @@ impl<B: Backend> Suite<'_, B> {
             &want,
             2e-4,
         );
+        if experts % 2 != 0 || !self.b.fills_reserved_slots(&bank, rows) {
+            return Ok(());
+        }
+
+        // Reserved slots (Backend::fills_reserved_slots), experts in system RAM: a missing expert
+        // may be copied straight into its slot, and y must not change, then or in the next call.
+        let mut host = self.b.alloc_host(records.len() / 4)?;
+        self.b
+            .host_bytes_mut(&mut host)
+            .ok_or_else(|| velox_core::Error::Config("reserved slots need host-addressable memory".into()))?
+            .copy_from_slice(&records);
+        let routed: std::collections::BTreeSet<usize> = want_ids.iter().map(|v| v.to_bits() as usize).collect();
+        // One slot more than residents: it is free. Every reservation takes a slot of its own.
+        slots.resize((resident.len() + 1) * slot_bytes, 0);
+        let missing = (0..experts).filter(|e| !resident.contains(e));
+        let (hit, cold): (Vec<usize>, Vec<usize>) = missing.partition(|e| routed.contains(e));
+        let plan: Vec<(usize, usize)> = (0..=resident.len())
+            .rev()
+            .zip(hit.into_iter().chain(cold))
+            .collect();
+        let md = self.b.upload(&map)?;
+        let at = self
+            .b
+            .device_address(&md)
+            .ok_or_else(|| velox_core::Error::Config("reserved slots need device addresses".into()))?;
+        let mut md = md;
+        let mut side = vec![0f32; 4 * experts];
+        for &(slot, e) in &plan {
+            map[e] = f32::from_bits((-2 - slot as i32) as u32);
+            let victim = resident.get(slot).map_or(0, |&v| at + 4 * v as u64);
+            side[2 * experts + 2 * e] = f32::from_bits(victim as u32);
+            side[2 * experts + 2 * e + 1] = f32::from_bits((victim >> 32) as u32);
+        }
+        self.b.write_at(&mut md, 0, &map)?;
+        let (sd, mut counts) = (self.b.upload_bytes(&slots)?, self.b.upload(&side)?);
+        let bank = ExpertBank {
+            records: &host,
+            slots: &sd,
+            map: &md,
+            slot_count: resident.len() + 1,
+            ..bank
+        };
+        for call in ["filling", "filled"] {
+            self.b.moe_route_experts_shared(
+                &xd,
+                &gate_d,
+                &mut gid,
+                &mut gwt,
+                &bank,
+                &sd_op,
+                &mut got_d,
+                &mut scratch,
+                route,
+                Some(&mut counts),
+            )?;
+            let got = fetch(self.b, &got_d, rows * hidden)?;
+            self.record(
+                format!("moe_route_experts_shared {call} reserved slots y == composed {dims}"),
+                Some(Op::MoeExperts),
+                &got,
+                &want,
+                2e-4,
+            );
+        }
+        // Filled: the routed ones whose slot's resident the calls did not read themselves (and,
+        // past what one call stages, a prefix of them): flag set, resident unmapped, exact copy.
+        let after = fetch(self.b, &md, experts)?;
+        let flags = fetch(self.b, &counts, 2 * experts)?;
+        let held = fetch(self.b, &sd, slots.len() / 4)?;
+        let (mut wrong, mut filled) = (0usize, 0usize);
+        for &(slot, e) in &plan {
+            let victim = resident.get(slot).copied();
+            let set = flags[experts + e] != 0.0;
+            let may = routed.contains(&e) && !victim.is_some_and(|v| routed.contains(&v));
+            filled += usize::from(set);
+            wrong += usize::from(set != may);
+            if let Some(v) = victim {
+                wrong += usize::from((after[v].to_bits() as i32) != if set { -1 } else { slot as i32 });
+            }
+            let source = if set { Some(e) } else { victim };
+            if let Some(src) = source {
+                let have = &held[slot * slot_bytes / 4..][..record_bytes / 4];
+                let want = records[src * record_bytes..][..record_bytes].chunks_exact(4);
+                wrong += usize::from(!want.zip(have).all(|(w, h)| w == h.to_bits().to_le_bytes()));
+            }
+        }
+        self.record(
+            format!("moe_route_experts_shared reserved slots hold exact copies ({filled} filled) {dims}"),
+            Some(Op::MoeExperts),
+            &[wrong as f32],
+            &[0.0],
+            0.0,
+        );
         Ok(())
     }
 
@@ -5971,6 +6064,8 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         for rows in [1, 2, 4, 5, 8, 16] {
             let nv = WeightFormat::Nvfp4;
             s.moe_experts_shared(nv, nv, 41, 512, 2048, 512, rows, 8, a4x, a4h)?;
+            // An even expert count: the reserved slots too, where the backend fills them.
+            s.moe_experts_shared(nv, nv, 64, 512, 2048, 512, rows, 8, a4x, a4h)?;
         }
     }
     // attention_sparse over the NVFP4 cache at Qwen4-35B-A3B's shapes (16 / 2 x 256; after the
