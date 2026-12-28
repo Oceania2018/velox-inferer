@@ -202,6 +202,9 @@ COMMANDS:
                             without a slot through the backend's staging)
       [--cache-async 0] (1: updates queue a counter snapshot and act on the previous one;
                             the device never waits for an update)
+      [--cache-lazy auto] (1: decode updates reserve slots, and the step that next misses the
+                            expert copies it there, once instead of twice, where the backend does
+                            that; 0: off; auto: 1 on cards under 32 GB)
       [--expert-profile <file>] (routing profile: seeds the slots at start when it exists,
                             rewritten every 5 minutes of updates; keep it on a writable volume)
       [--expert-stats <file>] (JSON selections per layer and expert, after the run)
