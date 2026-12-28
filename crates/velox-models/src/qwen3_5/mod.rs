@@ -42,7 +42,7 @@ pub use dflash::{
 pub use mtp::{MtpNext, MtpRope, MtpSession, MtpWorkspace};
 pub use paging::{KvChunkSet, KvPool, KvShare};
 pub use ple_tier::{set_ple_tier_options, PleTier, PleTierOptions, DEFAULT_CACHE_MIB, MIN_CACHE_MIB};
-pub use vision::{PatchSource, Qwen35Vision, VisionConfig};
+pub use vision::{PatchSource, Qwen35Vision, VisionConfig, RESIZE_PATCHES};
 pub(crate) use weights::load_layer;
 pub use weights::{DenseFfn, Ffn, Layer, Mixer, MoeFfn, Runs, TextWeights, WDesc};
 pub(crate) use vision::alloc_over as vision_alloc_over;
