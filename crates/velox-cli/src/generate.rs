@@ -793,6 +793,10 @@ pub(crate) fn expert_slots_arg(a: &Args) -> Result<Option<usize>> {
     }
 }
 
+/// `--cache-lazy auto` reserves slots on cards with less memory than this: those under 32 GB (which
+/// report a little less than 32 GiB). Bigger ones hold nearly every expert, so little moves.
+const LAZY_BELOW: usize = 30 << 30;
+
 /// Readies a MoE model's routed experts: device slots for the most selected ones in the memory
 /// left after `margin_mib` (`--vram-margin-mib`; room for what is still to be allocated), or
 /// `--expert-slots`. A dense model is left as is.
@@ -832,6 +836,10 @@ pub(crate) fn enable_experts<B: Backend>(
         gain: a.parse("cache-gain", ExpertPolicy::default().gain)?,
         decode_only: a.parse("cache-decode-only", u8::from(ExpertPolicy::default().decode_only))? != 0,
         asynchronous: a.parse("cache-async", u8::from(ExpertPolicy::default().asynchronous))? != 0,
+        lazy: match a.get("cache-lazy") {
+            None | Some("") | Some("auto") => b.mem_info().is_some_and(|(_, total)| total < LAZY_BELOW),
+            Some(_) => a.parse("cache-lazy", 0u8)? != 0,
+        },
     };
     model.enable_experts(b, slots, policy)?;
     let total = model.cfg.layers.len() * model.cfg_experts();
