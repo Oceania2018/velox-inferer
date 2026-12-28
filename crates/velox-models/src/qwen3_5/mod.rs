@@ -1109,6 +1109,11 @@ pub struct ExpertPolicy {
     /// Updates without waiting for the device ([`ExpertCache::update_async`]): decisions lag one
     /// interval, the device never drains for an update.
     pub asynchronous: bool,
+    /// Updates before a decode step only reserve slots, which the step's own expert copies fill
+    /// ([`ExpertCache::update_lazy`]), where the backend does that. Wider steps still move
+    /// experts at once. Pays off when few experts have slots: with most of them on the device
+    /// there is little to copy either way.
+    pub lazy: bool,
 }
 
 /// Rows of a step that counts as decode for [`ExpertPolicy::decode_only`] (DFlash verify blocks).
@@ -1163,8 +1168,18 @@ impl Default for ExpertPolicy {
             gain: 1.25,
             decode_only: false,
             asynchronous: false,
+            lazy: false,
         }
     }
+}
+
+/// `VELOX_CHECK_EXPERT_SLOTS=<n>`: every n-th update compares every slot with system RAM (slow).
+fn check_slots_every() -> Option<u64> {
+    static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = std::env::var("VELOX_CHECK_EXPERT_SLOTS").ok()?.parse().ok()?;
+        (n > 0).then_some(n)
+    })
 }
 
 struct Experts<B: Backend> {
@@ -1181,6 +1196,8 @@ struct Experts<B: Backend> {
     steps: u64,
     /// Decode-width steps since the last wider one.
     decode_run: usize,
+    /// Updates so far.
+    updates: u64,
     /// Totals over every update.
     report: CacheReport,
     /// Where [`Qwen35Text::expert_profile`] keeps the routing profile, and when it last wrote it.
@@ -1249,6 +1266,9 @@ impl<B: Backend> Qwen35Text<B> {
         let mut cache = ExpertCache::new(b, main, m.experts, self.expert_slot_bytes().max(16), slots)?;
         cache.decay = policy.decay;
         cache.gain = policy.gain;
+        if policy.lazy && cache.set_lazy(b, &self.w.experts[0]) {
+            eprintln!("expert cache: decode moves wait for the expert's next miss");
+        }
         let lendable = cache.offer_slots(b, &self.w.experts[0])?;
         if lendable > 0 {
             eprintln!("expert cache: prefill staging shares the first {lendable} slots");
@@ -1268,6 +1288,7 @@ impl<B: Backend> Qwen35Text<B> {
             pending: 0,
             steps: 0,
             decode_run: 0,
+            updates: 0,
             report: CacheReport::default(),
             profile: None,
         }));
@@ -1425,7 +1446,9 @@ impl<B: Backend> Qwen35Text<B> {
             };
             let recs: Vec<_> = self.w.experts[..e.main].iter().collect();
             let t0 = std::time::Instant::now();
-            let r = if e.policy.asynchronous {
+            let r = if e.cache.lazy_at(b, recs[0], tokens) {
+                e.cache.update_lazy(b, moves, e.steps, e.policy.reads)?
+            } else if e.policy.asynchronous {
                 e.cache
                     .update_async(b, &recs, moves, e.steps, e.policy.reads)?
             } else {
@@ -1437,6 +1460,11 @@ impl<B: Backend> Qwen35Text<B> {
             e.report.misses += r.misses;
             e.report.moves += r.moves;
             e.report.resident = r.resident;
+            e.updates += 1;
+            if check_slots_every().is_some_and(|n| e.updates.is_multiple_of(n)) {
+                let (all, wrong) = e.cache.check_slots(b, &recs)?;
+                eprintln!("[experts] slot check: {all} experts compared with system RAM, {wrong} wrong");
+            }
             e.pending = 0;
             e.steps = 0;
             if e
