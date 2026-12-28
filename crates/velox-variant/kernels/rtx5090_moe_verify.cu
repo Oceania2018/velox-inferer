@@ -55,14 +55,25 @@ struct MvDesc {
     int width, hidden, experts;
     // Device copies of this call's experts without a slot (mv_stage_kernel), or null.
     const uint8_t* stage;
+    // Reserved slots (Backend::fills_reserved_slots): a map value v <= -2 reserves slot -2 - v for
+    // its expert, and the first call that misses the expert copies it there instead of into
+    // stage. side: the counters buffer past the counters, [experts] flags (1: the slot is filled)
+    // then [experts] addresses of the map entry of the resident the expert replaces (0: the slot
+    // was free). Null without counters or staging: reservations are plain misses.
+    float* side;
 };
+
+__device__ __forceinline__ float* mv_victim(const MvDesc& d, int e) {
+    return reinterpret_cast<float* const*>(d.side + d.experts)[e];
+}
 
 // One routed expert: the tokens that chose it (bit t) and each one's route slot j (pair t k + j).
 struct alignas(8) MvGroup {
     int expert;
     unsigned tokens;
     uint8_t slot[kMvMaxRows];
-    int stage;  // index in d.stage of this call's copy, or -1: read the slot or the record
+    int stage;  // index in d.stage of this call's copy, -2 - slot of the reserved slot that holds
+                // it, or -1: read the slot or the record
 };
 
 __device__ __forceinline__ const uint8_t* mv_record(const MvDesc& d, int e) {
@@ -73,6 +84,7 @@ __device__ __forceinline__ const uint8_t* mv_record(const MvDesc& d, int e) {
 
 // The record a group reads: its staged copy, else its slot, else system RAM.
 __device__ __forceinline__ const uint8_t* mv_group_record(const MvDesc& d, const MvGroup& g) {
+    if (g.stage <= -2) return d.slots + static_cast<long long>(-2 - g.stage) * d.slot_bytes;
     return g.stage >= 0 ? d.stage + static_cast<long long>(g.stage) * d.record_bytes : mv_record(d, g.expert);
 }
 
@@ -418,7 +430,8 @@ constexpr int kMvStageMax = 64;
 constexpr int kMvStageUnroll = 4;  // 16-byte loads in flight per thread
 
 // Between route and gate when the bank has experts in system RAM: copies the routed experts
-// without a slot (the first `cap`) into d.stage and points their groups there. The gate and down
+// without a slot (the first `cap`) into d.stage, or into the slot reserved for them, and points
+// their groups there. The gate and down
 // kernels read a missing expert in small scattered pieces, latency-bound over PCIe (measured
 // ~195 us per 1.69 MiB record at verify widths); one grid of wide unrolled loads streams it at
 // the link's rate first (~65 us). Every block recomputes the miss list (at most a few hundred
@@ -428,6 +441,7 @@ __global__ void __launch_bounds__(kMvThreads)
     pdl_trigger();
     pdl_wait();
     __shared__ int list[kMvStageMax];
+    __shared__ uint4* to[kMvStageMax];
     __shared__ int nmiss;
     const int lane = threadIdx.x % VELOX_WARP;
     if (threadIdx.x < VELOX_WARP) {
@@ -436,13 +450,29 @@ __global__ void __launch_bounds__(kMvThreads)
         for (int g0 = 0; g0 < n; g0 += VELOX_WARP) {
             const int g = g0 + lane;
             const int e = g < n ? groups[g].expert : 0;
-            const bool miss = g < n && static_cast<int>(__float_as_uint(__ldg(d.map + e))) < 0;
+            const int mapped = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
+            bool miss = g < n && mapped < 0;
+            // A reserved slot: filled by an earlier call, or to fill now unless this call still
+            // reads the resident it replaces.
+            bool filled = false, fill = false;
+            if (miss && mapped <= -2 && d.side != nullptr) {
+                filled = d.side[e] != 0.0f;
+                miss = fill = !filled;
+                const float* victim = mv_victim(d, e);
+                if (fill && victim >= d.map && victim < d.map + d.experts) {
+                    const int resident = static_cast<int>(victim - d.map);
+                    for (int i = 0; i < n; ++i)
+                        if (groups[i].expert == resident) fill = false;
+                }
+            }
             const unsigned ballot = __ballot_sync(0xffffffffu, miss);
             const int at = m + __popc(ballot & ((1u << lane) - 1));
-            int st = -1;
+            int st = filled ? mapped : -1;
             if (miss && at < cap) {
-                st = at;
+                st = fill ? mapped : at;
                 list[at] = e;
+                to[at] = reinterpret_cast<uint4*>(const_cast<uint8_t*>(
+                    fill ? d.slots + static_cast<long long>(-2 - mapped) * d.slot_bytes : d.stage + at * d.record_bytes));
             }
             if (blockIdx.x == 0 && g < n) groups[g].stage = st;
             m += __popc(ballot);
@@ -454,7 +484,6 @@ __global__ void __launch_bounds__(kMvThreads)
     const long long total = nmiss * words;
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     const uint4* src = reinterpret_cast<const uint4*>(d.records);
-    uint4* dst = reinterpret_cast<uint4*>(const_cast<uint8_t*>(d.stage));
     for (long long base = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; base < total;
          base += stride * kMvStageUnroll) {
         uint4 v[kMvStageUnroll];
@@ -466,7 +495,7 @@ __global__ void __launch_bounds__(kMvThreads)
 #pragma unroll
         for (int u = 0; u < kMvStageUnroll; ++u) {
             const long long i = base + u * stride;
-            if (i < total) dst[i] = v[u];
+            if (i < total) to[i / words][i % words] = v[u];
         }
     }
 }
@@ -687,6 +716,17 @@ __global__ void __launch_bounds__(kMvThreads + (SH ? SW * VELOX_WARP : 0), 2)
         }
         y[static_cast<long long>(t) * H + first + r] = v;
     }
+    // Every block of the staging kernel derives its list from the flags, so it cannot set them.
+    // It is done by now: the reserved slots it filled hold their experts, their residents are gone.
+    if (blockIdx.x == 0 && d.side != nullptr) {
+        const int routed = *count;
+        for (int gi = threadIdx.x; gi < routed; gi += blockDim.x) {
+            const int e = groups[gi].expert;
+            if (groups[gi].stage > -2 || d.side[e] != 0.0f) continue;
+            if (float* victim = mv_victim(d, e)) *victim = __uint_as_float(0xffffffffu);
+            d.side[e] = 1.0f;
+        }
+    }
 }
 
 // Launches `kernel` on the per-thread stream; `pdl` lets it start while its predecessor drains (it
@@ -882,6 +922,7 @@ int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* 
         return VELOX_ERR_UNSUPPORTED;
     MvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
     d.stage = mv_stage_buffer(records, record_bytes);
+    d.side = d.stage != nullptr && rt != nullptr && rt->counts != nullptr && experts % 2 == 0 ? rt->counts + experts : nullptr;
     auto* p = static_cast<uint8_t*>(scratch);
     if (rt && (experts > kMvRoutePer * VELOX_WARP || k > kMvRouteMaxK || rt->row_len < experts ||
                rt->logits == nullptr || rt->ids == nullptr || rt->wts == nullptr))
@@ -891,6 +932,12 @@ int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* 
 }
 
 }  // namespace
+
+// Whether verify calls stage experts whose records are system RAM (so they fill reserved slots).
+VELOX_API int velox_5090_moe_verify_stages() {
+    const char* v = getenv("VELOX_MV_STAGE");
+    return !(v && v[0] == '0');
+}
 
 // moe_experts at verify widths for NVFP4 gate, up and down at the given record offsets: hidden a
 // multiple of 1024 up to 4096, width 512 or 1024, rows <= 16, k <= 64, experts <= 4096. a4: x and
