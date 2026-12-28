@@ -134,23 +134,15 @@ pub struct EngineConfig {
     /// Drafts of the short block every request starts with ([`spec::ADAPT_LOW`] by default); at
     /// least `dflash_drafts` turns adaptation off (every round drafts `dflash_drafts`).
     pub dflash_short: usize,
-    /// A lone DFlash lane verifies only the leading drafts whose pick probabilities multiply to at
-    /// least this (see `DFlashDrafter::confident`); 0 verifies every draft. Qwen4-35B-A3B CUA
-    /// replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for 2.40 -> 2.32 tokens, decode
-    /// 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    /// A lane verifies only the leading drafts whose pick probabilities multiply to at least this
+    /// (DFlash: `DFlashDrafter::confident`, lanes verifying alone; DSpine2: the confidences
+    /// `Dsp2Model::read` returns, alone or together); 0 verifies every draft. DFlash on
+    /// Qwen4-35B-A3B CUA replay (2.4 tokens a round): 0.3 cut a round 8.4 -> 7.9 ms for
+    /// 2.40 -> 2.32 tokens, decode 36.8 -> 35.6 s; 0.6 cut too many (2.19 tokens, 37.1 s).
+    /// DSpine2 alone on an RTX 5090 32 GB with every expert on the device, general prompts:
+    /// 11.3 -> 9.3 ms a round for 2.93 -> 2.78 tokens at 0.3. Two DSpine2 lanes on an RTX 5090
+    /// Laptop, general prompts: 153.9 -> 172.6 tok/s at 0.3, CUA replay 86.2 -> 84.4 tok/s.
     pub draft_tau: f32,
-    /// When several DSpine2 lanes verify together, each verifies only its leading drafts whose
-    /// confidences multiply to at least this (see `Dsp2Model::read`); 0 verifies all 7. A lone
-    /// lane has its own cut (`dspine2_solo_tau`). RTX 5090 Laptop,
-    /// 2 clients: general prompts 153.9 -> 173.4 tok/s at 0.5 (172.6 at 0.3; rows per window
-    /// 7.9 -> 4.1, verify 27.6 -> 21.9 ms), CUA replay decode unchanged (86.2 -> 85.9 tok/s;
-    /// 0.3: 84.4).
-    pub dspine2_tau: f32,
-    /// A lone DSpine2 lane verifies only its leading drafts whose confidences multiply to at
-    /// least this; 0 verifies all 7. On a card whose experts are all on the device, verify
-    /// rows are not free: each row brings its own experts (top-8 of 256). RTX 5090 32 GB,
-    /// general prompts: 11.3 -> 9.3 ms a round for 2.93 -> 2.78 tokens at 0.3.
-    pub dspine2_solo_tau: f32,
     /// Storage format of the target model's attention KV caches.
     pub kv_format: KvFormat,
     /// Page the lanes' attention caches in virtual memory when the backend can: backed as each
@@ -3164,7 +3156,7 @@ impl<B: Backend> Core<B> {
                 // Both orders: a pair verifies in the order of its sessions' ids, which may be
                 // either lane's window first.
                 let mut pairs = vec![(full, full), (1, full), (full, 1), (1, 1)];
-                if self.cfg.dspine2_tau > 0.0 {
+                if self.cfg.draft_tau > 0.0 {
                     pairs.extend([
                         (short, full),
                         (full, short),
@@ -4840,13 +4832,8 @@ impl<B: Backend> Core<B> {
             }
             None if std::mem::take(&mut d.launched) => {
                 let (mut drafts, conf) = d.model.read(&self.b, &d.ws).map_err(core)?;
-                // Only the drafts the lane is sure of go: with other lanes (`dspine2_tau`), or
-                // alone (`dspine2_solo_tau`).
-                let tau = if batched {
-                    self.cfg.dspine2_tau
-                } else {
-                    self.cfg.dspine2_solo_tau
-                };
+                // Only the drafts the lane is sure of go.
+                let tau = self.cfg.draft_tau;
                 if tau > 0.0 {
                     let mut n = spec::confident_len(&conf, tau);
                     if batched {
