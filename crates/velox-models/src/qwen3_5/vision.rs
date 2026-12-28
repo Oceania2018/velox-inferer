@@ -224,7 +224,7 @@ pub(crate) fn alloc_over<B: Backend>(
 }
 
 /// Patches the buffers hold at least when images are resized on the device.
-const RESIZE_PATCHES: usize = 4096;
+pub const RESIZE_PATCHES: usize = 4096;
 
 /// Part of a batch's input to the tower.
 #[derive(Clone, Copy)]
