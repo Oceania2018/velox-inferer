@@ -1217,6 +1217,7 @@ extern "C" {
         slots: *mut u8,
     ) -> i32;
     fn velox_5090_moe_stage_lend(lend: i32) -> i32;
+    fn velox_5090_moe_verify_stages() -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
@@ -3338,6 +3339,12 @@ impl CudaKernels for Rtx5060Kernels {
             },
             "rtx5090 moe_experts_shared (verify)",
         )
+    }
+
+    /// The verify kernels' staging copies a missing expert into the slot reserved for it.
+    fn fills_reserved_slots(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+        // SAFETY: reads an environment variable.
+        bank.experts.is_multiple_of(2) && moe_verify(bank, rows).is_some() && unsafe { velox_5090_moe_verify_stages() } != 0
     }
 
     fn serves_moe_route_experts_shared(
