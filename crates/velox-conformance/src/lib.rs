@@ -6064,6 +6064,8 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         for rows in [1, 2, 4, 5, 8, 16] {
             let nv = WeightFormat::Nvfp4;
             s.moe_experts_shared(nv, nv, 41, 512, 2048, 512, rows, 8, a4x, a4h)?;
+            // An even expert count: the reserved slots too, where the backend fills them.
+            s.moe_experts_shared(nv, nv, 64, 512, 2048, 512, rows, 8, a4x, a4h)?;
         }
     }
     // attention_sparse over the NVFP4 cache at Qwen4-35B-A3B's shapes (16 / 2 x 256; after the
