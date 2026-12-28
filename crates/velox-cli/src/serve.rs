@@ -241,16 +241,12 @@ where
         // --dflash-short N (default 7): drafts of the short block requests start with; set to
         // --dflash-drafts to draft that many every round (no adaptation).
         dflash_short: a.parse("dflash-short", velox_engine::spec::ADAPT_LOW)?,
-        // --draft-tau T (default 0, off): a lone lane verifies the drafts the drafter is sure of,
-        // the leading ones whose pick probabilities multiply to at least T. Qwen4-35B-A3B with
-        // DFlash2 gains from 0.3; Qwen3.8-27B with DSpine (15 drafts) lost 37% decode on a CUA
-        // session at 0.3, so it stays opt-in.
+        // --draft-tau T (default 0, off): a lane verifies the drafts the drafter is sure of, the
+        // leading ones whose pick probabilities multiply to at least T (DFlash lanes verifying
+        // alone; DSpine2 lanes alone or together).
+        // Qwen4-35B-A3B with DFlash2 gains from 0.3; Qwen3.8-27B with DSpine (15 drafts) lost 37%
+        // decode on a CUA session at 0.3, so it stays opt-in.
         draft_tau: a.parse("draft-tau", 0.0f32)?,
-        // --dspine2-tau T (default 0.5; 0 off): DSpine2 lanes verifying together each verify only
-        // the leading drafts whose confidences multiply to at least T (see EngineConfig).
-        dspine2_tau: a.parse("dspine2-tau", 0.5f32)?,
-        // --dspine2-solo-tau T (default 0, off): the same cut for a DSpine2 lane verifying alone.
-        dspine2_solo_tau: a.parse("dspine2-solo-tau", 0.0f32)?,
         kv_format: KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?,
         // --score-branch-rows N (ninfer's name and default: 100; 0 rejects rank questions):
         // System One rank candidates scored per forward pass, at most 512.
