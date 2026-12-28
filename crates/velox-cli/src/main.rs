@@ -55,6 +55,7 @@ COMMANDS:
       --sequences <n>       concurrent sequences             (default 1)
   selftest                Conformance suite against the CPU reference
                           [--suite qwen4-ops] (only the Qwen4 QSA cache / PLE op cases)
+                          [--suite image] (only the image resizing cases: exact, takes a second)
   bench-qsa               qsa_select + attention_sparse at prefill/decode widths
       --tokens 1,2048 --pos0 12288 --budget 2048 --kv-format fp8
   bench-hc                hyper-connection pre-mix: unfused ops vs fused hc_lo + hc_mix_up
@@ -537,18 +538,23 @@ fn plan_cmd(a: &Args) -> Result<ExitCode> {
 fn selftest(a: &Args) -> Result<ExitCode> {
     let sel = select::backend(a)?;
     println!("backend {}", sel.with(|b| b.describe()));
-    let qwen4_ops = match a.get("suite").unwrap_or("all") {
-        "all" => false,
-        "qwen4-ops" => true,
+    let suite = a.get("suite").unwrap_or("all");
+    let (qwen4_ops, image) = match suite {
+        "all" => (false, false),
+        "qwen4-ops" => (true, false),
+        "image" => (false, true),
         other => {
             return Err(velox_core::Error::Config(format!(
-                "unknown --suite {other} (all, qwen4-ops)"
+                "unknown --suite {other} (all, qwen4-ops, image)"
             )))
         }
     };
     let results = match &sel {
+        Selected::Cpu(b) if image => velox_conformance::run_image_ops(b)?,
         Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         Selected::Cpu(b) => velox_conformance::run(b)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) if image => velox_conformance::run_image_ops(b)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         #[cfg(feature = "cuda")]
