@@ -76,8 +76,14 @@ struct alignas(8) MvGroup {
                 // it, or -1: read the slot or the record
 };
 
+// Expert e's map value. Not __ldg: the down kernel also writes the map (a filled slot's victim), and
+// __ldg is only for memory that nothing writes while the kernel runs.
+__device__ __forceinline__ int mv_mapped(const MvDesc& d, int e) {
+    return static_cast<int>(__float_as_uint(d.map[e]));
+}
+
 __device__ __forceinline__ const uint8_t* mv_record(const MvDesc& d, int e) {
-    const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
+    const int slot = mv_mapped(d, e);
     return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
                      : d.records + static_cast<long long>(e) * d.record_bytes;
 }
@@ -450,7 +456,7 @@ __global__ void __launch_bounds__(kMvThreads)
         for (int g0 = 0; g0 < n; g0 += VELOX_WARP) {
             const int g = g0 + lane;
             const int e = g < n ? groups[g].expert : 0;
-            const int mapped = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
+            const int mapped = mv_mapped(d, e);
             bool miss = g < n && mapped < 0;
             // A reserved slot: filled by an earlier call, or to fill now unless this call still
             // reads the resident it replaces.
