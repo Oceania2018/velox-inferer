@@ -11,7 +11,7 @@ use velox_core::backend::{
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
     MoeRouteShape, MoeSharedDown, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
-    RowGateShape, VitLayer, VitShape, WeightView,
+    RowGateShape, VitLayer, VitShape, WeightView, RESIZE_PATCH, RESIZE_PATCH_FEATURES,
 };
 use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
@@ -23,6 +23,7 @@ use velox_core::rng::Rng;
 use velox_core::state::STATE_ROW;
 use velox_core::{ModelSpec, Op, Result, StateFormat};
 use velox_cpu::CpuBackend;
+use velox_models::resize::{plan as resize_plan, RgbAt};
 
 mod qwen4;
 mod qwen4_ops;
@@ -273,6 +274,47 @@ impl<B: Backend> Suite<'_, B> {
             max_err: max_err(got, want),
             tol,
         });
+    }
+
+    /// Screenshots, small and odd images, each size alone and several in one call.
+    fn image_cases(&mut self) -> Result<()> {
+        self.resize_patchify(&[(1920, 1080)], 1344, 768)?;
+        self.resize_patchify(&[(1280, 800)], 1280, 800)?;
+        self.resize_patchify(&[(2560, 1440)], 1344, 768)?;
+        self.resize_patchify(&[(1080, 1920)], 768, 1344)?;
+        self.resize_patchify(&[(31, 17)], 96, 64)?;
+        self.resize_patchify(&[(640, 427), (31, 17), (96, 64), (96, 200), (97, 64), (640, 427)], 96, 64)
+    }
+
+    /// `resize_patchify` of noise images against the CPU backend, which equals the host's
+    /// preprocessing bit for bit (velox-models `resize`): the values must be the same.
+    fn resize_patchify(&mut self, sizes: &[(usize, usize)], out_w: usize, out_h: usize) -> Result<()> {
+        let patches = out_w * out_h / (RESIZE_PATCH * RESIZE_PATCH);
+        let data: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&(w, h)| self.rng.vec(w * h * 3, 1.0).iter().map(|v| (v.to_bits() >> 7) as u8).collect())
+            .collect();
+        let images: Vec<RgbAt<'_>> = data
+            .iter()
+            .zip(sizes)
+            .enumerate()
+            .map(|(i, (data, &(width, height)))| RgbAt { data, width, height, patch: i * patches })
+            .collect();
+        let plan = resize_plan(&images, out_w, out_h);
+        let mut src = Vec::new();
+        for d in &data {
+            src.extend_from_slice(d);
+            src.resize(src.len().next_multiple_of(4), 0);
+        }
+        let tmp = sizes.iter().map(|&(_, h)| h * out_w * 3).sum::<usize>().div_ceil(4);
+        let len = sizes.len() * patches * RESIZE_PATCH_FEATURES;
+        let mut want = vec![0.0; len];
+        CpuBackend.resize_patchify(&CpuBackend.upload_bytes(&src)?, &plan, &mut vec![0.0; tmp], &mut want)?;
+        let (srcd, mut tmpd, mut outd) = (self.b.upload_bytes(&src)?, self.b.alloc(tmp)?, self.b.alloc(len)?);
+        self.b.resize_patchify(&srcd, &plan, &mut tmpd, &mut outd)?;
+        let got = fetch(self.b, &outd, len)?;
+        self.record(format!("resize_patchify {sizes:?} -> {out_w}x{out_h}"), None, &got, &want, 0.0);
+        Ok(())
     }
 
     fn matmul(&mut self, m: usize, n: usize, k: usize) -> Result<()> {
@@ -4627,6 +4669,17 @@ fn moe_reference(
 
 /// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
 /// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
+/// Image preprocessing alone (`velox selftest --suite image`): little device memory, a second.
+pub fn run_image_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    let mut s = Suite {
+        b,
+        rng: Rng::new(7),
+        results: Vec::new(),
+    };
+    s.image_cases()?;
+    Ok(s.results)
+}
+
 pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     let mut s = Suite {
         b,
@@ -4658,6 +4711,8 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     ] {
         s.matmul(m, n, k)?;
     }
+    // On their own seed, so the other cases keep their data.
+    s.results.extend(run_image_ops(b)?);
     s.linear(WeightFormat::F32, 8, 40, 0, 8, 3)?;
     s.linear(WeightFormat::Bf16, 33, 130, 5, 20, 2)?;
     s.linear(WeightFormat::Fp8RowBf16, 96, 300, 10, 40, 1)?;
