@@ -871,9 +871,9 @@ VELOX_API long long velox_5090_moe_verify_scratch(int rows, int k, int width, in
 namespace {
 
 // The staging buffer for a bank whose records are mapped system RAM (kMvStageMax records of the
-// first such bank's size), or null: records on the device, staging off (VELOX_MV_STAGE=0), or a
-// wider bank than the buffer. Allocated on first use, never freed: captured graphs keep its
-// address (capture runs in relaxed mode, where cudaMalloc is allowed).
+// widest such bank so far), or null: records on the device, staging off (VELOX_MV_STAGE=0), or no
+// memory for it. Allocated on first use, never freed: captured graphs keep its address (capture
+// runs in relaxed mode, where cudaMalloc is allowed).
 const uint8_t* mv_stage_buffer(const uint8_t* records, long long record_bytes) {
     static const bool enabled = [] {
         const char* v = getenv("VELOX_MV_STAGE");
@@ -897,14 +897,16 @@ const uint8_t* mv_stage_buffer(const uint8_t* records, long long record_bytes) {
         it = mapped.emplace(records, host).first;
     }
     if (!it->second) return nullptr;
-    if (buf == nullptr && !failed) {
-        if (cudaMalloc(&buf, static_cast<size_t>(kMvStageMax) * record_bytes) == cudaSuccess) {
+    // A wider bank takes a new buffer; the old one stays for the graphs captured with it.
+    if (record_bytes > buf_record && !failed) {
+        uint8_t* wider = nullptr;
+        if (cudaMalloc(&wider, static_cast<size_t>(kMvStageMax) * record_bytes) == cudaSuccess) {
+            buf = wider;
             buf_record = record_bytes;
             fprintf(stderr, "moe verify staging: %d records (%.1f MiB device) for experts in system RAM\n",
                     kMvStageMax, kMvStageMax * record_bytes / 1048576.0);
         } else {
             cudaGetLastError();
-            buf = nullptr;
             failed = true;
         }
     }
