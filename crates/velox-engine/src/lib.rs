@@ -14,6 +14,7 @@
 mod disk;
 mod embed;
 mod matching;
+mod picture;
 mod prompt;
 mod sampling;
 mod slots;
@@ -45,8 +46,8 @@ use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::sam3::Sam3;
 use velox_models::qwen3_5::{
     prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
-    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
-    WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS,
+    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
+    WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS, RESIZE_PATCHES,
 };
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
@@ -59,6 +60,7 @@ use matching::MatchCall;
 pub use matching::Matcher;
 
 pub use embed::{EmbedEngine, Multimodal};
+pub use picture::Picture;
 pub use prompt::{build as build_prompt, ImageRun, Prompt};
 pub use sampling::{Sampler, CANDIDATES};
 
@@ -607,6 +609,8 @@ struct Core<B: Backend> {
     b: B,
     model: Qwen35Text<B>,
     vision: Option<Qwen35Vision<B>>,
+    /// Chat images are resized on the device (see [`resizes_on_device`]).
+    device_resize: bool,
     /// Vision embeddings of recent scoring-window images (see [`WindowImageCache`]).
     window_images: Mutex<WindowImageCache<B::Buffer>>,
     /// DFlash2 block drafter weights, when loaded.
@@ -879,7 +883,7 @@ fn single_token(fe: &Frontend, text: &str) -> Option<u32> {
 /// A prepared request waiting for (or holding) a lane.
 struct Job {
     p: Prompt,
-    images: Vec<ImagePatches>,
+    images: Vec<Picture>,
     sampler: Sampler,
     max_tokens: usize,
     /// Send the output tokens as each round commits them (`Reply::Tokens`), not only at the end.
@@ -1897,6 +1901,7 @@ where
         let core = Arc::new(Core {
             b,
             model,
+            device_resize: resizes_on_device(fe.vision_pixels),
             vision,
             window_images: Mutex::new(WindowImageCache::default()),
             dflash,
@@ -2012,6 +2017,17 @@ fn largest_grid(max_px: u64) -> (usize, usize) {
     let tokens = (max_px as usize / (side * side)).max(1);
     let rows = (1..=tokens.isqrt()).rev().find(|r| tokens.is_multiple_of(*r)).unwrap_or(1);
     (rows * MERGE, tokens / rows * MERGE)
+}
+
+/// Whether chat images are resized on the device: unless turned off, and only where the largest
+/// image already gives the vision tower's buffers the size resizing needs, so it takes no device
+/// memory of its own.
+fn resizes_on_device(limits: Option<(u64, u64)>) -> bool {
+    picture::device_resize()
+        && limits.is_some_and(|(_, max_px)| {
+            let (gh, gw) = largest_grid(max_px.min(1 << 26));
+            gh * gw >= RESIZE_PATCHES
+        })
 }
 
 /// The depths [`Core::warm_long`] runs every decode step at: (at the end of the capacity, with K/V
@@ -2719,6 +2735,11 @@ impl<B: Backend> Core<B> {
             let patches = vec![0.0f32; gh * gw * 3 * TEMPORAL * PATCH * PATCH];
             // The largest image: its buffers are the ones every later image reuses.
             v.encode_in(b, &patches, gh, gw, 1, ws.scratch_chunks())?;
+            if self.device_resize {
+                // Allocates the pinned memory decoded images are copied through.
+                let rgb = PatchSource::Rgb { data: &[0; 3 * 64 * 64], width: 64, height: 64 };
+                v.encode_parts(b, &[rgb], 2 * MERGE, 2 * MERGE, 1, &[])?;
+            }
         }
         if let Some(c) = &self.clip {
             let t = Instant::now();
@@ -5356,13 +5377,13 @@ impl<B: Backend> Core<B> {
         Ok((lane.session.pos, None))
     }
 
-    /// Decodes and preprocesses `urls`: base64 data URLs, or `velox-bytes:` references to
+    /// Decodes `urls` for the vision tower (see [`Picture`]): base64 data URLs, or `velox-bytes:` references to
     /// `attachments` (binary images sent next to the request).
-    fn load_images(&self, urls: &[String], attachments: &[&[u8]]) -> Result<Vec<ImagePatches>, ApiError> {
+    fn load_images(&self, urls: &[String], attachments: &[&[u8]]) -> Result<Vec<Picture>, ApiError> {
         if urls.is_empty() {
             return Ok(Vec::new());
         }
-        let (Some(_), Some((min_px, max_px))) = (&self.vision, self.fe.vision_pixels) else {
+        let (Some(_), Some(limits)) = (&self.vision, self.fe.vision_pixels) else {
             return Err(ApiError::invalid(
                 "this model was loaded without vision; images are not accepted",
             ));
@@ -5373,7 +5394,8 @@ impl<B: Backend> Core<B> {
             Vec::new()
         };
         let refs = &refs;
-        let one = |u: &String| -> Result<ImagePatches, ApiError> {
+        let on_device = self.device_resize;
+        let one = |u: &String| -> Result<Picture, ApiError> {
             let (rgb, w, h) = if u.starts_with(systemone::ATTACHMENT_SCHEME) {
                 let i = refs
                     .iter()
@@ -5384,7 +5406,7 @@ impl<B: Backend> Core<B> {
                 decode_data_url(u)
             }
             .map_err(|e| ApiError::invalid(e.to_string()))?;
-            preprocess(&rgb, w, h, min_px, max_px).map_err(|e| ApiError::invalid(e.to_string()))
+            Picture::new(rgb, w, h, limits, on_device).map_err(|e| ApiError::invalid(e.to_string()))
         };
         if urls.len() < 2 {
             return urls.iter().map(one).collect();
@@ -5421,7 +5443,7 @@ impl<B: Backend> Core<B> {
     fn encode_window_images(
         &self,
         s: &Scoring,
-        images: &[ImagePatches],
+        images: &[Picture],
         lane: usize,
         t0: Instant,
     ) -> Result<(Vec<Arc<B::Buffer>>, Vec<Option<(usize, usize)>>), CoreError> {
@@ -5465,14 +5487,15 @@ impl<B: Backend> Core<B> {
         for ((gh, gw), keys) in groups {
             let per = (limit / (gh * gw)).max(1);
             for chunk in keys.chunks(per) {
-                let mut patches = Vec::new();
-                for key in chunk {
-                    let wi = waiting[key][0];
-                    let m = s.media[wi].as_ref().expect("grouped above");
-                    patches.extend_from_slice(&images[m.image].data);
-                }
+                let sources: Vec<_> = chunk
+                    .iter()
+                    .map(|key| {
+                        let m = s.media[waiting[key][0]].as_ref().expect("grouped above");
+                        images[m.image].source()
+                    })
+                    .collect();
                 let rows_each = gh * gw / 4;
-                let buf = Arc::new(vision.encode_many(&self.b, &patches, gh, gw, chunk.len())?);
+                let buf = Arc::new(vision.encode_parts(&self.b, &sources, gh, gw, chunk.len(), &[])?.0);
                 let each = self.b.len(&buf) / chunk.len();
                 for (k, key) in chunk.iter().enumerate() {
                     for &wi in &waiting[key] {
@@ -5511,7 +5534,7 @@ impl<B: Backend> Core<B> {
         lane: &mut Lane<B>,
         store: &mut ContextStore<B>,
         p: &Prompt,
-        images: &[ImagePatches],
+        images: &[Picture],
         start: usize,
         anchors: Vec<usize>,
         fork: Option<usize>,
@@ -5532,10 +5555,8 @@ impl<B: Backend> Core<B> {
                     .as_ref()
                     .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
                 let img = &images[run.image];
-                embeds.push((
-                    r,
-                    vision.encode(&self.b, &img.data, img.grid_h, img.grid_w)?,
-                ));
+                let (rows, _) = vision.encode_parts(&self.b, &[img.source()], img.grid_h, img.grid_w, 1, &[])?;
+                embeds.push((r, rows));
             }
         }
         if dbg_ph && !embeds.is_empty() {
@@ -5659,7 +5680,7 @@ impl<B: Backend> Core<B> {
     ) -> Result<
         (
             Prompt,
-            Vec<ImagePatches>,
+            Vec<Picture>,
             Sampler,
             usize,
             Option<Value>,
@@ -5741,7 +5762,7 @@ impl<B: Backend> Core<B> {
     }
 
     /// Rendered ids plus images as model input (image placeholders expanded, MRoPE positions).
-    fn expand(&self, ids: &[u32], images: &[ImagePatches]) -> Result<Prompt, ApiError> {
+    fn expand(&self, ids: &[u32], images: &[Picture]) -> Result<Prompt, ApiError> {
         match self.special.image_pad {
             Some(pad) => build_prompt(ids, pad, images).map_err(ApiError::invalid),
             None if images.is_empty() => {
@@ -5843,7 +5864,7 @@ impl<B: Backend> Core<B> {
     fn expand_score(
         &self,
         d: Draft,
-        decoded: &mut Vec<(String, ImagePatches)>,
+        decoded: &mut Vec<(String, Picture)>,
         attachments: &[&[u8]],
     ) -> Result<Question, ApiError> {
         let mut images = Vec::with_capacity(d.urls.len());
@@ -6180,7 +6201,7 @@ struct Draft {
 /// after each branch appended to it).
 struct Question {
     p: Prompt,
-    images: Vec<ImagePatches>,
+    images: Vec<Picture>,
     candidates: Vec<u32>,
     branches: Vec<Vec<u32>>,
 }
@@ -6188,7 +6209,7 @@ struct Question {
 /// A scoring job for the queue (its reply channel is set when it is sent).
 fn score_job(
     p: Prompt,
-    images: Vec<ImagePatches>,
+    images: Vec<Picture>,
     candidates: Vec<u32>,
     windows: Vec<Vec<u32>>,
 ) -> Job {
@@ -6936,7 +6957,7 @@ where
                 .cloned()
                 .collect();
             let attachments = queries.first().map_or(&[][..], |q| q.attachments);
-            let mut decoded: Vec<(String, ImagePatches)> = {
+            let mut decoded: Vec<(String, Picture)> = {
                 let imgs = self.core.load_images(&urls, attachments)?;
                 urls.into_iter().zip(imgs).collect()
             };
