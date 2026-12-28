@@ -19,7 +19,7 @@ pub fn resizable_on_device(width: usize, height: usize, out_width: usize) -> boo
 }
 
 /// A decoded image bound for the patch rows from `patch` on.
-pub(crate) struct RgbAt<'a> {
+pub struct RgbAt<'a> {
     pub data: &'a [u8],
     pub width: usize,
     pub height: usize,
@@ -41,7 +41,7 @@ impl<B: Backend> Default for RawStaging<B> {
 
 /// The plan for `images`, all resized to `out_width x out_height`, with their pixels back to back
 /// (4-byte aligned) in the source buffer.
-fn plan(images: &[RgbAt<'_>], out_width: usize, out_height: usize) -> ResizePlan {
+pub fn plan(images: &[RgbAt<'_>], out_width: usize, out_height: usize) -> ResizePlan {
     let mut spans: Vec<[u32; 3]> = Vec::new();
     let mut weights: Vec<f32> = Vec::new();
     // Images of one size share their taps.
