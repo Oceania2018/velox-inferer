@@ -1961,6 +1961,11 @@ pub trait CudaKernels: Send + Sync {
         Err(Error::Unsupported("moe_experts_shared".into()))
     }
 
+    /// See [`Backend::fills_reserved_slots`].
+    fn fills_reserved_slots(&self, _bank: &ExpertBank<'_, CudaBuffer>, _rows: usize) -> bool {
+        false
+    }
+
     /// See [`Backend::serves_moe_route_experts_shared`].
     fn serves_moe_route_experts_shared(
         &self,
@@ -4020,6 +4025,10 @@ impl Backend for CudaBackend {
         self.kernels.serves_moe_route_experts_shared(bank, shared, route)
     }
 
+    fn fills_reserved_slots(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+        self.kernels.fills_reserved_slots(bank, rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn moe_route_experts_shared(
         &self,
@@ -4647,6 +4656,10 @@ impl Backend for CudaBackend {
                 "cudaMemcpyBatchAsync",
             )
         })
+    }
+
+    fn device_address(&self, buf: &CudaBuffer) -> Option<u64> {
+        Some(buf.ptr as u64)
     }
 
     fn host_bytes<'a>(&self, buf: &'a CudaBuffer) -> Option<&'a [u8]> {
