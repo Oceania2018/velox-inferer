@@ -1295,7 +1295,8 @@ pub struct ExpertMatrix {
 /// the device reads directly ([`Backend::alloc_host`]). `slots` holds device-resident copies (slot
 /// `i` at byte `i * slot_bytes`; several layers' banks may share one pool of slots), and `map`
 /// (`[experts]`, i32 bits in f32 slots) names each expert's slot, or is negative when only
-/// `records` has it (-1, or a reservation: [`Backend::fills_reserved_slots`]). A slot starts with an exact copy of its record, so placement never changes results.
+/// `records` has it (-1, or a reservation: [`Backend::fills_reserved_slots`]). A slot starts with
+/// an exact copy of its record, so placement never changes results.
 pub struct ExpertBank<'a, Buf> {
     pub records: &'a Buf,
     pub slots: &'a Buf,
@@ -3917,9 +3918,9 @@ pub trait Backend {
         false
     }
     /// Whether [`Self::moe_route_experts_shared`] of `rows` rows with `counts` fills reserved slots
-    /// of banks like this one. A map value `v <= -2` reserves slot `-2 - v` for its expert: every op reads the
-    /// expert from `records`, as for -1, but the first such call that misses it may copy it into
-    /// the slot. `counts` then holds `[4 experts]` slots: the counters, per expert a flag, and per
+    /// of banks like this one. A map value `v <= -2` reserves slot `-2 - v` for its expert: every op
+    /// reads the expert from `records`, as for -1, but the first such call that misses it may copy
+    /// it into the slot. `counts` then holds `[4 experts]` slots: the counters, per expert a flag, and per
     /// expert the address ([`Self::device_address`], u64 bits in two slots) of the map entry of
     /// the expert the slot holds now, or 0. After the copy the call sets the flag to 1.0 and that
     /// entry to -1; while the flag is set, later calls read the slot. A call that itself reads the
