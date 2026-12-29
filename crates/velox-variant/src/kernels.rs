@@ -7,6 +7,7 @@ use velox_core::backend::{
     QsaPoolShape, QsaSelectShape, WeightView,
 };
 use velox_core::check::to_i32;
+use velox_core::dspine2::Dsp2Op;
 use velox_core::{Error, KvFormat, Op, Result, WeightFormat};
 use velox_cuda::{graph_mode, portable, status, CudaBuffer, CudaKernels, GraphMode};
 
@@ -1226,6 +1227,135 @@ impl GgmlAct {
 
 pub struct Rtx4090Kernels;
 
+// ---- DSpine2 (kernels/rtx4090_dspine2.cu) ----
+
+#[repr(C)]
+struct VeloxTwMat {
+    base: *const u8,
+    n: i64,
+    k: i64,
+    row_begin: i64,
+}
+
+#[repr(C)]
+struct VeloxTwTable {
+    base: *const u8,
+    format: i32,
+    scale_off: i64,
+}
+
+/// Mirrors TwArgs in rtx4090_dspine2.cu.
+#[repr(C)]
+struct VeloxTailWalk {
+    emb: VeloxTwTable,
+    head: VeloxTwTable,
+    meta: *mut f32,
+    tok: i32,
+    conf: i32,
+    hn: *const f32,
+    cand: *const f32,
+    w_h: *const f32,
+    w_embed: *const f32,
+    gate_up: VeloxTwMat,
+    down: VeloxTwMat,
+    g: *mut f32,
+    steps: i32,
+    eps: f32,
+}
+
+extern "C" {
+    fn velox_4090_dsp2_tail_walk(p: *const VeloxTailWalk) -> i32;
+}
+
+/// An NVFP4 `[rows, k]` view for the tail walk.
+fn tw_mat(w: &WeightView<'_, CudaBuffer>, rows: usize, k: usize, what: &str) -> Result<VeloxTwMat> {
+    if w.format != WeightFormat::Nvfp4 || w.rows != rows || w.k != k || k % 64 != 0 {
+        return Err(Error::Unsupported(format!(
+            "dspine2 tail_walk: {what} is {} [{}, {}], needs nvfp4 [{rows}, {k}]",
+            w.format.name(),
+            w.rows,
+            w.k
+        )));
+    }
+    Ok(VeloxTwMat {
+        base: w.buf.as_ptr().cast::<u8>(),
+        n: w.parent_rows as i64,
+        k: w.k as i64,
+        row_begin: w.row_begin as i64,
+    })
+}
+
+fn tw_table(t: &WeightView<'_, CudaBuffer>, dim: usize) -> Result<VeloxTwTable> {
+    let (base, format, k, scale_off) = velox_cuda::dspine2_table(t)?;
+    if k as usize != dim {
+        return Err(Error::Unsupported("dspine2 tail_walk: table width".into()));
+    }
+    Ok(VeloxTwTable {
+        base,
+        format,
+        scale_off,
+    })
+}
+
+fn tw_need(b: &CudaBuffer, n: usize, what: &str) -> Result<()> {
+    if b.len() < n {
+        return Err(Error::Shape(format!("dspine2 tail_walk: {what} holds {} < {n}", b.len())));
+    }
+    Ok(())
+}
+
+impl Rtx4090Kernels {
+    fn dspine2_tail_walk(&self, op: &mut Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        let Dsp2Op::TailWalk {
+            embed,
+            head,
+            meta,
+            tok,
+            conf,
+            hn,
+            cand,
+            n_cand,
+            w_h,
+            w_embed,
+            gate_up,
+            down,
+            scratch,
+            steps,
+            dim,
+            eps,
+        } = op
+        else {
+            return Err(Error::Unsupported("dspine2: not a tail walk".into()));
+        };
+        let (dim, steps) = (*dim, *steps);
+        if dim != 2048 || *n_cand != 1024 || !(1..=8).contains(&steps) {
+            return Err(Error::Unsupported("dspine2 tail_walk: shape".into()));
+        }
+        let args = VeloxTailWalk {
+            emb: tw_table(embed, dim)?,
+            head: tw_table(head, dim)?,
+            meta: meta.as_mut_ptr(),
+            tok: to_i32("tail_walk tok", *tok)?,
+            conf: to_i32("tail_walk conf", *conf)?,
+            hn: hn.as_ptr(),
+            cand: cand.as_ptr(),
+            w_h: w_h.as_ptr(),
+            w_embed: w_embed.as_ptr(),
+            gate_up: tw_mat(gate_up, 4 * dim, 2 * dim, "gate_up")?,
+            down: tw_mat(down, dim, 2 * dim, "down")?,
+            g: scratch.as_mut_ptr(),
+            steps: steps as i32,
+            eps: *eps,
+        };
+        tw_need(meta, (*tok + steps + 1).max(*conf + steps), "meta")?;
+        tw_need(hn, steps * dim, "hn")?;
+        tw_need(cand, steps * *n_cand, "cand")?;
+        tw_need(scratch, velox_core::dspine2::TAIL_WALK_SCRATCH, "scratch")?;
+        // SAFETY: extents checked above; the views' payloads were checked at load.
+        status(unsafe { velox_4090_dsp2_tail_walk(&args) }, "dspine2 tail_walk")
+    }
+}
+
 impl Rtx4090Kernels {
     /// SwiGLU over separate gate / up parents at prefill widths, GGML and at most one of them
     /// IQ3_XXS (GGUF imports keep GGML blocks but turn IQ3_XXS planar): one GEMM into `out`, the
@@ -1652,6 +1782,13 @@ fn or_fallback(r: Result<()>, fallback: impl FnOnce() -> Result<()>) -> Result<(
 }
 
 impl CudaKernels for Rtx4090Kernels {
+    fn dspine2(&self, op: &mut Dsp2Op<'_, CudaBuffer>) -> Result<()> {
+        match op {
+            Dsp2Op::TailWalk { .. } => self.dspine2_tail_walk(op),
+            _ => Err(Error::Unsupported("dspine2: portable".into())),
+        }
+    }
+
     fn native_ops(&self) -> &'static [Op] {
         &[
             Op::MatMul,
