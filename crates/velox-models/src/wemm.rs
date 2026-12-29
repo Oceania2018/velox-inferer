@@ -216,7 +216,7 @@ pub struct Wemm<B: Backend> {
     /// Rows a pass carries at most (default [`batch_rows`]; set before [`Self::reserve`]).
     pub rows: usize,
     pub vision: Qwen35Vision<B>,
-    /// `None` for an artifact without audio tensors.
+    /// `None` for an artifact without audio tensors, or when [`Wemm::load`] was not asked for them.
     pub audio: Option<WemmAudioTower<B>>,
     parents: Vec<B::Buffer>,
     params: Vec<B::Buffer>,
@@ -237,11 +237,12 @@ pub struct Wemm<B: Backend> {
 }
 
 impl<B: Backend> Wemm<B> {
-    pub fn load(b: &B, art: &Artifact) -> Result<Self> {
-        b.in_weight_memory(|| Self::load_inner(b, art))
+    /// `audio`: also load the audio tower, when the artifact has one.
+    pub fn load(b: &B, art: &Artifact, audio: bool) -> Result<Self> {
+        b.in_weight_memory(|| Self::load_inner(b, art, audio))
     }
 
-    fn load_inner(b: &B, art: &Artifact) -> Result<Self> {
+    fn load_inner(b: &B, art: &Artifact, audio: bool) -> Result<Self> {
         let comp = art
             .components()
             .get(COMPONENT)
@@ -269,7 +270,7 @@ impl<B: Backend> Wemm<B> {
         // through the whole model: 9.3 vs 10.8 ms).
         let fused = std::env::var("VELOX_WEMM_VISION_FP8").is_ok_and(|v| v == "1").then_some(0);
         let mut vision = Qwen35Vision::load_with(b, art, cfg.hidden, fused)?;
-        let mut audio = WemmAudioTower::load(b, art, cfg.hidden)?;
+        let mut audio = if audio { WemmAudioTower::load(b, art, cfg.hidden)? } else { None };
         let mut parking: [Parking<B>; 5] = std::array::from_fn(|_| Parking::new());
         let (vision_parents, vision_params) = vision.weights_mut();
         let mut none = Vec::new();
@@ -623,7 +624,7 @@ impl<B: Backend> Wemm<B> {
         let heard = match (&self.audio, audio.is_empty()) {
             (_, true) => None,
             (Some(tower), false) => Some(tower.encode(b, &audio, shared)?),
-            (None, false) => return Err(Error::Unsupported("wemm: the artifact has no audio tower".into())),
+            (None, false) => return Err(Error::Unsupported("wemm: no audio tower is loaded".into())),
         };
         let n = ids.len();
         starts.push(n as u32);

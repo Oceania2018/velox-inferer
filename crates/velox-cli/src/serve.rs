@@ -448,11 +448,13 @@ where
     )?))
 }
 
-/// WeMM-Embedding from `path`, with `--{prefix}model-id` and `--{prefix}max-image-tokens`.
+/// WeMM-Embedding from `path`, with `--{prefix}model-id` and `--{prefix}max-image-tokens`. Its audio tower is left
+/// out unless `--{prefix}audio true`: audio embeddings match poorly.
 pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -> Result<velox_engine::Multimodal<B>> {
     let t = Instant::now();
     let art = Artifact::open(path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
-    let model = velox_models::wemm::Wemm::load(b, &art)?;
+    let audio = a.get(&format!("{prefix}audio")) == Some("true");
+    let model = velox_models::wemm::Wemm::load(b, &art, audio)?;
     let tokenizer = velox_frontend::wemm::WemmTokenizer::from_artifact(&art)?;
     // Model ids are lowercase everywhere (Floxi routes them by name): the artifact's own name
     // (e.g. "WeMM-Embedding-Omni-0.9B") and a --model-id flag are both lowercased.
@@ -463,9 +465,10 @@ pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -
         .unwrap_or_else(|| "multimodal-embedding".into())
         .to_ascii_lowercase();
     eprintln!(
-        "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used) in {:.1}s{}",
+        "{id} loaded ({:.2} GB of weights; the {:.2} GB token table is read from disk as used; {}) in {:.1}s{}",
         model.bytes as f64 / 1e9,
         model.table_bytes as f64 / 1e9,
+        if model.audio.is_some() { "text, images and audio" } else { "text and images" },
         t.elapsed().as_secs_f64(),
         in_use(b)
     );
