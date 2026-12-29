@@ -4284,11 +4284,13 @@ impl<B: Backend> Core<B> {
         let live: Vec<usize> = (0..active.len())
             .filter(|&i| active[i].pre.is_none() && active[i].finish.is_none() && !frozen(&active[i]))
             .collect();
-        let dflash: Vec<usize> = live
+        let mut dflash: Vec<usize> = live
             .iter()
             .copied()
             .filter(|&i| matches!(st.lanes[active[i].lane].drafter, Some(Drafter::DFlash(_))))
             .collect();
+        // Always the same order, so the lanes that decode together replay one recorded pass.
+        dflash.sort_unstable_by_key(|&i| active[i].lane);
         // One prompt chunk per round. A reserved slot's prompt goes first (compute priority):
         // while it is fed, every other prompt waits (no outsider is admitted meanwhile either,
         // see `run`), and the other lanes' decode steps keep riding in the same passes. While a
