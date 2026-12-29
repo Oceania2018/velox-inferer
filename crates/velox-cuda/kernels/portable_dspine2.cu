@@ -118,8 +118,7 @@ __global__ void d2_qsa_combine_kernel(const float* __restrict__ q, const float* 
                                       const float* __restrict__ v, int vld, const float* __restrict__ graw, int gld,
                                       int goff, int gstride, const float* __restrict__ o_pre,
                                       const float* __restrict__ lse_pre, const float* __restrict__ sink,
-                                      float* __restrict__ ao, float* __restrict__ stats, int heads, int kv_heads,
-                                      int hd, float scale) {
+                                      float* __restrict__ ao, int heads, int kv_heads, int hd, float scale) {
     __shared__ float scratch[VELOX_WARP];
     const int row = blockIdx.x / heads, h = blockIdx.x % heads, d = threadIdx.x;
     const int kvh = h / (heads / kv_heads);
@@ -147,10 +146,6 @@ __global__ void d2_qsa_combine_kernel(const float* __restrict__ q, const float* 
     const float g = d2_sig(graw[static_cast<long long>(row) * gld + h * gstride + goff + d]);
     const float op = o_pre[(static_cast<long long>(row) * heads + h) * hd + d];
     ao[static_cast<long long>(row) * heads * hd + h * hd + d] = (wp * op + wb * ob) * g;
-    if (d == 0) {
-        stats[row * 2 * heads + h] = d2_sig(sk - lse_kv);
-        stats[row * 2 * heads + heads + h] = tanhf(0.1f * lse_kv);
-    }
 }
 
 // ---- gdn_conv: width-4 causal conv over [3 boundary rows; rows], SiLU, optional per-group L2 ----
@@ -218,24 +213,6 @@ __global__ void d2_gdn_read_kernel(const float* __restrict__ state, const float*
     }
 }
 
-// ---- elementwise ----
-// mode 0: x = silu(x + y + bias[i % cols]); 1: x += y * (bias[i % cols] + 0.5 tanh(z)); 2: x += alpha y[off + i];
-// 3: x[i] += y[off + i % cols] (a row broadcast).
-__global__ void d2_ew_kernel(int mode, float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ z,
-                             const float* __restrict__ bias, float* __restrict__ out, float alpha, long long n, int cols,
-                             int off) {
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
-         i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const int c = static_cast<int>(i % cols);
-        switch (mode) {
-            case 0: x[i] = d2_silu(x[i] + y[i] + (bias ? bias[c] : 0.0f)); break;
-            case 1: x[i] += y[i] * (bias[c] + 0.5f * tanhf(z[i])); break;
-            case 2: x[i] += alpha * y[off + i]; break;
-            default: x[i] += y[off + c]; break;
-        }
-    }
-}
-
 // ---- rms_rows: out[r][ooff + c] = x[r][xoff + c] * rsqrt(mean² + eps) * w[c] ----
 __global__ void d2_rms_rows_kernel(const float* __restrict__ x, int xld, int xoff, const float* __restrict__ w,
                                    float* __restrict__ out, int old, int ooff, int dim, float eps) {
@@ -247,100 +224,6 @@ __global__ void d2_rms_rows_kernel(const float* __restrict__ x, int xld, int xof
     const float inv = rsqrtf(velox_block_sum(ss, scratch) / static_cast<float>(dim) + eps);
     float* o = out + static_cast<long long>(r) * old + ooff;
     for (int c = threadIdx.x; c < dim; c += blockDim.x) o[c] = xr[c] * inv * w[c];
-}
-
-// ---- rms_write: h = h + rms(h) * scale * delta (+ add[c]) ----
-__global__ void d2_rms_write_kernel(float* __restrict__ h, const float* __restrict__ delta, float scale,
-                                    const float* __restrict__ add, int cols) {
-    __shared__ float scratch[VELOX_WARP];
-    float* hr = h + static_cast<long long>(blockIdx.x) * cols;
-    const float* dr = delta + static_cast<long long>(blockIdx.x) * cols;
-    float ss = 0.0f;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) ss += hr[c] * hr[c];
-    const float rms = sqrtf(fmaxf(velox_block_sum(ss, scratch) / static_cast<float>(cols), 1e-30f));
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) hr[c] += rms * scale * dr[c] + (add ? add[c] : 0.0f);
-}
-
-// ---- slot_init: h[1 + j] = rms(e) * (slot_embed[j] + tail[j][j * cols ..]) for j < slots ----
-__global__ void d2_slot_init_kernel(const float* __restrict__ e, const float* __restrict__ embed,
-                                    const float* __restrict__ tail, int tld, float* __restrict__ h, int cols) {
-    __shared__ float scratch[VELOX_WARP];
-    const int j = blockIdx.x;
-    float ss = 0.0f;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) ss += e[c] * e[c];
-    const float r = sqrtf(fmaxf(velox_block_sum(ss, scratch) / static_cast<float>(cols), 1e-6f));
-    for (int c = threadIdx.x; c < cols; c += blockDim.x)
-        h[static_cast<long long>(1 + j) * cols + c] =
-            r * (embed[static_cast<long long>(j) * cols + c] + tail[static_cast<long long>(j) * tld + static_cast<long long>(j) * cols + c]);
-}
-
-// ---- mix_rows: out[l] = base + Σ_j probs[l][j] taps[j] ----
-__global__ void d2_mix_rows_kernel(const float* __restrict__ taps, const float* __restrict__ probs,
-                                   const float* __restrict__ base, float* __restrict__ out, int out_rows, int in_rows,
-                                   int cols) {
-    const long long n = static_cast<long long>(out_rows) * cols;
-    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
-         i += static_cast<long long>(gridDim.x) * blockDim.x) {
-        const int l = static_cast<int>(i / cols), c = static_cast<int>(i % cols);
-        float acc = base[c];
-        for (int j = 0; j < in_rows; ++j) acc += probs[l * in_rows + j] * taps[static_cast<long long>(j) * cols + c];
-        out[i] = acc;
-    }
-}
-
-// ---- top2_clusters: per row the two best clusters' token ids (-1 where not novel) ----
-// One block of 1024 threads per row; table holds f32 token ids [clusters, cap] (-1: masked).
-__global__ void d2_top2_kernel(const float* __restrict__ logits, int clusters, const float* __restrict__ table,
-                               int cap, float* __restrict__ out, int old, int ooff) {
-    __shared__ float sv[VELOX_WARP];
-    __shared__ int si[VELOX_WARP];
-    __shared__ int best[2];
-    const int row = blockIdx.x;
-    const float* lr = logits + static_cast<long long>(row) * clusters;
-    for (int round = 0; round < 2; ++round) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        for (int c = threadIdx.x; c < clusters; c += blockDim.x) {
-            if (round == 1 && c == best[0]) continue;
-            const float x = lr[c];
-            if (x > bv || (x == bv && c < bi)) {
-                bv = x;
-                bi = c;
-            }
-        }
-        for (int o = VELOX_WARP / 2; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
-        if (lane == 0) {
-            sv[warp] = bv;
-            si[warp] = bi;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            const int warps = blockDim.x / VELOX_WARP;
-            float v = sv[0];
-            int ix = si[0];
-            for (int w = 1; w < warps; ++w)
-                if (sv[w] > v || (sv[w] == v && si[w] < ix)) {
-                    v = sv[w];
-                    ix = si[w];
-                }
-            best[round] = ix;
-        }
-        __syncthreads();
-    }
-    for (int j = threadIdx.x; j < 2 * cap; j += blockDim.x) {
-        const int c = best[j / cap];
-        const float t = table[static_cast<long long>(c) * cap + j % cap];
-        const int id = t < 0.0f ? -1 : static_cast<int>(t);
-        out[static_cast<long long>(row) * old + ooff + j] = d2_from_bits(id);
-    }
 }
 
 // ---- gather_dot: out[r][ooff + i] = table[ids[r][i]] . x[r] (masked where the id is negative) ----
@@ -369,180 +252,6 @@ __global__ void d2_gather_dot_kernel(D2Table t, const float* __restrict__ ids, i
         acc = velox_warp_sum(acc) * d2_row_scale(t, id);
     }
     if (lane == 0) out[static_cast<long long>(r) * old + ooff + i] = id >= 0 ? acc : masked;
-}
-
-// The shared-ids form (ild == 0, at most 8 rows): one warp per id reads its table row once for all rows.
-__global__ void d2_gather_dot_shared_kernel(D2Table t, const float* __restrict__ ids, const float* __restrict__ x,
-                                            int xld, float* __restrict__ out, int old, int ooff, int rows, int n,
-                                            float masked) {
-    constexpr int MAXR = 8;
-    const long long wid = (blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x) / VELOX_WARP;
-    const int lane = threadIdx.x % VELOX_WARP;
-    if (wid >= n) return;
-    const int i = static_cast<int>(wid);
-    const int id = d2_bits(ids[i]);
-    float acc[MAXR];
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r) acc[r] = 0.0f;
-    if (id >= 0) {
-        if (t.format == 2) {
-            const uchar4* row = reinterpret_cast<const uchar4*>(t.base + static_cast<long long>(id) * t.k);
-            for (int c = lane; c < t.k / 4; c += VELOX_WARP) {
-                const uchar4 q = row[c];
-                const float a = d2_e4m3(q.x), b = d2_e4m3(q.y), cc = d2_e4m3(q.z), d = d2_e4m3(q.w);
-#pragma unroll
-                for (int r = 0; r < MAXR; ++r) {
-                    if (r >= rows) break;
-                    const float4 xv = reinterpret_cast<const float4*>(x + static_cast<long long>(r) * xld)[c];
-                    acc[r] += a * xv.x + b * xv.y + cc * xv.z + d * xv.w;
-                }
-            }
-        } else {
-            for (int c = lane; c < t.k; c += VELOX_WARP) {
-                const float v = d2_at(t, id, c);
-#pragma unroll
-                for (int r = 0; r < MAXR; ++r)
-                    if (r < rows) acc[r] += v * x[static_cast<long long>(r) * xld + c];
-            }
-        }
-    }
-    const float sc = id >= 0 ? d2_row_scale(t, id) : 0.0f;
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r) {
-        if (r >= rows) break;
-        const float v = velox_warp_sum(acc[r]) * sc;
-        if (lane == 0) out[static_cast<long long>(r) * old + ooff + i] = id >= 0 ? v : masked;
-    }
-}
-
-// ---- softmax_rows: x[r] = softmax(beta x[r]) in place; one block per row ----
-__global__ void d2_softmax_kernel(float* __restrict__ x, int cols, float beta) {
-    __shared__ float scratch[VELOX_WARP];
-    __shared__ float red[VELOX_WARP];
-    float* xr = x + static_cast<long long>(blockIdx.x) * cols;
-    float mx = -INFINITY;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) mx = fmaxf(mx, beta * xr[c]);
-    mx = velox_warp_max(mx);
-    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
-    if (lane == 0) red[warp] = mx;
-    __syncthreads();
-    mx = lane < blockDim.x / VELOX_WARP ? red[lane] : -INFINITY;
-    mx = velox_warp_max(mx);
-    float s = 0.0f;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) s += expf(beta * xr[c] - mx);
-    s = velox_block_sum(s, scratch);
-    const float inv = 1.0f / s;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) xr[c] = expf(beta * xr[c] - mx) * inv;
-}
-
-// Ids per block: small, so the reads of many rows (host-resident tables over PCIe) overlap.
-constexpr int D2_GA_CHUNK = 16;
-// The shared form reads device rows; a larger chunk keeps its atomics down.
-constexpr int D2_GAS_CHUNK = 64;
-
-// ---- gather_axpy: out[r] += Σ_i p[r][i] table[ids[r][i]] ----
-// Grid (rows, chunks of 256 ids); 256 threads, each owning cols / 256 columns.
-__global__ void d2_gather_axpy_kernel(D2Table t, const float* __restrict__ ids, int ild, const float* __restrict__ p,
-                                      int pld, float* __restrict__ out, int n, int cols, float min_p) {
-    const int r = blockIdx.x, i0 = blockIdx.y * D2_GA_CHUNK, i1 = min(n, i0 + D2_GA_CHUNK);
-    constexpr int MAXC = 16;
-    float acc[MAXC];
-    const int per = cols / blockDim.x;
-#pragma unroll
-    for (int j = 0; j < MAXC; ++j) acc[j] = 0.0f;
-    for (int i = i0; i < i1; ++i) {
-        const int id = d2_bits(ids[static_cast<long long>(r) * ild + i]);
-        const float pi = p[static_cast<long long>(r) * pld + i];
-        if (id < 0 || pi <= min_p) continue;
-        const float w = pi * d2_row_scale(t, id);
-#pragma unroll
-        for (int j = 0; j < MAXC; ++j)
-            if (j < per) acc[j] += w * d2_at(t, id, threadIdx.x + j * blockDim.x);
-    }
-#pragma unroll
-    for (int j = 0; j < MAXC; ++j)
-        if (j < per) atomicAdd(out + static_cast<long long>(r) * cols + threadIdx.x + j * blockDim.x, acc[j]);
-}
-
-// The shared-ids form (every row weighs the same ids): each table row is read once for all rows.
-// Grid (chunks of 256 ids); 256 threads, each owning cols / 256 columns of every row.
-__global__ void d2_gather_axpy_shared_kernel(D2Table t, const float* __restrict__ ids, const float* __restrict__ p,
-                                             int pld, float* __restrict__ out, int rows, int n, int cols,
-                                             float min_p) {
-    constexpr int MAXC = 8, MAXR = 8;
-    const int i0 = blockIdx.x * D2_GAS_CHUNK, i1 = min(n, i0 + D2_GAS_CHUNK);
-    const int per = cols / blockDim.x;
-    float acc[MAXR][MAXC];
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r)
-#pragma unroll
-        for (int j = 0; j < MAXC; ++j) acc[r][j] = 0.0f;
-    for (int i = i0; i < i1; ++i) {
-        const int id = d2_bits(ids[i]);
-        if (id < 0) continue;
-        float pr[MAXR];
-        bool any = false;
-#pragma unroll
-        for (int r = 0; r < MAXR; ++r) {
-            pr[r] = r < rows ? p[static_cast<long long>(r) * pld + i] : 0.0f;
-            if (pr[r] > min_p) any = true;
-            else pr[r] = 0.0f;
-        }
-        if (!any) continue;
-        const float sc = d2_row_scale(t, id);
-#pragma unroll
-        for (int j = 0; j < MAXC; ++j) {
-            if (j >= per) break;
-            const float v = d2_at(t, id, threadIdx.x + j * blockDim.x) * sc;
-#pragma unroll
-            for (int r = 0; r < MAXR; ++r) acc[r][j] += pr[r] * v;
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r) {
-        if (r >= rows) break;
-#pragma unroll
-        for (int j = 0; j < MAXC; ++j)
-            if (j < per) atomicAdd(out + static_cast<long long>(r) * cols + threadIdx.x + j * blockDim.x, acc[r][j]);
-    }
-}
-
-// ---- spine: the bridge's causal message attention (8 heads x 64, ALiBi) and its gates ----
-// One block of 512 threads per row i. hn: [rows, 1536] (q | gq | ctx); en: [rows, 2560]
-// (k | v | adj | gate_e | steer_e). u_prev may alias u (each thread reads its slot before writing).
-__global__ void d2_spine_kernel(const float* __restrict__ hn, const float* __restrict__ en,
-                                const float* __restrict__ gate_bias, const float* __restrict__ rec_g,
-                                const float* u_prev, float* u, float* __restrict__ u_mod,
-                                float* __restrict__ steer_in) {
-    constexpr int R = 512, HD = 64, HN = 1536, EN = 2560;
-    __shared__ float sc[8][8];
-    const int i = blockIdx.x, tid = threadIdx.x, h = tid / HD;
-    const float q = hn[i * HN + tid];
-    if (tid < 64) sc[tid / 8][tid % 8] = 0.0f;
-    __syncthreads();
-    for (int j = 0; j <= i; ++j) {
-        float part = q * en[j * EN + tid];
-        part = velox_warp_sum(part);
-        if ((tid % VELOX_WARP) == 0) atomicAdd(&sc[h][j], part);
-    }
-    __syncthreads();
-    const float slope = -0.25f * exp2f(static_cast<float>(h) / 7.0f);
-    float mx = -INFINITY;
-    for (int j = 0; j <= i; ++j) mx = fmaxf(mx, sc[h][j] * 0.125f + slope * static_cast<float>(i - j));
-    float l = 0.0f, agg = 0.0f;
-    for (int j = 0; j <= i; ++j) {
-        const float p = expf(sc[h][j] * 0.125f + slope * static_cast<float>(i - j) - mx);
-        l += p;
-        agg += p * en[j * EN + R + tid];
-    }
-    agg /= l;
-    const float gate = d2_sig(hn[i * HN + R + tid] + en[i * EN + 3 * R + tid] + gate_bias[tid]);
-    const float msg = gate * (agg + en[i * EN + 2 * R + tid]);
-    const float ui = rec_g ? rec_g[tid] * u_prev[i * R + tid] + msg : msg;
-    u[i * R + tid] = ui;
-    u_mod[i * R + tid] = ui * (1.0f + tanhf(hn[i * HN + 2 * R + tid]));
-    steer_in[i * 2 * R + tid] = en[i * EN + 4 * R + tid];
-    steer_in[i * 2 * R + R + tid] = ui;
 }
 
 // ---- cand_topk: per row the top 8 of each 1024-wide tile, then the best `k` of those ----
@@ -657,115 +366,6 @@ __global__ void d2_cand_sort_kernel(const float* __restrict__ tv, const float* _
         cand[static_cast<long long>(row) * k + rank] = mine > -INFINITY ? d2_from_bits(ix[c]) : d2_from_bits(-1);
 }
 
-// ---- tail_attn: step `step`'s prefix attention over steps 0..step (16 heads x 128, ALiBi) ----
-// One block of 128 threads per head.
-__global__ void d2_tail_attn_kernel(const float* __restrict__ q, float* __restrict__ kb, float* __restrict__ vb,
-                                    float* __restrict__ out, int step, int heads) {
-    __shared__ float scratch[VELOX_WARP];
-    constexpr int HD = 128;
-    const int h = blockIdx.x, d = threadIdx.x, w = heads * HD;
-    // This step's k and v (q | k | v in q); each thread reads back only what it wrote.
-    kb[step * w + h * HD + d] = q[w + h * HD + d];
-    vb[step * w + h * HD + d] = q[2 * w + h * HD + d];
-    const float qd = q[h * HD + d];
-    float sc[8];
-    const float slope = -0.25f * exp2f(static_cast<float>(h) / 15.0f);
-    float mx = -INFINITY;
-    for (int j = 0; j <= step; ++j) {
-        sc[j] = velox_block_sum(qd * kb[j * w + h * HD + d], scratch) * rsqrtf(static_cast<float>(HD)) +
-                slope * static_cast<float>(step - j);
-        mx = fmaxf(mx, sc[j]);
-    }
-    float l = 0.0f, o = 0.0f;
-    for (int j = 0; j <= step; ++j) {
-        const float p = expf(sc[j] - mx);
-        l += p;
-        o += p * vb[j * w + h * HD + d];
-    }
-    out[h * HD + d] = o / l;
-}
-
-// ---- tail_prep: the tail step's normed inputs from its token in one pass (256 threads) ----
-__global__ void d2_tail_prep_kernel(D2Table emb, D2Table head, const float* __restrict__ meta, int tok,
-                                    const float* __restrict__ e_in, const float* __restrict__ u,
-                                    const float* __restrict__ w_embed, const float* __restrict__ w_lm,
-                                    const float* __restrict__ w_innov, const float* __restrict__ w_spine,
-                                    float* __restrict__ tcat, float* __restrict__ innov, int dim, int spine,
-                                    float eps) {
-    __shared__ float scratch[VELOX_WARP];
-    constexpr int PER = 8, SPER = 4;
-    const int id = d2_bits(meta[tok]);
-    const float es = d2_row_scale(emb, id), hs = d2_row_scale(head, id);
-    float te[PER], tw[PER], td[PER], uu[SPER];
-    float se = 0.0f, sw = 0.0f, sd = 0.0f, su = 0.0f;
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        te[j] = tw[j] = td[j] = 0.0f;
-        if (c < dim) {
-            te[j] = d2_at(emb, id, c) * es;
-            tw[j] = d2_at(head, id, c) * hs;
-            td[j] = te[j] - e_in[c];
-        }
-        se += te[j] * te[j];
-        sw += tw[j] * tw[j];
-        sd += td[j] * td[j];
-    }
-#pragma unroll
-    for (int j = 0; j < SPER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        uu[j] = c < spine ? u[c] : 0.0f;
-        su += uu[j] * uu[j];
-    }
-    const float ie = rsqrtf(velox_block_sum(se, scratch) / static_cast<float>(dim) + eps);
-    const float iw = rsqrtf(velox_block_sum(sw, scratch) / static_cast<float>(dim) + eps);
-    const float id_ = rsqrtf(velox_block_sum(sd, scratch) / static_cast<float>(dim) + eps);
-    const float iu = rsqrtf(velox_block_sum(su, scratch) / static_cast<float>(spine) + eps);
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        if (c < dim) {
-            tcat[dim + c] = te[j] * ie * w_embed[c];
-            tcat[2 * dim + c] = tw[j] * iw * w_lm[c];
-            innov[c] = td[j] * id_ * w_innov[c];
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < SPER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        if (c < spine) innov[dim + c] = uu[j] * iu * w_spine[c];
-    }
-}
-
-// ---- add_rms: acc[r] = (base[r] or acc[r]) + x[r]; out[r] = rms(acc[r]) w (256 threads per row) ----
-__global__ void d2_add_rms_kernel(float* __restrict__ acc, const float* __restrict__ base, int bld, int boff,
-                                  const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
-                                  int old, int ooff, int dim, float eps) {
-    __shared__ float scratch[VELOX_WARP];
-    constexpr int PER = 8;
-    const int r = blockIdx.x;
-    float* ar = acc + static_cast<long long>(r) * dim;
-    const float* src = base ? base + static_cast<long long>(r) * bld + boff : ar;
-    const float* xr = x + static_cast<long long>(r) * dim;
-    float v[PER], ss = 0.0f;
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        v[j] = c < dim ? src[c] + xr[c] : 0.0f;
-        ss += v[j] * v[j];
-    }
-    const float inv = rsqrtf(velox_block_sum(ss, scratch) / static_cast<float>(dim) + eps);
-    float* o = out + static_cast<long long>(r) * old + ooff;
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int c = threadIdx.x + j * blockDim.x;
-        if (c < dim) {
-            ar[c] = v[j];
-            o[c] = v[j] * inv * w[c];
-        }
-    }
-}
-
 // ---- argmax_id: out[ooff] = cand[argmax scores] (ties to the lower index); with poff >= 0 also
 // out[poff] = the pick's softmax probability over scores[..n] (masked -inf scores count 0) ----
 __global__ void d2_argmax_id_kernel(const float* __restrict__ scores, const float* __restrict__ cand, int n,
@@ -825,6 +425,271 @@ __global__ void d2_argmax_id_kernel(const float* __restrict__ scores, const floa
     }
 }
 
+// ---- fused passes: one block of 256 threads per row, D2_PER columns a thread ----
+constexpr int D2_PER = 8;
+
+// out[c] = v rsqrt(mean(v^2) + eps) w[c] for the row's columns `v`.
+__device__ __forceinline__ void d2_norm_row(const float (&v)[D2_PER], const float* w, float* o, int dim, float eps,
+                                            float* scratch) {
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) ss += v[j] * v[j];
+    const float inv = rsqrtf(velox_block_sum(ss, scratch) / static_cast<float>(dim) + eps);
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        if (c < dim) o[c] = v[j] * inv * w[c];
+    }
+}
+
+// h += conv2(x (+ a0) (+ a1)) (+ hadd), out = rms(h) w, and for the first `n2` rows out2 = rms(h) w2.
+__global__ void d2_conv_residual_kernel(const float* __restrict__ x, const float* __restrict__ a0,
+                                        const float* __restrict__ a1, const float* __restrict__ k, int kld, int off0,
+                                        int off1, const float* __restrict__ base, int b0, int b1,
+                                        float* __restrict__ h, const float* __restrict__ hadd,
+                                        const float* __restrict__ w, float* __restrict__ out,
+                                        const float* __restrict__ w2, float* __restrict__ out2, int n2, int dim,
+                                        float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const int s = blockIdx.x;
+    const float* kr = k + static_cast<long long>(s) * kld;
+    float* hr = h + static_cast<long long>(s) * dim;
+    auto val = [&](int r, int c) -> float {
+        const long long at = static_cast<long long>(r) * dim + c;
+        float y = x[at];
+        if (a0) y += a0[at];
+        if (a1) y += a1[at];
+        return y;
+    };
+    float v[D2_PER], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x, g = c / 16;
+        v[j] = 0.0f;
+        if (c >= dim) continue;
+        float y = (base[b0 + c] + kr[off0 + g]) * val(s, c);
+        if (s > 0) y += (base[b1 + c] + kr[off1 + g]) * val(s - 1, c);
+        if (hadd) y += hadd[c];
+        v[j] = hr[c] + y;
+        hr[c] = v[j];
+        ss += v[j] * v[j];
+    }
+    const float inv = rsqrtf(velox_block_sum(ss, scratch) / static_cast<float>(dim) + eps);
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        if (c >= dim) continue;
+        out[static_cast<long long>(s) * dim + c] = v[j] * inv * w[c];
+        if (s < n2) out2[static_cast<long long>(s) * dim + c] = v[j] * inv * w2[c];
+    }
+}
+
+// h += rms(h) scale delta, out = rms(h) w.
+__global__ void d2_write_norm_kernel(float* __restrict__ h, const float* __restrict__ delta, float scale,
+                                     const float* __restrict__ w, float* __restrict__ out, int dim, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    float* hr = h + static_cast<long long>(blockIdx.x) * dim;
+    const float* dr = delta + static_cast<long long>(blockIdx.x) * dim;
+    float v[D2_PER], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        v[j] = c < dim ? hr[c] : 0.0f;
+        ss += v[j] * v[j];
+    }
+    const float rms = sqrtf(fmaxf(velox_block_sum(ss, scratch) / static_cast<float>(dim), 1e-30f));
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        if (c >= dim) continue;
+        v[j] += rms * scale * dr[c];
+        hr[c] = v[j];
+    }
+    d2_norm_row(v, w, out + static_cast<long long>(blockIdx.x) * dim, dim, eps, scratch);
+}
+
+// The bridge's soft tokens: one block of 256 threads per output row. Row 0 is `first`; row r is
+// Σ p_i table[i] over the 16 best of logits row r - 1, p = softmax(beta logits) over those.
+__global__ void d2_soft_tokens_kernel(const float* __restrict__ logits, int n, float beta,
+                                      const unsigned short* __restrict__ table, const float* __restrict__ first,
+                                      const float* __restrict__ w, float* __restrict__ out, int dim, float eps) {
+    constexpr int M = 16, WARPS = 8;
+    __shared__ float wv[WARPS * M];
+    __shared__ int wi[WARPS * M];
+    __shared__ float p[M];
+    __shared__ int id[M];
+    __shared__ float scratch[VELOX_WARP];
+    const int r = blockIdx.x, warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
+    float v[D2_PER];
+    if (r == 0) {
+#pragma unroll
+        for (int j = 0; j < D2_PER; ++j) {
+            const int c = threadIdx.x + j * blockDim.x;
+            v[j] = c < dim ? first[c] : 0.0f;
+        }
+        d2_norm_row(v, w, out, dim, eps, scratch);
+        return;
+    }
+    const float* lr = logits + static_cast<long long>(r - 1) * n;
+    // The k-th pick of a warp is its best value after the (k - 1)-th in (value, index) order, so
+    // nothing has to be marked as taken.
+    float pv = INFINITY;
+    int pi = -1;
+    for (int m = 0; m < M; ++m) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int c = threadIdx.x; c < n; c += blockDim.x) {
+            const float x = lr[c];
+            if (d2_before(pv, pi, x, c) && d2_before(x, c, bv, bi)) bv = x, bi = c;
+        }
+        d2_warp_best(bv, bi);
+        pv = bv;
+        pi = bi;
+        if (lane == 0) wv[warp * M + m] = bv, wi[warp * M + m] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float qv = INFINITY, top = 0.0f, sum = 0.0f;
+        int qi = -1;
+        for (int m = 0; m < M; ++m) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int c = lane; c < WARPS * M; c += VELOX_WARP)
+                if (d2_before(qv, qi, wv[c], wi[c]) && d2_before(wv[c], wi[c], bv, bi)) bv = wv[c], bi = wi[c];
+            d2_warp_best(bv, bi);
+            qv = bv;
+            qi = bi;
+            if (m == 0) top = bv;
+            const float e = bi < n ? expf(beta * (bv - top)) : 0.0f;
+            sum += e;
+            if (lane == 0) p[m] = e, id[m] = bi < n ? bi : 0;
+        }
+        __syncwarp();
+        if (lane < M) p[lane] /= sum;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) v[j] = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        const unsigned short* t = table + static_cast<long long>(id[m]) * dim;
+        const float pm = p[m];
+#pragma unroll
+        for (int j = 0; j < D2_PER; ++j) {
+            const int c = threadIdx.x + j * blockDim.x;
+            if (c < dim) v[j] += pm * __uint_as_float(static_cast<unsigned>(t[c]) << 16);
+        }
+    }
+    d2_norm_row(v, w, out + static_cast<long long>(r) * dim, dim, eps, scratch);
+}
+
+// The bridge's causal attention (8 heads x 64, ALiBi): one block of 512 threads per row i.
+// q: [rows, 512]; kv: [rows, 1024] (k | v).
+__global__ void d2_spine_kernel(const float* __restrict__ q, const float* __restrict__ kv, float* __restrict__ u) {
+    constexpr int R = 512, HD = 64;
+    __shared__ float part[R / VELOX_WARP][8];
+    const int i = blockIdx.x, tid = threadIdx.x, h = tid / HD, warp = tid / VELOX_WARP;
+    const float qi = q[i * R + tid];
+    for (int j = 0; j <= i; ++j) {
+        const float x = velox_warp_sum(qi * kv[j * 2 * R + tid]);
+        if (tid % VELOX_WARP == 0) part[warp][j] = x;
+    }
+    __syncthreads();
+    const float slope = -0.25f * exp2f(static_cast<float>(h) / 7.0f);
+    float sc[8], mx = -INFINITY;
+    for (int j = 0; j <= i; ++j) {
+        sc[j] = (part[2 * h][j] + part[2 * h + 1][j]) * 0.125f + slope * static_cast<float>(i - j);
+        mx = fmaxf(mx, sc[j]);
+    }
+    float l = 0.0f, agg = 0.0f;
+    for (int j = 0; j <= i; ++j) {
+        const float e = expf(sc[j] - mx);
+        l += e;
+        agg += e * kv[j * 2 * R + R + tid];
+    }
+    u[i * R + tid] = agg / l;
+}
+
+// out = [rms(hn) w_h, rms(embed[meta[tok]]) w_embed].
+__global__ void d2_tail_prep_kernel(D2Table emb, const float* __restrict__ meta, int tok,
+                                    const float* __restrict__ hn, const float* __restrict__ w_h,
+                                    const float* __restrict__ w_embed, float* __restrict__ out, int dim, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const int id = d2_bits(meta[tok]);
+    const float es = d2_row_scale(emb, id);
+    float a[D2_PER], e[D2_PER];
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        a[j] = c < dim ? hn[c] : 0.0f;
+        e[j] = c < dim ? d2_at(emb, id, c) * es : 0.0f;
+    }
+    d2_norm_row(a, w_h, out, dim, eps, scratch);
+    __syncthreads();
+    d2_norm_row(e, w_embed, out + dim, dim, eps, scratch);
+}
+
+struct D2Rows5 {
+    float* p[5];
+};
+
+__global__ void d2_context_rows_kernel(const float* __restrict__ taps, const float* __restrict__ probs,
+                                       const float* __restrict__ base, const float* __restrict__ w, D2Rows5 out,
+                                       int in_rows, int dim, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const int l = blockIdx.x;
+    float v[D2_PER];
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        v[j] = 0.0f;
+        if (c >= dim) continue;
+        v[j] = base[c];
+        for (int t = 0; t < in_rows; ++t) v[j] += probs[l * in_rows + t] * taps[static_cast<long long>(t) * dim + c];
+    }
+    d2_norm_row(v, w, out.p[l], dim, eps, scratch);
+}
+
+__global__ void d2_entry_rows_kernel(const float* __restrict__ e, const float* __restrict__ delta,
+                                     const float* __restrict__ embed, const float* __restrict__ tail, int tld,
+                                     const float* __restrict__ add, const float* __restrict__ w,
+                                     float* __restrict__ h, float* __restrict__ out, int dim, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const int r = blockIdx.x;
+    const long long j0 = r - 1;
+    float v[D2_PER], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        v[j] = c < dim ? e[c] : 0.0f;
+        ss += v[j] * v[j];
+    }
+    const float rms = sqrtf(fmaxf(velox_block_sum(ss, scratch) / static_cast<float>(dim), 1e-6f));
+    __syncthreads();
+    float* hr = h + static_cast<long long>(r) * dim;
+#pragma unroll
+    for (int j = 0; j < D2_PER; ++j) {
+        const int c = threadIdx.x + j * blockDim.x;
+        if (c >= dim) continue;
+        v[j] = r == 0 ? v[j] + delta[c] : rms * (embed[j0 * dim + c] + tail[j0 * tld + j0 * dim + c]);
+        v[j] += add[c];
+        hr[c] = v[j];
+    }
+    d2_norm_row(v, w, out + static_cast<long long>(r) * dim, dim, eps, scratch);
+}
+
+// One block of `hd` threads per (row, head).
+__global__ void d2_head_gate_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                    const float* __restrict__ gate, int gld, int goff, float* __restrict__ out,
+                                    int heads, int hd, float eps) {
+    __shared__ float scratch[VELOX_WARP];
+    const int row = blockIdx.x / heads, head = blockIdx.x % heads, d = threadIdx.x;
+    const long long at = (static_cast<long long>(row) * heads + head) * hd + d;
+    const float v = x[at];
+    const float inv = rsqrtf(velox_block_sum(v * v, scratch) / static_cast<float>(hd) + eps);
+    out[at] = v * inv * w[d] / (1.0f + expf(-gate[static_cast<long long>(row) * gld + goff + head * hd + d]));
+}
+
 }  // namespace
 
 VELOX_API int velox_dspine2_conv2(const float* x, int xld, const float* k, int kld, int off0, int off1,
@@ -850,11 +715,11 @@ VELOX_API int velox_dspine2_build_sel(const float* sel, int sel_len, const float
 
 VELOX_API int velox_dspine2_qsa_combine(const float* q, const float* kn, const float* v, int vld, const float* graw,
                                         int gld, int goff, int gstride, const float* o_pre, const float* lse_pre,
-                                        const float* sink, float* ao, float* stats, int rows, int heads, int kv_heads,
-                                        int hd, float scale) {
+                                        const float* sink, float* ao, int rows, int heads, int kv_heads, int hd,
+                                        float scale) {
     if (rows > 8 || hd % VELOX_WARP || hd > 1024) return VELOX_ERR_UNSUPPORTED;
     d2_qsa_combine_kernel<<<rows * heads, hd>>>(q, kn, v, vld, graw, gld, goff, gstride, o_pre, lse_pre, sink, ao,
-                                                stats, heads, kv_heads, hd, scale);
+                                                heads, kv_heads, hd, scale);
     return velox_launch_status();
 }
 
@@ -876,40 +741,9 @@ VELOX_API int velox_dspine2_gdn_read(const float* state, const float* q, const f
     return velox_launch_status();
 }
 
-VELOX_API int velox_dspine2_ew(int mode, float* x, const float* y, const float* z, const float* bias, float* out,
-                               float alpha, long long n, int cols, int off) {
-    d2_ew_kernel<<<velox_grid_1d(n, 256), 256>>>(mode, x, y, z, bias, out, alpha, n, cols, off);
-    return velox_launch_status();
-}
-
 VELOX_API int velox_dspine2_rms_rows(const float* x, int xld, int xoff, const float* w, float* out, int old, int ooff,
                                      int rows, int dim, float eps) {
     d2_rms_rows_kernel<<<rows, 256>>>(x, xld, xoff, w, out, old, ooff, dim, eps);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_rms_write(float* h, const float* delta, float scale, const float* add, int rows,
-                                      int cols) {
-    d2_rms_write_kernel<<<rows, 256>>>(h, delta, scale, add, cols);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_slot_init(const float* e, const float* embed, const float* tail, int tld, float* h,
-                                      int slots, int cols) {
-    d2_slot_init_kernel<<<slots, 256>>>(e, embed, tail, tld, h, cols);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_mix_rows(const float* taps, const float* probs, const float* base, float* out,
-                                     int out_rows, int in_rows, int cols) {
-    d2_mix_rows_kernel<<<velox_grid_1d(static_cast<long long>(out_rows) * cols, 256), 256>>>(taps, probs, base, out,
-                                                                                           out_rows, in_rows, cols);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_top2(const float* logits, int rows, int clusters, const float* table, int cap, float* out,
-                                 int old, int ooff) {
-    d2_top2_kernel<<<rows, 1024>>>(logits, clusters, table, cap, out, old, ooff);
     return velox_launch_status();
 }
 
@@ -918,43 +752,9 @@ VELOX_API int velox_dspine2_gather_dot(const unsigned char* table, int format, i
                                        int ooff, int rows, int n, float masked) {
     if (format == 2 && k % 4) return VELOX_ERR_UNSUPPORTED;
     const D2Table t{table, format, k, scale_off};
-    if (ild == 0) {
-        if (rows > 8 || (format == 2 && xld % 4)) return VELOX_ERR_UNSUPPORTED;
-        const long long sthreads = static_cast<long long>(n) * VELOX_WARP;
-        d2_gather_dot_shared_kernel<<<static_cast<unsigned>((sthreads + 255) / 256), 256>>>(t, ids, x, xld, out, old,
-                                                                                         ooff, rows, n, masked);
-        return velox_launch_status();
-    }
     const long long threads = static_cast<long long>(rows) * n * VELOX_WARP;
     d2_gather_dot_kernel<<<static_cast<unsigned>((threads + 255) / 256), 256>>>(t, ids, ild, x, xld, out, old, ooff,
                                                                                rows, n, masked);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_softmax(float* x, int rows, int cols, float beta) {
-    d2_softmax_kernel<<<rows, 1024>>>(x, cols, beta);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_gather_axpy(const unsigned char* table, int format, int k, long long scale_off,
-                                        const float* ids, int ild, const float* p, int pld, float* out, int rows,
-                                        int n, float min_p) {
-    if (k % 256 || k / 256 > 16) return VELOX_ERR_UNSUPPORTED;
-    const D2Table t{table, format, k, scale_off};
-    if (ild == 0) {
-        if (rows > 8 || k / 256 > 8) return VELOX_ERR_UNSUPPORTED;
-        d2_gather_axpy_shared_kernel<<<(n + D2_GAS_CHUNK - 1) / D2_GAS_CHUNK, 256>>>(t, ids, p, pld, out, rows, n, k, min_p);
-        return velox_launch_status();
-    }
-    const dim3 grid(rows, (n + D2_GA_CHUNK - 1) / D2_GA_CHUNK);
-    d2_gather_axpy_kernel<<<grid, 256>>>(t, ids, ild, p, pld, out, n, k, min_p);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_spine(const float* hn, const float* en, const float* gate_bias, const float* rec_g,
-                                  const float* u_prev, float* u, float* u_mod, float* steer_in, int rows) {
-    if (rows > 8) return VELOX_ERR_UNSUPPORTED;
-    d2_spine_kernel<<<rows, 512>>>(hn, en, gate_bias, rec_g, u_prev, u, u_mod, steer_in);
     return velox_launch_status();
 }
 
@@ -968,33 +768,70 @@ VELOX_API int velox_dspine2_cand_topk(const float* logits, int rows, int vocab, 
     return velox_launch_status();
 }
 
-VELOX_API int velox_dspine2_tail_attn(const float* q, float* kb, float* vb, float* out, int step,
-                                      int heads) {
-    if (step > 7) return VELOX_ERR_UNSUPPORTED;
-    d2_tail_attn_kernel<<<heads, 128>>>(q, kb, vb, out, step, heads);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_tail_prep(const unsigned char* emb, int efmt, long long escale,
-                                      const unsigned char* head, int hfmt, long long hscale, const float* meta,
-                                      int tok, const float* e_in, const float* u, const float* w_embed,
-                                      const float* w_lm, const float* w_innov, const float* w_spine, float* tcat,
-                                      float* innov, int dim, int spine, float eps) {
-    if (dim > 8 * 256 || spine > 4 * 256) return VELOX_ERR_UNSUPPORTED;
-    const D2Table e{emb, efmt, dim, escale}, h{head, hfmt, dim, hscale};
-    d2_tail_prep_kernel<<<1, 256>>>(e, h, meta, tok, e_in, u, w_embed, w_lm, w_innov, w_spine, tcat, innov, dim,
-                                    spine, eps);
-    return velox_launch_status();
-}
-
-VELOX_API int velox_dspine2_add_rms(float* acc, const float* base, int bld, int boff, const float* x, const float* w,
-                                    float* out, int old, int ooff, int rows, int dim, float eps) {
-    if (dim > 8 * 256) return VELOX_ERR_UNSUPPORTED;
-    d2_add_rms_kernel<<<rows, 256>>>(acc, base, bld, boff, x, w, out, old, ooff, dim, eps);
-    return velox_launch_status();
-}
-
 VELOX_API int velox_dspine2_argmax_id(const float* scores, const float* cand, int n, float* out, int ooff, int poff) {
     d2_argmax_id_kernel<<<1, 1024>>>(scores, cand, n, out, ooff, poff);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_context_rows(const float* taps, const float* probs, const float* base, const float* w,
+                                         float* const* out, int in_rows, int dim, float eps) {
+    if (dim > D2_PER * 256) return VELOX_ERR_UNSUPPORTED;
+    D2Rows5 o;
+    for (int l = 0; l < 5; ++l) o.p[l] = out[l];
+    d2_context_rows_kernel<<<5, 256>>>(taps, probs, base, w, o, in_rows, dim, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_entry_rows(const float* e, const float* delta, const float* embed, const float* tail,
+                                       int tld, const float* add, const float* w, float* h, float* out, int slots,
+                                       int dim, float eps) {
+    if (dim > D2_PER * 256) return VELOX_ERR_UNSUPPORTED;
+    d2_entry_rows_kernel<<<slots + 1, 256>>>(e, delta, embed, tail, tld, add, w, h, out, dim, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_head_gate(const float* x, const float* w, const float* gate, int gld, int goff,
+                                      float* out, int rows, int heads, int hd, float eps) {
+    if (hd > 1024 || hd % VELOX_WARP) return VELOX_ERR_UNSUPPORTED;
+    d2_head_gate_kernel<<<rows * heads, hd>>>(x, w, gate, gld, goff, out, heads, hd, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_conv_residual(const float* x, const float* a0, const float* a1, const float* k, int kld,
+                                          int off0, int off1, const float* base, int b0, int b1, float* h,
+                                          const float* hadd, const float* w, float* out, const float* w2, float* out2,
+                                          int rows2, int rows, int dim, float eps) {
+    if (dim > D2_PER * 256) return VELOX_ERR_UNSUPPORTED;
+    d2_conv_residual_kernel<<<rows, 256>>>(x, a0, a1, k, kld, off0, off1, base, b0, b1, h, hadd, w, out, w2, out2,
+                                           rows2, dim, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_soft_tokens(const float* logits, int n, float beta, const float* table, const float* first,
+                                        const float* w, float* out, int rows, int dim, float eps) {
+    if (dim > D2_PER * 256 || n < 16) return VELOX_ERR_UNSUPPORTED;
+    d2_soft_tokens_kernel<<<rows, 256>>>(logits, n, beta, reinterpret_cast<const unsigned short*>(table), first, w,
+                                         out, dim, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_spine(const float* q, const float* kv, float* u, int rows) {
+    if (rows > 8) return VELOX_ERR_UNSUPPORTED;
+    d2_spine_kernel<<<rows, 512>>>(q, kv, u);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_write_norm(float* h, const float* delta, float scale, const float* w, float* out, int rows,
+                                       int dim, float eps) {
+    if (dim > D2_PER * 256) return VELOX_ERR_UNSUPPORTED;
+    d2_write_norm_kernel<<<rows, 256>>>(h, delta, scale, w, out, dim, eps);
+    return velox_launch_status();
+}
+
+VELOX_API int velox_dspine2_tail_prep(const unsigned char* emb, int efmt, long long escale, const float* meta, int tok,
+                                      const float* hn, const float* w_h, const float* w_embed, float* out, int dim,
+                                      float eps) {
+    if (dim > D2_PER * 256) return VELOX_ERR_UNSUPPORTED;
+    d2_tail_prep_kernel<<<1, 256>>>(D2Table{emb, efmt, dim, escale}, meta, tok, hn, w_h, w_embed, out, dim, eps);
     return velox_launch_status();
 }

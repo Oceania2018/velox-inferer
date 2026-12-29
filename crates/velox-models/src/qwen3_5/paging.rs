@@ -753,7 +753,10 @@ impl<B: Backend> Session<B> {
                 continue;
             }
             let start = i * chunk;
-            let end = (((i + 1) * chunk).div_ceil(row) * row).min(b.len(&self.kv[0].0));
+            // Without a next index that row was never written, and its tail is not mapped.
+            let next = pg.sets.get(i + 1).is_some_and(|x| x.as_ref().is_some_and(|x| !x.index_only));
+            let end = if next { ((i + 1) * chunk).div_ceil(row) * row } else { (i + 1) * chunk };
+            let end = end.min(b.len(&self.kv[0].0));
             for (l, (k, v)) in self.kv[..attn].iter().enumerate() {
                 let (fk, fv) = &mut st.far[l];
                 b.copy(k, start, fk, start, end - start)?;

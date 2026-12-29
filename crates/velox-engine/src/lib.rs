@@ -3156,7 +3156,7 @@ impl<B: Backend> Core<B> {
                     }
                     // The last commit left the taps of its last row: the drafter can step.
                     for _ in 0..2 {
-                        if d.model.launch(b, model, &lane.session, &mut d.ws, 0)? {
+                        if d.model.launch(b, model, &lane.session, &mut d.ws, 0, 0.0)? {
                             d.model.read(b, &d.ws)?;
                         }
                     }
@@ -4796,7 +4796,8 @@ impl<B: Backend> Core<B> {
         lane: &mut Lane<B>,
         a: &Active<B>,
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(u32, f32)>>>, bool), ApiError> {
-        let start = self.dspine2_start(lane, a).map_err(core)?;
+        let start = self.dspine2_start(lane, a, self.cfg.draft_tau)
+            .map_err(core)?;
         self.dspine2_finish(lane, a, start, false)
     }
 
@@ -4806,6 +4807,7 @@ impl<B: Backend> Core<B> {
         &self,
         lane: &mut Lane<B>,
         a: &Active<B>,
+        stop: f32,
     ) -> velox_core::Result<Option<Vec<u32>>> {
         let limit = self.fe.public_vocab;
         let Lane {
@@ -4829,7 +4831,7 @@ impl<B: Backend> Core<B> {
         if copied.is_none() {
             d.launched = d
                 .model
-                .launch(&self.b, &self.model, session, &mut d.ws, a.c)?;
+                .launch(&self.b, &self.model, session, &mut d.ws, a.c, stop)?;
         }
         Ok(copied)
     }
@@ -4955,6 +4957,9 @@ impl<B: Backend> Core<B> {
     ) -> Result<(), ApiError> {
         let Lanes { ws, lanes, .. } = st;
         let t0 = std::time::Instant::now();
+        // Several lanes' windows are cut to two widths (`dspine2_finish`), which may keep drafts
+        // past the threshold: the walk has to make them all.
+        let stop = if idx.len() > 1 { 0.0 } else { self.cfg.draft_tau };
         // The lanes' draft steps are independent: queued as one group, they run at once.
         let mut starts = Vec::with_capacity(idx.len());
         self.b
@@ -4962,7 +4967,7 @@ impl<B: Backend> Core<B> {
                 starts.clear();
                 for &i in idx {
                     let a = &active[i];
-                    starts.push(self.dspine2_start(&mut lanes[a.lane], a)?);
+                    starts.push(self.dspine2_start(&mut lanes[a.lane], a, stop)?);
                 }
                 Ok(())
             })
