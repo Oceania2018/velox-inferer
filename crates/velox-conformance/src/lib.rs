@@ -1390,7 +1390,13 @@ impl<B: Backend> Suite<'_, B> {
             format!("{}+{}", fmt.name(), up_fmt.name())
         };
         let name = format!("linear_swiglu {fmts} [{width}x2,{k}] from {begin} m={m}{layout}{tag}");
-        if permitted(act, policy) {
+        if matches!(act, ActQuant::Exact | ActQuant::Bf16) {
+            // Relative L2, as `moe_experts` is judged: an element of a large product that cancels
+            // to about 0 differs by f32 rounding of the terms it sums. One wrong element of the
+            // largest case is still about 1e-3.
+            let rel = qwen4::rel_l2(&got, &g) as f32;
+            self.record(name + ", relative L2", Some(Op::LinearSwiglu), &[rel], &[0.0], 1e-5);
+        } else if permitted(act, policy) {
             self.record(name, Some(Op::LinearSwiglu), &got, &g, 2e-4);
         } else {
             let name = name + " (rounding not permitted)";
@@ -2285,20 +2291,27 @@ impl<B: Backend> Suite<'_, B> {
                 len: n,
             })
             .collect();
-        let mut refs: Vec<&mut B::Buffer> = dsts.iter_mut().collect();
-        self.b.copy_batch(&mut refs, &ops)?;
-        let (mut got, mut all) = (Vec::new(), Vec::new());
-        for (d, w) in dsts.iter().zip(&want) {
-            got.extend(fetch(self.b, d, w.len())?);
-            all.extend_from_slice(w);
+        for fixed in [false, true] {
+            // The second round starts from the destinations' first contents again.
+            for (d, v) in dsts.iter_mut().zip(&init) {
+                let up = self.b.upload(v)?;
+                self.b.copy(&up, 0, d, 0, v.len())?;
+            }
+            let mut refs: Vec<&mut B::Buffer> = dsts.iter_mut().collect();
+            let name = if fixed {
+                self.b.copy_batch_fixed(&mut refs, &ops)?;
+                "copy_batch_fixed 5 copies, 3 destinations"
+            } else {
+                self.b.copy_batch(&mut refs, &ops)?;
+                "copy_batch 5 copies, 3 destinations"
+            };
+            let (mut got, mut all) = (Vec::new(), Vec::new());
+            for (d, w) in dsts.iter().zip(&want) {
+                got.extend(fetch(self.b, d, w.len())?);
+                all.extend_from_slice(w);
+            }
+            self.record(name.into(), Some(Op::CopyBatch), &got, &all, 0.0);
         }
-        self.record(
-            "copy_batch 5 copies, 3 destinations".into(),
-            Some(Op::CopyBatch),
-            &got,
-            &all,
-            0.0,
-        );
         Ok(())
     }
 
@@ -3048,6 +3061,102 @@ impl<B: Backend> Suite<'_, B> {
         want_y.extend_from_slice(&c0);
         let name = format!("conv1d_silu_from c={channels} w={width} ({tokens} tokens) + states");
         self.record(name, Some(Op::Conv1dSilu), &got, &want_y, 1e-5);
+        Ok(())
+    }
+
+    /// `conv1d_silu_sessions` / `gated_delta_net_sessions`: a window of `tokens[i]` rows of each of
+    /// several sequences, back to back, each from states of its own, which must stay as they were.
+    fn gdn_sessions(&mut self, k_heads: usize, v_heads: usize, dk: usize, tokens: &[usize]) -> Result<()> {
+        let rows: usize = tokens.iter().sum();
+        let gs = GdnShape {
+            tokens: rows,
+            k_heads,
+            v_heads,
+            k_dim: dk,
+            v_dim: dk,
+            row0: 0,
+        };
+        let (channels, width) = (gs.qkv_width(), 4);
+        let cs = ConvShape {
+            tokens: rows,
+            channels,
+            width,
+            row0: 0,
+        };
+        let (state_len, out_len) = (v_heads * dk * dk, rows * v_heads * dk);
+        let x = self.rng.vec(rows * channels, 1.0);
+        let ab = self.rng.vec(rows * 2 * v_heads, 2.0);
+        let (a_log, dt_bias) = (self.rng.vec(v_heads, 1.0), self.rng.vec(v_heads, 1.0));
+        let w = self.rng.vec(width * channels, 0.5);
+        let conv: Vec<Vec<f32>> = tokens.iter().map(|_| self.rng.vec((width - 1) * channels, 1.0)).collect();
+        let ssm: Vec<Vec<f32>> = tokens.iter().map(|_| self.rng.vec(state_len, 0.1)).collect();
+        fn windows<'a, T>(states: &'a [T], tokens: &[usize]) -> Vec<velox_core::SessionWindow<'a, T>> {
+            let mut row0 = 0;
+            let each = states.iter().zip(tokens).map(|(state, &tokens)| {
+                row0 += tokens;
+                velox_core::SessionWindow { state, row0: row0 - tokens, tokens }
+            });
+            each.collect()
+        }
+        let (mut want_y, mut want_o) = (vec![0.0; rows * channels], vec![0.0; out_len]);
+        let (mut c1, mut s1) = (vec![0.0; (width - 1) * channels], vec![0.0; state_len]);
+        CpuBackend.conv1d_silu_sessions(&x, &w, &windows(&conv, tokens), &mut c1, &mut want_y, cs)?;
+        CpuBackend.gated_delta_net_sessions(&x, &ab, &a_log, &dt_bias, &windows(&ssm, tokens), &mut s1, &mut want_o, gs)?;
+        let up = |v: &Vec<f32>| self.b.upload(v);
+        let (xd, abd, ad, dd, wd) = (up(&x)?, up(&ab)?, up(&a_log)?, up(&dt_bias)?, up(&w)?);
+        let conv_d = conv.iter().map(up).collect::<Result<Vec<_>>>()?;
+        let ssm_d = ssm.iter().map(up).collect::<Result<Vec<_>>>()?;
+        let (mut yd, mut od) = (self.b.alloc(rows * channels)?, self.b.alloc(out_len)?);
+        let (mut cs_d, mut ss_d) = (self.b.alloc(c1.len())?, self.b.alloc(state_len)?);
+        self.b.conv1d_silu_sessions(&xd, &wd, &windows(&conv_d, tokens), &mut cs_d, &mut yd, cs)?;
+        self.b
+            .gated_delta_net_sessions(&xd, &abd, &ad, &dd, &windows(&ssm_d, tokens), &mut ss_d, &mut od, gs)?;
+        let (mut got_y, mut got_o) = (fetch(self.b, &yd, rows * channels)?, fetch(self.b, &od, out_len)?);
+        for i in 0..tokens.len() {
+            got_y.extend(fetch(self.b, &conv_d[i], conv[i].len())?);
+            want_y.extend_from_slice(&conv[i]);
+            got_o.extend(fetch(self.b, &ssm_d[i], state_len)?);
+            want_o.extend_from_slice(&ssm[i]);
+        }
+        let name = format!("conv1d_silu_sessions c={channels} w={width} tokens {tokens:?} + states");
+        self.record(name, Some(Op::Conv1dSilu), &got_y, &want_y, 1e-5);
+        let name = format!("gated_delta_net_sessions heads {k_heads}/{v_heads} d {dk} tokens {tokens:?} + states");
+        self.record(name, Some(Op::GatedDeltaNet), &got_o, &want_o, 1e-4);
+        Ok(())
+    }
+
+    /// `graph_branches` in an eager, a recorded and a replayed step: each branch starts from what
+    /// came before all of them, and what follows sees all of them done.
+    fn graph_branches(&mut self) -> Result<()> {
+        const N: usize = 4096;
+        let b = self.b;
+        let key = velox_core::GRAPH_STATIC | 0x53 << 8;
+        let (mut x, mut t, mut out) = (b.alloc(N)?, b.alloc(N)?, b.alloc(4 * N)?);
+        let mut u: Vec<B::Buffer> = (0..3).map(|_| b.alloc(N)).collect::<Result<_>>()?;
+        let mut v: Vec<B::Buffer> = (0..3).map(|_| b.alloc(N)).collect::<Result<_>>()?;
+        let mut want = Vec::new();
+        for _ in 0..3 {
+            let input = self.rng.vec(N, 1.0);
+            b.write_at(&mut x, 0, &input)?;
+            b.graph(key, &mut || {
+                b.copy(&x, 0, &mut t, 0, N)?;
+                b.graph_branches(3, &mut |i| {
+                    // Halves swapped i times.
+                    b.copy(&t, 0, &mut u[i], 0, N)?;
+                    let at = if i == 1 { N / 2 } else { 0 };
+                    b.copy(&u[i], 0, &mut v[i], at, N / 2)?;
+                    b.copy(&u[i], N / 2, &mut v[i], N / 2 - at, N / 2)
+                })?;
+                for (i, v) in v.iter().enumerate() {
+                    b.copy(v, 0, &mut out, i * N, N)?;
+                }
+                b.copy(&v[1], 0, &mut out, 3 * N, N)
+            })?;
+            let swapped = [&input[N / 2..], &input[..N / 2]].concat();
+            want = [&input[..], &swapped, &input, &swapped].concat();
+        }
+        let got = fetch(b, &out, 4 * N)?;
+        self.record("graph replay of 3 branches".into(), Some(Op::CopyBatch), &got, &want, 0.0);
         Ok(())
     }
 
@@ -6231,6 +6340,41 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
                 s.moe_experts_shared(gate, down, 41, 512, 2048, 512, rows, 8, a8, a8)?;
             }
         }
+    }
+    // Several sequences' verify windows in one Qwen4 pass (17..=32 rows): the recurrences from a
+    // state each, the grouped and single projections, the NVFP4 experts with the shared one, the
+    // hyper-connections; and a recorded step's parallel branches.
+    {
+        use WeightFormat::{Bf16, Fp8RowBf16 as F8, Nvfp4};
+        s.gdn_sessions(16, 48, 128, &[8, 8, 8, 8])?;
+        s.gdn_sessions(16, 48, 128, &[3, 8, 1])?;
+        s.gdn_sessions(2, 6, 64, &[5, 2])?;
+        s.graph_branches()?;
+        let attn: &[&[(WeightFormat, usize, usize, usize)]] = &[
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 4096, 0, 4096)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 512, 0, 512)],
+            &[(F8, 128, 0, 128)],
+            &[(F8, 512, 0, 512)],
+        ];
+        let gdn: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 8192, 0, 8192)], &[(F8, 4096, 0, 4096)], &[(Bf16, 64, 0, 64)]];
+        let ragged: &[&[(WeightFormat, usize, usize, usize)]] =
+            &[&[(F8, 300, 0, 40), (F8, 300, 40, 130), (F8, 300, 170, 130)], &[(F8, 77, 5, 60)]];
+        for m in [17, 24, 32] {
+            s.linears(attn, 2048, m, ActPolicy::AllowA8, false)?;
+            s.linears(gdn, 2048, m, ActPolicy::A16Only, false)?;
+            s.linears(ragged, 1024, m, ActPolicy::AllowA8, false)?;
+            s.linear(Bf16, 257, 2048, 0, 257, m)?;
+            s.linear_swiglu(F8, 2048, 512, 0, m, false, false)?;
+            s.hc_premix_case(m)?;
+        }
+        let (x, h) = (ActPolicy::AllowA4 { divisor: 3.25 }, ActPolicy::AllowA4 { divisor: 0.75 });
+        for rows in [2, 8, 16, 17, 24, 32] {
+            s.moe_experts_shared(Nvfp4, Nvfp4, 41, 512, 2048, 512, rows, 8, x, h)?;
+        }
+        s.moe_experts(Nvfp4, Nvfp4, 41, 512, 2048, 32, 8, x, h)?;
     }
     // Its own seed: the synthetic model must not change when cases are added before it.
     let stack = qwen4::qwen4_stack(b, &mut velox_core::rng::Rng::new(0x5157_4e34))?;

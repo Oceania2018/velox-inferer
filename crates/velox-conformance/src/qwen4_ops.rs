@@ -784,7 +784,8 @@ impl<B: Backend> Suite<'_, B> {
         let inj_g = fetch(self.b, &injd, rows * 4)?;
         let h_g = fetch(self.b, &hd, rows * dim)?;
 
-        // Oracle: the unfused ops, each projection's input rounded as declared.
+        // Oracle: the unfused ops, each projection's input rounded as declared; or not at all, as
+        // fused kernels keep activations exact (`Backend::hc_lo`). The nearer one counts.
         let (dc, ic, uc) = (
             CpuBackend.upload_bytes(&dbytes)?,
             CpuBackend.upload_bytes(&ibytes)?,
@@ -822,15 +823,25 @@ impl<B: Backend> Suite<'_, B> {
             }
             q
         };
-        let mut lo = vec![0.0; rows * rank];
-        CpuBackend.linear(&rounded(&xn, wide, act_d), &dview_c, &mut lo, rows)?;
-        CpuBackend.silu(&mut lo, rows * rank)?;
-        let mut inj_w = vec![0.0; rows * 4];
-        CpuBackend.linear(&rounded(&xn, wide, act_i), &iview_c, &mut inj_w, rows)?;
-        let mut gate = vec![0.0; rows * wide];
-        CpuBackend.linear(&rounded(&lo, rank, act_u), &uview_c, &mut gate, rows)?;
-        let mut h_w = vec![0.0; rows * dim];
-        CpuBackend.hc_mix(&xn, &gate, &mut h_w, rows, streams, dim)?;
+        let oracle = |act_d, act_i, act_u| -> Result<(Vec<f32>, Vec<f32>)> {
+            let mut lo = vec![0.0; rows * rank];
+            CpuBackend.linear(&rounded(&xn, wide, act_d), &dview_c, &mut lo, rows)?;
+            CpuBackend.silu(&mut lo, rows * rank)?;
+            let mut inj = vec![0.0; rows * 4];
+            CpuBackend.linear(&rounded(&xn, wide, act_i), &iview_c, &mut inj, rows)?;
+            let mut gate = vec![0.0; rows * wide];
+            CpuBackend.linear(&rounded(&lo, rank, act_u), &uview_c, &mut gate, rows)?;
+            let mut h = vec![0.0; rows * dim];
+            CpuBackend.hc_mix(&xn, &gate, &mut h, rows, streams, dim)?;
+            Ok((inj, h))
+        };
+        let (mut inj_w, mut h_w) = oracle(act_d, act_i, act_u)?;
+        if rows <= 32 {
+            let exact = oracle(ActQuant::Exact, ActQuant::Exact, ActQuant::Exact)?;
+            if crate::max_err(&h_g, &exact.1) < crate::max_err(&h_g, &h_w) {
+                (inj_w, h_w) = exact;
+            }
+        }
 
         let r_tol = if bf16r.is_some() { 8e-3 } else { 1e-6 };
         self.record(
