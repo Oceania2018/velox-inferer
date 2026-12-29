@@ -112,7 +112,7 @@ fn generate<B: Backend>(b: &B, a: &Args, on_phase: &mut dyn FnMut(&str)) -> Resu
         w.host_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
     );
-    let mut model = Qwen35Text::new(cfg, w);
+    let mut model = Qwen35Text::new(b, cfg, w);
     let mut ws = model.workspace(b, chunk)?;
     // A DFlash2 drafter is loaded per prompt after this: keep its weights' room free too.
     let drafter_mib = if a.get("dflash").is_some() {

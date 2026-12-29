@@ -678,7 +678,7 @@ fn score_windows_match_each_window_fed_alone() {
     let cfg = TextConfig::from_json(&art.components()["text"]["config"]).unwrap();
     let b = CpuBackend;
     let w = TextWeights::load_opts(&b, &art, &cfg, false, &[], |_| {}).unwrap();
-    let mut model = Qwen35Text::new(cfg, w);
+    let mut model = Qwen35Text::new(&b, cfg, w);
     model
         .enable_experts(&b, 0, ExpertPolicy::default())
         .unwrap();
@@ -758,7 +758,7 @@ fn score_windows_with_images_match_each_window_fed_alone() {
     let hidden = cfg.hidden;
     let b = CpuBackend;
     let w = TextWeights::load_opts(&b, &art, &cfg, false, &[], |_| {}).unwrap();
-    let mut model = Qwen35Text::new(cfg, w);
+    let mut model = Qwen35Text::new(&b, cfg, w);
     model
         .enable_experts(&b, 0, ExpertPolicy::default())
         .unwrap();
@@ -933,7 +933,7 @@ fn advance_score_matches_prefill_then_score_windows() {
     let cfg = TextConfig::from_json(&art.components()["text"]["config"]).unwrap();
     let b = CpuBackend;
     let w = TextWeights::load_opts(&b, &art, &cfg, false, &[], |_| {}).unwrap();
-    let mut model = Qwen35Text::new(cfg, w);
+    let mut model = Qwen35Text::new(&b, cfg, w);
     model
         .enable_experts(&b, 0, ExpertPolicy::default())
         .unwrap();

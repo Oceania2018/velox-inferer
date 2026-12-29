@@ -1,4 +1,4 @@
-// RTX 5090 routed experts (Backend::moe_experts) at speculative-verify widths (2..16 rows) for
+// RTX 5090 routed experts (Backend::moe_experts) at speculative-verify widths (2..32 rows) for
 // NVFP4 expert banks. Records as rtx5060_moe_nvfp4.cu reads them: [gate | up | down], each an
 // NVFP4 matrix [n, K] = E2M1 codes [n, K / 2] (low nibble = even column) padded to 256 bytes, the
 // E4M3 per-16 scales in the BlockScaleK16M128x4 swizzle, then the f32 tensor divisor.
@@ -9,8 +9,9 @@
 //     each token's route slot): no sort, no global atomics. Under A4 its other blocks quantize x.
 //  2. mv_gate_kernel runs tiles of (routed expert, 16 rows): a warp holds two gate rows and the
 //     matching up rows in registers and reuses them for every token routed to the expert, SwiGLU
-//     fused (under A4 the product is re-quantized to NVFP4 in the tile's epilogue).
-//  3. mv_down_kernel runs tiles of output rows: warps over the routed experts, each pair's
+//     fused (under A4 the product is re-quantized to NVFP4 in the tile's epilogue). A block that
+//     is done takes the next tile from a global counter: a tile's work follows its tokens.
+//  3. mv_down_kernel runs tiles of output rows: each warp takes the next routed expert, each pair's
 //     contribution (times its routing weight) kept in shared memory, summed per token in route
 //     order in the epilogue, which writes y. Deterministic: every sum has a fixed order.
 // The kernels chain with programmatic dependent launch (each waits on its predecessor before it
@@ -41,7 +42,7 @@
 namespace {
 
 constexpr int kMvThreads = 256;  // 8 warps
-constexpr int kMvMaxRows = 16;   // tokens per call: one bit each in a routed expert's mask
+constexpr int kMvMaxRows = 32;   // tokens per call: one bit each in a routed expert's mask
 constexpr int kMvMaxK = 64;      // route slots per token
 constexpr int kMvMaxExperts = 4096;
 constexpr int kMvDownRows = 8;   // output rows per down block
@@ -405,7 +406,7 @@ __global__ void __launch_bounds__(kMvThreads)
             ++at;
         }
     }
-    if (threadIdx.x == blockDim.x - 1) *count = at;
+    if (threadIdx.x == blockDim.x - 1) count[0] = at, count[1] = 0;  // [1]: mv_gate_kernel's next tile
     __syncthreads();
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         const unsigned e = id_at(p);
@@ -477,7 +478,7 @@ __global__ void __launch_bounds__(kMvThreads)
 // scales hs [pairs, W / 16], divisor dn).
 template <bool A4, int CH>
 __global__ void __launch_bounds__(kMvThreads, 2)
-    mv_gate_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int k,
+    mv_gate_kernel(MvDesc d, const MvGroup* __restrict__ groups, const int* __restrict__ count, int* __restrict__ next, int k,
                    const float* __restrict__ x, const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xs, float gu,
                    float dn, float* __restrict__ h, uint8_t* __restrict__ hc, uint8_t* __restrict__ hs) {
     constexpr int H = CH * 1024;
@@ -488,8 +489,12 @@ __global__ void __launch_bounds__(kMvThreads, 2)
     // graph read stale gate output (graph-only; direct launches were fine).
     pdl_wait();
     pdl_trigger();
+    // The first tile is the block's own; each further one is the next nobody took (a tile's work
+    // grows with its expert's tokens), asked for while the current one runs.
     const int tiles = *count * tpe;
-    for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    __shared__ int taken;
+    for (int tile = blockIdx.x; tile < tiles;) {
+        int ahead = threadIdx.x == 0 ? static_cast<int>(gridDim.x) + atomicAdd(next, 1) : 0;
         const MvGroup grp = groups[tile / tpe];
         const int first = (tile % tpe) * 16;
         const uint8_t* rec = mv_group_record(d, grp);
@@ -546,6 +551,10 @@ __global__ void __launch_bounds__(kMvThreads, 2)
                 }
             }
         }
+        if (threadIdx.x == 0) taken = ahead;
+        __syncthreads();
+        tile = taken;
+        __syncthreads();
     }
 }
 
@@ -605,11 +614,12 @@ __device__ __forceinline__ void mv_shared_rows(const MvShared& sh, int first, in
     }
 }
 
-// Down of output rows first .. first + R - 1 (R = kMvDownRows): warp w takes routed experts w,
-// w + 8, ...; part[pair][r] = weight * (down_r . h[pair]); y[t][r] = sum over j of part[t k + j][r]
+// Down of output rows first .. first + R - 1 (R = kMvDownRows): every warp takes the next routed
+// expert when it is done with one (they differ widely in tokens; part's order does not depend on
+// who computes it); part[pair][r] = weight * (down_r . h[pair]); y[t][r] = sum over j of part[t k + j][r]
 // in route order. Exact: half-warp per row (rows first + 2 q + lane / 16). A4: diagonal MMAs over
 // row pairs (first + 2 q, first + 2 q + 1). SH: kMvSharedWarps more warps run the shared expert's
-// down rows meanwhile, and the epilogue writes y = routed + sigmoid(gate) * shared (the product,
+// down rows first, and the epilogue writes y = routed + sigmoid(gate) * shared (the product,
 // then the sum, each rounded, as sigmoid_scale_rows_add forms them).
 template <bool A4, int CD, bool SH, int SW = kMvSharedWarps>
 __global__ void __launch_bounds__(kMvThreads + (SH ? SW * VELOX_WARP : 0), 2)
@@ -620,16 +630,21 @@ __global__ void __launch_bounds__(kMvThreads + (SH ? SW * VELOX_WARP : 0), 2)
     constexpr int kRouted = kMvThreads / VELOX_WARP;
     extern __shared__ float part[];  // [rows * k][R]
     __shared__ float dense[SH ? kMvMaxRows : 1][R];
+    __shared__ int next;
     const int H = d.hidden, first = blockIdx.x * R;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     for (int i = threadIdx.x; i < rows * k * R; i += blockDim.x) part[i] = 0.0f;
+    if (threadIdx.x == 0) next = 0;
+    __syncthreads();
     pdl_wait();
     if constexpr (SH) {
         if (warp >= kRouted) mv_shared_rows<R, SW>(sh, first, rows, warp - kRouted, lane, dense);
     }
-    __syncthreads();
-    const int n = warp < kRouted ? *count : 0;
-    for (int gi = warp; gi < n; gi += kRouted) {
+    const int n = *count;
+    while (true) {
+        int gi = lane == 0 ? atomicAdd(&next, 1) : 0;
+        gi = __shfl_sync(0xffffffffu, gi, 0);
+        if (gi >= n) break;
         const MvGroup grp = groups[gi];
         const MvMat m = mv_mat(mv_group_record(d, grp) + d.off[2], H, W);
         if constexpr (A4) {
@@ -773,7 +788,7 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
             return static_cast<int>(e);
     }
     if (cudaError_t e = mv_launch_n(kg, max_tiles < gate_grid ? max_tiles : gate_grid, kMvThreads, 0, true, d,
-                                    static_cast<const MvGroup*>(groups), static_cast<const int*>(count), k, x,
+                                    static_cast<const MvGroup*>(groups), static_cast<const int*>(count), count + 1, k, x,
                                     static_cast<const uint8_t*>(xc), static_cast<const uint8_t*>(xs), gu, dn, h, hc, hs))
         return static_cast<int>(e);
     const MvShared none{};
@@ -893,7 +908,7 @@ int mv_entry(const float* x, const float* ids, const float* wts, const uint8_t* 
 }  // namespace
 
 // moe_experts at verify widths for NVFP4 gate, up and down at the given record offsets: hidden a
-// multiple of 1024 up to 4096, width 512 or 1024, rows <= 16, k <= 64, experts <= 4096. a4: x and
+// multiple of 1024 up to 4096, width 512 or 1024, rows <= 32, k <= 64, experts <= 4096. a4: x and
 // the SwiGLU product quantized to NVFP4 with divisors gate_up_divisor and down_divisor
 // (ActQuant::Nvfp4); otherwise exact f32 activations. VELOX_ERR_UNSUPPORTED for anything else.
 VELOX_API int velox_5090_moe_verify(const float* x, const float* ids, const float* wts, const uint8_t* records,
