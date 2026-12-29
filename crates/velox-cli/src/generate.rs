@@ -769,15 +769,90 @@ fn dflash_generate<B: Backend>(
     Ok(())
 }
 
-/// `--ple-cache-mib N` (default 2048; 0: the whole table) and `--ple-profile <file>`: how a
-/// Qwen4 load holds its n-gram table (a page cache in system RAM over the artifact's files).
+/// System RAM `--ple-cache-mib auto` leaves free beyond what it expects this process to use: working
+/// buffers, checkpoints and the rest of the machine.
+const PLE_AUTO_MARGIN_MIB: usize = 6144;
+
+/// `--ple-cache-mib auto`: the system RAM left once everything else this process is told to hold
+/// has its share: every model's files (experts live in RAM, side models are parked there while
+/// idle) and the context store. At least the default.
+fn auto_ple_cache_mib(available_mib: usize, models_mib: usize, context_mib: usize) -> usize {
+    available_mib
+        .saturating_sub(models_mib + context_mib + context_mib / 16 + PLE_AUTO_MARGIN_MIB)
+        .max(velox_models::qwen3_5::DEFAULT_CACHE_MIB)
+}
+
+/// Free system RAM: the kernel's estimate, or what a container memory limit leaves if less.
+fn available_mib() -> Option<usize> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: usize = info
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    let cgroup = |f: &str| -> Option<usize> {
+        std::fs::read_to_string(format!("/sys/fs/cgroup/{f}"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    // `memory.max` reads "max" without a limit, which does not parse.
+    let limit = cgroup("memory.max").map(|m| m.saturating_sub(cgroup("memory.current").unwrap_or(0)) >> 20);
+    Some((kib >> 10).min(limit.unwrap_or(usize::MAX)))
+}
+
+/// MiB of the model files the options name (each path once; a directory's files too), without the
+/// n-gram table's own file.
+fn model_files_mib(a: &Args) -> usize {
+    let paths: std::collections::BTreeSet<&str> = a
+        .iter()
+        .filter(|(k, _)| {
+            *k != "ple-artifact"
+                && ["artifact", "gguf", "mmproj", "model-dir"]
+                    .iter()
+                    .any(|end| k.ends_with(end))
+        })
+        .map(|(_, v)| v)
+        .collect();
+    let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let bytes: u64 = paths
+        .into_iter()
+        .map(std::path::Path::new)
+        .map(|p| match std::fs::read_dir(p) {
+            Ok(dir) => dir.flatten().map(|e| size(&e.path())).sum(),
+            Err(_) => size(p),
+        })
+        .sum();
+    (bytes >> 20) as usize
+}
+
+/// `--ple-cache-mib N|auto` (default 2048; 0: the whole table; auto: [`auto_ple_cache_mib`]) and
+/// `--ple-profile <file>`: how a Qwen4 load holds its n-gram table (a page cache in system RAM
+/// over the artifact's files).
 pub(crate) fn set_ple_tier(a: &Args) -> Result<()> {
     let profile = a
         .get("ple-profile")
         .filter(|p| !p.is_empty() && *p != "none")
         .map(std::path::PathBuf::from);
+    let cache_mib = match (a.get("ple-cache-mib"), available_mib()) {
+        (Some("auto"), Some(free)) => {
+            let models = model_files_mib(a);
+            let context = a.parse("host-context-mib", 24576)?;
+            let mib = auto_ple_cache_mib(free, models, context);
+            eprintln!(
+                "ple cache (auto): up to {mib} MiB of {free} MiB free system RAM (models {models} MiB, context store {context} MiB)"
+            );
+            mib
+        }
+        (Some("auto"), None) => velox_models::qwen3_5::DEFAULT_CACHE_MIB,
+        _ => a.parse("ple-cache-mib", velox_models::qwen3_5::DEFAULT_CACHE_MIB)?,
+    };
     velox_models::qwen3_5::set_ple_tier_options(velox_models::qwen3_5::PleTierOptions {
-        cache_mib: a.parse("ple-cache-mib", velox_models::qwen3_5::DEFAULT_CACHE_MIB)?,
+        cache_mib,
         profile,
     });
     Ok(())
@@ -876,4 +951,49 @@ fn component_bytes(art: &Artifact, prefix: &str) -> u64 {
         .filter_map(|id| art.object(id))
         .map(|o| o.bytes)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_ple_cache_takes_what_the_models_and_the_context_store_leave() {
+        // The chat model alone, then with 14 GiB of side models: the cache shrinks, never below
+        // the default.
+        assert_eq!(auto_ple_cache_mib(45_000, 20_000, 8_192), 10_152);
+        assert_eq!(auto_ple_cache_mib(45_000, 34_000, 8_192), 2_048);
+        assert_eq!(auto_ple_cache_mib(1_000, 20_000, 8_192), 2_048);
+    }
+
+    #[test]
+    fn model_files_count_each_path_once_and_not_the_ngram_table() {
+        let dir = std::env::temp_dir().join(format!("velox-model-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ocr")).unwrap();
+        let file = |name: &str, mib: usize| {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![0u8; mib << 20]).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let (main, ngram) = (file("main.vi", 3), file("ngram.vi", 4));
+        file("ocr/a.bin", 1);
+        file("ocr/b.bin", 1);
+        let args = [
+            "serve",
+            "--artifact",
+            main.as_str(),
+            "--draft-artifact",
+            main.as_str(),
+            "--ple-artifact",
+            ngram.as_str(),
+            "--ocr-model-dir",
+            dir.join("ocr").to_str().unwrap(),
+            "--sam3-artifact",
+            "auto",
+        ]
+        .map(String::from);
+        let a = Args::from_args(args.into_iter()).unwrap();
+        assert_eq!(model_files_mib(&a), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

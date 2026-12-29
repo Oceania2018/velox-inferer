@@ -1140,6 +1140,22 @@ fn elastic_release_steps() -> usize {
     })
 }
 
+/// Longest wait between expert cache updates, in multiples of [`ExpertPolicy::interval`].
+const MAX_WAIT: usize = 32;
+
+/// Tokens until the next expert cache update after one that counted `hits` and `misses`: the
+/// wait doubles while decode finds its experts on the device (an update then has nothing to move
+/// but still costs every verify window host time), and is `interval` again once more than 1 read
+/// in 500 misses. So a card that holds every expert hardly updates, and one that shares its memory
+/// with side models follows the traffic.
+fn next_wait(wait: usize, interval: usize, hits: u64, misses: u64) -> usize {
+    if misses * 500 > hits + misses {
+        interval
+    } else {
+        (wait * 2).clamp(interval, interval.saturating_mul(MAX_WAIT))
+    }
+}
+
 /// Seconds between writes of the routing profile ([`Qwen35Text::expert_profile`]).
 pub const PROFILE_SAVE_SECS: u64 = 300;
 
@@ -1167,7 +1183,7 @@ impl Default for ExpertPolicy {
             decay: 0.7,
             gain: 1.25,
             decode_only: false,
-            asynchronous: false,
+            asynchronous: true,
             lazy: false,
         }
     }
@@ -1194,6 +1210,10 @@ struct Experts<B: Backend> {
     /// Tokens and forward steps run since the last update.
     pending: usize,
     steps: u64,
+    /// Of `pending`, the tokens of steps wider than decode (prompt chunks).
+    wide: usize,
+    /// Tokens until the next update while only decode runs ([`next_wait`]).
+    wait: usize,
     /// Decode-width steps since the last wider one.
     decode_run: usize,
     /// Updates so far.
@@ -1287,6 +1307,8 @@ impl<B: Backend> Qwen35Text<B> {
             policy,
             pending: 0,
             steps: 0,
+            wide: 0,
+            wait: policy.interval,
             decode_run: 0,
             updates: 0,
             report: CacheReport::default(),
@@ -1438,8 +1460,12 @@ impl<B: Backend> Qwen35Text<B> {
         if e.policy.decode_only && tokens > DECODE_ROWS {
             return Ok(());
         }
-        if e.pending >= e.policy.interval || reclaimed {
-            let moves = if e.policy.prompt > 0 && e.pending >= e.policy.prompt {
+        if e.wide > 0 {
+            // A prompt changes which experts are hot: update at the shortest interval again.
+            e.wait = e.policy.interval;
+        }
+        if e.pending >= e.wait || reclaimed {
+            let moves = if e.policy.prompt > 0 && e.wide >= e.policy.prompt {
                 usize::MAX
             } else {
                 e.policy.moves
@@ -1461,12 +1487,14 @@ impl<B: Backend> Qwen35Text<B> {
             e.report.moves += r.moves;
             e.report.resident = r.resident;
             e.updates += 1;
+            e.wait = next_wait(e.wait, e.policy.interval, r.hits, r.misses);
             if check_slots_every().is_some_and(|n| e.updates.is_multiple_of(n)) {
                 let (all, wrong) = e.cache.check_slots(b, &recs)?;
                 eprintln!("[experts] slot check: {all} experts compared with system RAM, {wrong} wrong");
             }
             e.pending = 0;
             e.steps = 0;
+            e.wide = 0;
             if e
                 .profile
                 .as_ref()
@@ -1480,6 +1508,9 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         e.pending += tokens;
+        if tokens > DECODE_ROWS {
+            e.wide += tokens;
+        }
         e.steps += 1;
         Ok(())
     }
@@ -4665,6 +4696,19 @@ mod tests {
     use velox_core::backend::ActPolicy;
     use velox_core::format::WeightFormat;
     use velox_cpu::CpuBackend;
+
+    #[test]
+    fn expert_updates_back_off_while_decode_hits_and_return_on_misses() {
+        // Everything on the device: 8, 16, ... up to 32 intervals.
+        let mut w = 8;
+        for _ in 0..10 {
+            w = next_wait(w, 8, 1000, 1);
+        }
+        assert_eq!(w, 8 * MAX_WAIT);
+        assert_eq!(next_wait(w, 8, 1000, 3), 8);
+        // Nothing counted (a step that selected no expert) backs off too.
+        assert_eq!(next_wait(8, 8, 0, 0), 16);
+    }
 
     #[test]
     fn split_projection_matches_its_runs() -> Result<()> {
