@@ -54,17 +54,13 @@ __device__ __forceinline__ void store_lane(const float (&r)[PER], float* p) {
     *reinterpret_cast<typename LaneVec<PER>::T*>(p) = v;
 }
 
-// Grid: heads x row blocks of kRowsPerBlock; block: kWarps warps.
+// Block (head blockIdx.x, row block blockIdx.y) of one window; block: kWarps warps.
 template <int PER>
-__global__ void __launch_bounds__(kThreads, 2)
-    gdn_step_kernel(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
+__device__ __forceinline__ void
+    gdn_step_block(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
                     const float* __restrict__ dt_bias, const float* state_in, float* state, float* __restrict__ out,
-                    int tokens, int k_heads, int v_heads, int v_dim, const long long* __restrict__ pp) {
+                    int tokens, int k_heads, int v_heads, int v_dim) {
     constexpr int DK = PER * VELOX_WARP;
-    if (pp != nullptr) {  // staged by a graph step: [state_in, state_out]
-        state_in = reinterpret_cast<const float*>(pp[0]);
-        state = reinterpret_cast<float*>(pp[1]);
-    }
     __shared__ __align__(16) float sq[kMaxT][DK];
     __shared__ __align__(16) float sk[kMaxT][DK];
     __shared__ float salpha[kMaxT], sbeta[kMaxT];
@@ -135,6 +131,33 @@ __global__ void __launch_bounds__(kThreads, 2)
     for (int r = 0; r < kRowsPerWarp; ++r) store_lane<PER>(s[r], state + row0 + r * DK);
 }
 
+// Grid: heads x row blocks of kRowsPerBlock.
+template <int PER>
+__global__ void __launch_bounds__(kThreads, 2)
+    gdn_step_kernel(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
+                    const float* __restrict__ dt_bias, const float* state_in, float* state, float* __restrict__ out,
+                    int tokens, int k_heads, int v_heads, int v_dim, const long long* __restrict__ pp) {
+    if (pp != nullptr) {  // staged by a graph step: [state_in, state_out]
+        state_in = reinterpret_cast<const float*>(pp[0]);
+        state = reinterpret_cast<float*>(pp[1]);
+    }
+    gdn_step_block<PER>(qkv, ab, a_log, dt_bias, state_in, state, out, tokens, k_heads, v_heads, v_dim);
+}
+
+// Grid: heads x row blocks x sequences, each window from its own state; outputs only.
+template <int PER>
+__global__ void __launch_bounds__(kThreads, 2)
+    gdn_step_sessions_kernel(const float* __restrict__ qkv, const float* __restrict__ ab,
+                             const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                             const __grid_constant__ VeloxSessions s, float* __restrict__ out, int k_heads, int v_heads,
+                             int v_dim, const long long* __restrict__ pp) {
+    const int z = blockIdx.z;
+    const float* state = pp != nullptr ? reinterpret_cast<const float*>(pp[z]) : s.state[z];
+    const size_t r0 = s.row0[z];
+    gdn_step_block<PER>(qkv + r0 * (2 * k_heads * PER * VELOX_WARP + v_heads * v_dim), ab + r0 * 2 * v_heads, a_log,
+                        dt_bias, state, nullptr, out + r0 * v_heads * v_dim, s.tokens[z], k_heads, v_heads, v_dim);
+}
+
 template <int PER>
 int run(const float* qkv, const float* ab, const float* a_log, const float* dt_bias, const float* state_in,
         float* state, float* out, int tokens, int k_heads, int v_heads, int v_dim, const long long* pp) {
@@ -165,4 +188,31 @@ VELOX_API int velox_5060_gdn_step(const float* qkv, const float* ab, const float
         default:
             return VELOX_ERR_UNSUPPORTED;
     }
+}
+
+// A window of each of several sequences in one launch (outputs only; pp: the states, staged by a
+// graph step), each within velox_5060_gdn_step's contract; qkv is the pass's row 0.
+VELOX_API int velox_5060_gdn_step_sessions(const float* qkv, const float* ab, const float* a_log, const float* dt_bias,
+                                           const VeloxSessions* s, float* out, int k_heads, int v_heads, int k_dim,
+                                           int v_dim, const long long* pp) {
+    if (s->n < 1 || s->n > kVeloxSessions || v_dim % kRowsPerBlock != 0 || k_heads <= 0 || v_heads % k_heads != 0 ||
+        reinterpret_cast<uintptr_t>(qkv) % 16 != 0 || (2 * k_heads * k_dim + v_heads * v_dim) % 4 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    for (int i = 0; i < s->n; ++i)
+        if (s->tokens[i] < 1 || s->tokens[i] > kMaxT) return VELOX_ERR_UNSUPPORTED;
+    const dim3 grid(v_heads, v_dim / kRowsPerBlock, s->n), block(kThreads);
+    switch (k_dim) {
+        case 32:
+            gdn_step_sessions_kernel<1><<<grid, block>>>(qkv, ab, a_log, dt_bias, *s, out, k_heads, v_heads, v_dim, pp);
+            break;
+        case 64:
+            gdn_step_sessions_kernel<2><<<grid, block>>>(qkv, ab, a_log, dt_bias, *s, out, k_heads, v_heads, v_dim, pp);
+            break;
+        case 128:
+            gdn_step_sessions_kernel<4><<<grid, block>>>(qkv, ab, a_log, dt_bias, *s, out, k_heads, v_heads, v_dim, pp);
+            break;
+        default:
+            return VELOX_ERR_UNSUPPORTED;
+    }
+    return velox_launch_status();
 }

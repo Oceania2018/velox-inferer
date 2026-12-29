@@ -105,7 +105,7 @@ __device__ __forceinline__ uint32_t word(const uint4& v, int i) {
     return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
 
-// NT token columns (8 or 16), KS warps per row tile splitting K, CS CTAs of a cluster splitting it
+// NT token columns (8, 16 or 32), KS warps per row tile splitting K, CS CTAs of a cluster splitting it
 // further (each CTA takes K range rank of CS, its warps split that).
 // SW: SwiGLU over p.rows gate rows (see the header); NS = 2 row sets per warp (gate, up).
 template <int FMT, int NT, int KS, int CS, bool SW = false>
@@ -140,8 +140,6 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
     const uint8_t* wub = p.w + ub * row_bytes + c * 16;
     const long long scale_plane = align256(p.parent_rows * k / 2);
     const float* xa = p.x + static_cast<size_t>(g) * k + c * kLaneK;
-    const float* xb = p.x + static_cast<size_t>(g + 8) * k + c * kLaneK;
-    const bool ta = g < p.m, tb = NT > 8 && g + 8 < p.m;
 
     float acc[NS][NT / 8][4];
 #pragma unroll
@@ -205,19 +203,13 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
                     u0 = fp8x2_bf16(ta4), u2 = fp8x2_bf16(ta4 >> 16);
                     u1 = fp8x2_bf16(tb4), u3 = fp8x2_bf16(tb4 >> 16);
                 }
-                {
-                    const float4 v = ta ? __ldg(reinterpret_cast<const float4*>(xa + kb + 4 * j))
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                for (int t = 0; t < NT / 8; ++t) {
+                    const float4 v = g + 8 * t < p.m ? __ldg(reinterpret_cast<const float4*>(xa + 8 * t * k + kb + 4 * j))
+                                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     const uint32_t b0 = pack_bf16(v.x, v.y), b1 = pack_bf16(v.z, v.w);
-                    mma_bf16(acc[0][0], a0, a1, a2, a3, b0, b1);
-                    if constexpr (SW) mma_bf16(acc[NS - 1][0], u0, u1, u2, u3, b0, b1);
-                }
-                if (NT > 8) {
-                    const float4 v = tb ? __ldg(reinterpret_cast<const float4*>(xb + kb + 4 * j))
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    const uint32_t b0 = pack_bf16(v.x, v.y), b1 = pack_bf16(v.z, v.w);
-                    mma_bf16(acc[0][NT / 8 - 1], a0, a1, a2, a3, b0, b1);
-                    if constexpr (SW) mma_bf16(acc[NS - 1][NT / 8 - 1], u0, u1, u2, u3, b0, b1);
+                    mma_bf16(acc[0][t], a0, a1, a2, a3, b0, b1);
+                    if constexpr (SW) mma_bf16(acc[NS - 1][t], u0, u1, u2, u3, b0, b1);
                 }
             }
         }
@@ -345,8 +337,12 @@ template <int FMT, int NT, bool SW = false>
 int launch_nt(const StreamArgs& p, int ks, int cs, int tiles) {
     const int groups = (tiles + kWarps / ks - 1) / (kWarps / ks);
     switch (ks) {
-        case 1: return launch_ks<FMT, NT, 1, SW>(p, cs, groups);
-        case 2: return launch_ks<FMT, NT, 2, SW>(p, cs, groups);
+        case 1:
+        case 2:
+            // 32 tokens of a SwiGLU pair at one or two warps per tile do not fit the block's static
+            // shared memory (48 KB): callers split K at least four ways there.
+            if constexpr (SW && NT > 16) return VELOX_ERR_UNSUPPORTED;
+            else return ks == 1 ? launch_ks<FMT, NT, 1, SW>(p, cs, groups) : launch_ks<FMT, NT, 2, SW>(p, cs, groups);
         case 4: return launch_ks<FMT, NT, 4, SW>(p, cs, groups);
         default: return launch_ks<FMT, NT, 8, SW>(p, cs, groups);
     }
@@ -370,8 +366,8 @@ void stream_split(int tiles, int steps, int& ks, int& cs) {
 
 }  // namespace
 
-// y[m, rows] = bf16(x[m, k]) . W[row_begin + r, :]^T for 1 <= m <= 16. fmt 0: FP8 E4M3 row-scaled
-// (K % 64 == 0), 1: NVFP4 (K % 128 == 0). Returns VELOX_ERR_UNSUPPORTED for other shapes.
+// y[m, rows] = bf16(x[m, k]) . W[row_begin + r, :]^T for 1 <= m <= 16. fmt 0: FP8 E4M3
+// row-scaled (K % 64 == 0), 1: NVFP4 (K % 128 == 0). Returns VELOX_ERR_UNSUPPORTED for other shapes.
 VELOX_API int velox_5090_linear_stream(const float* x, int m, const uint8_t* w, long long parent_rows, long long k,
                                        long long row_begin, int rows, int fmt, float* y) {
     const int step = fmt == kFp8 ? 64 : 128;
@@ -385,23 +381,29 @@ VELOX_API int velox_5090_linear_stream(const float* x, int m, const uint8_t* w, 
     const int steps = static_cast<int>(k / step);
     int ks, cs;
     stream_split(tiles, steps, ks, cs);
-    if (fmt == kFp8) return m <= 8 ? launch_nt<kFp8, 8>(p, ks, cs, tiles) : launch_nt<kFp8, 16>(p, ks, cs, tiles);
+    if (fmt == kFp8)
+        return m <= 8 ? launch_nt<kFp8, 8>(p, ks, cs, tiles) : launch_nt<kFp8, 16>(p, ks, cs, tiles);
     return m <= 8 ? launch_nt<kNvfp4, 8>(p, ks, cs, tiles) : launch_nt<kNvfp4, 16>(p, ks, cs, tiles);
 }
 
 // y[m, width] = silu(g) * u with g = bf16(x) . W[gate_begin + r, :]^T and u likewise from up_begin,
-// for an FP8 E4M3 row-scaled pair of one parent, 1 <= m <= 16, width % 16 == 0, K % 64 == 0:
+// for an FP8 E4M3 row-scaled pair of one parent, 1 <= m <= 32, width % 16 == 0, K % 64 == 0:
 // bit-identical to velox_5090_linear_stream over the 2 x width rows of the pair, then swiglu.
 // VELOX_ERR_UNSUPPORTED otherwise.
 VELOX_API int velox_5090_linear_swiglu_stream(const float* x, int m, const uint8_t* w, long long parent_rows,
                                               long long k, long long gate_begin, long long up_begin, int width,
                                               float* y) {
-    if (m < 1 || m > 16 || width < 16 || width % 16 != 0 || k % 64 != 0 ||
+    if (m < 1 || m > 32 || width < 16 || width % 16 != 0 || k % 64 != 0 ||
         reinterpret_cast<uintptr_t>(w) % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
     const StreamArgs p{x, m, w, parent_rows, k, gate_begin, width, y, up_begin};
     int ks, cs;
     // The split of the plain launch over both halves' 2 x width rows.
     stream_split(2 * width / 16, static_cast<int>(k / 64), ks, cs);
+    if (m > 16) {
+        if (k < 4 * 64) return VELOX_ERR_UNSUPPORTED;
+        ks = ks < 4 ? 4 : ks;
+        return launch_nt<kFp8, 32, true>(p, ks, cs, width / 16);
+    }
     return m <= 8 ? launch_nt<kFp8, 8, true>(p, ks, cs, width / 16) : launch_nt<kFp8, 16, true>(p, ks, cs, width / 16);
 }

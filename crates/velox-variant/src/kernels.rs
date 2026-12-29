@@ -242,6 +242,19 @@ extern "C" {
         ldy: i64,
         mode: i32,
     ) -> i32;
+    fn velox_5060_gdn_step_sessions(
+        qkv: *const f32,
+        ab: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        windows: *const portable::Sessions,
+        out: *mut f32,
+        k_heads: i32,
+        v_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+        pp: *const i64,
+    ) -> i32;
     fn velox_5060_gdn_step(
         qkv: *const f32,
         ab: *const f32,
@@ -474,6 +487,7 @@ extern "C" {
         y: *mut f32,
     ) -> i32;
     fn velox_5090_linears_a4(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxA4Part) -> i32;
+    fn velox_5090_linears_a16_fp8(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxStreamPart) -> i32;
     fn velox_5090_linears_stream(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxStreamPart) -> i32;
     fn velox_5090_swiglu_down_a4(
         x: *const f32,
@@ -1029,6 +1043,8 @@ const A16_FP8_BLOCK_M: usize = 64;
 /// they tie (about 1.3 TB/s). NVFP4 stays on the A4 kernel ([34816,5120] 77 vs 91 us here: bf16
 /// MMAs per byte double against FP8). `VELOX_NO_STREAM` turns it off.
 const STREAM_MAX_M: usize = 16;
+/// Rows of a batched verify pass (4 windows of 8), the widest the fused kernels take.
+const BATCH_VERIFY_MAX_M: usize = 32;
 const STREAM_MAX_ROWS: usize = 6144;
 
 fn stream_format(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<i32> {
@@ -1049,11 +1065,15 @@ fn stream_swiglu(
     m: usize,
 ) -> Option<(usize, usize)> {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_SWIGLU").is_some()) || gate.rows % 16 != 0 {
+    if *OFF.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_SWIGLU").is_some())
+        || gate.rows % 16 != 0
+        || (m > STREAM_MAX_M && !(m <= BATCH_VERIFY_MAX_M && gate.k % 256 == 0))
+    {
         return None;
     }
     let (both, _, _) = velox_core::backend::swiglu_pair(gate, up)?;
-    stream_format(&both, m)
+    // Past 16 rows the plain linear is the staged kernel, whose rounding is the same.
+    stream_format(&both, m.min(STREAM_MAX_M))
         .filter(|&f| f == 0)
         .map(|_| (gate.row_begin, up.row_begin))
 }
@@ -1102,8 +1122,8 @@ fn stream_group(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_GROUP").is_none())
         && act == ActQuant::Bf16
         && w.format == WeightFormat::Fp8RowBf16
-        && (2..=STREAM_MAX_M).contains(&m)
-        && w.k % 64 == 0
+        && ((2..=STREAM_MAX_M).contains(&m) && w.k % 64 == 0
+            || (STREAM_MAX_M + 1..=BATCH_VERIFY_MAX_M).contains(&m) && w.k % 256 == 0)
         && w.k <= STREAM_GROUP_MAX_K
 }
 
@@ -1177,13 +1197,13 @@ fn iq3_direct(m: usize) -> bool {
 }
 
 /// bf16 weights with few rows (the GDN gate projections) past the skinny widths, and any bf16
-/// weight up to one 16-token block (the DFlash conv kernel projections, [1280, 5120]): the bf16
+/// weight up to a batched verify pass (the DFlash conv kernel projections, [1280, 5120]): the bf16
 /// tensor-core kernel. Qwen3.8 a/b ([96, 5120]) at 1024 tokens: 228 us exact f32 (portable) -> 64
 /// us; [1280, 5120] at 8 tokens: 57 -> 36 us.
 fn bf16_skinny(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     w.format == WeightFormat::Bf16
         && m >= 2
-        && (w.rows <= 256 || m <= SKINNY16_MAX_M)
+        && (w.rows <= 256 || m <= BATCH_VERIFY_MAX_M)
         && w.k % 32 == 0
 }
 
@@ -1929,7 +1949,7 @@ extern "C" {
 
 /// Most rows rtx5060_moe_nvfp4.cu's GEMV kernels (exact activations) take; larger chunks run
 /// grouped by expert on tensor cores (bf16 activations).
-const MOE_NVFP4_DECODE_MAX: usize = 16;
+const MOE_NVFP4_DECODE_MAX: usize = 32;
 
 /// Most rows rtx5060_moe_nvfp4.cu's exact per-expert GEMVs take; wider verify windows stream on
 /// tensor cores.
@@ -2066,7 +2086,7 @@ const MOE_ROUTE_FUSE_MAX_EXPERTS: usize = 512;
 const MOE_ROUTE_FUSE_MAX_K: usize = 32;
 
 /// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
-/// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
+/// not cover them: verify windows (2..32 rows) of NVFP4 banks with hidden a multiple of 1024 up to
 /// 4096 and width 512 or 1024. NVFP4 activations when gate/up and down both allow A4 (x and the SwiGLU
 /// product each with its own divisor), exact f32 activations otherwise.
 fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant> {
@@ -3858,6 +3878,9 @@ impl CudaKernels for Rtx5090Kernels {
     /// Only where kv_load + attention would take the FP8 value product over f32 rows (and the
     /// launcher's own limits hold): the direct kernels make exactly those operands from the
     /// NVFP4 rows.
+    fn fused_verify_rows(&self) -> usize {
+        BATCH_VERIFY_MAX_M
+    }
     fn attention_cached_direct(&self, s: AttnShape) -> bool {
         let f32_shape = AttnShape {
             kv: KvFormat::F32,
@@ -4421,9 +4444,16 @@ impl CudaKernels for Rtx5090Kernels {
         for (k, g) in &groups {
             // SAFETY: every part's view and destination were checked by CudaBackend::linears (x
             // holds m rows of the parts' common K).
+            // Past 16 rows the kernel that stages the activations once per 128 weight rows (GDN's
+            // 12288 rows of K 2048 at m=32: 37 us, against 122 us in the streaming one).
+            let run = if m <= STREAM_MAX_M {
+                velox_5090_linears_stream
+            } else {
+                velox_5090_linears_a16_fp8
+            };
             status(
-                unsafe { velox_5090_linears_stream(x.as_ptr(), mi, *k as i64, g.len() as i32, g.as_ptr()) },
-                "rtx5090 linears stream",
+                unsafe { run(x.as_ptr(), mi, *k as i64, g.len() as i32, g.as_ptr()) },
+                "rtx5090 linears fp8 group",
             )?;
         }
         for (di, d) in dsts.iter_mut().enumerate() {
@@ -4816,6 +4846,64 @@ impl CudaKernels for Rtx5090Kernels {
         }
         self.conv1d_silu(x, conv_weight, None, conv_state, conv_out, conv)?;
         self.gated_delta_net(conv_out, ab, a_log, dt_bias, None, state, out, s)
+    }
+
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        windows: &[velox_core::SessionWindow<'_, CudaBuffer>],
+        out: &mut CudaBuffer,
+        s: velox_core::backend::GdnShape,
+    ) -> Result<()> {
+        let one = |w: &velox_core::SessionWindow<'_, CudaBuffer>| velox_core::backend::GdnShape {
+            row0: w.row0,
+            tokens: w.tokens,
+            ..s
+        };
+        let fits = !windows.is_empty() && windows.len() <= portable::SESSION_WINDOWS;
+        if !fits || !windows.iter().all(|w| gdn_step(qkv, &one(w))) {
+            for w in windows {
+                self.gated_delta_net_out(qkv, ab, a_log, dt_bias, w.state, out, one(w))?;
+            }
+            return Ok(());
+        }
+        for w in windows {
+            velox_core::check::gdn(
+                qkv.len(),
+                ab.len(),
+                a_log.len(),
+                dt_bias.len(),
+                w.state.len(),
+                out.len(),
+                &one(w),
+            )?;
+        }
+        let Some(pp) = portable::session_states(windows)? else {
+            return Ok(());
+        };
+        let table = portable::Sessions::new(windows)?;
+        // SAFETY: every window's extents validated above; the shim copies the table.
+        status(
+            unsafe {
+                velox_5060_gdn_step_sessions(
+                    qkv.as_ptr(),
+                    ab.as_ptr(),
+                    a_log.as_ptr(),
+                    dt_bias.as_ptr(),
+                    &table,
+                    out.as_mut_ptr(),
+                    to_i32("k_heads", s.k_heads)?,
+                    to_i32("v_heads", s.v_heads)?,
+                    to_i32("k_dim", s.k_dim)?,
+                    to_i32("v_dim", s.v_dim)?,
+                    pp,
+                )
+            },
+            "rtx5060 gdn step sessions",
+        )
     }
 
     fn gated_delta_net_out(

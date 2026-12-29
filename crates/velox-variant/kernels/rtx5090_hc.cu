@@ -1,4 +1,4 @@
-// RTX 5090 hyper-connection layer boundary for up to 16 tokens: hc_lo (with the previous block's
+// RTX 5090 hyper-connection layer boundary for up to 32 tokens: hc_lo (with the previous block's
 // write-back folded in) as two kernels, hc_mix_up as one, all on f16 tensor cores.
 //
 // Numerics stay those of the portable fused kernels (activations exact to ~2^-22 of the row's
@@ -39,7 +39,8 @@ constexpr int kH5Slice = 256;    // K columns per down CTA
 constexpr int kH5Rows = 64;      // down rows per CTA (4 row groups x 16)
 constexpr int kH5Threads = 256;  // 8 warps: each row group's K in two halves
 constexpr int kH5MaxInj = 16;
-constexpr int kH5Tok = 16;       // partial rows hold 16 tokens
+constexpr int kH5Tok = 32;       // most tokens of hc_lo (partial rows hold 16 or 32)
+constexpr int kH5MixTok = 16;    // tokens of one hc_mix_up CTA
 constexpr int kH5MaxSlices = 32;  // streams * dim <= 8192
 constexpr int kH5FinishCtas = 64;
 
@@ -117,7 +118,7 @@ __device__ __forceinline__ void h5_mma_slice(float (&acc)[4], float (&acc2)[4], 
     }
 }
 
-// part: [slices][prow][16] (down rows 0..dpad, inject rows after); ss: [slices][16].
+// part: [slices][prow][TOK] (down rows 0..dpad, inject rows after); ss: [slices][TOK].
 // Staging is per warp and token (lane l holds columns 8 l .. 8 l + 7 of the slice), so the
 // token's scale, sum of squares and inject dots need warp reductions only: one CTA barrier, before
 // the MMA reads the fragments. Warps w and w + 4 take the two K halves of row group w (two warps
@@ -129,6 +130,7 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
                 long long drow0, int drows, const uint8_t* __restrict__ injw, long long irow0, int irows,
                 const float* __restrict__ y, const float* __restrict__ injp, int ld, int col,
                 float* __restrict__ part, float* __restrict__ ss, int t, int streams, int dim, int prow, int dpad) {
+    constexpr int TOK = NT <= 2 ? 16 : 32;  // tokens a partial row holds
     constexpr int WARPS = kH5Threads / VELOX_WARP, TPW = NT * 8 / WARPS;  // tokens per warp
     __shared__ uint4 frag[NT][16][32];
     __shared__ float scl[NT * 8];
@@ -136,7 +138,7 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
     const int k = streams * dim, c0 = sl * kH5Slice, s = c0 / dim, cs = c0 - s * dim;
     const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP, g = lane / 4, q = lane % 4;
     const bool is_inj = tile * kH5Rows >= dpad;
-    float* out = part + static_cast<size_t>(sl) * prow * kH5Tok;
+    float* out = part + static_cast<size_t>(sl) * prow * TOK;
     // This warp's weights before anything waits.
     const int rg = warp % 4, half = warp / 4;
     uint4 w0[2], w1[2];
@@ -198,7 +200,7 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
         }
         if (tile == 0) {
             sq = velox_warp_sum(sq);
-            if (lane == 0 && tok < t) ss[sl * kH5Tok + tok] = sq;
+            if (lane == 0 && tok < t) ss[sl * TOK + tok] = sq;
         }
         if (is_inj) {
             // Exact f32 dots with the bf16 inject rows (gain on the weight, as the portable kernel).
@@ -211,7 +213,7 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
                 for (int e = 0; e < 8; ++e)
                     d = fmaf(__uint_as_float(e % 2 == 0 ? uw[e / 2] << 16 : uw[e / 2] & 0xffff0000u) * gg[e], v[e], d);
                 d = velox_warp_sum(d);
-                if (lane == 0) out[(dpad + ir) * kH5Tok + tok] = d;
+                if (lane == 0) out[(dpad + ir) * TOK + tok] = d;
             }
             continue;
         }
@@ -243,20 +245,21 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
         const float4 o = hi_half[rg][nt][lane];
         const int tok = nt * 8 + 2 * q;
         const float u0 = 1.0f / scl[tok], u1 = 1.0f / scl[tok + 1];  // powers of two: exact
-        *reinterpret_cast<float2*>(out + lr * kH5Tok + tok) =
+        *reinterpret_cast<float2*>(out + lr * TOK + tok) =
             make_float2((acc[nt][0] + o.x) * u0, (acc[nt][1] + o.y) * u1);
-        *reinterpret_cast<float2*>(out + (lr + 8) * kH5Tok + tok) =
+        *reinterpret_cast<float2*>(out + (lr + 8) * TOK + tok) =
             make_float2((acc[nt][2] + o.z) * u0, (acc[nt][3] + o.w) * u1);
     }
 }
 
+template <int TOK>
 __global__ void __launch_bounds__(256)
 hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
                   long long dn, long long drow0, int drows, int irows, const float* __restrict__ y,
                   const float* __restrict__ injp, int ld, int col, const float* __restrict__ part,
                   const float* __restrict__ ss, float* __restrict__ xn, float* __restrict__ lo, float* __restrict__ inj,
                   int t, int streams, int dim, float eps, int prow, int dpad) {
-    __shared__ float inv[kH5Tok * 16];
+    __shared__ float inv[TOK * 16];
     const int k = streams * dim, per = dim / kH5Slice, slices = streams * per;
     const int nthreads = gridDim.x * blockDim.x, gtid = blockIdx.x * blockDim.x + threadIdx.x;
     // This thread's first residual float4 (usually its only one), requested before anything waits.
@@ -273,29 +276,29 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
         }
     }
     // A warp per row (CTA-major, so the rows spread over the CTAs): lane p holds slice p's
-    // partials for all 16 tokens (64 contiguous bytes).
+    // partials for all TOK tokens (contiguous).
     const int warps = blockDim.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int rr = blockIdx.x + gridDim.x * (threadIdx.x / VELOX_WARP);
     const bool row_ok = rr < drows + irows;
-    float4 pv[kH5Tok / 4];
+    float4 pv[TOK / 4];
     float rsc = 0.0f;
     if (row_ok) {
         const int pr = rr < drows ? rr : dpad + rr - drows;
 #pragma unroll
-        for (int i = 0; i < kH5Tok / 4; ++i)
+        for (int i = 0; i < TOK / 4; ++i)
             pv[i] = lane < slices
-                        ? __ldcg(reinterpret_cast<const float4*>(part + (static_cast<size_t>(lane) * prow + pr) * kH5Tok) + i)
+                        ? __ldcg(reinterpret_cast<const float4*>(part + (static_cast<size_t>(lane) * prow + pr) * TOK) + i)
                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (rr < drows) rsc = h5_row_scale(down, dn, k, drow0 + rr);
     }
     (void)warps;
-    for (int x = threadIdx.x; x < kH5Tok * 16; x += blockDim.x) inv[x] = 0.0f;
+    for (int x = threadIdx.x; x < TOK * 16; x += blockDim.x) inv[x] = 0.0f;
     __syncthreads();
     for (int x = threadIdx.x; x < t * streams; x += blockDim.x) {
         const int tok = x / streams, s = x % streams;
         float sv[kH5MaxSlices];
 #pragma unroll
-        for (int p = 0; p < kH5MaxSlices; ++p) sv[p] = p < per ? __ldcg(ss + (s * per + p) * kH5Tok + tok) : 0.0f;
+        for (int p = 0; p < kH5MaxSlices; ++p) sv[p] = p < per ? __ldcg(ss + (s * per + p) * TOK + tok) : 0.0f;
         float v = 0.0f;
 #pragma unroll
         for (int p = 0; p < kH5MaxSlices; ++p) v += sv[p];
@@ -307,18 +310,18 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
         // token; lane tok keeps token tok's total.
         const float* pf = reinterpret_cast<const float*>(pv);
         const int s = lane < slices ? lane / per : 0;
-        // Branch-free over all 16 tokens (past t the partials are zero padding), so the 16
+        // Branch-free over all TOK tokens (past t the partials are zero padding), so the
         // shuffle trees interleave.
-        float v[kH5Tok];
+        float v[TOK];
 #pragma unroll
-        for (int tok = 0; tok < kH5Tok; ++tok) v[tok] = lane < slices ? pf[tok] * inv[tok * 16 + s] : 0.0f;
+        for (int tok = 0; tok < TOK; ++tok) v[tok] = lane < slices ? pf[tok] * inv[tok * 16 + s] : 0.0f;
 #pragma unroll
         for (int o = VELOX_WARP / 2; o > 0; o >>= 1)
 #pragma unroll
-            for (int tok = 0; tok < kH5Tok; ++tok) v[tok] += __shfl_xor_sync(0xffffffffu, v[tok], o);
+            for (int tok = 0; tok < TOK; ++tok) v[tok] += __shfl_xor_sync(0xffffffffu, v[tok], o);
         float mine = 0.0f;
 #pragma unroll
-        for (int tok = 0; tok < kH5Tok; ++tok) mine = lane == tok ? v[tok] : mine;
+        for (int tok = 0; tok < TOK; ++tok) mine = lane == tok ? v[tok] : mine;
         if (lane < t) {
             if (rr < drows) {
                 const float v = mine * rsc;
@@ -352,14 +355,18 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
 }
 
 // One CTA per 16 columns d0.. of every stream; warps s and s + streams compute the two K halves of
-// the gate rows s * dim + d0 + 0..15 (the second adds its sums through shared memory).
+// the gate rows s * dim + d0 + 0..15 (the second adds its sums through shared memory). Grid row y
+// takes tokens kH5MixTok * y ..: more do not fit a block's static shared memory.
 template <int NT>
 __global__ void __launch_bounds__(512)
 hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, const uint8_t* __restrict__ up,
                   long long un, long long urow0, int rank, float* __restrict__ h, int t, int streams, int dim) {
     __shared__ uint4 frag[NT][16][32];
-    __shared__ float term[8][kH5Tok * 16];
+    __shared__ float term[8][kH5MixTok * 16];
     const int d0 = blockIdx.x * 16, k = streams * dim;
+    const size_t t0 = blockIdx.y * kH5MixTok;
+    xn += t0 * k, lo += t0 * rank, h += t0 * dim;
+    t = min(t - static_cast<int>(t0), kH5MixTok);
     const int tid = threadIdx.x, warp = tid / VELOX_WARP, lane = tid % VELOX_WARP, g = lane / 4, q = lane % 4;
     const int s = warp % streams, half = warp / streams, nwarps = 2 * streams;
     const long long row0 = urow0 + static_cast<long long>(s) * dim + d0 + g;
@@ -457,7 +464,7 @@ struct H5Scratch {
 }  // namespace
 
 // hc_lo: down FP8-row (format 2) rows drow0.., inject bf16 (injw may be null); y null = no
-// combine. t <= 16, dim % 256 == 0, streams * dim <= 8192, irows <= 16. VELOX_ERR_UNSUPPORTED
+// combine. t <= 32, dim % 256 == 0, streams * dim <= 8192, irows <= 16. VELOX_ERR_UNSUPPORTED
 // otherwise.
 extern "C" int velox_5090_hc_lo(float* r, const float* norm, const uint8_t* down, long long dn, long long drow0,
                                 int drows, const uint8_t* injw, long long irow0, int irows, const float* y,
@@ -479,23 +486,25 @@ extern "C" int velox_5090_hc_lo(float* r, const float* norm, const uint8_t* down
     if (t <= 8)
         hc5_down_kernel<1><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
                                                  part, ss, t, streams, dim, prow, dpad);
-    else
+    else if (t <= 16)
         hc5_down_kernel<2><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
                                                  part, ss, t, streams, dim, prow, dpad);
-    hc5_finish_kernel<<<kH5FinishCtas, 256>>>(r, norm, down, dn, drow0, drows, irows, y, injp, ld, col, part, ss, xn, lo, inj,
+    else
+        hc5_down_kernel<4><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
+                                                 part, ss, t, streams, dim, prow, dpad);
+    (t <= 16 ? hc5_finish_kernel<16> : hc5_finish_kernel<32>)<<<t <= 16 ? kH5FinishCtas : 2 * kH5FinishCtas, 256>>>(r, norm, down, dn, drow0, drows, irows, y, injp, ld, col, part, ss, xn, lo, inj,
                                    t, streams, dim, eps, prow, dpad);
     return velox_launch_status();
 }
 
-// hc_mix_up: up FP8-row rows urow0 .. urow0 + streams * dim of [un, rank]. t <= 16, rank % 64 == 0
+// hc_mix_up: up FP8-row rows urow0 .. urow0 + streams * dim of [un, rank]. t <= 32, rank % 64 == 0
 // and <= 256, 4 <= streams <= 8, dim % 16 == 0.
 extern "C" int velox_5090_hc_mix_up(const float* xn, const float* lo, const uint8_t* up, long long un,
                                     long long urow0, int rank, float* h, int t, int streams, int dim) {
     if (t < 1 || t > kH5Tok || streams < 4 || streams > 8 || dim % 16 != 0 || rank % 64 != 0 || rank > 256)
         return VELOX_ERR_UNSUPPORTED;
-    if (t <= 8)
-        hc5_mix_up_kernel<1><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
-    else
-        hc5_mix_up_kernel<2><<<dim / 16, 2 * streams * VELOX_WARP>>>(xn, lo, up, un, urow0, rank, h, t, streams, dim);
+    const dim3 grid(dim / 16, (t + kH5MixTok - 1) / kH5MixTok);
+    (t <= 8 ? hc5_mix_up_kernel<1> : hc5_mix_up_kernel<2>)<<<grid, 2 * streams * VELOX_WARP>>>(
+        xn, lo, up, un, urow0, rank, h, t, streams, dim);
     return velox_launch_status();
 }
