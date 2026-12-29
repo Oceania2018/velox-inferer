@@ -13,7 +13,8 @@ use crate::ffi;
 struct State {
     /// (op, start, end) not yet read back.
     pending: Vec<(String, *mut c_void, *mut c_void)>,
-    totals: BTreeMap<String, (f64, u64)>,
+    /// Per op, every call's time in microseconds.
+    totals: BTreeMap<String, Vec<f32>>,
     /// When the current reporting window started (long-running servers print every 10 s).
     window: Option<std::time::Instant>,
 }
@@ -63,9 +64,7 @@ impl Timing {
                 ffi::velox_cuda_event_destroy(a);
                 ffi::velox_cuda_event_destroy(b);
             }
-            let e = s.totals.entry(op).or_insert((0.0, 0));
-            e.0 += f64::from(ms) / 1e3;
-            e.1 += 1;
+            s.totals.entry(op).or_default().push(ms * 1e3);
         }
     }
 }
@@ -81,15 +80,24 @@ impl Drop for Timing {
 impl Timing {
     /// Prints and clears the totals accumulated so far.
     fn report(s: &mut State) {
-        let total: f64 = s.totals.values().map(|v| v.0).sum();
-        let mut rows: Vec<_> = s.totals.iter().collect();
-        rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+        // The median beside the total: a first call (allocation, a cold cache) can outweigh the rest.
+        let mut rows: Vec<(&String, f64, usize, f32)> = s
+            .totals
+            .iter_mut()
+            .map(|(op, us)| {
+                us.sort_by(f32::total_cmp);
+                let sum = us.iter().map(|&x| f64::from(x)).sum::<f64>() / 1e6;
+                (op, sum, us.len(), us[us.len() / 2])
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let total: f64 = rows.iter().map(|r| r.1).sum();
         eprintln!("[gpu timing] total {total:.3}s");
-        for (op, (t, n)) in rows {
+        for (op, t, n, median) in rows {
             eprintln!(
-                "  {op:<32} {t:>8.3}s {:>5.1}%  {n:>7} calls  {:>8.1} us/call",
+                "  {op:<32} {t:>8.3}s {:>5.1}%  {n:>7} calls  {:>8.1} us/call, median {median:.1}",
                 100.0 * t / total.max(1e-12),
-                1e6 * t / *n as f64
+                1e6 * t / n as f64
             );
         }
         s.totals.clear();

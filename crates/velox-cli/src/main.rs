@@ -91,7 +91,7 @@ COMMANDS:
       [--heads 16] [--kv-heads 8] [--head-dim 128] [--kv-format f32,bf16,fp8,nvfp4] [--iters 50]
   bench-verify            Time batched speculative verify rounds against one sequence at a time
       --artifact <path> --batch <n> (3) --window <n> (12) --context <n> (13000) --rounds <n> (40)
-      [--keep <n>] [--kv-format nvfp4] [--prefill <n>] (mixed rounds) [--only batched]
+      [--keep <n>] [--kv-format nvfp4] [--prefill <n>] (mixed rounds) [--distinct true] [--only batched]
   inspect                 Validate and summarise a weight file (.vi or .ninfer)
       --artifact <path> [--component <id>] (prints its config) [--bindings <prefix>] [--uses true]
   convert                 Convert between .ninfer v3 and .vi v1 (lossless)

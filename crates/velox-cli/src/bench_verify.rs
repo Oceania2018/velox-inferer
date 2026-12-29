@@ -42,19 +42,26 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
             "--window 1..={VERIFY_MAX}, --keep 1..=window, --batch >= 1"
         )));
     }
-    let art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    let mut art = Artifact::open(path).map_err(|e| Error::Config(e.to_string()))?;
+    // As `velox serve`: Qwen4's n-gram table from its own pack.
+    if let Some(p) = a.get("ple-artifact") {
+        let pack = Artifact::open(p).map_err(|e| Error::Config(e.to_string()))?;
+        art.overlay(&pack).map_err(|e| Error::Config(e.to_string()))?;
+    }
+    crate::generate::set_ple_tier(a)?;
     let cfg = TextConfig::from_json(&art.components()["text"]["config"])?;
     eprintln!("backend {}", b.describe());
     let host = vec!["text/token_embedding".to_string()];
     let w = TextWeights::load_opts(b, &art, &cfg, false, &host, |l| eprint!("\rloading {l}   "))?;
     eprintln!("\nloaded {:.2} GB", w.bytes as f64 / 1e9);
-    let model = Qwen35Text::new(cfg, w);
+    let mut model = Qwen35Text::new(b, cfg, w);
     let mut ws = model.workspace(b, 2048)?;
     // Verify windows capture DFlash features when the artifact drafts with DFlash2.
     let draft = crate::drafter::DraftSource::from_args(a)?;
     if let Some(dm) = draft.load::<B>(b, &art, model.cfg.hidden)? {
         model.enable_capture(b, &mut ws, &dm.cfg.target_layers)?;
     }
+    crate::generate::enable_experts(b, &mut model, a, 2048)?;
     let capacity = context + 2 * rounds * m + 64;
     let mut sessions = Vec::with_capacity(n);
     for _ in 0..n {
@@ -74,10 +81,19 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let chunk: Vec<u32> = (0..prefill as u32).map(|i| 1000 + i % 5000).collect();
     let window: Vec<u32> = (1..=m as u32).collect();
     let limit = model.cfg.vocab;
+    // --distinct true: every sequence its own tokens, so that the windows route to different experts, as
+    // unrelated requests do (one shared window reads far fewer).
+    let distinct = a.get("distinct") == Some("true");
+    let own: Vec<Vec<u32>> = (0..n as u32)
+        .map(|i| match distinct {
+            true => (0..m as u32).map(|j| 1000 + (i * 64 + j).wrapping_mul(7919) % 50000).collect(),
+            false => window.clone(),
+        })
+        .collect();
 
     let mut batch_round = |sessions: &mut Vec<_>, ws: &mut _, bw: &mut _| -> Result<()> {
         let mut refs: Vec<&mut _> = sessions.iter_mut().collect();
-        let windows: Vec<&[u32]> = vec![&window[..]; n];
+        let windows: Vec<&[u32]> = own.iter().map(|w| &w[..]).collect();
         if prefill > 0 {
             prefilling.pos = context;
             let chunk = PrefillChunk {

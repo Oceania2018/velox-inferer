@@ -608,20 +608,11 @@ __global__ void conv1d_silu_kernel(const float* __restrict__ x, const float* __r
 
 // Few tokens (decode, verify): one thread per channel runs the window over its inputs and advances
 // the state itself (each thread reads its channel's state before writing it, so state may alias
-// state_in). Grid y counts scoring windows: window y reads and writes its own `tokens` rows, all
-// from state_in, and a null state keeps none.
+// state_in). A null state keeps none.
 constexpr int kConvSmallTokens = 32;
-__global__ void conv1d_silu_small_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                                         const float* state_in, float* state, float* __restrict__ out, int tokens,
-                                         int channels, int width, const long long* __restrict__ pp) {
-    if (pp != nullptr) {  // staged by a graph step: [state_in, state_out]
-        state_in = reinterpret_cast<const float*>(pp[0]);
-        state = reinterpret_cast<float*>(pp[1]);
-    }
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    x += static_cast<size_t>(blockIdx.y) * tokens * channels;
-    out += static_cast<size_t>(blockIdx.y) * tokens * channels;
+__device__ __forceinline__ void conv1d_silu_small(const float* __restrict__ x, const float* __restrict__ w,
+                                                  const float* state_in, float* state, float* __restrict__ out,
+                                                  int tokens, int channels, int width, int c) {
     float win[kMaxConvWidth], wt[kMaxConvWidth];
 #pragma unroll
     for (int j = 0; j < kMaxConvWidth; ++j) {
@@ -649,6 +640,31 @@ __global__ void conv1d_silu_small_kernel(const float* __restrict__ x, const floa
 #pragma unroll
     for (int j = 0; j < kMaxConvWidth - 1; ++j)
         if (j < width - 1) state[static_cast<size_t>(j) * channels + c] = win[j];
+}
+
+// Grid y counts scoring windows: window y reads and writes its own `tokens` rows, all from state_in.
+__global__ void conv1d_silu_small_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                         const float* state_in, float* state, float* __restrict__ out, int tokens,
+                                         int channels, int width, const long long* __restrict__ pp) {
+    if (pp != nullptr) {  // staged by a graph step: [state_in, state_out]
+        state_in = reinterpret_cast<const float*>(pp[0]);
+        state = reinterpret_cast<float*>(pp[1]);
+    }
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const size_t at = static_cast<size_t>(blockIdx.y) * tokens * channels;
+    conv1d_silu_small(x + at, w, state_in, state, out + at, tokens, channels, width, c);
+}
+
+// Grid y counts the sequences' windows, each from its own state.
+__global__ void conv1d_silu_sessions_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                            const __grid_constant__ VeloxSessions s, float* __restrict__ out,
+                                            int channels, int width, const long long* __restrict__ pp) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
+    if (c >= channels) return;
+    const float* state = pp != nullptr ? reinterpret_cast<const float*>(pp[y]) : s.state[y];
+    const size_t at = static_cast<size_t>(s.row0[y]) * channels;
+    conv1d_silu_small(x + at, w, state, nullptr, out + at, s.tokens[y], channels, width, c);
 }
 
 // state[j] <- input at time tokens - (width - 1) + j. Ascending j only reads indices >= j + tokens
@@ -2102,6 +2118,14 @@ VELOX_API int velox_portable_conv1d_silu_windows(const float* x, const float* w,
     if (width > kMaxConvWidth || windows > 65535) return VELOX_ERR_UNSUPPORTED;
     conv1d_silu_small_kernel<<<dim3((channels + 127) / 128, windows), 128>>>(x, w, state_in, nullptr, out, tokens,
                                                                              channels, width, pp);
+    return velox_launch_status();
+}
+
+// A window of each of several sequences; no state is written. pp: the states, staged by a graph step.
+VELOX_API int velox_portable_conv1d_silu_sessions(const float* x, const float* w, const VeloxSessions* s, float* out,
+                                                  int channels, int width, const long long* pp) {
+    if (width > kMaxConvWidth || s->n < 1 || s->n > kVeloxSessions) return VELOX_ERR_UNSUPPORTED;
+    conv1d_silu_sessions_kernel<<<dim3((channels + 127) / 128, s->n), 128>>>(x, w, *s, out, channels, width, pp);
     return velox_launch_status();
 }
 
