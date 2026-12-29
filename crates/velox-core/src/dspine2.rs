@@ -10,26 +10,13 @@ use crate::kv::KvFormat;
 
 /// Values [`Dsp2Op::TailWalk`]'s `scratch` holds: its intermediate vectors and a grid barrier
 /// (whose first two slots must be zero before the first use).
-pub const TAIL_WALK_SCRATCH: usize = 24 * 1024;
+pub const TAIL_WALK_SCRATCH: usize = 12 * 1024;
 
 /// A strided row source: row `r` starts at `buf[r * ld + off]`.
 pub struct Rows<'a, Buf> {
     pub buf: &'a Buf,
     pub ld: usize,
     pub off: usize,
-}
-
-/// Elementwise ops of [`Dsp2Op::Ew`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ew {
-    /// `x = silu(x + y + bias[i % cols])`.
-    SiluAdd,
-    /// `x += y * (bias[i % cols] + 0.5 tanh(z))`.
-    GateMix,
-    /// `x[i] += alpha y[off + i]`.
-    Axpy,
-    /// `x[i] += y[off + i % cols]`: one row added to every row.
-    AddRow,
 }
 
 pub enum Dsp2Op<'a, Buf> {
@@ -78,7 +65,7 @@ pub enum Dsp2Op<'a, Buf> {
         local: usize,
     },
     /// Attention of `q` (`[rows, heads, hd]`, unscaled) over the cache positions `sel`
-    /// (`[rows, sel_len]`): the normalized output and the log-sum-exp of the scaled scores
+    /// (`[sel_len]`, shared by every row): the normalized output and the log-sum-exp of the scaled scores
     /// (-1e30 when none is visible). `part` holds `rows * heads * splits * (hd + 2)` values.
     Prefix {
         q: &'a Buf,
@@ -99,7 +86,7 @@ pub enum Dsp2Op<'a, Buf> {
     /// The QSA reader's output: in-block causal attention (`q`, `kn` `[rows, kv_heads, hd]`, `v`
     /// rows) merged with the prefix (`o_pre`, `lse_pre`) and the sink, times `sigmoid(gate)`
     /// (gate of head `h` at `gate[r * ld + off + h * gate_stride ..]`). Writes `ao`
-    /// `[rows, heads * hd]` and `stats` `[rows, 2 * heads]`.
+    /// `[rows, heads * hd]`.
     QsaCombine {
         q: &'a Buf,
         kn: &'a Buf,
@@ -110,7 +97,6 @@ pub enum Dsp2Op<'a, Buf> {
         lse_pre: &'a Buf,
         sink: &'a Buf,
         ao: &'a mut Buf,
-        stats: &'a mut Buf,
         rows: usize,
         heads: usize,
         kv_heads: usize,
@@ -148,17 +134,6 @@ pub enum Dsp2Op<'a, Buf> {
         kheads: usize,
         scale: f32,
     },
-    Ew {
-        op: Ew,
-        x: &'a mut Buf,
-        y: &'a Buf,
-        z: Option<&'a Buf>,
-        bias: Option<&'a Buf>,
-        alpha: f32,
-        n: usize,
-        cols: usize,
-        off: usize,
-    },
     /// `out[r][ooff + c] = x[r][c] * rsqrt(mean(x[r]²) + eps) * w[c]` for `dim` columns.
     RmsRows {
         x: Rows<'a, Buf>,
@@ -169,47 +144,6 @@ pub enum Dsp2Op<'a, Buf> {
         rows: usize,
         dim: usize,
         eps: f32,
-    },
-    /// `h[r] += rms(h[r]) * scale * delta[r] (+ add)`.
-    RmsWrite {
-        h: &'a mut Buf,
-        delta: &'a Buf,
-        scale: f32,
-        add: Option<&'a Buf>,
-        rows: usize,
-        cols: usize,
-    },
-    /// `h[1 + j] = rms(e) * (embed[j] + tail[j * tail_ld + j * cols ..])` for `j < slots`.
-    SlotInit {
-        e: &'a Buf,
-        embed: &'a Buf,
-        tail: &'a Buf,
-        tail_ld: usize,
-        h: &'a mut Buf,
-        slots: usize,
-        cols: usize,
-    },
-    /// `out[l] = base + Σ_j probs[l][j] taps[j]`.
-    MixRows {
-        taps: &'a Buf,
-        probs: &'a Buf,
-        base: &'a Buf,
-        out: &'a mut Buf,
-        out_rows: usize,
-        in_rows: usize,
-        cols: usize,
-    },
-    /// Per row the two best of `clusters` logits; writes their `2 cap` token ids from `table`
-    /// (f32 ids, negative: masked) as i32 bits to `out[r * out_ld + out_off ..]`.
-    Top2 {
-        logits: &'a Buf,
-        rows: usize,
-        clusters: usize,
-        table: &'a Buf,
-        cap: usize,
-        out: &'a mut Buf,
-        out_ld: usize,
-        out_off: usize,
     },
     /// `out[r][off + i] = table[ids[r][i]] · x[r]`, `masked` where the id is negative.
     GatherDot {
@@ -223,34 +157,6 @@ pub enum Dsp2Op<'a, Buf> {
         n: usize,
         masked: f32,
     },
-    /// `x[r] = softmax(beta x[r])` in place.
-    Softmax {
-        x: &'a mut Buf,
-        rows: usize,
-        cols: usize,
-        beta: f32,
-    },
-    /// `out[r] += Σ_i p[r][i] table[ids[r][i]]` (negative ids skipped, and terms with `p <= min_p`).
-    GatherAxpy {
-        table: WeightView<'a, Buf>,
-        ids: Rows<'a, Buf>,
-        p: Rows<'a, Buf>,
-        out: &'a mut Buf,
-        rows: usize,
-        n: usize,
-        min_p: f32,
-    },
-    /// The bridge's causal message attention and gates over `rows` rows; see the kernel.
-    Spine {
-        hn: &'a Buf,
-        en: &'a Buf,
-        gate_bias: &'a Buf,
-        rec_g: Option<&'a Buf>,
-        u: &'a mut Buf,
-        u_mod: &'a mut Buf,
-        steer_in: &'a mut Buf,
-        rows: usize,
-    },
     /// Per row the top 8 of each 1024-wide vocabulary tile, then the best `k` of those, as id
     /// bits in `cand` (`[rows, k]`); `tv`, `ti` hold `rows * tiles * 8` each.
     CandTopk {
@@ -262,96 +168,43 @@ pub enum Dsp2Op<'a, Buf> {
         cand: &'a mut Buf,
         k: usize,
     },
-    /// The tail corrector's attention of step `step` over steps `0..=step` (`kb`, `vb`:
-    /// `[steps, heads * 128]`). `qkv` holds this step's q | k | v; its k and v are first stored
-    /// as row `step` of `kb` / `vb`.
-    TailAttn {
-        q: &'a Buf,
-        kb: &'a mut Buf,
-        vb: &'a mut Buf,
-        out: &'a mut Buf,
-        step: usize,
-        heads: usize,
-    },
-    /// The tail step's inputs from token `meta[tok]` (id bits) in one pass:
-    /// `tcat[dim..2dim] = rms(embed[t]) w_embed`, `tcat[2dim..3dim] = rms(head[t]) w_lm`,
-    /// `innov[..dim] = rms(embed[t] - e_in) w_innov`, `innov[dim..dim + spine] = rms(u) w_spine`.
-    TailPrep {
-        embed: WeightView<'a, Buf>,
-        head: WeightView<'a, Buf>,
-        meta: &'a Buf,
-        tok: usize,
-        e_in: Rows<'a, Buf>,
-        u: Rows<'a, Buf>,
-        w_embed: &'a Buf,
-        w_lm: &'a Buf,
-        w_innov: &'a Buf,
-        w_spine: &'a Buf,
-        tcat: &'a mut Buf,
-        innov: &'a mut Buf,
+    /// `out[l] = rms(base + Σ_j probs[l][j] taps[j]) w`, a buffer per row.
+    ContextRows {
+        taps: &'a Buf,
+        probs: &'a Buf,
+        base: &'a Buf,
+        w: &'a Buf,
+        out: &'a mut [Buf; 5],
+        in_rows: usize,
         dim: usize,
-        spine: usize,
         eps: f32,
     },
-    /// `acc[r] = (base[r] or acc[r]) + x[r]`, then `out[r * out_ld + out_off..] = rms(acc[r]) w`
-    /// (`acc`, `x`: `[rows, dim]`).
-    AddRms {
-        acc: &'a mut Buf,
-        base: Option<Rows<'a, Buf>>,
+    /// The block's first rows: `h[0] = e + delta + add`,
+    /// `h[1 + j] = rms(e) (embed[j] + tail[j * tail_ld + j * cols ..]) + add` for `j < slots`, then
+    /// `out = rms(h) w`.
+    EntryRows {
+        e: &'a Buf,
+        delta: &'a Buf,
+        embed: &'a Buf,
+        tail: &'a Buf,
+        tail_ld: usize,
+        add: &'a Buf,
+        w: &'a Buf,
+        h: &'a mut Buf,
+        out: &'a mut Buf,
+        slots: usize,
+        cols: usize,
+        eps: f32,
+    },
+    /// Per head of `hd`: `out = rms(x) w sigmoid(gate)`; `x`, `out` `[rows, heads * hd]`.
+    HeadGate {
         x: &'a Buf,
         w: &'a Buf,
+        gate: Rows<'a, Buf>,
         out: &'a mut Buf,
-        out_ld: usize,
-        out_off: usize,
         rows: usize,
-        dim: usize,
-        eps: f32,
-    },
-    /// The whole tail walk in one op (a backend may run it as one launch; the portable backend
-    /// answers `Unsupported` and the model runs the per-step ops). For step `st` in `0..steps`,
-    /// with `t` the token in `meta[tok + st]` (id bits) and `x[st]` row `st` of `x`:
-    ///
-    /// - `innov = [rms(embed[t] - e_in[st]) w_innov, rms(u[st]) w_spine]`,
-    ///   `idu = innov_up silu(innov_down innov)`;
-    /// - `thb = hn[st] + idu`, `act = swiglu(gate_up [rms(thb) w_h, rms(embed[t]) w_embed,
-    ///   rms(head[t]) w_lm])` (gate rows first), `thb += down act`;
-    /// - `qkv = qkv rms(thb) w_pfx`: its k / v become row `st` of `kb` / `vb`, and
-    ///   `thb += o attn` with the attention of [`Dsp2Op::TailAttn`];
-    /// - `meta[tok + st + 1]` = the candidate (`cand[st]`, `n_cand` ids) whose head row scores
-    ///   highest against `thb`, `meta[conf + st]` its probability over the candidates (as
-    ///   [`Dsp2Op::GatherDot`] then [`Dsp2Op::ArgmaxId`]).
-    ///
-    /// `scratch` holds [`TAIL_WALK_SCRATCH`] values the op may use.
-    TailWalk {
-        embed: WeightView<'a, Buf>,
-        head: WeightView<'a, Buf>,
-        meta: &'a mut Buf,
-        tok: usize,
-        conf: usize,
-        e_in: &'a Buf,
-        u: &'a Buf,
-        hn: &'a Buf,
-        cand: &'a Buf,
-        n_cand: usize,
-        w_embed: &'a Buf,
-        w_lm: &'a Buf,
-        w_innov: &'a Buf,
-        w_spine: &'a Buf,
-        w_h: &'a Buf,
-        w_pfx: &'a Buf,
-        innov_down: WeightView<'a, Buf>,
-        innov_up: WeightView<'a, Buf>,
-        gate_up: WeightView<'a, Buf>,
-        down: WeightView<'a, Buf>,
-        qkv: WeightView<'a, Buf>,
-        o: WeightView<'a, Buf>,
-        kb: &'a mut Buf,
-        vb: &'a mut Buf,
-        scratch: &'a mut Buf,
-        steps: usize,
-        dim: usize,
-        spine: usize,
         heads: usize,
+        hd: usize,
         eps: f32,
     },
     /// `out[off] = cand[cand_off + argmax(scores[..n])]` (id bits); with `p_off`, also
@@ -364,5 +217,106 @@ pub enum Dsp2Op<'a, Buf> {
         out: &'a mut Buf,
         out_off: usize,
         p_off: Option<usize>,
+    },
+    /// A sublayer's end in one pass. With `y = x + Σ x_add`: `h += conv2(y)` (the convolution of
+    /// [`Dsp2Op::Conv2`]), plus the row `add` when given, then `out = rms(h) w` and, with `second`
+    /// = `(w2, out2, n)`, `out2 = rms(h) w2` for the first `n` rows. All `[rows, dim]`.
+    ConvResidual {
+        x: &'a Buf,
+        x_add: [Option<&'a Buf>; 2],
+        k: &'a Buf,
+        k_ld: usize,
+        off0: usize,
+        off1: usize,
+        base: &'a Buf,
+        b0: usize,
+        b1: usize,
+        h: &'a mut Buf,
+        add: Option<&'a Buf>,
+        w: &'a Buf,
+        out: &'a mut Buf,
+        second: Option<(&'a Buf, &'a mut Buf, usize)>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    },
+    /// The bridge's soft tokens: `out[0] = rms(first) w`, and for `r` in `1..rows`
+    /// `out[r] = rms(e) w` with `e = Σ p_i table[i]` over the 16 largest of row `r - 1` of `logits`
+    /// (`[rows - 1, n]`, ties to the lower index), `p = softmax(beta logits)` over those 16.
+    /// `table` is a bf16 `[n, dim]` matrix, two values a slot.
+    SoftTokens {
+        logits: &'a Buf,
+        n: usize,
+        beta: f32,
+        table: &'a Buf,
+        first: &'a Buf,
+        w: &'a Buf,
+        out: &'a mut Buf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    },
+    /// The bridge's causal attention (8 heads of 64, ALiBi) of `q` (`[rows, 512]`) over the rows
+    /// so far of `kv` (`[rows, 1024]`, k | v): `u` is `[rows, 512]`.
+    Spine {
+        q: &'a Buf,
+        kv: &'a Buf,
+        u: &'a mut Buf,
+        rows: usize,
+    },
+    /// `h[r] += rms(h[r]) * scale * delta[r]`, then `out = rms(h) w`.
+    WriteNorm {
+        h: &'a mut Buf,
+        delta: &'a Buf,
+        scale: f32,
+        w: &'a Buf,
+        out: &'a mut Buf,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    },
+    /// The tail step's input from its hidden row and token `meta[tok]` (id bits) in one pass:
+    /// `out[..dim] = rms(hn) w_h`, `out[dim..2 dim] = rms(embed[t]) w_embed`.
+    TailPrep {
+        embed: WeightView<'a, Buf>,
+        meta: &'a Buf,
+        tok: usize,
+        hn: Rows<'a, Buf>,
+        w_h: &'a Buf,
+        w_embed: &'a Buf,
+        out: &'a mut Buf,
+        dim: usize,
+        eps: f32,
+    },
+    /// The whole tail walk in one op (a backend may run it as one launch; the portable backend
+    /// answers `Unsupported` and the model runs the per-step ops). For step `st` in `0..steps`,
+    /// with `t` the token in `meta[tok + st]` (id bits) and `x[st]` row `st` of `x`:
+    ///
+    /// - `act = swiglu(gate_up [rms(hn[st]) w_h, rms(embed[t]) w_embed])` (gate rows first);
+    /// - `meta[tok + st + 1]` = the candidate (`cand[st]`, `n_cand` ids) whose head row scores
+    ///   highest against `hn[st] + down act`, `meta[conf + st]` its probability over the
+    ///   candidates (as [`Dsp2Op::GatherDot`] then [`Dsp2Op::ArgmaxId`]).
+    ///
+    /// `meta[tok - 1]` is a stop threshold: once the product of the confidences so far is below it,
+    /// the op may leave the steps after that one undone (their `meta` slots untouched); 0 walks all.
+    ///
+    /// `scratch` holds [`TAIL_WALK_SCRATCH`] values the op may use.
+    TailWalk {
+        embed: WeightView<'a, Buf>,
+        head: WeightView<'a, Buf>,
+        meta: &'a mut Buf,
+        tok: usize,
+        conf: usize,
+        hn: &'a Buf,
+        cand: &'a Buf,
+        n_cand: usize,
+        w_h: &'a Buf,
+        w_embed: &'a Buf,
+        gate_up: WeightView<'a, Buf>,
+        down: WeightView<'a, Buf>,
+        scratch: &'a mut Buf,
+        steps: usize,
+        dim: usize,
+        eps: f32,
     },
 }
