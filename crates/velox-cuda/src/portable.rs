@@ -701,6 +701,38 @@ pub fn add(acc: &mut CudaBuffer, x: &CudaBuffer, len: usize) -> Result<()> {
     )
 }
 
+/// Most ranges one [`copy_segs`] launch takes.
+pub(crate) const COPY_SEGS: usize = 16;
+
+/// One range of [`copy_segs`] (C layout `VeloxCopySeg`).
+#[repr(C)]
+pub(crate) struct CopySeg {
+    src: *const f32,
+    dst: *mut f32,
+    /// 16-byte units.
+    quads: i64,
+}
+
+impl CopySeg {
+    pub(crate) fn new(src: *const f32, dst: *mut f32, len: usize) -> Self {
+        CopySeg {
+            src,
+            dst,
+            quads: (len / 4) as i64,
+        }
+    }
+}
+
+/// Copies up to [`COPY_SEGS`] ranges (16-byte aligned, disjoint; validated by the caller) in one
+/// launch.
+pub(crate) fn copy_segs(segs: &[CopySeg]) -> Result<()> {
+    // SAFETY: the caller validated every range; the shim copies the table into the launch.
+    status(
+        unsafe { velox_portable_copy_segs(segs.as_ptr(), segs.len() as i32) },
+        "portable copy ranges",
+    )
+}
+
 pub fn copy(
     src: &CudaBuffer,
     src_offset: usize,
@@ -1061,6 +1093,85 @@ pub fn gated_delta_net_out(
         },
         "portable gated_delta_net_out",
     )
+}
+
+/// Most windows one batched recurrence launch takes (`VeloxSessions`).
+pub const SESSION_WINDOWS: usize = 8;
+
+/// The windows of a batched recurrence launch (C layout `VeloxSessions`). A graph step stages the
+/// states instead ([`session_states`]).
+#[repr(C)]
+pub struct Sessions {
+    state: [*const f32; SESSION_WINDOWS],
+    row0: [i32; SESSION_WINDOWS],
+    tokens: [i32; SESSION_WINDOWS],
+    n: i32,
+}
+
+impl Sessions {
+    /// Of 1..=[`SESSION_WINDOWS`] windows the caller validated.
+    pub fn new(windows: &[velox_core::SessionWindow<'_, CudaBuffer>]) -> Result<Self> {
+        let mut s = Sessions {
+            state: [std::ptr::null(); SESSION_WINDOWS],
+            row0: [0; SESSION_WINDOWS],
+            tokens: [0; SESSION_WINDOWS],
+            n: to_i32("windows", windows.len())?,
+        };
+        for (i, w) in windows.iter().enumerate() {
+            s.state[i] = w.state.as_ptr();
+            s.row0[i] = to_i32("row0", w.row0)?;
+            s.tokens[i] = to_i32("tokens", w.tokens)?;
+        }
+        Ok(s)
+    }
+}
+
+/// [`graph_params`] of a batched recurrence: the windows' states.
+pub fn session_states(
+    windows: &[velox_core::SessionWindow<'_, CudaBuffer>],
+) -> Result<Option<*const i64>> {
+    let states: Vec<i64> = windows.iter().map(|w| w.state.as_ptr() as i64).collect();
+    graph_params(&states)
+}
+
+/// [`velox_core::Backend::conv1d_silu_sessions`].
+pub fn conv1d_silu_sessions(
+    x: &CudaBuffer,
+    weight: &CudaBuffer,
+    windows: &[velox_core::SessionWindow<'_, CudaBuffer>],
+    out: &mut CudaBuffer,
+    s: ConvShape,
+) -> Result<()> {
+    for w in windows {
+        let one = ConvShape {
+            row0: w.row0,
+            tokens: w.tokens,
+            ..s
+        };
+        check::conv1d_windows(x.len(), weight.len(), w.state.len(), out.len(), &one, 1)?;
+    }
+    for part in windows.chunks(SESSION_WINDOWS) {
+        let Some(pp) = session_states(part)? else {
+            continue;
+        };
+        let table = Sessions::new(part)?;
+        // SAFETY: every window's extents validated above; the shim copies the table.
+        status(
+            unsafe {
+                velox_portable_conv1d_silu_sessions(
+                    x.as_ptr(),
+                    weight.as_ptr(),
+                    &table,
+                    out.as_mut_ptr(),
+                    to_i32("channels", s.channels)?,
+                    to_i32("width", s.width)?,
+                    pp,
+                )
+            },
+            "portable conv1d_silu_sessions",
+        )?;
+    }
+    Ok(())
 }
 
 /// [`velox_core::Backend::conv1d_silu_windows`].
@@ -2188,6 +2299,16 @@ extern "C" {
     ) -> i32;
     fn velox_portable_fetch_u32_begin(src: *const u32, slot: i32) -> i32;
     fn velox_portable_fetch_u32_wait(slot: i32, out: *mut u32) -> i32;
+    fn velox_portable_conv1d_silu_sessions(
+        x: *const f32,
+        w: *const f32,
+        windows: *const Sessions,
+        out: *mut f32,
+        channels: i32,
+        width: i32,
+        pp: *const i64,
+    ) -> i32;
+    fn velox_portable_copy_segs(segs: *const CopySeg, n: i32) -> i32;
     fn velox_portable_copy_param(
         src: *const f32,
         dst: *mut f32,

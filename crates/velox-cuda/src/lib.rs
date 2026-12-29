@@ -17,7 +17,7 @@ use velox_core::backend::{
     ExpertBank, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape,
     HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind,
     NormRopePart, NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
-    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, StoreRowsShape, UpsampleShape,
+    RmsResidualShape, RopePosShape, RopeShape, RowGateShape, SessionWindow, StoreRowsShape, UpsampleShape,
     WeightView, GRAPH_STATIC,
 };
 use velox_core::backend::{MoeSharedDown, ProbePoolShape, VitLayer, VitShape};
@@ -95,6 +95,7 @@ mod ffi {
         pub fn velox_cuda_runtime_version(v: *mut i32) -> i32;
         pub fn velox_cuda_driver_version(v: *mut i32) -> i32;
         pub fn velox_cuda_graph_begin(slot: i32) -> i32;
+        pub fn velox_cuda_graph_branch(at: i32) -> i32;
         pub fn velox_cuda_graph_end_launch(slot: i32) -> i32;
         pub fn velox_cuda_graph_replay_begin(slot: i32) -> i32;
         pub fn velox_cuda_graph_replay_launch(slot: i32) -> i32;
@@ -281,6 +282,8 @@ pub struct CudaBuffer {
     /// Device memory from the stream-ordered pool (freed with cudaFreeAsync; see
     /// `velox_cuda_malloc_pooled` in the shim) rather than cudaMalloc.
     stream_pool: bool,
+    /// Values of another buffer (`Backend::alias`): nothing to free.
+    borrowed: bool,
 }
 
 /// The chunks of a virtual [`CudaBuffer`]: which are mapped, and the range's size.
@@ -497,6 +500,7 @@ impl CudaBuffer {
             pooled: false,
             vm: None,
             stream_pool: from_pool != 0,
+            borrowed: false,
         })
     }
 
@@ -519,6 +523,9 @@ impl CudaBuffer {
 
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
+        if self.borrowed {
+            return;
+        }
         if let Some(vm) = self.vm.take() {
             // SAFETY: the range came from cuMemAddressReserve; mapped chunks are unmapped before
             // the range is freed. Callers synchronize before dropping a buffer work still uses.
@@ -606,6 +613,7 @@ impl CudaBuffer {
             pooled,
             vm: None,
             stream_pool: false,
+            borrowed: false,
         })
     }
 
@@ -1159,6 +1167,43 @@ pub trait CudaKernels: Send + Sync {
     ) -> Result<()> {
         self.conv1d_silu(x, conv_weight, None, conv_state, conv_out, conv)?;
         self.gated_delta_net(conv_out, ab, a_log, dt_bias, None, state, out, gdn)
+    }
+
+    /// [`Backend::fused_verify_rows`].
+    fn fused_verify_rows(&self) -> usize {
+        16
+    }
+
+    /// [`Backend::conv1d_silu_sessions`].
+    fn conv1d_silu_sessions(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        windows: &[SessionWindow<'_, CudaBuffer>],
+        out: &mut CudaBuffer,
+        s: ConvShape,
+    ) -> Result<()> {
+        portable::conv1d_silu_sessions(x, weight, windows, out, s)
+    }
+
+    /// [`Backend::gated_delta_net_sessions`]: a launch per window unless the variant has one for
+    /// all of them.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        windows: &[SessionWindow<'_, CudaBuffer>],
+        out: &mut CudaBuffer,
+        s: GdnShape,
+    ) -> Result<()> {
+        for w in windows {
+            let s = GdnShape { row0: w.row0, tokens: w.tokens, ..s };
+            self.gated_delta_net_out(qkv, ab, a_log, dt_bias, w.state, out, s)?;
+        }
+        Ok(())
     }
 
     /// [`Backend::gated_delta_net_out`]: outputs from `state_in`, no state written.
@@ -3201,6 +3246,23 @@ impl Backend for CudaBackend {
         status(unsafe { ffi::velox_cuda_graph_launch_deferred() }, "graph launch")
     }
 
+    fn fused_verify_rows(&self) -> usize {
+        self.kernels.fused_verify_rows()
+    }
+
+    fn graph_branches(&self, n: usize, f: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        if n < 2 || graph_mode() != GraphMode::Capture {
+            return (0..n).try_for_each(f);
+        }
+        // SAFETY: `graph` is capturing on this thread's stream; an error ends that capture.
+        let step = |at: i32| status(unsafe { ffi::velox_cuda_graph_branch(at) }, "graph branch");
+        for i in 0..n {
+            step(i32::from(i > 0))?;
+            f(i)?;
+        }
+        step(2)
+    }
+
     fn scratch_lane(&self, lane: usize) {
         // SAFETY: sets a thread-local index.
         unsafe { ffi::velox_cuda_set_scratch_bank((lane & 15) as i32) };
@@ -4067,7 +4129,7 @@ impl Backend for CudaBackend {
         if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
             return Err(Error::Unsupported("moe_route_experts_shared operands".into()));
         }
-        self.timed("moe_route_experts_shared", || {
+        self.timed(&format!("moe_route_experts_shared m={rows}"), || {
             self.kernels.moe_route_experts_shared(
                 x, logits, ids, weights, bank, shared, y, scratch, route, counts,
             )
@@ -4522,6 +4584,7 @@ impl Backend for CudaBackend {
                 mapped: vec![false; chunks],
             })),
             stream_pool: false,
+            borrowed: false,
         })
     }
 
@@ -4655,6 +4718,75 @@ impl Backend for CudaBackend {
                 },
                 "cudaMemcpyBatchAsync",
             )
+        })
+    }
+
+    fn conv1d_silu_sessions(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        windows: &[SessionWindow<'_, CudaBuffer>],
+        _scratch: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        s: ConvShape,
+    ) -> Result<()> {
+        self.staged("conv1d_silu_sessions", || {
+            self.kernels.conv1d_silu_sessions(x, weight, windows, out, s)
+        })
+    }
+
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        windows: &[SessionWindow<'_, CudaBuffer>],
+        _scratch: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        s: GdnShape,
+    ) -> Result<()> {
+        self.staged("gated_delta_net_sessions", || {
+            self.kernels
+                .gated_delta_net_sessions(qkv, ab, a_log, dt_bias, windows, out, s)
+        })
+    }
+
+    fn copy_batch_fixed(
+        &self,
+        dsts: &mut [&mut CudaBuffer],
+        ops: &[CopySpec<'_, CudaBuffer>],
+    ) -> Result<()> {
+        let mut segs = Vec::with_capacity(ops.len());
+        for op in ops.iter().filter(|op| op.len > 0) {
+            let dst = dsts
+                .get(op.dst)
+                .ok_or_else(|| Error::Shape(format!("copy_batch: no destination {}", op.dst)))?;
+            check::copy(op.src.len, op.src_offset, dst.len, op.dst_offset, op.len)?;
+            // SAFETY: both ranges validated above.
+            let (from, to) = unsafe { (op.src.ptr.add(op.src_offset), dst.ptr.add(op.dst_offset)) };
+            // The kernel moves 16 bytes per thread.
+            if op.len % 4 != 0 || from as usize % 16 != 0 || to as usize % 16 != 0 {
+                return self.copy_batch(dsts, ops);
+            }
+            segs.push(portable::CopySeg::new(from, to, op.len));
+        }
+        self.timed("copy_batch_fixed", || {
+            segs.chunks(portable::COPY_SEGS)
+                .try_for_each(portable::copy_segs)
+        })
+    }
+
+    unsafe fn alias(&self, buf: &CudaBuffer, offset: usize, len: usize) -> Option<CudaBuffer> {
+        (offset.checked_add(len)? <= buf.len).then(|| CudaBuffer {
+            // SAFETY: the range lies in `buf` (checked).
+            ptr: unsafe { buf.ptr.add(offset) },
+            len,
+            host: buf.host,
+            pooled: false,
+            vm: None,
+            stream_pool: false,
+            borrowed: true,
         })
     }
 

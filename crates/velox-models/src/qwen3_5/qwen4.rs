@@ -623,7 +623,7 @@ impl<B: Backend> Qwen35Text<B> {
         if let Some(pc) = &q.ple {
             let recording = s.spec.as_ref().is_some_and(|sp| sp.recording);
             let q4 = ws.q4.as_ref().expect("Qwen4 workspace");
-            if t > FUSE_MAX_TOKENS && !q4.graph_step && !recording {
+            if t > self.fuse_rows && !q4.graph_step && !recording {
                 self.ple_lookup(b, s, ws, pc, ids, t, n_gdn, true)?;
                 ws.q4.as_mut().expect("Qwen4 workspace").ple_ahead = true;
             }
@@ -1170,34 +1170,6 @@ impl<B: Backend> Qwen35Text<B> {
         // Per-head norms and rotation of the attention queries/keys and the index queries.
         match rope {
             Rope::Axes(p) => {
-                let iq_rows = t * q.qsa.heads;
-                b.rms_norm(
-                    &ws.q,
-                    w.param(*q_norm),
-                    &mut ws.qn,
-                    t * c.heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Offset,
-                )?;
-                b.rms_norm(
-                    &ws.k,
-                    w.param(*k_norm),
-                    &mut ws.kn,
-                    t * c.kv_heads,
-                    c.head_dim,
-                    c.eps,
-                    NormKind::Offset,
-                )?;
-                b.rms_norm(
-                    &q4.iq,
-                    w.param(qw.index_query_norm),
-                    &mut q4.iqn,
-                    iq_rows,
-                    q.qsa.dim,
-                    c.eps,
-                    NormKind::Plain,
-                )?;
                 let shape = |heads, head_dim| RopePosShape {
                     tokens: t,
                     heads,
@@ -1207,9 +1179,15 @@ impl<B: Backend> Qwen35Text<B> {
                     axes: 3,
                     layout: RopeLayout::Interleaved,
                 };
-                b.rope_positions(&mut ws.qn, p, shape(c.heads, c.head_dim))?;
-                b.rope_positions(&mut ws.kn, p, shape(c.kv_heads, c.head_dim))?;
-                b.rope_positions(&mut q4.iqn, p, shape(q.qsa.heads, q.qsa.dim))?;
+                b.graph_branches(3, &mut |i| {
+                    let (x, norm, kind, y, heads, dim) = match i {
+                        0 => (&ws.q, *q_norm, NormKind::Offset, &mut ws.qn, c.heads, c.head_dim),
+                        1 => (&ws.k, *k_norm, NormKind::Offset, &mut ws.kn, c.kv_heads, c.head_dim),
+                        _ => (&q4.iq, qw.index_query_norm, NormKind::Plain, &mut q4.iqn, q.qsa.heads, q.qsa.dim),
+                    };
+                    b.rms_norm(x, w.param(norm), y, t * heads, dim, c.eps, kind)?;
+                    b.rope_positions(y, p, shape(heads, dim))
+                })?;
             }
             Rope::At(rope_pos0) => {
                 // One op for the three (rms_norm then rope of each, as above with positions).
@@ -1439,10 +1417,10 @@ impl<B: Backend> Qwen35Text<B> {
         shape: AttnShape,
     ) -> Result<()> {
         let c = &self.cfg;
-        if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS && b.attention_cached_direct(shape) {
+        if kv_format != KvFormat::F32 && t > self.fuse_rows && b.attention_cached_direct(shape) {
             let (mut kf, mut vf) = (b.alloc(0)?, b.alloc(0)?);
             b.attention_cached(&ws.qn, kc, vc, &mut kf, &mut vf, &mut ws.attn, shape)
-        } else if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS {
+        } else if kv_format != KvFormat::F32 && t > self.fuse_rows {
             let rows = (shape.pos0 + t) * c.kv_dim();
             if ws.kv_f32.as_ref().is_none_or(|(k, _)| b.len(k) < rows) {
                 // As long as dense attention ever gets, at once: growing with the prompts put a
@@ -2335,7 +2313,9 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         // The recorded select grid covers the step's KV bucket (velox_cuda::portable::kv_grid).
-        let need = VERIFY_MAX * (velox_core::graph_kv_keys(s.capacity + VERIFY_MAX) / qsa.ratio + 1);
+        // A fused pass scores its windows at once, each in its own rows.
+        let rows = VERIFY_MAX.max(self.fuse_rows);
+        let need = rows * (velox_core::graph_kv_keys(s.capacity + VERIFY_MAX) / qsa.ratio + 1);
         let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
         match &q4.vscratch {
             Some(x) => Ok(b.len(x) >= need),
@@ -2487,7 +2467,7 @@ impl<B: Backend> Qwen35Text<B> {
     }
 
     /// [`Self::verify_batch`] of a Qwen4 model: consecutive windows that fit
-    /// [`fused::FUSED_ROWS`] together share one forward pass ([`Self::verify_fused_qwen4`]), a
+    /// [`Self::fuse_rows`] together share one forward pass ([`Self::verify_fused_qwen4`]), a
     /// window that fits with no other runs alone (each session keeps its own record either way);
     /// the DFlash features of window `i` moved to rows `feat0 + (earlier windows)`.
     pub(super) fn verify_batch_qwen4(
@@ -2519,7 +2499,7 @@ impl<B: Backend> Qwen35Text<B> {
         while i < windows.len() {
             // The longest run of windows from `i` that fits one fused pass.
             let (mut j, mut n) = (i, 0);
-            while fused::fused_on() && j < windows.len() && n + windows[j].len() <= fused::FUSED_ROWS {
+            while fused::fused_on() && j < windows.len() && n + windows[j].len() <= self.fuse_rows {
                 n += windows[j].len();
                 j += 1;
             }
