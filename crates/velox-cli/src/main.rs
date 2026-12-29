@@ -179,7 +179,7 @@ COMMANDS:
       [--streaming 1] [--tokenizer <tokenizer.json>]
       [--codes <u32 [frames,16]>] [--dump <dir>] [--repeat 1] (docs/qwen3_tts.md)
   serve-wemm              WeMM-Embedding on its own, without a chat model: POST /v1/embeddings
-      --artifact <.vi> [--port 8020] [--model-id <id>] [--max-image-tokens 1024]
+      --artifact <.vi> [--port 8020] [--model-id <id>] [--max-image-tokens 1024] [--audio true]
   serve-asr               Qwen3-ASR behind llama-server's /v1/chat/completions (input_audio)
       --gguf <text .gguf> --mmproj <mmproj .gguf> --tokenizer <tokenizer.json>
       [--host 0.0.0.0] [--port 8080] [--max-batch 32] [--max-tokens 512] [--kv-rows 8192] [--kv-format fp8|f32|bf16|nvfp4]
@@ -246,10 +246,11 @@ COMMANDS:
       --tts-model-dir <dir>     Qwen3-TTS CustomVoice beside the chat model: POST /v1/audio/speech
                                 (--tts-precision q8, --tts-kv-format nvfp4, --tts-tokenizer, --tts-model-id)
       --clip-artifact <.vi>     FG-CLIP 2 (import-fgclip2): System One's image prefilter
-      --wemm-artifact <.vi>     WeMM-Embedding (import-wemm): POST /v1/embeddings for text, images and audio,
+      --wemm-artifact <.vi>     WeMM-Embedding (import-wemm): POST /v1/embeddings for text and images,
                                 and System One's prefilters (images: when FG-CLIP 2 is not loaded); see also
                                 serve-wemm
-                                (--wemm-model-id; --wemm-max-image-tokens, default 1024)
+                                (--wemm-model-id; --wemm-max-image-tokens, default 1024; --wemm-audio true:
+                                load the audio tower too)
       --flexglue-artifact <.vi> FlexGlue (import-flexglue): POST /v1/image-match
       --rerank-artifact <.vi>   Qwen3-VL-Reranker (import-qwen3-vl-reranker): System One judges rank
                                 questions and each_image noul questions with it (\"judge\": \"chat\" |
