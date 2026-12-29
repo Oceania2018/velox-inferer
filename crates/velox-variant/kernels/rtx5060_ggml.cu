@@ -32,6 +32,7 @@ __host__ __device__ constexpr int block_bytes(int t) {
            : t == kQ2_0   ? 18
            : t == kIq4Nl  ? 18
            : t == kIq1S   ? 50
+           : t == kQ6K    ? 210
                           : 136;
 }
 
@@ -46,7 +47,7 @@ __host__ __device__ constexpr int sub_per_block() {
 // (value = scale * code + offset).
 template <int T>
 struct Traits {
-    static constexpr int G = (T == kQ2K || T == kIq2Xs || T == kIq2S) ? 2 : T == kIq1M ? 4 : 1;
+    static constexpr int G = (T == kQ2K || T == kIq2Xs || T == kIq2S || T == kQ6K) ? 2 : T == kIq1M ? 4 : 1;
     static constexpr bool kOff = T == kQ2K || T == kQ4K || T == kIq1M || T == kQ2_0 || T == kIq1S;
 };
 
@@ -214,6 +215,21 @@ __device__ __forceinline__ Sub<T> decode(const uint8_t* __restrict__ x, int ib) 
                 r.w[2 * i + h] = static_cast<int>((b & 0x03u) | ((b & 0x0cu) << 6) | ((b & 0x30u) << 12) |
                                                   ((b & 0xc0u) << 18));
             }
+        }
+    } else if constexpr (T == kQ6K) {  // ql[128] | qh[64] | scales int8[16] | d; 6-bit q, value d * sc * (q - 32)
+        // Sub-block ib: half n of 128 values, quarter j (ggml's q1..q4); a scale per 16 values.
+        const int n = ib / 4, j = ib % 4;
+        const float d = f16_at(x + 208);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(x + 192 + 8 * n + 2 * j);
+        r.s[0] = d * static_cast<float>(sc[0]);
+        r.s[1] = d * static_cast<float>(sc[1]);
+        const uint8_t* ql = x + 64 * n + 32 * (j & 1);
+        const uint8_t* qh = x + 128 + 32 * n;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t lo = (u32_at2(ql + 4 * i) >> (4 * (j >> 1))) & 0x0f0f0f0fu;
+            const uint32_t hi = ((u32_at2(qh + 4 * i) >> (2 * j)) & 0x03030303u) << 4;
+            r.w[i] = static_cast<int>(__vsub4(lo | hi, 0x20202020u));
         }
     } else if constexpr (T == kIq1S) {  // d | qs[32] | qh u16[8]: one scale and one delta per 32 values
         const uint32_t qh = u16_at(x + 34 + 2 * ib);
@@ -1867,6 +1883,14 @@ VELOX_API int velox_5060_linear_ggml_from(const int8_t* xq, const float* xd, int
             return VELOX_ERR_UNSUPPORTED;
         return launch_any<kIq4Nl>(w, k / 32 * block_bytes(kIq4Nl), row_begin, rows, static_cast<int>(k / 32), xq, xd,
                                   m, y, ldy, mode);
+    }
+    // Q6_K (output heads): dp4a up to 16 tokens, rows 2-byte aligned (210-byte blocks).
+    if (type == kQ6K) {
+        if (m < 1 || m > 16 || rows <= 0 || k <= 0 || k % 256 != 0 || reinterpret_cast<uintptr_t>(w) % 16 != 0 ||
+            mode < 0 || mode > 1)
+            return VELOX_ERR_UNSUPPORTED;
+        return launch_t<kQ6K>(w, k / 256 * block_bytes(kQ6K), row_begin, rows, static_cast<int>(k / 32), xq, xd, m, y,
+                              ldy, mode);
     }
     if (m < 1 || m > 65536 || rows <= 0 || k % 256 != 0 || type < 0 || (type > 8 && type != kIq1S))
         return VELOX_ERR_UNSUPPORTED;
