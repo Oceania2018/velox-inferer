@@ -125,6 +125,10 @@ What moved it:
     shapes. RTX 5090 Laptop, 2 clients at 0.3: general prompts 154 -> 173 tok/s, CUA replay 86.2 ->
     84.4 tok/s.
 
+  The DSpine2 numbers above are from the weights of 2026-12-18. For the weights of 2026-12-25, the only ones
+  velox reads now, use `--draft-tau 0.6`: RTX 5090 32 GB, one request at a time, CUA replay 499 tok/s (472 at
+  0.3, 480 at 0.75) and general prompts 371 (324, 329). DFlash2 at 0.3 on the same requests: 417 and 371.
+
 With DSpine2, `VELOX_WARM_LONG` records every verify window length (1 to 8 rows: copies from the
 context stop at 7 drafts too), the drafter's step and two lanes verifying together, at the warm-up
 depths. Other KV buckets, lanes and pairs of lanes then take those graphs over

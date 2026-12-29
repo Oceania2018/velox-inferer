@@ -3,13 +3,15 @@
 //! (`serve --draft-artifact <.vi>`). The drafter has no embedding or head of its own: it reads the
 //! target's.
 //!
+//! The checkpoint is the one published on 2026-12-25 (a static-gate, two-hop bridge drafter). The
+//! revision of 2026-12-18 under the same name is another architecture and is refused.
+//!
 //! Matrices are stored as the step consumes them (`dspine2/...`): projections that read the same
-//! input stacked, gates and scales folded in (`mtp_slot0.gate`, `ctx_inject_gate`, the bridge's
-//! read / steer scales), `slot_init.up` transposed per slot. NVFP4 where the shape allows unless
-//! `quant` is false (the cluster routers and the GDN a / b projections always stay BF16). Small
-//! tensors are fp32 vectors, with `1 + w` norms, `-exp(A_log)`, the layer-fusion softmax, the
-//! rec-gate sigmoids and the bridge temperatures computed here. The bridge's token tables are fp32
-//! ids (`core_ids`; `clusters` with -1 where `cluster_is_novel` is false).
+//! input stacked, gates and scales folded in (`mtp_slot0.gate`, `ctx_inject_gate`, the GDN readers'
+//! `clsm_gate.base_scale`, the bridge's read scales), `slot_init.up` transposed per slot. NVFP4
+//! where the shape allows unless `quant` is false (the GDN a / b projections always stay BF16).
+//! Small tensors are fp32 vectors, with `1 + w` norms, `-exp(A_log)`, the layer-fusion softmax and
+//! the bridge temperatures computed here. The bridge's core tokens are fp32 ids (`core_ids`).
 
 use std::path::Path;
 
@@ -20,9 +22,34 @@ use super::{read_json, write_artifact, Builder, ImportReport, SafeTensors};
 
 pub const H: usize = 2048;
 pub const LAYERS: usize = 5;
-pub const HOPS: usize = 4;
+/// The draft layers whose MLP a bridge hop precedes.
+pub const HOP_LAYERS: [usize; HOPS] = [3, 4];
+pub const HOPS: usize = 2;
 /// Draft layers with a GDN reader, and whether it advances the state in-block.
 pub const GDN_INBLOCK: [Option<bool>; LAYERS] = [None, None, Some(false), Some(true), Some(true)];
+
+/// Whether `config` (a checkpoint's config.json) is the architecture this drafter runs.
+pub fn check_config(config: &serde_json::Value) -> std::result::Result<(), String> {
+    let d = &config["dspine2_config"];
+    let want = [
+        ("clsm_gate_mode", json!("static")),
+        ("qsp_minimal_spine", json!(true)),
+        ("qsp_inject_pos", json!("pre_mlp")),
+        ("qsp_hop_layers", json!(HOP_LAYERS)),
+        ("qsp_top_m", json!(16)),
+        ("tail_use_self_attn", json!(false)),
+        ("tail_use_lm_head_emb", json!(false)),
+        ("tail_intermediate_size", json!(4096)),
+    ];
+    match want.iter().find(|(k, v)| d[*k] != *v) {
+        None => Ok(()),
+        Some((k, v)) => Err(format!(
+            "dspine2_config.{k} is {}, needs {v}: not the DSpine2 revision of 2026-12-25; download the \
+             current tencent/Qwen4-35B-A3B-DSpine2-b8 and import it again",
+            d[*k]
+        )),
+    }
+}
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -42,6 +69,7 @@ pub fn import_dspine2(
             dir.display()
         )));
     }
+    check_config(&v).map_err(|e| Error::Config(format!("{}: {e}", dir.display())))?;
     let st = SafeTensors::open_dir(dir)?;
     let f = |name: &str| -> Result<Vec<f32>> { Ok(st.read_f32(name)?.0) };
     let shape = |name: &str| -> Result<Vec<u64>> {
@@ -165,11 +193,10 @@ pub fn import_dspine2(
             q,
         )?;
         let r = |s: &str| l(&format!("qsa_reader.{s}"));
-        mat(&mut b, &o("q"), &r("q_proj.weight"), q)?;
         stack(
             &mut b,
-            &o("kv"),
-            &[r("k_proj.weight"), r("v_proj.weight")],
+            &o("qkv"),
+            &[r("q_proj.weight"), r("k_proj.weight"), r("v_proj.weight")],
             q,
         )?;
         mat(&mut b, &o("o"), &r("o_proj.weight"), q)?;
@@ -188,13 +215,11 @@ pub fn import_dspine2(
         mat(&mut b, &o("down"), &l("mlp.down_proj.weight"), q)?;
         if let Some(inblock) = GDN_INBLOCK[li] {
             let g = |s: &str| l(&format!("gdn_reader.{s}"));
-            let c = |s: &str| l(&format!("clsm_gate.{s}"));
-            mat(&mut b, &o("gdn_q"), &g("q_proj.weight"), q)?;
             if inblock {
                 stack(
                     &mut b,
-                    &o("gdn_zkv"),
-                    &[g("in_proj_z.weight"), g("kv_proj.weight")],
+                    &o("gdn_qkvz"),
+                    &[g("q_proj.weight"), g("kv_proj.weight"), g("in_proj_z.weight")],
                     q,
                 )?;
                 stack(
@@ -211,16 +236,22 @@ pub fn import_dspine2(
                 let a: Vec<f32> = f(&g("A_log"))?.iter().map(|v| -v.exp()).collect();
                 b.vector_f32(&o("gdn_a_neg"), &a);
             } else {
-                mat(&mut b, &o("gdn_zkv"), &g("in_proj_z.weight"), q)?;
+                stack(
+                    &mut b,
+                    &o("gdn_qkvz"),
+                    &[g("q_proj.weight"), g("in_proj_z.weight")],
+                    q,
+                )?;
             }
             b.vector_f32(&o("gdn_conv_q"), &f(&g("conv_q_weight"))?);
             b.vector_f32(&o("gdn_norm"), &f(&g("norm.weight"))?);
-            mat(&mut b, &o("gdn_out"), &g("out_proj.weight"), q)?;
-            b.vector_f32(&o("clsm_base"), &f(&c("base_scale"))?);
-            mat(&mut b, &o("clsm_h_down"), &c("h_down.weight"), q)?;
-            mat(&mut b, &o("clsm_s_down"), &c("s_down.weight"), false)?;
-            b.vector_f32(&o("clsm_s_bias"), &f(&c("s_down.bias"))?);
-            mat(&mut b, &o("clsm_up"), &c("gate_up.weight"), q)?;
+            scaled(
+                &mut b,
+                &o("gdn_out"),
+                &g("out_proj.weight"),
+                &f(&l("clsm_gate.base_scale"))?,
+                q,
+            )?;
         }
     }
     b.vector_f32(&p("final_norm"), &f("norm.weight")?);
@@ -228,15 +259,19 @@ pub fn import_dspine2(
     progress("bridge");
     let br = |s: &str| format!("bridge.{s}");
     let res = f(&br("read_res_scales"))?;
-    let steer = f(&br("steer_scales"))?;
     let inv_t = f(&br("raw_inv_temp"))?;
     let wsc = f(&br("write_scales"))?;
-    let gate_b = f(&br("gate_biases"))?;
-    let rec_b = f(&br("rec_gate_biases"))?;
     let mut scalars = Vec::new();
     scalars.extend(inv_t.iter().map(|&t| 0.5 + 11.5 * sigmoid(t)));
     scalars.extend(wsc.iter().cloned());
     b.vector_f32(&p("bridge/scalars"), &scalars);
+    mat(&mut b, &p("bridge/q"), &br("pfx_q.weight"), q)?;
+    stack(
+        &mut b,
+        &p("bridge/kv"),
+        &[br("pfx_k.weight"), br("pfx_v.weight")],
+        q,
+    )?;
     for hop in 0..HOPS {
         let o = |s: &str| p(&format!("bridge/{hop}/{s}"));
         b.vector_f32(
@@ -259,57 +294,15 @@ pub fn import_dspine2(
             &[res[hop]],
             q,
         )?;
-        mat(
-            &mut b,
-            &o("router"),
-            &br(&format!("cluster_routers.{hop}.weight")),
-            false,
-        )?;
         b.vector_f32(&o("emb_norm"), &f(&br(&format!("emb_norms.{hop}.weight")))?);
         b.vector_f32(
             &o("state_norm"),
             &f(&br(&format!("state_norms.{hop}.weight")))?,
         );
-        stack(
-            &mut b,
-            &o("hn"),
-            &[
-                br("pfx_q.weight"),
-                br("gate_q.weight"),
-                br(&format!("ctx_mods.{hop}.weight")),
-            ],
-            q,
-        )?;
-        stack(
-            &mut b,
-            &o("en"),
-            &[
-                br("pfx_k.weight"),
-                br("pfx_v.weight"),
-                br("adj_v.weight"),
-                br("gate_e.weight"),
-                br(&format!("steer_e_projs.{hop}.weight")),
-            ],
-            q,
-        )?;
-        b.vector_f32(&o("gate_bias"), &gate_b[hop * 512..(hop + 1) * 512]);
-        let rb = hop.saturating_sub(1);
-        let rec: Vec<f32> = rec_b[rb * 512..(rb + 1) * 512]
-            .iter()
-            .map(|&x| sigmoid(x))
-            .collect();
-        b.vector_f32(&o("rec_gate"), &rec);
         mat(
             &mut b,
             &o("write"),
             &br(&format!("write_projs.{hop}.weight")),
-            q,
-        )?;
-        scaled(
-            &mut b,
-            &o("steer_out"),
-            &br(&format!("steer_out_projs.{hop}.weight")),
-            &[steer[hop]],
             q,
         )?;
     }
@@ -323,38 +316,12 @@ pub fn import_dspine2(
             .map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes")) as f32)
             .collect();
         b.vector_f32(&p("bridge/core_ids"), &ids);
-        let (raw, dt, sh) = st.read_raw(&br("cluster_token_ids"))?;
-        let (nov, ndt, _) = st.read_raw(&br("cluster_is_novel"))?;
-        if dt != "I32" || ndt != "BOOL" || sh != [1024, 256] {
-            return Err(Error::Config(
-                "bridge cluster tables: dtype or shape".into(),
-            ));
-        }
-        let table: Vec<f32> = raw
-            .chunks_exact(4)
-            .zip(&nov)
-            .map(|(c, &n)| {
-                let id = i32::from_le_bytes(c.try_into().expect("4 bytes"));
-                if n != 0 && id >= 0 {
-                    id as f32
-                } else {
-                    -1.0
-                }
-            })
-            .collect();
-        b.vector_f32(&p("bridge/clusters"), &table);
     }
-    b.vector_f32(&p("bridge/innov_norm"), &f(&br("innov_norm.weight"))?);
-    b.vector_f32(&p("bridge/spine_norm"), &f(&br("spine_norm.weight"))?);
-    mat(&mut b, &p("bridge/innov_down"), &br("innov_down.weight"), q)?;
-    mat(&mut b, &p("bridge/innov_up"), &br("innov_up.weight"), q)?;
 
     progress("tail");
     let t = |s: &str| format!("tail_corrector.{s}");
     b.vector_f32(&p("tail/h_norm"), &f(&t("h_norm.weight"))?);
     b.vector_f32(&p("tail/embed_norm"), &f(&t("embed_norm.weight"))?);
-    b.vector_f32(&p("tail/lm_norm"), &f(&t("lm_norm.weight"))?);
-    b.vector_f32(&p("tail/pfx_norm"), &f(&t("pfx_norm.weight"))?);
     stack(
         &mut b,
         &p("tail/gate_up"),
@@ -362,13 +329,6 @@ pub fn import_dspine2(
         q,
     )?;
     mat(&mut b, &p("tail/down"), &t("down_proj.weight"), q)?;
-    stack(
-        &mut b,
-        &p("tail/qkv"),
-        &[t("pfx_q.weight"), t("pfx_k.weight"), t("pfx_v.weight")],
-        q,
-    )?;
-    mat(&mut b, &p("tail/o"), &t("pfx_o.weight"), q)?;
 
     let name = dir
         .file_name()

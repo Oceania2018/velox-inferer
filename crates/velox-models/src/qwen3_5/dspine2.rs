@@ -1,5 +1,5 @@
-//! The DSpine2 block drafter of Qwen4 (`tencent/Qwen4-35B-A3B-DSpine2-b8`, imported by
-//! `velox import-dspine2`): one step proposes the 7 tokens after the anchor (the token the target
+//! The DSpine2 block drafter of Qwen4 (`tencent/Qwen4-35B-A3B-DSpine2-b8`, the revision of
+//! 2026-12-25, imported by `velox import-dspine2`): one step proposes the 7 tokens after the anchor (the token the target
 //! just chose) from the target's own state after its last committed row:
 //!
 //! - taps of that row: the mixer inputs of layers 20, 24, 28, 32, 36 and the final hidden row;
@@ -16,12 +16,11 @@
 //! Math follows the reference Triton kernels (Tencent/DSpine `sglang_dspine/qwen4`), computed in
 //! f32. Velox's own selection stands in for the reference's 2048 sparse + 512 local positions.
 
-use velox_core::backend::Copy2dShape;
-use velox_core::dspine2::{Dsp2Op, Ew, Rows, TAIL_WALK_SCRATCH};
-use velox_core::{Backend, Error, KvGatherShape, NormKind, Result, WeightView};
+use velox_core::dspine2::{Dsp2Op, Rows, TAIL_WALK_SCRATCH};
+use velox_core::{Backend, CopySpec, Error, KvGatherShape, Result, WeightView};
 use velox_weights::Artifact;
 
-use super::hf::dspine2::{GDN_INBLOCK, H, HOPS, LAYERS};
+use super::hf::dspine2::{check_config, GDN_INBLOCK, H, HOPS, HOP_LAYERS, LAYERS};
 use super::weights::Loader;
 use super::{Mixer, Qwen35Text, Session, WDesc, GRAPH_STREAMED, VERIFY_MAX};
 
@@ -32,21 +31,24 @@ const ROWS: usize = DRAFTS;
 const READ_ROWS: usize = 6;
 /// Positions before the anchor always attended to.
 const LOCAL: usize = 512;
-const SPLITS: usize = 16;
+/// Parts the QSA readers cut the attended positions into: two tiles of 32 keys each.
+const SPLITS: usize = 56;
 const CORE: usize = 8192;
-const CLUSTERS: usize = 1024;
-const CAP: usize = 256;
-const BRIDGE_COLS: usize = CORE + 2 * CAP;
 const CAND: usize = 1024;
 const META: usize = 24;
-/// Slot of the anchor in `meta`; drafts follow it.
+/// Slot of the anchor in `meta`; drafts follow it, and the walk's stop threshold is before it.
 const TOKS: usize = 8;
 /// Slots of the drafts' confidences in `meta` (each pick's probability over its candidates).
 const CONF: usize = 16;
 const EPS: f32 = 1e-6;
-/// The routed clusters' rows come over PCIe on small cards: tokens below this probability are
-/// left out (1e-3 measured no acceptance loss, -0.9 ms a draft on the laptop).
-const CLUSTER_MIN_P: f32 = 1e-3;
+/// Columns of a draft layer's `qkv` projection: 16 heads of q | gate (256 each), then k and v of
+/// 2 heads.
+const QKV: usize = 16 * 512 + 2 * 512;
+const QKV_K: usize = 16 * 512;
+const QKV_V: usize = QKV_K + 512;
+/// Columns of the MLP's and the tail's activations.
+const INTER: usize = 6144;
+const TAIL_INTER: usize = 4096;
 
 /// Target layers whose mixer input is a tap (the last is the final hidden row).
 pub const AUX_LI: [usize; 5] = [20, 24, 28, 32, 36];
@@ -61,8 +63,10 @@ const GRAPH_DSPINE2: u64 = 11 << 16;
 
 struct Gdn {
     inblock: bool,
-    q: WDesc,
-    zkv: WDesc,
+    /// q | z, or in-block q | k | v | z (2048, 2048, 4096, 4096 rows).
+    qkvz: WDesc,
+    /// The rows of `qkvz` the boundary rows go through: all but z.
+    bnd: WDesc,
     ab: Option<WDesc>,
     conv_q: usize,
     conv_k: Option<usize>,
@@ -71,11 +75,6 @@ struct Gdn {
     a_neg: Option<usize>,
     norm: usize,
     out: WDesc,
-    clsm_base: usize,
-    clsm_h_down: WDesc,
-    clsm_s_down: WDesc,
-    clsm_s_bias: usize,
-    clsm_up: WDesc,
 }
 
 struct DLayer {
@@ -86,8 +85,7 @@ struct DLayer {
     mlp_base: usize,
     attn_cp: WDesc,
     mlp_cp: WDesc,
-    q: WDesc,
-    kv: WDesc,
+    qkv: WDesc,
     o: WDesc,
     q_norm: usize,
     k_norm: usize,
@@ -104,30 +102,26 @@ struct Hop {
     read_norm: usize,
     read_gate_down: WDesc,
     read_up: WDesc,
-    router: WDesc,
     emb_norm: usize,
     state_norm: usize,
-    hn: WDesc,
-    en: WDesc,
-    gate_bias: usize,
-    rec_gate: usize,
     write: WDesc,
-    steer_out: WDesc,
+    /// The softmax temperature's inverse and the write scale.
+    beta: f32,
+    write_scale: f32,
 }
 
 struct Tail {
     h_norm: usize,
     embed_norm: usize,
-    lm_norm: usize,
-    pfx_norm: usize,
     gate_up: WDesc,
     down: WDesc,
-    qkv: WDesc,
-    o: WDesc,
 }
 
 /// DSpine2 weights (`dspine2/`).
 pub struct Dsp2Model<B: Backend> {
+    /// The target carries a full-vocabulary proposal head (a smaller copy of its output head): the
+    /// candidates come from it, and the tail scores them with the exact rows.
+    small_head: bool,
     parents: Vec<B::Buffer>,
     params: Vec<B::Buffer>,
     aux_norm: usize,
@@ -146,21 +140,12 @@ pub struct Dsp2Model<B: Backend> {
     fusion_probs: usize,
     layers: Vec<DLayer>,
     final_norm: usize,
-    /// Per hop the softmax temperature, then per hop the write scale.
-    beta: [f32; HOPS],
-    write_scale: [f32; HOPS],
     hops: Vec<Hop>,
-    clusters: usize,
-    /// Core ids as id bits, `READ_ROWS` copies of `[CORE]` then room for the dynamic ids.
-    core_ids: Vec<f32>,
-    innov_norm: usize,
-    spine_norm: usize,
-    innov_down: WDesc,
-    innov_up: WDesc,
+    bridge_q: WDesc,
+    bridge_kv: WDesc,
     tail: Tail,
-    /// The core tokens' target embeddings as a bf16 matrix `[H, BRIDGE_COLS]` (transposed; zero
-    /// past `CORE`): the hop's expected core embedding is one `linear` of its bridge weights.
-    core_t: B::Buffer,
+    /// The core tokens' target embeddings, a bf16 matrix `[CORE, H]`.
+    core_embed: B::Buffer,
     /// The core tokens' output-head rows, `fp8_e4m3fn_row_bf16` `[CORE, H]`: the hop's core logits
     /// are one `linear`.
     head_core: B::Buffer,
@@ -201,39 +186,32 @@ pub struct Dsp2Ws<B: Backend> {
     si_lat: B::Buffer,
     tail_d: B::Buffer,
     ctx_base: B::Buffer,
-    raw5: B::Buffer,
-    ctx5: B::Buffer,
+    /// Per draft layer its context row, then that row's injection.
+    ctx: [B::Buffer; LAYERS],
     row: B::Buffer,
-    row2: B::Buffer,
-    ctx_delta: B::Buffer,
+    ctx_delta: [B::Buffer; LAYERS],
     h: B::Buffer,
     hn: B::Buffer,
     hc: B::Buffer,
-    hq: B::Buffer,
-    hkv: B::Buffer,
     ak: B::Buffer,
     mk: B::Buffer,
-    qraw: B::Buffer,
-    kvraw: B::Buffer,
+    qkv: B::Buffer,
     qn: B::Buffer,
     kn: B::Buffer,
     sel: B::Buffer,
     sel_len: usize,
     /// Streamed target K/V: the selected rows gathered into a compact pair, the entries' new
-    /// indices, and those replicated per row (allocated on the first streamed step).
-    gather: Option<[B::Buffer; 4]>,
+    /// indices (allocated on the first streamed step).
+    gather: Option<[B::Buffer; 3]>,
     o_pre: B::Buffer,
     lse: B::Buffer,
     part: B::Buffer,
     ao: B::Buffer,
-    stats: B::Buffer,
     aoo: B::Buffer,
     oad: B::Buffer,
     oau: B::Buffer,
-    gq: B::Buffer,
-    gqb: B::Buffer,
-    zkv: B::Buffer,
-    zkvb: B::Buffer,
+    qkvz: B::Buffer,
+    qkvzb: B::Buffer,
     ab: B::Buffer,
     qc: B::Buffer,
     kc: B::Buffer,
@@ -241,10 +219,6 @@ pub struct Dsp2Ws<B: Backend> {
     go_o: B::Buffer,
     z: B::Buffer,
     go: B::Buffer,
-    slat: B::Buffer,
-    lat: B::Buffer,
-    dynb: B::Buffer,
-    fin: B::Buffer,
     gu: B::Buffer,
     act: B::Buffer,
     mo: B::Buffer,
@@ -252,39 +226,22 @@ pub struct Dsp2Ws<B: Backend> {
     rgd: B::Buffer,
     rv: B::Buffer,
     ru: B::Buffer,
-    rl: B::Buffer,
-    ids: B::Buffer,
-    blog: B::Buffer,
     core_logits: B::Buffer,
-    e_pred: B::Buffer,
-    e_in: B::Buffer,
     e_n: B::Buffer,
-    en: B::Buffer,
+    bkv: B::Buffer,
     hs_n: B::Buffer,
-    hnw: B::Buffer,
+    bq: B::Buffer,
     u: B::Buffer,
-    u_mod: B::Buffer,
-    steer_in: B::Buffer,
     wproj: B::Buffer,
-    q_steer: B::Buffer,
     logits: B::Buffer,
     tv: B::Buffer,
     ti: B::Buffer,
     cand: B::Buffer,
-    innov: B::Buffer,
-    idn: B::Buffer,
-    idu: B::Buffer,
     thb: B::Buffer,
     tcat: B::Buffer,
     tgu: B::Buffer,
     tact: B::Buffer,
     tdn: B::Buffer,
-    tmn: B::Buffer,
-    tqkv: B::Buffer,
-    kbuf: B::Buffer,
-    vbuf: B::Buffer,
-    tao: B::Buffer,
-    tpfx: B::Buffer,
     scores: B::Buffer,
     /// [`Dsp2Op::TailWalk`]'s scratch (its barrier zeroed).
     tw: B::Buffer,
@@ -319,6 +276,8 @@ impl<B: Backend> Dsp2Model<B> {
                 art.path.display()
             )));
         }
+        check_config(&art.components()["dspine2"]["config"])
+            .map_err(|e| Error::Config(format!("{}: {e}", art.path.display())))?;
         let mut l = Loader::new(b, art);
         let p = |s: &str| format!("dspine2/{s}");
         let aux_norm = l.param(&p("aux_norm"), 5 * H)?;
@@ -340,44 +299,28 @@ impl<B: Backend> Dsp2Model<B> {
             let o = |s: &str| p(&format!("layers/{li}/{s}"));
             let gdn = match inblock {
                 None => None,
-                Some(ib) => Some(Gdn {
-                    inblock: *ib,
-                    q: l.matrix(&o("gdn_q"))?,
-                    zkv: l.matrix(&o("gdn_zkv"))?,
-                    ab: if *ib {
-                        Some(l.matrix(&o("gdn_ab"))?)
-                    } else {
-                        None
-                    },
-                    conv_q: l.param(&o("gdn_conv_q"), H * 4)?,
-                    conv_k: if *ib {
-                        Some(l.param(&o("gdn_conv_k"), H * 4)?)
-                    } else {
-                        None
-                    },
-                    conv_v: if *ib {
-                        Some(l.param(&o("gdn_conv_v"), 2 * H * 4)?)
-                    } else {
-                        None
-                    },
-                    dt_bias: if *ib {
-                        Some(l.param(&o("gdn_dt_bias"), 32)?)
-                    } else {
-                        None
-                    },
-                    a_neg: if *ib {
-                        Some(l.param(&o("gdn_a_neg"), 32)?)
-                    } else {
-                        None
-                    },
-                    norm: l.param(&o("gdn_norm"), 128)?,
-                    out: l.matrix(&o("gdn_out"))?,
-                    clsm_base: l.param(&o("clsm_base"), H)?,
-                    clsm_h_down: l.matrix(&o("clsm_h_down"))?,
-                    clsm_s_down: l.matrix(&o("clsm_s_down"))?,
-                    clsm_s_bias: l.param(&o("clsm_s_bias"), 128)?,
-                    clsm_up: l.matrix(&o("clsm_up"))?,
-                }),
+                Some(ib) => {
+                    let qkvz = l.matrix(&o("gdn_qkvz"))?;
+                    let rows = if *ib { 4 * H } else { H };
+                    let mut opt = |s: &str, n: usize| -> Result<Option<usize>> {
+                        Ok(if *ib { Some(l.param(&o(s), n)?) } else { None })
+                    };
+                    let (conv_k, conv_v) = (opt("gdn_conv_k", H * 4)?, opt("gdn_conv_v", 2 * H * 4)?);
+                    let (dt_bias, a_neg) = (opt("gdn_dt_bias", 32)?, opt("gdn_a_neg", 32)?);
+                    Some(Gdn {
+                        inblock: *ib,
+                        qkvz,
+                        bnd: WDesc { rows, ..qkvz },
+                        ab: if *ib { Some(l.matrix(&o("gdn_ab"))?) } else { None },
+                        conv_q: l.param(&o("gdn_conv_q"), H * 4)?,
+                        conv_k,
+                        conv_v,
+                        dt_bias,
+                        a_neg,
+                        norm: l.param(&o("gdn_norm"), 128)?,
+                        out: l.matrix(&o("gdn_out"))?,
+                    })
+                }
             };
             layers.push(DLayer {
                 ctx_inject: l.matrix(&o("ctx_inject"))?,
@@ -387,8 +330,7 @@ impl<B: Backend> Dsp2Model<B> {
                 mlp_base: l.param(&o("mlp_base"), 4 * H)?,
                 attn_cp: l.matrix(&o("attn_cp"))?,
                 mlp_cp: l.matrix(&o("mlp_cp"))?,
-                q: l.matrix(&o("q"))?,
-                kv: l.matrix(&o("kv"))?,
+                qkv: l.matrix(&o("qkv"))?,
                 o: l.matrix(&o("o"))?,
                 q_norm: l.param(&o("q_norm"), 256)?,
                 k_norm: l.param(&o("k_norm"), 256)?,
@@ -403,10 +345,6 @@ impl<B: Backend> Dsp2Model<B> {
         }
         let final_norm = l.param(&p("final_norm"), H)?;
         let scalars = l.host_param(&p("bridge/scalars"), 2 * HOPS)?;
-        let mut beta = [0f32; HOPS];
-        let mut write_scale = [0f32; HOPS];
-        beta.copy_from_slice(&scalars[..HOPS]);
-        write_scale.copy_from_slice(&scalars[HOPS..]);
         let mut hops = Vec::with_capacity(HOPS);
         for hop in 0..HOPS {
             let o = |s: &str| p(&format!("bridge/{hop}/{s}"));
@@ -414,45 +352,34 @@ impl<B: Backend> Dsp2Model<B> {
                 read_norm: l.param(&o("read_norm"), H)?,
                 read_gate_down: l.matrix(&o("read_gate_down"))?,
                 read_up: l.matrix(&o("read_up"))?,
-                router: l.matrix(&o("router"))?,
                 emb_norm: l.param(&o("emb_norm"), H)?,
                 state_norm: l.param(&o("state_norm"), H)?,
-                hn: l.matrix(&o("hn"))?,
-                en: l.matrix(&o("en"))?,
-                gate_bias: l.param(&o("gate_bias"), 512)?,
-                rec_gate: l.param(&o("rec_gate"), 512)?,
                 write: l.matrix(&o("write"))?,
-                steer_out: l.matrix(&o("steer_out"))?,
+                beta: scalars[hop],
+                write_scale: scalars[HOPS + hop],
             });
         }
-        let core = l.host_param(&p("bridge/core_ids"), CORE)?;
-        let mut core_ids = vec![bits(-1); READ_ROWS * BRIDGE_COLS];
-        for r in 0..READ_ROWS {
-            for (i, &id) in core.iter().enumerate() {
-                core_ids[r * BRIDGE_COLS + i] = bits(id as i32);
-            }
-        }
-        let clusters = l.param(&p("bridge/clusters"), CLUSTERS * CAP)?;
-        let innov_norm = l.param(&p("bridge/innov_norm"), H)?;
-        let spine_norm = l.param(&p("bridge/spine_norm"), 512)?;
-        let innov_down = l.matrix(&p("bridge/innov_down"))?;
-        let innov_up = l.matrix(&p("bridge/innov_up"))?;
+        let bridge_q = l.matrix(&p("bridge/q"))?;
+        let bridge_kv = l.matrix(&p("bridge/kv"))?;
+        let core: Vec<u32> = l
+            .host_param(&p("bridge/core_ids"), CORE)?
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
         let tail = Tail {
             h_norm: l.param(&p("tail/h_norm"), H)?,
             embed_norm: l.param(&p("tail/embed_norm"), H)?,
-            lm_norm: l.param(&p("tail/lm_norm"), H)?,
-            pfx_norm: l.param(&p("tail/pfx_norm"), H)?,
             gate_up: l.matrix(&p("tail/gate_up"))?,
             down: l.matrix(&p("tail/down"))?,
-            qkv: l.matrix(&p("tail/qkv"))?,
-            o: l.matrix(&p("tail/o"))?,
         };
         let (parents, params, bytes) = l.finish();
-        let core: Vec<u32> = core_ids[..CORE].iter().map(|v| v.to_bits()).collect();
-        let core_t = core_matrix(b, &core, target)?;
+        let core_embed = core_embeddings(b, &core, target)?;
         let head_core = head_rows(b, &core, target)?;
-        let bytes = bytes + (H * BRIDGE_COLS * 2 + CORE * H + 2 * CORE) as u64;
+        let bytes = bytes + (CORE * H * 3 + 2 * CORE) as u64;
         Ok(Dsp2Model {
+            small_head: target.w.proposal.as_ref().is_some_and(|p| {
+                p.head.rows == target.cfg.vocab && p.token_ids.iter().enumerate().all(|(i, &t)| i == t as usize)
+            }),
             parents,
             params,
             aux_norm,
@@ -471,17 +398,11 @@ impl<B: Backend> Dsp2Model<B> {
             fusion_probs,
             layers,
             final_norm,
-            beta,
-            write_scale,
             hops,
-            clusters,
-            core_ids,
-            innov_norm,
-            spine_norm,
-            innov_down,
-            innov_up,
+            bridge_q,
+            bridge_kv,
             tail,
-            core_t,
+            core_embed,
             head_core,
             bytes,
         })
@@ -513,7 +434,7 @@ impl<B: Backend> Dsp2Model<B> {
         let vocab = target.cfg.vocab;
         let tiles = vocab.div_ceil(1024);
         let a = |n: usize| b.alloc(n);
-        let ids = b.upload(&self.core_ids)?;
+        let ctx_rows = || -> Result<[B::Buffer; LAYERS]> { Ok([a(H)?, a(H)?, a(H)?, a(H)?, a(H)?]) };
         Ok(Dsp2Ws {
             meta: a(META)?,
             e_a: a(H)?,
@@ -525,37 +446,29 @@ impl<B: Backend> Dsp2Model<B> {
             si_lat: a(READ_ROWS * 512)?,
             tail_d: a(READ_ROWS * READ_ROWS * H)?,
             ctx_base: a(H)?,
-            raw5: a(5 * H)?,
-            ctx5: a(5 * H)?,
+            ctx: ctx_rows()?,
             row: a(H)?,
-            row2: a(H)?,
-            ctx_delta: a(5 * H)?,
+            ctx_delta: ctx_rows()?,
             h: a(ROWS * H)?,
             hn: a(ROWS * H)?,
             hc: a(ROWS * H)?,
-            hq: a(ROWS * H)?,
-            hkv: a(ROWS * H)?,
             ak: a(ROWS * 512)?,
             mk: a(ROWS * 512)?,
-            qraw: a(ROWS * 8192)?,
-            kvraw: a(ROWS * 1024)?,
+            qkv: a(ROWS * QKV)?,
             qn: a(ROWS * 16 * 256)?,
             kn: a(ROWS * 2 * 256)?,
-            sel: a(ROWS * sel_len)?,
+            sel: a(sel_len)?,
             sel_len,
             gather: None,
             o_pre: a(ROWS * 16 * 256)?,
             lse: a(ROWS * 16)?,
             part: a(ROWS * 16 * SPLITS * 258)?,
             ao: a(ROWS * 4096)?,
-            stats: a(ROWS * 32)?,
             aoo: a(ROWS * H)?,
             oad: a(ROWS * 256)?,
             oau: a(ROWS * H)?,
-            gq: a(ROWS * H)?,
-            gqb: a(3 * H)?,
-            zkv: a(ROWS * 10240)?,
-            zkvb: a(3 * 10240)?,
+            qkvz: a(ROWS * 6 * H)?,
+            qkvzb: a(3 * 4 * H)?,
             ab: a(ROWS * 64)?,
             qc: a(ROWS * H)?,
             kc: a(ROWS * H)?,
@@ -563,50 +476,29 @@ impl<B: Backend> Dsp2Model<B> {
             go_o: a(ROWS * 4096)?,
             z: a(ROWS * 4096)?,
             go: a(ROWS * H)?,
-            slat: a(ROWS * 128)?,
-            lat: a(ROWS * 128)?,
-            dynb: a(ROWS * H)?,
-            fin: a(ROWS * H)?,
-            gu: a(ROWS * 12288)?,
-            act: a(ROWS * 6144)?,
+            gu: a(ROWS * 2 * INTER)?,
+            act: a(ROWS * INTER)?,
             mo: a(ROWS * H)?,
-            hqn: a(READ_ROWS * H)?,
+            hqn: a(ROWS * H)?,
             rgd: a(READ_ROWS * 768)?,
             rv: a(READ_ROWS * 384)?,
             ru: a(READ_ROWS * H)?,
-            rl: a(READ_ROWS * CLUSTERS)?,
-            ids,
-            blog: a(READ_ROWS * BRIDGE_COLS)?,
             core_logits: a(READ_ROWS * CORE)?,
-            e_pred: a(READ_ROWS * H)?,
-            e_in: a(ROWS * H)?,
             e_n: a(ROWS * H)?,
-            en: a(ROWS * 2560)?,
+            bkv: a(ROWS * 1024)?,
             hs_n: a(ROWS * H)?,
-            hnw: a(ROWS * 1536)?,
+            bq: a(ROWS * 512)?,
             u: a(ROWS * 512)?,
-            u_mod: a(ROWS * 512)?,
-            steer_in: a(ROWS * 1024)?,
             wproj: a(ROWS * H)?,
-            q_steer: a(ROWS * H)?,
             logits: a(ROWS * vocab)?,
             tv: a(ROWS * tiles * 8)?,
             ti: a(ROWS * tiles * 8)?,
             cand: a(ROWS * CAND)?,
-            innov: a(H + 512)?,
-            idn: a(384)?,
-            idu: a(H)?,
             thb: a(H)?,
-            tcat: a(3 * H)?,
-            tgu: a(4096)?,
-            tact: a(2048)?,
+            tcat: a(2 * H)?,
+            tgu: a(2 * TAIL_INTER)?,
+            tact: a(TAIL_INTER)?,
             tdn: a(H)?,
-            tmn: a(H)?,
-            tqkv: a(3 * H)?,
-            kbuf: a(ROWS * H)?,
-            vbuf: a(ROWS * H)?,
-            tao: a(H)?,
-            tpfx: a(H)?,
             scores: a(CAND)?,
             tw: b.upload(&vec![0f32; TAIL_WALK_SCRATCH])?,
         })
@@ -621,7 +513,7 @@ impl<B: Backend> Dsp2Model<B> {
         ws: &mut Dsp2Ws<B>,
         anchor: u32,
     ) -> Result<Vec<u32>> {
-        if !self.launch(b, target, s, ws, anchor)? {
+        if !self.launch(b, target, s, ws, anchor, 0.0)? {
             return Ok(Vec::new());
         }
         Ok(self.read(b, ws)?.0)
@@ -638,6 +530,7 @@ impl<B: Backend> Dsp2Model<B> {
         s: &Session<B>,
         ws: &mut Dsp2Ws<B>,
         anchor: u32,
+        stop: f32,
     ) -> Result<bool> {
         let Some(c) = s.dsp2.as_deref() else {
             return Ok(false);
@@ -650,6 +543,7 @@ impl<B: Backend> Dsp2Model<B> {
         meta[1] = bits(s.pos as i32);
         meta[2] = bits(c.valid as i32);
         meta[3] = bits(i32::from(c.dense));
+        meta[TOKS - 1] = stop;
         meta[TOKS] = f32::from_bits(anchor);
         // Static: every value that changes between steps comes through `meta` (staged by
         // `write_at`); the caches and states bound are the session's own (its id is in the key).
@@ -696,23 +590,6 @@ impl<B: Backend> Dsp2Model<B> {
         let head = tw.view(&tw.head);
         let vocab = target.cfg.vocab;
         let ops = |op: Dsp2Op<'_, B::Buffer>| b.dspine2(op);
-        let rms = |x: Rows<'_, B::Buffer>,
-                   w: &B::Buffer,
-                   out: &mut B::Buffer,
-                   out_off: usize,
-                   n: usize,
-                   dim: usize| {
-            b.dspine2(Dsp2Op::RmsRows {
-                x,
-                w,
-                out,
-                out_ld: dim,
-                out_off,
-                rows: n,
-                dim,
-                eps: EPS,
-            })
-        };
         let r = ROWS;
 
         // ---- entry ----
@@ -757,58 +634,33 @@ impl<B: Backend> Dsp2Model<B> {
         b.silu(&mut ws.si_lat, READ_ROWS * 512)?;
         self.lin(b, &ws.si_lat, &self.slot_up, &mut ws.tail_d, READ_ROWS)?;
         self.lin(b, &c.taps, &self.context_proj, &mut ws.ctx_base, 1)?;
-        ops(Dsp2Op::MixRows {
+        ops(Dsp2Op::ContextRows {
             taps: &c.taps,
             probs: self.p(self.fusion_probs),
             base: &ws.ctx_base,
-            out: &mut ws.raw5,
-            out_rows: 5,
+            w: self.p(self.context_norm),
+            out: &mut ws.ctx,
             in_rows: 6,
-            cols: H,
+            dim: H,
+            eps: EPS,
         })?;
-        rms(
-            rows::<B>(&ws.raw5, H, 0),
-            self.p(self.context_norm),
-            &mut ws.ctx5,
-            0,
-            5,
-            H,
-        )?;
-        for (li, l) in self.layers.iter().enumerate() {
-            b.copy(&ws.ctx5, li * H, &mut ws.row, 0, H)?;
-            self.lin(b, &ws.row, &l.ctx_inject, &mut ws.row2, 1)?;
-            b.copy(&ws.row2, 0, &mut ws.ctx_delta, li * H, H)?;
+        for ((l, x), y) in self.layers.iter().zip(&ws.ctx).zip(&mut ws.ctx_delta) {
+            self.lin(b, x, &l.ctx_inject, y, 1)?;
         }
-        b.copy(&ws.e_a, 0, &mut ws.h, 0, H)?;
-        b.add(&mut ws.h, &ws.mtp_delta, H)?;
-        ops(Dsp2Op::SlotInit {
+        ops(Dsp2Op::EntryRows {
             e: &ws.e_a,
+            delta: &ws.mtp_delta,
             embed: self.p(self.slot_embed),
             tail: &ws.tail_d,
             tail_ld: READ_ROWS * H,
+            add: &ws.ctx_delta[0],
+            w: self.p(self.layers[0].input_norm),
             h: &mut ws.h,
+            out: &mut ws.hn,
             slots: READ_ROWS,
             cols: H,
+            eps: EPS,
         })?;
-        ops(Dsp2Op::Ew {
-            op: Ew::AddRow,
-            x: &mut ws.h,
-            y: &ws.ctx_delta,
-            z: None,
-            bias: None,
-            alpha: 0.0,
-            n: r * H,
-            cols: H,
-            off: 0,
-        })?;
-        rms(
-            rows::<B>(&ws.h, H, 0),
-            self.p(self.layers[0].input_norm),
-            &mut ws.hn,
-            0,
-            r,
-            H,
-        )?;
 
         // Target caches and states the readers use.
         let (mut attn, mut gdn) = (Vec::new(), Vec::new());
@@ -830,9 +682,8 @@ impl<B: Backend> Dsp2Model<B> {
             }
         }
 
-        let mut steer = false;
         for (li, l) in self.layers.iter().enumerate() {
-            // ---- attention: conv prep, QSA reader, o_adapt, CLSM GDN reader ----
+            // ---- attention: conv prep, QSA reader, o_adapt, GDN reader ----
             self.lin(b, &ws.hn, &l.attn_cp, &mut ws.ak, r)?;
             ops(Dsp2Op::Conv2 {
                 x: rows::<B>(&ws.hn, H, 0),
@@ -847,29 +698,9 @@ impl<B: Backend> Dsp2Model<B> {
                 rows: r,
                 dim: H,
             })?;
-            if steer {
-                b.copy(&ws.hc, 0, &mut ws.hq, 0, r * H)?;
-                b.add(&mut ws.hq, &ws.q_steer, r * H)?;
-                b.copy(&ws.hc, 0, &mut ws.hkv, 0, r * H)?;
-                ops(Dsp2Op::Ew {
-                    op: Ew::Axpy,
-                    x: &mut ws.hkv,
-                    y: &ws.q_steer,
-                    z: None,
-                    bias: None,
-                    alpha: 0.5,
-                    n: r * H,
-                    cols: H,
-                    off: 0,
-                })?;
-                self.lin(b, &ws.hq, &l.q, &mut ws.qraw, r)?;
-                self.lin(b, &ws.hkv, &l.kv, &mut ws.kvraw, r)?;
-            } else {
-                self.lin(b, &ws.hc, &l.q, &mut ws.qraw, r)?;
-                self.lin(b, &ws.hc, &l.kv, &mut ws.kvraw, r)?;
-            }
+            self.lin(b, &ws.hc, &l.qkv, &mut ws.qkv, r)?;
             ops(Dsp2Op::HeadPrep {
-                x: rows::<B>(&ws.qraw, 8192, 0),
+                x: rows::<B>(&ws.qkv, QKV, 0),
                 stride: 512,
                 w: self.p(l.q_norm),
                 scale: Some(self.p(l.q_scale)),
@@ -883,7 +714,7 @@ impl<B: Backend> Dsp2Model<B> {
                 meta: &ws.meta,
             })?;
             ops(Dsp2Op::HeadPrep {
-                x: rows::<B>(&ws.kvraw, 1024, 0),
+                x: rows::<B>(&ws.qkv, QKV, QKV_K),
                 stride: 256,
                 w: self.p(l.k_norm),
                 scale: None,
@@ -902,25 +733,24 @@ impl<B: Backend> Dsp2Model<B> {
                 meta: &ws.meta,
                 out: &mut ws.sel,
                 len: ws.sel_len,
-                rows: r,
+                rows: 1,
                 local: LOCAL,
             })?;
             let (mut kc, mut vc) = (&s.kv[attn[li]].0, &s.kv[attn[li]].1);
             let mut sel = &ws.sel;
             if let Some(st) = s.stream().filter(|_| s.kv_streamed()) {
                 // Rows below the split live in host memory (the device range holds staging): one
-                // gather (every row reads the same positions), its indices copied to each row.
+                // gather (every row reads the same positions).
                 let len = ws.sel_len;
                 if ws.gather.is_none() {
                     ws.gather = Some([
                         b.alloc(len * s.kv_row)?,
                         b.alloc(len * s.kv_row)?,
                         b.alloc(len)?,
-                        b.alloc(ROWS * len)?,
                     ]);
                 }
                 let (fk, fv) = &st.far[attn[li]];
-                let [kg, vg, sg, sr] = ws.gather.as_mut().expect("allocated above");
+                let [kg, vg, sg] = ws.gather.as_mut().expect("allocated above");
                 let shape = KvGatherShape {
                     tokens: 1,
                     sel_len: len,
@@ -929,10 +759,7 @@ impl<B: Backend> Dsp2Model<B> {
                     split: st.split,
                 };
                 b.kv_gather(kc, vc, fk, fv, &ws.sel, kg, vg, sg, shape)?;
-                for row in 0..r {
-                    b.copy(sg, 0, sr, row * len, len)?;
-                }
-                (kc, vc, sel) = (&*kg, &*vg, &*sr);
+                (kc, vc, sel) = (&*kg, &*vg, &*sg);
             }
             ops(Dsp2Op::Prefix {
                 q: &ws.qn,
@@ -953,14 +780,13 @@ impl<B: Backend> Dsp2Model<B> {
             ops(Dsp2Op::QsaCombine {
                 q: &ws.qn,
                 kn: &ws.kn,
-                v: rows::<B>(&ws.kvraw, 1024, 512),
-                gate: rows::<B>(&ws.qraw, 8192, 256),
+                v: rows::<B>(&ws.qkv, QKV, QKV_V),
+                gate: rows::<B>(&ws.qkv, QKV, 256),
                 gate_stride: 512,
                 o_pre: &ws.o_pre,
                 lse_pre: &ws.lse,
                 sink: self.p(l.sink),
                 ao: &mut ws.ao,
-                stats: &mut ws.stats,
                 rows: r,
                 heads: 16,
                 kv_heads: 2,
@@ -971,18 +797,14 @@ impl<B: Backend> Dsp2Model<B> {
             self.lin(b, &ws.aoo, &l.oad, &mut ws.oad, r)?;
             b.silu(&mut ws.oad, r * 256)?;
             self.lin(b, &ws.oad, &l.oau, &mut ws.oau, r)?;
-            b.add(&mut ws.aoo, &ws.oau, r * H)?;
+            let mut go = None;
             if let (Some(g), Some(src)) = (&l.gdn, GDN_SRC[li]) {
-                let ring = &c.ring[src];
-                let state = &s.ssm[gdn[src]];
-                let qin = if steer { &ws.hq } else { &ws.hc };
-                self.lin(b, qin, &g.q, &mut ws.gq, r)?;
-                self.lin(b, ring, &g.q, &mut ws.gqb, 3)?;
-                self.lin(b, &ws.hc, &g.zkv, &mut ws.zkv, r)?;
-                let zld = g.zkv.rows;
+                self.lin(b, &ws.hc, &g.qkvz, &mut ws.qkvz, r)?;
+                self.lin(b, &c.ring[src], &g.bnd, &mut ws.qkvzb, 3)?;
+                let (ld, ldb) = (g.qkvz.rows, g.bnd.rows);
                 ops(Dsp2Op::GdnConv {
-                    cur: rows::<B>(&ws.gq, H, 0),
-                    bnd: rows::<B>(&ws.gqb, H, 0),
+                    cur: rows::<B>(&ws.qkvz, ld, 0),
+                    bnd: rows::<B>(&ws.qkvzb, ldb, 0),
                     w: self.p(g.conv_q),
                     meta: &ws.meta,
                     out: &mut ws.qc,
@@ -991,12 +813,10 @@ impl<B: Backend> Dsp2Model<B> {
                     group: 128,
                     l2: true,
                 })?;
-                let scale = 1.0 / (128f32).sqrt();
                 if g.inblock {
-                    self.lin(b, ring, &g.zkv, &mut ws.zkvb, 3)?;
                     ops(Dsp2Op::GdnConv {
-                        cur: rows::<B>(&ws.zkv, zld, 4096),
-                        bnd: rows::<B>(&ws.zkvb, zld, 4096),
+                        cur: rows::<B>(&ws.qkvz, ld, H),
+                        bnd: rows::<B>(&ws.qkvzb, ldb, H),
                         w: self.p(g.conv_k.expect("in-block")),
                         meta: &ws.meta,
                         out: &mut ws.kc,
@@ -1006,8 +826,8 @@ impl<B: Backend> Dsp2Model<B> {
                         l2: true,
                     })?;
                     ops(Dsp2Op::GdnConv {
-                        cur: rows::<B>(&ws.zkv, zld, 4096 + H),
-                        bnd: rows::<B>(&ws.zkvb, zld, 4096 + H),
+                        cur: rows::<B>(&ws.qkvz, ld, 2 * H),
+                        bnd: rows::<B>(&ws.qkvzb, ldb, 2 * H),
                         w: self.p(g.conv_v.expect("in-block")),
                         meta: &ws.meta,
                         out: &mut ws.vc,
@@ -1017,86 +837,47 @@ impl<B: Backend> Dsp2Model<B> {
                         l2: false,
                     })?;
                     self.lin(b, &ws.hc, g.ab.as_ref().expect("in-block"), &mut ws.ab, r)?;
-                    ops(Dsp2Op::GdnRead {
-                        state,
-                        q: &ws.qc,
-                        k: Some(&ws.kc),
-                        v: Some(&ws.vc),
-                        ab: Some(&ws.ab),
-                        a_neg: g.a_neg.map(|i| self.p(i)),
-                        dt_bias: g.dt_bias.map(|i| self.p(i)),
-                        out: &mut ws.go_o,
-                        rows: r,
-                        vheads: 32,
-                        kheads: 16,
-                        scale,
-                    })?;
-                } else {
-                    ops(Dsp2Op::GdnRead {
-                        state,
-                        q: &ws.qc,
-                        k: None,
-                        v: None,
-                        ab: None,
-                        a_neg: None,
-                        dt_bias: None,
-                        out: &mut ws.go_o,
-                        rows: r,
-                        vheads: 32,
-                        kheads: 16,
-                        scale,
-                    })?;
                 }
-                b.copy2d(
-                    &ws.zkv,
-                    &mut ws.z,
-                    Copy2dShape {
-                        rows: r,
-                        cols: 4096,
-                        src_offset: 0,
-                        src_stride: zld,
-                        dst_offset: 0,
-                        dst_stride: 4096,
-                    },
-                )?;
-                b.rms_norm_sigmoid_gated(
-                    &ws.go_o,
-                    self.p(g.norm),
-                    &mut ws.z,
-                    r * 32,
-                    128,
-                    EPS,
-                    NormKind::Plain,
-                )?;
+                ops(Dsp2Op::GdnRead {
+                    state: &s.ssm[gdn[src]],
+                    q: &ws.qc,
+                    k: g.inblock.then_some(&ws.kc),
+                    v: g.inblock.then_some(&ws.vc),
+                    ab: g.inblock.then_some(&ws.ab),
+                    a_neg: g.a_neg.map(|i| self.p(i)),
+                    dt_bias: g.dt_bias.map(|i| self.p(i)),
+                    out: &mut ws.go_o,
+                    rows: r,
+                    vheads: 32,
+                    kheads: 16,
+                    scale: 1.0 / (128f32).sqrt(),
+                })?;
+                ops(Dsp2Op::HeadGate {
+                    x: &ws.go_o,
+                    w: self.p(g.norm),
+                    gate: rows::<B>(&ws.qkvz, ld, ldb),
+                    out: &mut ws.z,
+                    rows: r,
+                    heads: 32,
+                    hd: 128,
+                    eps: EPS,
+                })?;
                 self.lin(b, &ws.z, &g.out, &mut ws.go, r)?;
-                self.lin(b, &ws.stats, &g.clsm_s_down, &mut ws.slat, r)?;
-                self.lin(b, &ws.hc, &g.clsm_h_down, &mut ws.lat, r)?;
-                ops(Dsp2Op::Ew {
-                    op: Ew::SiluAdd,
-                    x: &mut ws.lat,
-                    y: &ws.slat,
-                    z: None,
-                    bias: Some(self.p(g.clsm_s_bias)),
-                    alpha: 0.0,
-                    n: r * 128,
-                    cols: 128,
-                    off: 0,
-                })?;
-                self.lin(b, &ws.lat, &g.clsm_up, &mut ws.dynb, r)?;
-                ops(Dsp2Op::Ew {
-                    op: Ew::GateMix,
-                    x: &mut ws.aoo,
-                    y: &ws.go,
-                    z: Some(&ws.dynb),
-                    bias: Some(self.p(g.clsm_base)),
-                    alpha: 0.0,
-                    n: r * H,
-                    cols: H,
-                    off: 0,
-                })?;
+                go = Some(&ws.go);
             }
-            ops(Dsp2Op::Conv2 {
-                x: rows::<B>(&ws.aoo, H, 0),
+            // Before a hop, the rows normed for its attention and for its soft tokens.
+            let hop = HOP_LAYERS.iter().position(|&x| x == li).map(|h| &self.hops[h]);
+            let (w, out, second) = match hop {
+                Some(hv) => (
+                    hv.state_norm,
+                    &mut ws.hs_n,
+                    Some((self.p(hv.read_norm), &mut ws.hqn, READ_ROWS)),
+                ),
+                None => (l.post_norm, &mut ws.hn, None),
+            };
+            ops(Dsp2Op::ConvResidual {
+                x: &ws.aoo,
+                x_add: [Some(&ws.oau), go],
                 k: &ws.ak,
                 k_ld: 512,
                 off0: 256,
@@ -1104,19 +885,18 @@ impl<B: Backend> Dsp2Model<B> {
                 base: self.p(l.attn_base),
                 b0: 2 * H,
                 b1: 3 * H,
-                out: &mut ws.fin,
+                h: &mut ws.h,
+                add: None,
+                w: self.p(w),
+                out,
+                second,
                 rows: r,
                 dim: H,
+                eps: EPS,
             })?;
-            b.add(&mut ws.h, &ws.fin, r * H)?;
-            rms(
-                rows::<B>(&ws.h, H, 0),
-                self.p(l.post_norm),
-                &mut ws.hn,
-                0,
-                r,
-                H,
-            )?;
+            if let Some(hv) = hop {
+                self.hop(b, hv, l.post_norm, ws)?;
+            }
 
             // ---- MLP ----
             self.lin(b, &ws.hn, &l.mlp_cp, &mut ws.mk, r)?;
@@ -1134,10 +914,16 @@ impl<B: Backend> Dsp2Model<B> {
                 dim: H,
             })?;
             self.lin(b, &ws.hc, &l.gate_up, &mut ws.gu, r)?;
-            b.swiglu(&ws.gu, r, 12288, 0, 6144, 6144, &mut ws.act)?;
+            b.swiglu(&ws.gu, r, 2 * INTER, 0, INTER, INTER, &mut ws.act)?;
             self.lin(b, &ws.act, &l.down, &mut ws.mo, r)?;
-            ops(Dsp2Op::Conv2 {
-                x: rows::<B>(&ws.mo, H, 0),
+            // The next layer's input (with its context row), or the head's.
+            let (add, w) = match self.layers.get(li + 1) {
+                Some(next) => (Some(&ws.ctx_delta[li + 1]), next.input_norm),
+                None => (None, self.final_norm),
+            };
+            ops(Dsp2Op::ConvResidual {
+                x: &ws.mo,
+                x_add: [None, None],
                 k: &ws.mk,
                 k_ld: 512,
                 off0: 256,
@@ -1145,29 +931,23 @@ impl<B: Backend> Dsp2Model<B> {
                 base: self.p(l.mlp_base),
                 b0: 2 * H,
                 b1: 3 * H,
-                out: &mut ws.fin,
+                h: &mut ws.h,
+                add,
+                w: self.p(w),
+                out: &mut ws.hn,
+                second: None,
                 rows: r,
                 dim: H,
+                eps: EPS,
             })?;
-            b.add(&mut ws.h, &ws.fin, r * H)?;
-
-            if li + 1 < LAYERS {
-                self.hop(b, &embed, &head, li, ws)?;
-                steer = true;
-            } else {
-                rms(
-                    rows::<B>(&ws.h, H, 0),
-                    self.p(self.final_norm),
-                    &mut ws.hn,
-                    0,
-                    r,
-                    H,
-                )?;
-            }
         }
 
-        // ---- pass 1: candidates per row from the full head ----
-        b.linear(&ws.hn, &head, &mut ws.logits, r)?;
+        // ---- pass 1: candidates per row from the full vocabulary ----
+        let scan = match &tw.proposal {
+            Some(p) if self.small_head => tw.view(&p.head),
+            _ => tw.view(&tw.head),
+        };
+        b.linear(&ws.hn, &scan, &mut ws.logits, r)?;
         ops(Dsp2Op::CandTopk {
             logits: &ws.logits,
             rows: r,
@@ -1187,30 +967,16 @@ impl<B: Backend> Dsp2Model<B> {
                 meta: &mut ws.meta,
                 tok: TOKS,
                 conf: CONF,
-                e_in: &ws.e_in,
-                u: &ws.u,
                 hn: &ws.hn,
                 cand: &ws.cand,
                 n_cand: CAND,
-                w_embed: self.p(t.embed_norm),
-                w_lm: self.p(t.lm_norm),
-                w_innov: self.p(self.innov_norm),
-                w_spine: self.p(self.spine_norm),
                 w_h: self.p(t.h_norm),
-                w_pfx: self.p(t.pfx_norm),
-                innov_down: self.view(&self.innov_down),
-                innov_up: self.view(&self.innov_up),
+                w_embed: self.p(t.embed_norm),
                 gate_up: self.view(&t.gate_up),
                 down: self.view(&t.down),
-                qkv: self.view(&t.qkv),
-                o: self.view(&t.o),
-                kb: &mut ws.kbuf,
-                vb: &mut ws.vbuf,
                 scratch: &mut ws.tw,
                 steps: r,
                 dim: H,
-                spine: 512,
-                heads: 16,
                 eps: EPS,
             });
             match fused {
@@ -1221,62 +987,20 @@ impl<B: Backend> Dsp2Model<B> {
         for st in 0..r {
             ops(Dsp2Op::TailPrep {
                 embed,
-                head,
                 meta: &ws.meta,
                 tok: TOKS + st,
-                e_in: rows::<B>(&ws.e_in, H, st * H),
-                u: rows::<B>(&ws.u, 512, st * 512),
+                hn: rows::<B>(&ws.hn, H, st * H),
+                w_h: self.p(t.h_norm),
                 w_embed: self.p(t.embed_norm),
-                w_lm: self.p(t.lm_norm),
-                w_innov: self.p(self.innov_norm),
-                w_spine: self.p(self.spine_norm),
-                tcat: &mut ws.tcat,
-                innov: &mut ws.innov,
-                dim: H,
-                spine: 512,
-                eps: EPS,
-            })?;
-            self.lin(b, &ws.innov, &self.innov_down, &mut ws.idn, 1)?;
-            b.silu(&mut ws.idn, 384)?;
-            self.lin(b, &ws.idn, &self.innov_up, &mut ws.idu, 1)?;
-            ops(Dsp2Op::AddRms {
-                acc: &mut ws.thb,
-                base: Some(rows::<B>(&ws.hn, H, st * H)),
-                x: &ws.idu,
-                w: self.p(t.h_norm),
                 out: &mut ws.tcat,
-                out_ld: 0,
-                out_off: 0,
-                rows: 1,
                 dim: H,
                 eps: EPS,
             })?;
             self.lin(b, &ws.tcat, &t.gate_up, &mut ws.tgu, 1)?;
-            b.swiglu(&ws.tgu, 1, 4096, 0, 2048, 2048, &mut ws.tact)?;
+            b.swiglu(&ws.tgu, 1, 2 * TAIL_INTER, 0, TAIL_INTER, TAIL_INTER, &mut ws.tact)?;
             self.lin(b, &ws.tact, &t.down, &mut ws.tdn, 1)?;
-            ops(Dsp2Op::AddRms {
-                acc: &mut ws.thb,
-                base: None,
-                x: &ws.tdn,
-                w: self.p(t.pfx_norm),
-                out: &mut ws.tmn,
-                out_ld: 0,
-                out_off: 0,
-                rows: 1,
-                dim: H,
-                eps: EPS,
-            })?;
-            self.lin(b, &ws.tmn, &t.qkv, &mut ws.tqkv, 1)?;
-            ops(Dsp2Op::TailAttn {
-                q: &ws.tqkv,
-                kb: &mut ws.kbuf,
-                vb: &mut ws.vbuf,
-                out: &mut ws.tao,
-                step: st,
-                heads: 16,
-            })?;
-            self.lin(b, &ws.tao, &t.o, &mut ws.tpfx, 1)?;
-            b.add(&mut ws.thb, &ws.tpfx, H)?;
+            b.copy(&ws.hn, st * H, &mut ws.thb, 0, H)?;
+            b.add(&mut ws.thb, &ws.tdn, H)?;
             ops(Dsp2Op::GatherDot {
                 table: head,
                 ids: rows::<B>(&ws.cand, CAND, st * CAND),
@@ -1301,52 +1025,14 @@ impl<B: Backend> Dsp2Model<B> {
         Ok(())
     }
 
-    /// Bridge hop `hop` after draft layer `hop`: rewrites `ws.h`, `ws.hn` (next layer's input
-    /// norm), `ws.u`, `ws.e_in` and `ws.q_steer`.
-    fn hop(
-        &self,
-        b: &B,
-        embed: &WeightView<'_, B::Buffer>,
-        head: &WeightView<'_, B::Buffer>,
-        hop: usize,
-        ws: &mut Dsp2Ws<B>,
-    ) -> Result<()> {
-        let hv = &self.hops[hop];
+    /// A bridge hop between a draft layer's attention and its MLP, from the rows normed in
+    /// `ws.hs_n` and `ws.hqn`: rewrites `ws.h` and leaves its rows normed by `post_norm` in `ws.hn`.
+    fn hop(&self, b: &B, hv: &Hop, post_norm: usize, ws: &mut Dsp2Ws<B>) -> Result<()> {
         let (r, rr) = (ROWS, READ_ROWS);
-        let rms = |x: &B::Buffer, w: &B::Buffer, out: &mut B::Buffer, n: usize| {
-            b.dspine2(Dsp2Op::RmsRows {
-                x: Rows {
-                    buf: x,
-                    ld: H,
-                    off: 0,
-                },
-                w,
-                out,
-                out_ld: H,
-                out_off: 0,
-                rows: n,
-                dim: H,
-                eps: EPS,
-            })
-        };
-        rms(&ws.h, self.p(hv.read_norm), &mut ws.hqn, rr)?;
         self.lin(b, &ws.hqn, &hv.read_gate_down, &mut ws.rgd, rr)?;
         b.swiglu(&ws.rgd, rr, 768, 0, 384, 384, &mut ws.rv)?;
         self.lin(b, &ws.rv, &hv.read_up, &mut ws.ru, rr)?;
         b.add(&mut ws.hqn, &ws.ru, rr * H)?;
-        self.lin(b, &ws.hqn, &hv.router, &mut ws.rl, rr)?;
-        b.dspine2(Dsp2Op::Top2 {
-            logits: &ws.rl,
-            rows: rr,
-            clusters: CLUSTERS,
-            table: self.p(self.clusters),
-            cap: CAP,
-            out: &mut ws.ids,
-            out_ld: BRIDGE_COLS,
-            out_off: CORE,
-        })?;
-        // The core logits: one product with the core tokens' head rows; the routed clusters'
-        // ids are per row.
         let head_core = WeightView {
             buf: &self.head_core,
             format: velox_core::WeightFormat::Fp8RowBf16,
@@ -1357,106 +1043,37 @@ impl<B: Backend> Dsp2Model<B> {
             act: velox_core::backend::ActPolicy::A16Only,
         };
         b.linear(&ws.hqn, &head_core, &mut ws.core_logits, rr)?;
-        b.copy2d(
-            &ws.core_logits,
-            &mut ws.blog,
-            Copy2dShape {
-                rows: rr,
-                cols: CORE,
-                src_offset: 0,
-                src_stride: CORE,
-                dst_offset: 0,
-                dst_stride: BRIDGE_COLS,
-            },
-        )?;
-        b.dspine2(Dsp2Op::GatherDot {
-            table: *head,
-            ids: Rows {
-                buf: &ws.ids,
-                ld: BRIDGE_COLS,
-                off: CORE,
-            },
-            x: Rows {
-                buf: &ws.hqn,
-                ld: H,
-                off: 0,
-            },
-            out: &mut ws.blog,
-            out_ld: BRIDGE_COLS,
-            out_off: CORE,
-            rows: rr,
-            n: 2 * CAP,
-            masked: -1e9,
+        b.dspine2(Dsp2Op::SoftTokens {
+            logits: &ws.core_logits,
+            n: CORE,
+            beta: hv.beta,
+            table: &self.core_embed,
+            first: &ws.e_a,
+            w: self.p(hv.emb_norm),
+            out: &mut ws.e_n,
+            rows: r,
+            dim: H,
+            eps: EPS,
         })?;
-        b.dspine2(Dsp2Op::Softmax {
-            x: &mut ws.blog,
-            rows: rr,
-            cols: BRIDGE_COLS,
-            beta: self.beta[hop],
-        })?;
-        // The core part is a product with the transposed core embeddings (the cluster columns
-        // meet zeros); the clusters' rows are then added from the target's table (system RAM on
-        // small cards), skipping negligible probabilities.
-        let core_t = WeightView {
-            buf: &self.core_t,
-            format: velox_core::WeightFormat::Bf16,
-            parent_rows: H,
-            k: BRIDGE_COLS,
-            row_begin: 0,
-            rows: H,
-            act: velox_core::backend::ActPolicy::A16Only,
-        };
-        b.linear(&ws.blog, &core_t, &mut ws.e_pred, rr)?;
-        b.dspine2(Dsp2Op::GatherAxpy {
-            table: *embed,
-            ids: Rows {
-                buf: &ws.ids,
-                ld: BRIDGE_COLS,
-                off: CORE,
-            },
-            p: Rows {
-                buf: &ws.blog,
-                ld: BRIDGE_COLS,
-                off: CORE,
-            },
-            out: &mut ws.e_pred,
-            rows: rr,
-            n: 2 * CAP,
-            min_p: CLUSTER_MIN_P,
-        })?;
-        b.copy(&ws.e_a, 0, &mut ws.e_in, 0, H)?;
-        b.copy(&ws.e_pred, 0, &mut ws.e_in, H, rr * H)?;
-        rms(&ws.e_in, self.p(hv.emb_norm), &mut ws.e_n, r)?;
-        self.lin(b, &ws.e_n, &hv.en, &mut ws.en, r)?;
-        rms(&ws.h, self.p(hv.state_norm), &mut ws.hs_n, r)?;
-        self.lin(b, &ws.hs_n, &hv.hn, &mut ws.hnw, r)?;
+        self.lin(b, &ws.e_n, &self.bridge_kv, &mut ws.bkv, r)?;
+        self.lin(b, &ws.hs_n, &self.bridge_q, &mut ws.bq, r)?;
         b.dspine2(Dsp2Op::Spine {
-            hn: &ws.hnw,
-            en: &ws.en,
-            gate_bias: self.p(hv.gate_bias),
-            rec_g: (hop > 0).then(|| self.p(hv.rec_gate)),
+            q: &ws.bq,
+            kv: &ws.bkv,
             u: &mut ws.u,
-            u_mod: &mut ws.u_mod,
-            steer_in: &mut ws.steer_in,
             rows: r,
         })?;
-        self.lin(b, &ws.u_mod, &hv.write, &mut ws.wproj, r)?;
-        b.copy(&ws.ctx_delta, (hop + 1) * H, &mut ws.row, 0, H)?;
-        b.dspine2(Dsp2Op::RmsWrite {
+        self.lin(b, &ws.u, &hv.write, &mut ws.wproj, r)?;
+        b.dspine2(Dsp2Op::WriteNorm {
             h: &mut ws.h,
             delta: &ws.wproj,
-            scale: self.write_scale[hop],
-            add: Some(&ws.row),
+            scale: hv.write_scale,
+            w: self.p(post_norm),
+            out: &mut ws.hn,
             rows: r,
             cols: H,
-        })?;
-        rms(
-            &ws.h,
-            self.p(self.layers[hop + 1].input_norm),
-            &mut ws.hn,
-            r,
-        )?;
-        self.lin(b, &ws.steer_in, &hv.steer_out, &mut ws.q_steer, r)
+            eps: EPS,
+        })
     }
 }
 
@@ -1481,7 +1098,7 @@ impl<B: Backend> Cond<B> {
             cap_hidden: a(VERIFY_MAX * H)?,
             cap_dense: true,
             cap_rows: 0,
-            tmp: a((3 + VERIFY_MAX) * H)?,
+            tmp: a(3 * H)?,
         })
     }
 
@@ -1543,26 +1160,43 @@ impl<B: Backend> Cond<B> {
             return Ok(());
         }
         let row = keep - 1;
-        for j in 0..5 {
-            b.copy(&self.cap_aux[j], row * H, &mut self.taps, j * H, H)?;
-        }
-        b.copy(&self.cap_hidden, row * H, &mut self.taps, 5 * H, H)?;
-        if !self.cap_dense {
-            for j in 0..5 {
-                b.copy(
-                    &self.cap_sel[j],
-                    row * self.sel_len,
-                    &mut self.sel[j],
-                    0,
-                    self.sel_len,
-                )?;
+        // One submission for the independent copies: the taps, the selections and, when the window
+        // kept 3 rows or more, the boundary rings (else they shift, below).
+        let spec = |src, src_offset, dst, dst_offset, len| CopySpec {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        };
+        let mut ops: Vec<_> = self
+            .cap_aux
+            .iter()
+            .chain([&self.cap_hidden])
+            .enumerate()
+            .map(|(j, src)| spec(src, row * H, 0, j * H, H))
+            .collect();
+        let [ring0, ring1] = &mut self.ring;
+        let mut dsts = vec![&mut self.taps, ring0, ring1];
+        if keep >= 3 {
+            for (j, src) in self.cap_bnd.iter().enumerate() {
+                ops.push(spec(src, (keep - 3) * H, 1 + j, 0, 3 * H));
             }
         }
+        if !self.cap_dense {
+            for (j, (src, dst)) in self.cap_sel.iter().zip(&mut self.sel).enumerate() {
+                ops.push(spec(src, row * self.sel_len, 3 + j, 0, self.sel_len));
+                dsts.push(dst);
+            }
+        }
+        b.copy_batch(&mut dsts, &ops)?;
         self.dense = self.cap_dense;
-        for j in 0..2 {
-            b.copy(&self.ring[j], 0, &mut self.tmp, 0, 3 * H)?;
-            b.copy(&self.cap_bnd[j], 0, &mut self.tmp, 3 * H, keep * H)?;
-            b.copy(&self.tmp, keep * H, &mut self.ring[j], 0, 3 * H)?;
+        if keep < 3 {
+            for j in 0..2 {
+                b.copy(&self.ring[j], keep * H, &mut self.tmp, 0, (3 - keep) * H)?;
+                b.copy(&self.cap_bnd[j], 0, &mut self.tmp, (3 - keep) * H, keep * H)?;
+                b.copy(&self.tmp, 0, &mut self.ring[j], 0, 3 * H)?;
+            }
         }
         self.valid = (self.valid + keep).min(3);
         self.ready = Some(pos);
@@ -1592,27 +1226,17 @@ impl<B: Backend> Qwen35Text<B> {
     }
 }
 
-/// The core tokens' target embeddings, transposed into a bf16 `[H, BRIDGE_COLS]` matrix (columns
-/// past `CORE` zero), packed two values per slot.
-fn core_matrix<B: Backend>(b: &B, core: &[u32], target: &Qwen35Text<B>) -> Result<B::Buffer> {
+/// The core tokens' target embeddings as a bf16 `[CORE, H]` matrix, packed two values per slot.
+fn core_embeddings<B: Backend>(b: &B, core: &[u32], target: &Qwen35Text<B>) -> Result<B::Buffer> {
     let mut rows = b.alloc(CORE * H)?;
     b.embed(core, &target.w.view(&target.w.embed), &mut rows)?;
     let mut e = vec![0f32; CORE * H];
     b.download(&rows, &mut e)?;
-    drop(rows);
-    let bf16 = |x: f32| -> u32 {
-        let u = x.to_bits();
-        (u + 0x7fff + ((u >> 16) & 1)) >> 16
-    };
-    let mut t = vec![0f32; H * BRIDGE_COLS / 2];
-    for c in 0..H {
-        for i in (0..CORE).step_by(2) {
-            let lo = bf16(e[i * H + c]);
-            let hi = bf16(e[(i + 1) * H + c]);
-            t[(c * BRIDGE_COLS + i) / 2] = f32::from_bits(lo | hi << 16);
-        }
-    }
-    b.upload(&t)
+    let bytes: Vec<u8> = e
+        .iter()
+        .flat_map(|&x| velox_core::format::f32_to_bf16(x).to_le_bytes())
+        .collect();
+    b.upload_bytes(&bytes)
 }
 
 /// The core tokens' rows of the target's output head, re-encoded `fp8_e4m3fn_row_bf16` (the
