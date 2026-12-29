@@ -4694,6 +4694,20 @@ pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     Ok(s.results)
 }
 
+/// Q6_K output heads at decode and verify widths: a variant that claims Q6_K must also run it.
+pub fn run_q6_k_heads<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    let mut s = Suite {
+        b,
+        rng: Rng::new(7),
+        results: Vec::new(),
+    };
+    let q6 = WeightFormat::Ggml(velox_core::ggml::GgmlType::Q6K);
+    for m in [1, 3, 8] {
+        s.linear_act(q6, 140, 2048, 5, 100, m, ActPolicy::AllowA8)?;
+    }
+    Ok(s.results)
+}
+
 pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     let mut s = Suite {
         b,
@@ -4713,6 +4727,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     }
     // On their own seed, so the other cases keep their data.
     s.results.extend(run_image_ops(b)?);
+    s.results.extend(run_q6_k_heads(b)?);
     s.linear(WeightFormat::F32, 8, 40, 0, 8, 3)?;
     s.linear(WeightFormat::Bf16, 33, 130, 5, 20, 2)?;
     s.linear(WeightFormat::Fp8RowBf16, 96, 300, 10, 40, 1)?;
