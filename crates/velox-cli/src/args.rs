@@ -36,6 +36,11 @@ impl Args {
         self.opts.get(key).map(String::as_str)
     }
 
+    /// Every option as (name, value).
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.opts.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     pub fn parse<T: FromStr>(&self, key: &str, default: T) -> Result<T> {
         match self.get(key) {
             None => Ok(default),
