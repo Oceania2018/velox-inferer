@@ -1467,6 +1467,44 @@ __global__ void copy2d_param_kernel(const float* __restrict__ src, long long src
 }
 }  // namespace
 
+// One range of velox_portable_copy_segs (C layout of the Rust `CopySeg`).
+struct VeloxCopySeg {
+    const float4* src;
+    float4* dst;
+    long long quads;
+};
+
+namespace {
+constexpr int kCopySegs = 16;
+struct CopySegs {
+    VeloxCopySeg seg[kCopySegs];
+    int n;
+};
+
+// The ranges end to end, 16 bytes per thread and step.
+__global__ void copy_segs_kernel(const __grid_constant__ CopySegs p, long long total) {
+    int s = 0;
+    long long base = 0;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        while (i - base >= p.seg[s].quads) base += p.seg[s++].quads;
+        p.seg[s].dst[i - base] = p.seg[s].src[i - base];
+    }
+}
+}  // namespace
+
+// Up to 16 disjoint copies of 16-byte aligned ranges in one launch.
+VELOX_API int velox_portable_copy_segs(const VeloxCopySeg* segs, int n) {
+    if (n < 0 || n > kCopySegs) return VELOX_ERR_UNSUPPORTED;
+    CopySegs p = {};
+    long long total = 0;
+    for (int i = 0; i < n; ++i) p.seg[i] = segs[i], total += segs[i].quads;
+    p.n = n;
+    if (total == 0) return 0;
+    copy_segs_kernel<<<velox_grid_1d(total, 256), 256>>>(p, total);
+    return velox_launch_status();
+}
+
 VELOX_API int velox_portable_copy_param(const float* src, float* dst, long long len, const long long* params) {
     if (len <= 0) return 0;
     copy_param_kernel<<<velox_grid_1d(len, 256), 256>>>(src, dst, len, params);

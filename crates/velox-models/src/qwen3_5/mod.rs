@@ -84,11 +84,14 @@ pub struct Session<B: Backend> {
 /// chunks keep them separate, where per-matrix GEMM tiles are faster than the split copy saves.
 const FUSE_MAX_TOKENS: usize = 16;
 
-/// The encoding of a dense FFN that serves `t` tokens: its `@prefill` alternate above
-/// `FUSE_MAX_TOKENS` when the artifact has one, else the FFN itself.
-fn ffn_at(d: &DenseFfn, t: usize) -> &DenseFfn {
+/// The most rows a backend's [`Backend::fused_verify_rows`] can raise [`Qwen35Text::fuse_rows`] to.
+const FUSE_ROWS_MOST: usize = 32;
+
+/// The encoding of a dense FFN that serves `t` tokens: its `@prefill` alternate above `narrow`
+/// ([`Qwen35Text::fuse_rows`]) when the artifact has one, else the FFN itself.
+fn ffn_at(d: &DenseFfn, t: usize, narrow: usize) -> &DenseFfn {
     match &d.prefill {
-        Some(p) if t > FUSE_MAX_TOKENS => p,
+        Some(p) if t > narrow => p,
         _ => d,
     }
 }
@@ -972,7 +975,7 @@ pub struct Workspace<B: Backend> {
     /// MLP gate|up output.
     fused: B::Buffer,
     gu: B::Buffer,
-    /// bf16 twins of the GEMM inputs for up to FUSE_MAX_TOKENS rows, when the backend writes them
+    /// bf16 twins of the GEMM inputs for up to fuse_rows rows, when the backend writes them
     /// (Backend::bf16_twins).
     twins: Option<Twins<B>>,
     last: B::Buffer,
@@ -1083,6 +1086,10 @@ pub struct Qwen35Text<B: Backend> {
     /// Routed experts' device cache and its update policy (MoE models, after
     /// [`Self::enable_experts`]).
     experts: Option<Mutex<Experts<B>>>,
+    /// The widest step run as decode or verify (fused projections, narrow kernels, counted by the
+    /// expert cache); wider ones run as prefill. [`FUSE_MAX_TOKENS`], or for Qwen4 what the
+    /// backend's kernels take ([`Backend::fused_verify_rows`]).
+    fuse_rows: usize,
 }
 
 /// When the expert cache moves experts: every `interval` tokens at most `moves` of them, and
@@ -1101,7 +1108,7 @@ pub struct ExpertPolicy {
     pub decay: f32,
     /// [`ExpertCache::gain`]: how much a candidate must beat the resident it evicts.
     pub gain: f32,
-    /// Only decode / verify steps (at most [`DECODE_ROWS`] rows) count selections and advance the
+    /// Only decode / verify steps (at most [`Qwen35Text::fuse_rows`] rows) count selections and advance the
     /// update clock once every slot is filled. Prefill reads experts without a slot through the
     /// backend's own staging, and a chunk selects nearly every expert, which says nothing about
     /// which ones decode keeps reading: counting it churns the slots.
@@ -1115,9 +1122,6 @@ pub struct ExpertPolicy {
     /// there is little to copy either way.
     pub lazy: bool,
 }
-
-/// Rows of a step that counts as decode for [`ExpertPolicy::decode_only`] (DFlash verify blocks).
-pub const DECODE_ROWS: usize = 16;
 
 /// Decode-width steps in a row before the slots lent to prefill staging take experts again: a
 /// very short reply, or decode interleaved with another lane's prompt, does not refill them.
@@ -1225,11 +1229,16 @@ struct Experts<B: Backend> {
 }
 
 impl<B: Backend> Qwen35Text<B> {
-    pub fn new(cfg: TextConfig, w: TextWeights<B>) -> Self {
+    pub fn new(b: &B, cfg: TextConfig, w: TextWeights<B>) -> Self {
+        let fuse_rows = match cfg.qwen4 {
+            Some(_) => b.fused_verify_rows().clamp(FUSE_MAX_TOKENS, FUSE_ROWS_MOST),
+            None => FUSE_MAX_TOKENS,
+        };
         Qwen35Text {
             cfg,
             w,
             experts: None,
+            fuse_rows,
         }
     }
 
@@ -1431,7 +1440,7 @@ impl<B: Backend> Qwen35Text<B> {
         // Slots shared with the backend's prefill staging: a wide step needs them back, and a run
         // of decode steps fills them with experts at once (interval 0 below).
         let mut reclaimed = false;
-        if tokens > DECODE_ROWS {
+        if tokens > self.fuse_rows {
             e.decode_run = 0;
             e.cache.lend(b, true)?;
         } else {
@@ -1457,7 +1466,7 @@ impl<B: Backend> Qwen35Text<B> {
         // decode_only: prefill steps neither count selections (see moe_ffn) nor advance the
         // clock. Every expert starts in system RAM; the ones decode keeps reading move into
         // the slots, the hottest first.
-        if e.policy.decode_only && tokens > DECODE_ROWS {
+        if e.policy.decode_only && tokens > self.fuse_rows {
             return Ok(());
         }
         if e.wide > 0 {
@@ -1508,7 +1517,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         e.pending += tokens;
-        if tokens > DECODE_ROWS {
+        if tokens > self.fuse_rows {
             e.wide += tokens;
         }
         e.steps += 1;
@@ -1615,7 +1624,7 @@ impl<B: Backend> Qwen35Text<B> {
                 Mixer::Attention { query, .. } => Some(query),
             };
             let gate = match &l.ffn {
-                Ffn::Dense(d) => Some(&ffn_at(d, t).gate),
+                Ffn::Dense(d) => Some(&ffn_at(d, t, self.fuse_rows).gate),
                 Ffn::Moe(_) => None,
             };
             for d in first.into_iter().chain(gate) {
@@ -1680,8 +1689,8 @@ impl<B: Backend> Qwen35Text<B> {
             true => Elastic::new(b, t, head_rows)?,
             false => None,
         };
-        // Fused projections and the fused MLP gate|up only run up to FUSE_MAX_TOKENS rows.
-        let tf = t.min(FUSE_MAX_TOKENS);
+        // Fused projections and the fused MLP gate|up only run up to fuse_rows rows.
+        let tf = t.min(self.fuse_rows);
         let q8_slots = self.int8_twin_slots(b, t);
         let tr = if rows { t } else { 1 };
         // Scratch of a layer's three phases: the GDN mixer, the attention mixer and the MLP (the
@@ -1786,8 +1795,8 @@ impl<B: Backend> Qwen35Text<B> {
             last_n: b.alloc(c.hidden)?,
             next_id: b.alloc(1)?,
             logits: b.alloc(c.vocab)?,
-            hidden: b.alloc(VERIFY_MAX * c.hidden)?,
-            logits_rows: b.alloc(VERIFY_MAX * c.vocab)?,
+            hidden: b.alloc(self.fuse_rows.max(VERIFY_MAX) * c.hidden)?,
+            logits_rows: b.alloc(self.fuse_rows.max(VERIFY_MAX) * c.vocab)?,
             last_row: 0,
             keep_rows: false,
             emb: b.alloc(tr * c.hidden)?,
@@ -1976,7 +1985,7 @@ impl<B: Backend> Qwen35Text<B> {
         }
         let t = ids.len();
         s.prepare_kv(b, s.pos, s.pos + t)?;
-        if t <= FUSE_MAX_TOKENS
+        if t <= self.fuse_rows
             && t <= ws.max_tokens
             && positions.is_none()
             && inserts.is_empty()
@@ -2084,7 +2093,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
             // Decode and verify widths write bf16 twins of the GEMM inputs (Backend::bf16_twins);
             // the mixers' output projections read a twin at any width the backend takes it.
-            let twin = t <= FUSE_MAX_TOKENS;
+            let twin = t <= self.fuse_rows;
             let h_twin = if li == 0 {
                 b.rms_norm(
                     &ws.x,
@@ -2148,7 +2157,7 @@ impl<B: Backend> Qwen35Text<B> {
                         ) => (&mut sq[gi], &mut sa[gi], Some((sc, ss, &mut so[gi]))),
                         _ => (&mut ws.qkv, &mut ws.ab, None),
                     };
-                    match qkvz.as_ref().filter(|_| t <= FUSE_MAX_TOKENS) {
+                    match qkvz.as_ref().filter(|_| t <= self.fuse_rows) {
                         Some(f) => {
                             b.linear(&ws.h, &w.view(f), &mut ws.fused, t)?;
                             b.split_cols(
@@ -2284,7 +2293,7 @@ impl<B: Backend> Qwen35Text<B> {
                 }
             }
             let mlp_q8 = match &l.ffn {
-                Ffn::Dense(d) => b.int8_twin_layout(&w.view(&ffn_at(d, t).gate), t),
+                Ffn::Dense(d) => b.int8_twin_layout(&w.view(&ffn_at(d, t, self.fuse_rows).gate), t),
                 Ffn::Moe(_) => None,
             };
             let h_twin = add_norm_h(b, ws, w.param(l.post_norm), t, hd, c.eps, twin, mlp_q8)?;
@@ -2378,7 +2387,7 @@ impl<B: Backend> Qwen35Text<B> {
         else {
             return Err(Error::Config("attention_mixer on a GDN layer".into()));
         };
-        match fused.as_ref().filter(|_| t <= FUSE_MAX_TOKENS) {
+        match fused.as_ref().filter(|_| t <= self.fuse_rows) {
             Some(f) => {
                 b.linear(&ws.h, &w.view(f), &mut ws.fused, t)?;
                 let col = |d: &WDesc| d.row_begin - f.row_begin;
@@ -2531,12 +2540,12 @@ impl<B: Backend> Qwen35Text<B> {
             pos0,
             kv: kv_format,
         };
-        if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS && b.attention_cached_direct(shape) {
+        if kv_format != KvFormat::F32 && t > self.fuse_rows && b.attention_cached_direct(shape) {
             // The backend reads the cache straight into its attention operands: no f32 rows
             // (2 x 4 bytes per cached value: 512 MB at 64K positions x 4 kv heads x 256).
             let (mut kf, mut vf) = (b.alloc(0)?, b.alloc(0)?);
             b.attention_cached(&ws.qn, kc, vc, &mut kf, &mut vf, &mut ws.attn, shape)?;
-        } else if kv_format != KvFormat::F32 && t > FUSE_MAX_TOKENS {
+        } else if kv_format != KvFormat::F32 && t > self.fuse_rows {
             // Long chunk over a quantized cache: decode the visible rows once per layer (a few
             // ms at 16k positions) and run the f32 prefill kernels on them.
             let rows = (pos0 + t) * c.kv_dim();
@@ -2615,7 +2624,7 @@ impl<B: Backend> Qwen35Text<B> {
         // Sets in the slotted cache count selections for it; the rest are not counted.
         let (cache, l, counts) = if m.experts < ex.main {
             // decode_only: prefill never counts; slots fill only with experts decode reads.
-            let slotted = ex.cache.capacity > 0 && (!ex.policy.decode_only || t <= DECODE_ROWS);
+            let slotted = ex.cache.capacity > 0 && (!ex.policy.decode_only || t <= self.fuse_rows);
             (&mut ex.cache, m.experts, slotted)
         } else {
             (&mut ex.rest, m.experts - ex.main, false)
@@ -2623,7 +2632,7 @@ impl<B: Backend> Qwen35Text<B> {
         // A backend that fuses the shared expert's down projection into the routed experts' op
         // (moe_experts_shared) takes it over from the plain SwiGLU path: the shared product stays
         // in ws.mg and one op forms ws.y = routed + gate * down(product).
-        let shared_ffn = ffn_at(&m.shared, t);
+        let shared_ffn = ffn_at(&m.shared, t, self.fuse_rows);
         let shared_down = self.w.view(&shared_ffn.down);
         let fuse_shared = self.swiglu_plain(b, ws, &m.shared, t, h_twin) && {
             let mb = ws
@@ -2802,7 +2811,7 @@ impl<B: Backend> Qwen35Text<B> {
         h_twin: HTwin,
     ) -> Result<()> {
         let w = &self.w;
-        let d = ffn_at(d, t);
+        let d = ffn_at(d, t, self.fuse_rows);
         let width = d.gate.rows;
         let (gate, up) = (w.view(&d.gate), w.view(&d.up));
         let down = w.view(&d.down);
@@ -2825,7 +2834,7 @@ impl<B: Backend> Qwen35Text<B> {
                 return b.linear(&ws.mg, &down, &mut ws.y, t);
             }
         }
-        if t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t) {
+        if t > self.fuse_rows && b.fuses_swiglu(&gate, &up, t) {
             // Prefill on a backend that fuses this width: no scratch is touched, and the down
             // projection may run fused with it (its input never written as f32).
             return b.swiglu_down(&ws.h, &gate, &up, &down, &mut ws.mg, &mut ws.y, t, &mut ws.mu);
@@ -2839,7 +2848,7 @@ impl<B: Backend> Qwen35Text<B> {
     /// `moe_experts_shared` may take over).
     fn swiglu_plain(&self, b: &B, ws: &Workspace<B>, d: &DenseFfn, t: usize, h_twin: HTwin) -> bool {
         let w = &self.w;
-        let d = ffn_at(d, t);
+        let d = ffn_at(d, t, self.fuse_rows);
         let (gate, up) = (w.view(&d.gate), w.view(&d.up));
         let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
         let q8 = match (h_twin.q8, ws.twins.as_ref().and_then(|tw| tw.hq.as_ref())) {
@@ -2848,7 +2857,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
             _ => false,
         };
-        !twin && !q8 && !(t > FUSE_MAX_TOKENS && b.fuses_swiglu(&gate, &up, t))
+        !twin && !q8 && !(t > self.fuse_rows && b.fuses_swiglu(&gate, &up, t))
     }
 
     /// Whether [`Self::moe_ffn`] forms its output with `linear_row_gate` and `moe_experts_add`
@@ -2870,13 +2879,13 @@ impl<B: Backend> Qwen35Text<B> {
             return false;
         }
         let w = &self.w;
-        let d = ffn_at(&m.shared, t);
+        let d = ffn_at(&m.shared, t, self.fuse_rows);
         let (gate, up) = (w.view(&d.gate), w.view(&d.up));
         let twin = ws.twins.is_some() && h_twin.bf16 && b.swiglu_twin(&gate, &up, t);
         let q8 = h_twin.q8.is_some() && ws.twins.as_ref().is_some_and(|tw| tw.hq.is_some());
         !twin
             && !q8
-            && t > FUSE_MAX_TOKENS
+            && t > self.fuse_rows
             && b.fuses_swiglu(&gate, &up, t)
             && b.serves_moe_add(&bank, &gate, &up, &w.view(&d.down), t, k)
     }
@@ -2886,7 +2895,7 @@ impl<B: Backend> Qwen35Text<B> {
     fn swiglu_mid(&self, b: &B, ws: &mut Workspace<B>, d: &DenseFfn, t: usize, width: usize) -> Result<()> {
         let w = &self.w;
         let (gate, up) = (w.view(&d.gate), w.view(&d.up));
-        if t <= FUSE_MAX_TOKENS && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
+        if t <= self.fuse_rows && (d.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t)) {
             // Decode and verify: the fused projection (ws.gu is the composed op's scratch), from
             // the concatenated gate_up weight or from separate parents the backend fuses (GGUF).
             b.linear_swiglu(&ws.h, &gate, &up, &mut ws.mg, t, &mut ws.gu)
@@ -3622,7 +3631,7 @@ impl<B: Backend> Qwen35Text<B> {
                 Mixer::Attention { query, .. } => Some(query),
             };
             let ffn = match &l.ffn {
-                Ffn::Dense(d) => Some(&ffn_at(d, t + v).gate),
+                Ffn::Dense(d) => Some(&ffn_at(d, t + v, self.fuse_rows).gate),
                 Ffn::Moe(_) => None,
             };
             mixer
@@ -3998,7 +4007,7 @@ impl<B: Backend> Qwen35Text<B> {
                         } else {
                             (&mut bw.qkv[rg], &mut bw.ab[rg])
                         };
-                        match qkvz.as_ref().filter(|_| t <= FUSE_MAX_TOKENS) {
+                        match qkvz.as_ref().filter(|_| t <= self.fuse_rows) {
                             Some(f) => {
                                 b.linear(&ws.h, &w.view(f), &mut ws.fused, t)?;
                                 b.split_cols(
@@ -4268,7 +4277,7 @@ impl<B: Backend> Qwen35Text<B> {
         else {
             return Err(Error::Config("attention_batch on a GDN layer".into()));
         };
-        match fused.as_ref().filter(|_| t <= FUSE_MAX_TOKENS) {
+        match fused.as_ref().filter(|_| t <= self.fuse_rows) {
             Some(f) => {
                 b.linear(&ws.h, &w.view(f), &mut ws.fused, t)?;
                 let col = |d: &WDesc| d.row_begin - f.row_begin;

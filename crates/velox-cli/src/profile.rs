@@ -151,6 +151,53 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("copy_batch", || self.inner.copy_batch(dsts, ops))
     }
+    fn conv1d_silu_sessions(
+        &self,
+        x: &B::Buffer,
+        weight: &B::Buffer,
+        windows: &[velox_core::SessionWindow<'_, B::Buffer>],
+        scratch: &mut B::Buffer,
+        out: &mut B::Buffer,
+        shape: ConvShape,
+    ) -> Result<()> {
+        self.time("conv1d_silu_sessions", || {
+            self.inner
+                .conv1d_silu_sessions(x, weight, windows, scratch, out, shape)
+        })
+    }
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &B::Buffer,
+        ab: &B::Buffer,
+        a_log: &B::Buffer,
+        dt_bias: &B::Buffer,
+        windows: &[velox_core::SessionWindow<'_, B::Buffer>],
+        scratch: &mut B::Buffer,
+        out: &mut B::Buffer,
+        shape: GdnShape,
+    ) -> Result<()> {
+        self.time("gated_delta_net_sessions", || {
+            self.inner
+                .gated_delta_net_sessions(qkv, ab, a_log, dt_bias, windows, scratch, out, shape)
+        })
+    }
+    fn copy_batch_fixed(
+        &self,
+        dsts: &mut [&mut B::Buffer],
+        ops: &[velox_core::CopySpec<'_, B::Buffer>],
+    ) -> Result<()> {
+        self.time("copy_batch_fixed", || self.inner.copy_batch_fixed(dsts, ops))
+    }
+    fn fused_verify_rows(&self) -> usize {
+        self.inner.fused_verify_rows()
+    }
+    fn graph_branches(&self, n: usize, f: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        self.inner.graph_branches(n, f)
+    }
+    unsafe fn alias(&self, buf: &B::Buffer, offset: usize, len: usize) -> Option<B::Buffer> {
+        // SAFETY: the caller's contract is the inner backend's.
+        unsafe { self.inner.alias(buf, offset, len) }
+    }
     fn host_bytes<'a>(&self, buf: &'a B::Buffer) -> Option<&'a [u8]> {
         self.inner.host_bytes(buf)
     }

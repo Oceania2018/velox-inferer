@@ -31,7 +31,7 @@ pub use backend::{
     HcCombineIn, HcCombineShape, HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst,
     LinearPart, MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PoolShape,
     PrevGateShape, QkvRopeShape, QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout,
-    RopePosShape, RopeShape, RowGateShape, StoreRowsShape, UpsampleShape, VitLayer, VitRope,
+    RopePosShape, RopeShape, RowGateShape, SessionWindow, StoreRowsShape, UpsampleShape, VitLayer, VitRope,
     VitShape, WeightView, GRAPH_KV_BUCKET, GRAPH_STATIC,
 };
 pub use error::{device_lost, mark_device_lost, Error, Result};
