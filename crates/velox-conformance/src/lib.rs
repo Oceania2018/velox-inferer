@@ -3717,10 +3717,14 @@ impl<B: Backend> Suite<'_, B> {
                 " (rounded)"
             }
         );
-        if permitted(act, policy) && act != ActQuant::Exact {
-            // The SwiGLU product is rounded again from values the device computes in f32: a value
-            // on an int8 rounding boundary may land one code apart from the oracle's. Relative L2
-            // error tolerates such isolated codes; a wrong expert, row or scale is O(1).
+        if permitted(act, policy) {
+            // Relative L2 error over the output, not `max_err`: random GGML weights give outputs up
+            // to 1e6, and an element that cancels to about 0 there differs by f32 rounding of the
+            // terms it sums. A wrong expert, row or scale is O(1), and one wrong element of the
+            // largest case still about 1e-3. When rounded, the SwiGLU product is rounded again from
+            // values the device computes in f32, so a value on an int8 rounding boundary may land
+            // one code apart from the oracle's: the bound is wider there.
+            let tol = if act == ActQuant::Exact { 1e-5 } else { 1e-3 };
             let (num, den) = got
                 .iter()
                 .zip(&want)
@@ -3738,10 +3742,8 @@ impl<B: Backend> Suite<'_, B> {
                 Some(Op::MoeExperts),
                 &[rel as f32],
                 &[0.0],
-                1e-3,
+                tol,
             );
-        } else if permitted(act, policy) {
-            self.record(name, Some(Op::MoeExperts), &got, &want, 5e-4);
         } else {
             let name = name + " (rounding not permitted)";
             self.record(name, Some(Op::MoeExperts), &[f32::NAN], &[0.0], 0.0);
