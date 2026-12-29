@@ -2,7 +2,7 @@
 //! (kernels/portable_dspine2.cu, and the prefix read in kernels/portable_kv.cu).
 
 use velox_core::backend::WeightView;
-use velox_core::dspine2::{Dsp2Op, Ew, Rows};
+use velox_core::dspine2::{Dsp2Op, Rows};
 use velox_core::kv::hadamard_norm;
 use velox_core::{Error, Result, WeightFormat};
 
@@ -80,7 +80,6 @@ extern "C" {
         lse_pre: *const f32,
         sink: *const f32,
         ao: *mut f32,
-        stats: *mut f32,
         rows: i32,
         heads: i32,
         kv_heads: i32,
@@ -116,18 +115,6 @@ extern "C" {
         kheads: i32,
         scale: f32,
     ) -> i32;
-    fn velox_dspine2_ew(
-        mode: i32,
-        x: *mut f32,
-        y: *const f32,
-        z: *const f32,
-        bias: *const f32,
-        out: *mut f32,
-        alpha: f32,
-        n: i64,
-        cols: i32,
-        off: i32,
-    ) -> i32;
     fn velox_dspine2_rms_rows(
         x: *const f32,
         xld: i32,
@@ -139,42 +126,6 @@ extern "C" {
         rows: i32,
         dim: i32,
         eps: f32,
-    ) -> i32;
-    fn velox_dspine2_rms_write(
-        h: *mut f32,
-        delta: *const f32,
-        scale: f32,
-        add: *const f32,
-        rows: i32,
-        cols: i32,
-    ) -> i32;
-    fn velox_dspine2_slot_init(
-        e: *const f32,
-        embed: *const f32,
-        tail: *const f32,
-        tld: i32,
-        h: *mut f32,
-        slots: i32,
-        cols: i32,
-    ) -> i32;
-    fn velox_dspine2_mix_rows(
-        taps: *const f32,
-        probs: *const f32,
-        base: *const f32,
-        out: *mut f32,
-        out_rows: i32,
-        in_rows: i32,
-        cols: i32,
-    ) -> i32;
-    fn velox_dspine2_top2(
-        logits: *const f32,
-        rows: i32,
-        clusters: i32,
-        table: *const f32,
-        cap: i32,
-        out: *mut f32,
-        old: i32,
-        ooff: i32,
     ) -> i32;
     fn velox_dspine2_gather_dot(
         table: *const u8,
@@ -192,32 +143,6 @@ extern "C" {
         n: i32,
         masked: f32,
     ) -> i32;
-    fn velox_dspine2_softmax(x: *mut f32, rows: i32, cols: i32, beta: f32) -> i32;
-    fn velox_dspine2_gather_axpy(
-        table: *const u8,
-        format: i32,
-        k: i32,
-        scale_off: i64,
-        ids: *const f32,
-        ild: i32,
-        p: *const f32,
-        pld: i32,
-        out: *mut f32,
-        rows: i32,
-        n: i32,
-        min_p: f32,
-    ) -> i32;
-    fn velox_dspine2_spine(
-        hn: *const f32,
-        en: *const f32,
-        gate_bias: *const f32,
-        rec_g: *const f32,
-        u_prev: *const f32,
-        u: *mut f32,
-        u_mod: *mut f32,
-        steer_in: *mut f32,
-        rows: i32,
-    ) -> i32;
     fn velox_dspine2_cand_topk(
         logits: *const f32,
         rows: i32,
@@ -227,48 +152,41 @@ extern "C" {
         cand: *mut f32,
         k: i32,
     ) -> i32;
-    fn velox_dspine2_tail_prep(
-        emb: *const u8,
-        efmt: i32,
-        escale: i64,
-        head: *const u8,
-        hfmt: i32,
-        hscale: i64,
-        meta: *const f32,
-        tok: i32,
-        e_in: *const f32,
-        u: *const f32,
-        w_embed: *const f32,
-        w_lm: *const f32,
-        w_innov: *const f32,
-        w_spine: *const f32,
-        tcat: *mut f32,
-        innov: *mut f32,
+    fn velox_dspine2_context_rows(
+        taps: *const f32,
+        probs: *const f32,
+        base: *const f32,
+        w: *const f32,
+        out: *const *mut f32,
+        in_rows: i32,
         dim: i32,
-        spine: i32,
         eps: f32,
     ) -> i32;
-    fn velox_dspine2_add_rms(
-        acc: *mut f32,
-        base: *const f32,
-        bld: i32,
-        boff: i32,
+    fn velox_dspine2_entry_rows(
+        e: *const f32,
+        delta: *const f32,
+        embed: *const f32,
+        tail: *const f32,
+        tld: i32,
+        add: *const f32,
+        w: *const f32,
+        h: *mut f32,
+        out: *mut f32,
+        slots: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_dspine2_head_gate(
         x: *const f32,
         w: *const f32,
+        gate: *const f32,
+        gld: i32,
+        goff: i32,
         out: *mut f32,
-        old: i32,
-        ooff: i32,
         rows: i32,
-        dim: i32,
-        eps: f32,
-    ) -> i32;
-    fn velox_dspine2_tail_attn(
-        q: *const f32,
-        kb: *mut f32,
-        vb: *mut f32,
-        out: *mut f32,
-        step: i32,
         heads: i32,
+        hd: i32,
+        eps: f32,
     ) -> i32;
     fn velox_dspine2_argmax_id(
         scores: *const f32,
@@ -277,6 +195,64 @@ extern "C" {
         out: *mut f32,
         ooff: i32,
         poff: i32,
+    ) -> i32;
+    fn velox_dspine2_conv_residual(
+        x: *const f32,
+        add0: *const f32,
+        add1: *const f32,
+        k: *const f32,
+        kld: i32,
+        off0: i32,
+        off1: i32,
+        base: *const f32,
+        b0: i32,
+        b1: i32,
+        h: *mut f32,
+        hadd: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        w2: *const f32,
+        out2: *mut f32,
+        rows2: i32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_dspine2_soft_tokens(
+        logits: *const f32,
+        n: i32,
+        beta: f32,
+        table: *const f32,
+        first: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_dspine2_spine(q: *const f32, kv: *const f32, u: *mut f32, rows: i32) -> i32;
+    fn velox_dspine2_write_norm(
+        h: *mut f32,
+        delta: *const f32,
+        scale: f32,
+        w: *const f32,
+        out: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_dspine2_tail_prep(
+        emb: *const u8,
+        efmt: i32,
+        escale: i64,
+        meta: *const f32,
+        tok: i32,
+        hn: *const f32,
+        w_h: *const f32,
+        w_embed: *const f32,
+        out: *mut f32,
+        dim: i32,
+        eps: f32,
     ) -> i32;
 }
 
@@ -328,6 +304,96 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             return Err(Error::Unsupported(
                 "dspine2 tail_walk: no portable kernel".into(),
             ))
+        }
+        Dsp2Op::ContextRows {
+            taps,
+            probs,
+            base,
+            w,
+            out,
+            in_rows,
+            dim,
+            eps,
+        } => {
+            for b in out.iter() {
+                need(b, dim, "context_rows out")?;
+            }
+            let out = out.each_mut().map(|b| b.as_mut_ptr());
+            let code = unsafe {
+                velox_dspine2_context_rows(
+                    taps.as_ptr(),
+                    probs.as_ptr(),
+                    base.as_ptr(),
+                    w.as_ptr(),
+                    out.as_ptr(),
+                    i(in_rows),
+                    i(dim),
+                    eps,
+                )
+            };
+            (code, "context_rows")
+        }
+        Dsp2Op::EntryRows {
+            e,
+            delta,
+            embed,
+            tail,
+            tail_ld,
+            add,
+            w,
+            h,
+            out,
+            slots,
+            cols,
+            eps,
+        } => {
+            need(h, (slots + 1) * cols, "entry_rows h")?;
+            need(out, (slots + 1) * cols, "entry_rows out")?;
+            let code = unsafe {
+                velox_dspine2_entry_rows(
+                    e.as_ptr(),
+                    delta.as_ptr(),
+                    embed.as_ptr(),
+                    tail.as_ptr(),
+                    i(tail_ld),
+                    add.as_ptr(),
+                    w.as_ptr(),
+                    h.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                    i(slots),
+                    i(cols),
+                    eps,
+                )
+            };
+            (code, "entry_rows")
+        }
+        Dsp2Op::HeadGate {
+            x,
+            w,
+            gate,
+            out,
+            rows,
+            heads,
+            hd,
+            eps,
+        } => {
+            need(out, rows * heads * hd, "head_gate out")?;
+            let (gp, gld, goff) = rows_at(&gate);
+            let code = unsafe {
+                velox_dspine2_head_gate(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    gp,
+                    gld,
+                    goff,
+                    out.as_mut_ptr(),
+                    i(rows),
+                    i(heads),
+                    i(hd),
+                    eps,
+                )
+            };
+            (code, "head_gate")
         }
         Dsp2Op::Conv2 {
             x,
@@ -441,7 +507,7 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             need(out, rows * heads * hd, "prefix out")?;
             need(lse, rows * heads, "prefix lse")?;
             need(part, rows * heads * splits * (hd + 2), "prefix part")?;
-            need(sel, rows * sel_len, "prefix sel")?;
+            need(sel, sel_len, "prefix sel")?;
             let code = unsafe {
                 velox_dspine2_prefix(
                     q.as_ptr(),
@@ -474,7 +540,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             lse_pre,
             sink,
             ao,
-            stats,
             rows,
             heads,
             kv_heads,
@@ -482,7 +547,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             scale,
         } => {
             need(ao, rows * heads * hd, "qsa_combine ao")?;
-            need(stats, rows * 2 * heads, "qsa_combine stats")?;
             let (vp, vld, voff) = rows_at(&v);
             let (gp, gld, goff) = rows_at(&gate);
             let code = unsafe {
@@ -499,7 +563,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
                     lse_pre.as_ptr(),
                     sink.as_ptr(),
                     ao.as_mut_ptr(),
-                    stats.as_mut_ptr(),
                     i(rows),
                     i(heads),
                     i(kv_heads),
@@ -583,43 +646,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             };
             (code, "gdn_read")
         }
-        Dsp2Op::Ew {
-            op,
-            x,
-            y,
-            z,
-            bias,
-            alpha,
-            n,
-            cols,
-            off,
-        } => {
-            need(x, n, "ew x")?;
-            let mode = match op {
-                Ew::SiluAdd => 0,
-                Ew::GateMix => 1,
-                Ew::Axpy => 2,
-                Ew::AddRow => 3,
-            };
-            if op == Ew::GateMix && (z.is_none() || bias.is_none()) {
-                return Err(Error::Shape("dspine2 ew: missing operand".into()));
-            }
-            let code = unsafe {
-                velox_dspine2_ew(
-                    mode,
-                    x.as_mut_ptr(),
-                    y.as_ptr(),
-                    opt(z),
-                    opt(bias),
-                    std::ptr::null_mut(),
-                    alpha,
-                    n as i64,
-                    i(cols),
-                    i(off),
-                )
-            };
-            (code, "ew")
-        }
         Dsp2Op::RmsRows {
             x,
             w,
@@ -647,98 +673,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
                 )
             };
             (code, "rms_rows")
-        }
-        Dsp2Op::RmsWrite {
-            h,
-            delta,
-            scale,
-            add,
-            rows,
-            cols,
-        } => {
-            need(h, rows * cols, "rms_write h")?;
-            let code = unsafe {
-                velox_dspine2_rms_write(
-                    h.as_mut_ptr(),
-                    delta.as_ptr(),
-                    scale,
-                    opt(add),
-                    i(rows),
-                    i(cols),
-                )
-            };
-            (code, "rms_write")
-        }
-        Dsp2Op::SlotInit {
-            e,
-            embed,
-            tail,
-            tail_ld,
-            h,
-            slots,
-            cols,
-        } => {
-            need(h, (slots + 1) * cols, "slot_init h")?;
-            let code = unsafe {
-                velox_dspine2_slot_init(
-                    e.as_ptr(),
-                    embed.as_ptr(),
-                    tail.as_ptr(),
-                    i(tail_ld),
-                    h.as_mut_ptr(),
-                    i(slots),
-                    i(cols),
-                )
-            };
-            (code, "slot_init")
-        }
-        Dsp2Op::MixRows {
-            taps,
-            probs,
-            base,
-            out,
-            out_rows,
-            in_rows,
-            cols,
-        } => {
-            need(out, out_rows * cols, "mix_rows out")?;
-            let code = unsafe {
-                velox_dspine2_mix_rows(
-                    taps.as_ptr(),
-                    probs.as_ptr(),
-                    base.as_ptr(),
-                    out.as_mut_ptr(),
-                    i(out_rows),
-                    i(in_rows),
-                    i(cols),
-                )
-            };
-            (code, "mix_rows")
-        }
-        Dsp2Op::Top2 {
-            logits,
-            rows,
-            clusters,
-            table,
-            cap,
-            out,
-            out_ld,
-            out_off,
-        } => {
-            need(out, (rows - 1) * out_ld + out_off + 2 * cap, "top2 out")?;
-            let code = unsafe {
-                velox_dspine2_top2(
-                    logits.as_ptr(),
-                    i(rows),
-                    i(clusters),
-                    table.as_ptr(),
-                    i(cap),
-                    out.as_mut_ptr(),
-                    i(out_ld),
-                    i(out_off),
-                )
-            };
-            (code, "top2")
         }
         Dsp2Op::GatherDot {
             table: t,
@@ -775,75 +709,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             };
             (code, "gather_dot")
         }
-        Dsp2Op::Softmax {
-            x,
-            rows,
-            cols,
-            beta,
-        } => {
-            need(x, rows * cols, "softmax x")?;
-            let code = unsafe { velox_dspine2_softmax(x.as_mut_ptr(), i(rows), i(cols), beta) };
-            (code, "softmax")
-        }
-        Dsp2Op::GatherAxpy {
-            table: t,
-            ids,
-            p,
-            out,
-            rows,
-            n,
-            min_p,
-        } => {
-            let (tp, fmt, k, so) = table(&t)?;
-            need(out, rows * k as usize, "gather_axpy out")?;
-            let (ip, ild, ioff) = rows_at(&ids);
-            let (pp, pld, poff) = rows_at(&p);
-            let code = unsafe {
-                velox_dspine2_gather_axpy(
-                    tp,
-                    fmt,
-                    k,
-                    so,
-                    ip.add(ioff as usize),
-                    ild,
-                    pp.add(poff as usize),
-                    pld,
-                    out.as_mut_ptr(),
-                    i(rows),
-                    i(n),
-                    min_p,
-                )
-            };
-            (code, "gather_axpy")
-        }
-        Dsp2Op::Spine {
-            hn,
-            en,
-            gate_bias,
-            rec_g,
-            u,
-            u_mod,
-            steer_in,
-            rows,
-        } => {
-            need(u, rows * 512, "spine u")?;
-            need(steer_in, rows * 1024, "spine steer_in")?;
-            let up = u.as_mut_ptr();
-            let code = unsafe {
-                velox_dspine2_spine(
-                    hn.as_ptr(),
-                    en.as_ptr(),
-                    gate_bias.as_ptr(),
-                    opt(rec_g),
-                    up,
-                    up,
-                    u_mod.as_mut_ptr(),
-                    steer_in.as_mut_ptr(),
-                    i(rows),
-                )
-            };
-            (code, "spine")
-        }
         Dsp2Op::CandTopk {
             logits,
             rows,
@@ -869,116 +734,6 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
                 )
             };
             (code, "cand_topk")
-        }
-        Dsp2Op::TailAttn {
-            q,
-            kb,
-            vb,
-            out,
-            step,
-            heads,
-        } => {
-            need(out, heads * 128, "tail_attn out")?;
-            need(kb, (step + 1) * heads * 128, "tail_attn kb")?;
-            need(vb, (step + 1) * heads * 128, "tail_attn vb")?;
-            need(q, 3 * heads * 128, "tail_attn qkv")?;
-            let code = unsafe {
-                velox_dspine2_tail_attn(
-                    q.as_ptr(),
-                    kb.as_mut_ptr(),
-                    vb.as_mut_ptr(),
-                    out.as_mut_ptr(),
-                    i(step),
-                    i(heads),
-                )
-            };
-            (code, "tail_attn")
-        }
-        Dsp2Op::TailPrep {
-            embed,
-            head,
-            meta,
-            tok,
-            e_in,
-            u,
-            w_embed,
-            w_lm,
-            w_innov,
-            w_spine,
-            tcat,
-            innov,
-            dim,
-            spine,
-            eps,
-        } => {
-            need(tcat, 3 * dim, "tail_prep tcat")?;
-            need(innov, dim + spine, "tail_prep innov")?;
-            need(meta, tok + 1, "tail_prep meta")?;
-            if embed.k != dim || head.k != dim {
-                return Err(Error::Shape("dspine2 tail_prep: table width".into()));
-            }
-            let (ep, ef, _, es) = table(&embed)?;
-            let (hp, hf, _, hs) = table(&head)?;
-            let (xp, _, xoff) = rows_at(&e_in);
-            let (up, _, uoff) = rows_at(&u);
-            let code = unsafe {
-                velox_dspine2_tail_prep(
-                    ep,
-                    ef,
-                    es,
-                    hp,
-                    hf,
-                    hs,
-                    meta.as_ptr(),
-                    i(tok),
-                    xp.add(xoff as usize),
-                    up.add(uoff as usize),
-                    w_embed.as_ptr(),
-                    w_lm.as_ptr(),
-                    w_innov.as_ptr(),
-                    w_spine.as_ptr(),
-                    tcat.as_mut_ptr(),
-                    innov.as_mut_ptr(),
-                    i(dim),
-                    i(spine),
-                    eps,
-                )
-            };
-            (code, "tail_prep")
-        }
-        Dsp2Op::AddRms {
-            acc,
-            base,
-            x,
-            w,
-            out,
-            out_ld,
-            out_off,
-            rows,
-            dim,
-            eps,
-        } => {
-            need(acc, rows * dim, "add_rms acc")?;
-            need(x, rows * dim, "add_rms x")?;
-            need(out, (rows - 1) * out_ld + out_off + dim, "add_rms out")?;
-            let (bp, bld, boff) = base.as_ref().map_or((std::ptr::null(), 0, 0), rows_at);
-            let code = unsafe {
-                velox_dspine2_add_rms(
-                    acc.as_mut_ptr(),
-                    bp,
-                    bld,
-                    boff,
-                    x.as_ptr(),
-                    w.as_ptr(),
-                    out.as_mut_ptr(),
-                    i(out_ld),
-                    i(out_off),
-                    i(rows),
-                    i(dim),
-                    eps,
-                )
-            };
-            (code, "add_rms")
         }
         Dsp2Op::ArgmaxId {
             scores,
@@ -1006,6 +761,161 @@ pub fn run(op: Dsp2Op<'_, CudaBuffer>) -> Result<()> {
             };
             (code, "argmax_id")
         }
+        Dsp2Op::ConvResidual {
+            x,
+            x_add,
+            k,
+            k_ld,
+            off0,
+            off1,
+            base,
+            b0,
+            b1,
+            h,
+            add,
+            w,
+            out,
+            second,
+            rows,
+            dim,
+            eps,
+        } => {
+            need(h, rows * dim, "conv_residual h")?;
+            need(out, rows * dim, "conv_residual out")?;
+            let (w2, out2, rows2) = match second {
+                Some((w2, out2, n)) => {
+                    need(out2, n * dim, "conv_residual out2")?;
+                    (w2.as_ptr(), out2.as_mut_ptr(), n)
+                }
+                None => (std::ptr::null(), std::ptr::null_mut(), 0),
+            };
+            let code = unsafe {
+                velox_dspine2_conv_residual(
+                    x.as_ptr(),
+                    opt(x_add[0]),
+                    opt(x_add[1]),
+                    k.as_ptr(),
+                    i(k_ld),
+                    i(off0),
+                    i(off1),
+                    base.as_ptr(),
+                    i(b0),
+                    i(b1),
+                    h.as_mut_ptr(),
+                    opt(add),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    w2,
+                    out2,
+                    i(rows2),
+                    i(rows),
+                    i(dim),
+                    eps,
+                )
+            };
+            (code, "conv_residual")
+        }
+        Dsp2Op::SoftTokens {
+            logits,
+            n,
+            beta,
+            table,
+            first,
+            w,
+            out,
+            rows,
+            dim,
+            eps,
+        } => {
+            need(logits, (rows - 1) * n, "soft_tokens logits")?;
+            need(table, n * dim / 2, "soft_tokens table")?;
+            need(out, rows * dim, "soft_tokens out")?;
+            let code = unsafe {
+                velox_dspine2_soft_tokens(
+                    logits.as_ptr(),
+                    i(n),
+                    beta,
+                    table.as_ptr(),
+                    first.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    i(rows),
+                    i(dim),
+                    eps,
+                )
+            };
+            (code, "soft_tokens")
+        }
+        Dsp2Op::Spine { q, kv, u, rows } => {
+            need(q, rows * 512, "spine q")?;
+            need(kv, rows * 1024, "spine kv")?;
+            need(u, rows * 512, "spine u")?;
+            let code = unsafe {
+                velox_dspine2_spine(q.as_ptr(), kv.as_ptr(), u.as_mut_ptr(), i(rows))
+            };
+            (code, "spine")
+        }
+        Dsp2Op::WriteNorm {
+            h,
+            delta,
+            scale,
+            w,
+            out,
+            rows,
+            cols,
+            eps,
+        } => {
+            need(h, rows * cols, "write_norm h")?;
+            need(out, rows * cols, "write_norm out")?;
+            let code = unsafe {
+                velox_dspine2_write_norm(
+                    h.as_mut_ptr(),
+                    delta.as_ptr(),
+                    scale,
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    i(rows),
+                    i(cols),
+                    eps,
+                )
+            };
+            (code, "write_norm")
+        }
+        Dsp2Op::TailPrep {
+            embed,
+            meta,
+            tok,
+            hn,
+            w_h,
+            w_embed,
+            out,
+            dim,
+            eps,
+        } => {
+            need(out, 2 * dim, "tail_prep out")?;
+            need(meta, tok + 1, "tail_prep meta")?;
+            need(hn.buf, hn.off + dim, "tail_prep hn")?;
+            if embed.k != dim {
+                return Err(Error::Shape("dspine2 tail_prep: table width".into()));
+            }
+            let (ep, ef, _, es) = table(&embed)?;
+            let code = unsafe {
+                velox_dspine2_tail_prep(
+                    ep,
+                    ef,
+                    es,
+                    meta.as_ptr(),
+                    i(tok),
+                    hn.buf.as_ptr().add(hn.off),
+                    w_h.as_ptr(),
+                    w_embed.as_ptr(),
+                    out.as_mut_ptr(),
+                    i(dim),
+                    eps,
+                )
+            };
+            (code, "tail_prep")
+        }
     };
     status(code, &format!("dspine2 {what}"))
 }
@@ -1021,22 +931,17 @@ pub fn name(op: &Dsp2Op<'_, CudaBuffer>) -> &'static str {
         Dsp2Op::QsaCombine { .. } => "dspine2 qsa_combine",
         Dsp2Op::GdnConv { .. } => "dspine2 gdn_conv",
         Dsp2Op::GdnRead { .. } => "dspine2 gdn_read",
-        Dsp2Op::Ew { .. } => "dspine2 ew",
         Dsp2Op::RmsRows { .. } => "dspine2 rms_rows",
-        Dsp2Op::RmsWrite { .. } => "dspine2 rms_write",
-        Dsp2Op::SlotInit { .. } => "dspine2 slot_init",
-        Dsp2Op::MixRows { .. } => "dspine2 mix_rows",
-        Dsp2Op::Top2 { .. } => "dspine2 top2",
-        Dsp2Op::GatherDot { ids, .. } if ids.ld == 0 => "dspine2 gather_dot shared",
-        Dsp2Op::GatherDot { .. } => "dspine2 gather_dot rows",
-        Dsp2Op::Softmax { .. } => "dspine2 softmax",
-        Dsp2Op::GatherAxpy { ids, .. } if ids.ld == 0 => "dspine2 gather_axpy shared",
-        Dsp2Op::GatherAxpy { .. } => "dspine2 gather_axpy rows",
+        Dsp2Op::GatherDot { .. } => "dspine2 gather_dot",
+        Dsp2Op::SoftTokens { .. } => "dspine2 soft_tokens",
         Dsp2Op::Spine { .. } => "dspine2 spine",
         Dsp2Op::CandTopk { .. } => "dspine2 cand_topk",
-        Dsp2Op::TailAttn { .. } => "dspine2 tail_attn",
         Dsp2Op::ArgmaxId { .. } => "dspine2 argmax_id",
         Dsp2Op::TailPrep { .. } => "dspine2 tail_prep",
-        Dsp2Op::AddRms { .. } => "dspine2 add_rms",
+        Dsp2Op::ConvResidual { .. } => "dspine2 conv_residual",
+        Dsp2Op::WriteNorm { .. } => "dspine2 write_norm",
+        Dsp2Op::ContextRows { .. } => "dspine2 context_rows",
+        Dsp2Op::EntryRows { .. } => "dspine2 entry_rows",
+        Dsp2Op::HeadGate { .. } => "dspine2 head_gate",
     }
 }
