@@ -364,6 +364,15 @@ pub struct CopySpec<'a, Buf> {
     pub len: usize,
 }
 
+/// One sequence's window in a batched recurrence ([`Backend::conv1d_silu_sessions`],
+/// [`Backend::gated_delta_net_sessions`]): rows `row0 .. row0 + tokens` of the inputs and outputs,
+/// from `state`, which is not written.
+pub struct SessionWindow<'a, Buf> {
+    pub state: &'a Buf,
+    pub row0: usize,
+    pub tokens: usize,
+}
+
 /// One Gated DeltaNet layer of [`Backend::gdn_replay`].
 pub struct GdnReplayLayer<'a, Buf> {
     /// `[tokens, channels]` conv1d inputs of the window.
@@ -2408,6 +2417,44 @@ pub trait Backend {
     ) -> Result<()> {
         self.gated_delta_net_from(qkv, ab, a_log, dt_bias, state_in, scratch, out, shape)
     }
+    /// [`Self::conv1d_silu_from`] over a window of each of several sequences; no state after a
+    /// window is kept (`scratch`, state-sized, is the default's). `shape`'s tokens and row0 are
+    /// the windows'.
+    fn conv1d_silu_sessions(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        windows: &[SessionWindow<'_, Self::Buffer>],
+        scratch: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: ConvShape,
+    ) -> Result<()> {
+        for w in windows {
+            let s = ConvShape { row0: w.row0, tokens: w.tokens, ..shape };
+            self.conv1d_silu_from(x, weight, w.state, scratch, out, s)?;
+        }
+        Ok(())
+    }
+    /// [`Self::gated_delta_net_out`] over a window of each of several sequences. `shape`'s tokens
+    /// and row0 are the windows'.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &Self::Buffer,
+        ab: &Self::Buffer,
+        a_log: &Self::Buffer,
+        dt_bias: &Self::Buffer,
+        windows: &[SessionWindow<'_, Self::Buffer>],
+        scratch: &mut Self::Buffer,
+        out: &mut Self::Buffer,
+        shape: GdnShape,
+    ) -> Result<()> {
+        for w in windows {
+            let s = GdnShape { row0: w.row0, tokens: w.tokens, ..shape };
+            self.gated_delta_net_out(qkv, ab, a_log, dt_bias, w.state, scratch, out, s)?;
+        }
+        Ok(())
+    }
     /// Scoring windows: [`Self::conv1d_silu_from`] over each of `windows` windows of
     /// `shape.tokens` rows (window `w` at rows `shape.row0 + w * shape.tokens` of `x` and `out`),
     /// every one from `state_in`, which is not written; no state after a window is kept.
@@ -2675,6 +2722,25 @@ pub trait Backend {
             self.copy(op.src, op.src_offset, dst, op.dst_offset, op.len)?;
         }
         Ok(())
+    }
+    /// [`Self::copy_batch`] whose offsets and lengths are the same at every replay of a recorded
+    /// step: a recording may then hold one launch for all of them.
+    fn copy_batch_fixed(
+        &self,
+        dsts: &mut [&mut Self::Buffer],
+        ops: &[CopySpec<'_, Self::Buffer>],
+    ) -> Result<()> {
+        self.copy_batch(dsts, ops)
+    }
+    /// Values `offset .. offset + len` of `buf` as a buffer of their own that owns nothing: ops
+    /// that take their rows from the start of a buffer then run on rows further in without a
+    /// copy. `None` when the range is outside `buf` or the backend has no such buffers.
+    ///
+    /// # Safety
+    /// The result must be dropped before `buf` is freed or remapped, and while both are in use
+    /// an op must not write values through one that it reads or writes through the other.
+    unsafe fn alias(&self, _buf: &Self::Buffer, _offset: usize, _len: usize) -> Option<Self::Buffer> {
+        None
     }
     /// Writes `[tokens, heads, head_dim]` into `out`; see [`AttnShape`].
     fn attention(
@@ -3097,6 +3163,19 @@ pub trait Backend {
     /// stream order with later work when this returns, as if they had run one by one.
     fn graph_group(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         f()
+    }
+    /// The most rows (16..=32) of several sequences' verify windows worth one Qwen4 forward pass:
+    /// the width up to which the decode and verify kernels (expert streams, fused projections)
+    /// beat a pass per 16 rows.
+    fn fused_verify_rows(&self) -> usize {
+        16
+    }
+    /// Runs `f(0)`, .., `f(n - 1)`, which are independent of one another: none reads or writes what
+    /// another writes, and none uses the kernels' internal scratch ([`Self::scratch_lane`]).
+    /// Inside a [`Self::graph`] recording a backend may record them as parallel branches, all
+    /// after the work before and all before the work after.
+    fn graph_branches(&self, n: usize, f: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
+        (0..n).try_for_each(f)
     }
     /// Sets the scratch lane (0..16, 0 by default) of the ops this thread issues from now on:
     /// kernels' internal scratch is per lane, so steps recorded under distinct lanes may run at

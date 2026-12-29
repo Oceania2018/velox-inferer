@@ -1,5 +1,6 @@
 // C ABI over the CUDA runtime. Rust binds only to these functions, never to cudaDeviceProp,
 // whose layout changes between toolkit versions.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -759,6 +760,46 @@ VELOX_API int velox_cuda_graph_begin(int slot) {
     g_region = slot;
     g_region_off = 0;
     return 0;
+}
+
+namespace {
+// Nodes a capturing stream's next node depends on, with the edges' data.
+struct CaptureDeps {
+    std::vector<cudaGraphNode_t> nodes;
+    std::vector<cudaGraphEdgeData> edges;
+    int append() {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        const cudaGraphNode_t* d = nullptr;
+        const cudaGraphEdgeData* e = nullptr;
+        size_t n = 0;
+        if (cudaError_t r = cudaStreamGetCaptureInfo(cudaStreamPerThread, &st, nullptr, nullptr, &d, &e, &n))
+            return static_cast<int>(r);
+        if (st != cudaStreamCaptureStatusActive) return VELOX_ERR_UNSUPPORTED;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::find(nodes.begin(), nodes.end(), d[i]) != nodes.end()) continue;
+            nodes.push_back(d[i]);
+            edges.push_back(e != nullptr ? e[i] : cudaGraphEdgeData{});
+        }
+        return 0;
+    }
+    int set() {
+        return static_cast<int>(cudaStreamUpdateCaptureDependencies(cudaStreamPerThread, nodes.data(), edges.data(),
+                                                                    nodes.size(), cudaStreamSetCaptureDependencies));
+    }
+};
+thread_local CaptureDeps g_branch_fork, g_branch_ends;
+}  // namespace
+
+// Parallel branches of the graph this thread is capturing: 0 before the first one, 1 before each
+// further one (it starts where the first did), 2 after the last (what follows waits for all).
+VELOX_API int velox_cuda_graph_branch(int at) {
+    if (at == 0) {
+        g_branch_fork = {};
+        g_branch_ends = {};
+        return g_branch_fork.append();
+    }
+    if (const int e = g_branch_ends.append()) return e;
+    return at == 1 ? g_branch_fork.set() : g_branch_ends.set();
 }
 
 // Starts a replay of slot `slot` (captured before): staging goes to its region again.
