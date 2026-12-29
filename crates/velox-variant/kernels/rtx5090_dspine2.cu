@@ -1,13 +1,12 @@
 // RTX 5090: the DSpine2 drafter's tail walk (velox_core::dspine2::Dsp2Op::TailWalk) in one launch.
 //
-// The walk is 7 dependent steps of single-row work (six NVFP4 GEMVs, norms, a 16-head attention
-// over the steps so far, a 1024-candidate head scoring and an argmax): about 15 launches a step on
-// the per-op path, each too small to fill the GPU, so the step costs launches, not bandwidth. Here
-// a persistent grid of TW_BLOCKS blocks walks every step, meeting at a grid barrier between the
-// phases that need a whole vector (8 a step). Vectors every block needs whole (norm inputs, the
-// attention, the argmax) are recomputed by each block from the previous phase's output instead of
-// paying a barrier; the GEMVs split their rows over all warps of the grid. The tail's matrices
-// (about 24 MB) stay in L2 after the first step.
+// The walk is 7 dependent steps of single-row work (two NVFP4 GEMVs, norms, a 1024-candidate head
+// scoring and an argmax): 8 launches a step on the per-op path, each too small to fill the GPU, so
+// the step costs launches, not bandwidth. Here a persistent grid of TW_BLOCKS blocks walks every
+// step, meeting at a grid barrier between the phases that need a whole vector (4 a step). Vectors
+// every block needs whole (norm inputs, the argmax) are recomputed by each block from the previous
+// phase's output instead of paying a barrier; the GEMVs split their rows over all warps of the
+// grid. The tail's matrices (about 24 MB) stay in L2 after the first step.
 //
 // Math is the per-op path's: f32 activations, NVFP4 decoded exactly as the portable GEMV does
 // (E2M1 pairs times 2^-14, block scales times 2^14, the global divisor last), f32 sums (in another
@@ -28,34 +27,22 @@ constexpr int TW_BLOCKS = 64;
 constexpr int TW_THREADS = 512;
 constexpr int TW_WARPS = TW_THREADS / VELOX_WARP;
 constexpr int TW_DIM = 2048;
-constexpr int TW_SPINE = 512;
-constexpr int TW_IDN = 384;
-constexpr int TW_INTER = 2048;
-constexpr int TW_QKV = 3 * TW_DIM;
+constexpr int TW_INTER = 4096;
 constexpr int TW_CAND = 1024;
-constexpr int TW_HEADS = 16;
-constexpr int TW_HD = 128;
 constexpr int TW_MAX_STEPS = 8;
-// The widest GEMV input (gate_up's [h | embed | head]), padded 4 floats a 32-value chunk so the
-// float4 reads of 8 lanes at a 36-float stride hit distinct banks.
-constexpr int TW_XS = TW_QKV / 32 * 36;
+// The GEMVs' inputs (gate_up's [h | embed], down's activations), padded 4 floats a 32-value chunk
+// so the float4 reads of 8 lanes at a 36-float stride hit distinct banks.
+constexpr int TW_XS = TW_INTER / 32 * 36;
+static_assert(TW_INTER == 2 * TW_DIM, "one shared vector holds either GEMV's input");
 // Scratch layout (floats): barrier (count, generation), then the phases' outputs.
-constexpr int OFF_IDN = 32;
-constexpr int OFF_IDU = OFF_IDN + TW_IDN;
-constexpr int OFF_ACT = OFF_IDU + TW_DIM;
+constexpr int OFF_ACT = 32;
 constexpr int OFF_TDN = OFF_ACT + TW_INTER;
-constexpr int OFF_QKV = OFF_TDN + TW_DIM;
-constexpr int OFF_TPFX = OFF_QKV + TW_QKV;
-constexpr int OFF_SCORES = OFF_TPFX + TW_DIM;
-// The step token's embedding and head rows (row scales applied): read once by the grid, since
-// the embedding usually lives in system RAM and 64 blocks reading it byte by byte over PCIe cost
-// milliseconds.
+constexpr int OFF_SCORES = OFF_TDN + TW_DIM;
+// The step token's embedding row (row scale applied): read once by the grid, since the embedding
+// usually lives in system RAM and 64 blocks reading it byte by byte over PCIe cost milliseconds.
 constexpr int OFF_EROW = OFF_SCORES + TW_CAND;
-constexpr int OFF_HROW = OFF_EROW + TW_DIM;
-constexpr int TW_SCRATCH = OFF_HROW + TW_DIM;
-static_assert(TW_SCRATCH <= 24 * 1024, "velox_core::dspine2::TAIL_WALK_SCRATCH");
-static_assert(TW_WARPS == TW_HEADS, "a warp per tail attention head");
-static_assert(TW_SPINE == TW_THREADS, "a thread per spine value");
+constexpr int TW_SCRATCH = OFF_EROW + TW_DIM;
+static_assert(TW_SCRATCH <= 12 * 1024, "velox_core::dspine2::TAIL_WALK_SCRATCH");
 
 struct TwMat {
     const uint8_t* base;
@@ -73,17 +60,14 @@ struct TwArgs {
     TwTable emb, head;
     float* meta;
     int tok, conf;
-    const float *e_in, *u, *hn, *cand;
-    const float *w_embed, *w_lm, *w_innov, *w_spine, *w_h, *w_pfx;
-    TwMat innov_down, innov_up, gate_up, down, qkv, o;
-    float *kb, *vb, *g;
+    const float *hn, *cand, *w_h, *w_embed;
+    TwMat gate_up, down;
+    float* g;
     int steps;
     float eps;
 };
 
 __device__ __forceinline__ int xs_at(int i) { return i + (i >> 5) * 4; }
-
-__device__ __forceinline__ float tw_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ long long tw_align256(long long v) { return (v + 255) / 256 * 256; }
 
@@ -206,9 +190,8 @@ __device__ __forceinline__ float tw_post(const TwMat& w) {
     return 1.0f / *reinterpret_cast<const float*>(w.base + tw_align256(w.n * w.k / 2) + w.n * w.k / 16);
 }
 
-// y[r] = act(row r . xs * post) for r < rows, rows split over the warps of the grid in groups of
+// y[r] = row r . xs * post for r < rows, rows split over the warps of the grid in groups of
 // TW_R (a group's missing rows repeat its first).
-template <int ACT>  // 0 none, 1 silu
 __device__ __forceinline__ void tw_gemv(const TwMat& w, int rows, const float* xs, float* y) {
     const int lane = threadIdx.x % VELOX_WARP;
     const int gw = blockIdx.x * TW_WARPS + threadIdx.x / VELOX_WARP, nw = gridDim.x * TW_WARPS;
@@ -221,9 +204,7 @@ __device__ __forceinline__ void tw_gemv(const TwMat& w, int rows, const float* x
         tw_dot<TW_R>(w, rr, xs, lane, s);
 #pragma unroll
         for (int r = 0; r < TW_R; ++r) {
-            float v = s[r] * post;
-            if (ACT == 1) v = v * tw_sigmoid(v);
-            if (lane == 0 && r0 + r < rows) y[r0 + r] = v;
+            if (lane == 0 && r0 + r < rows) y[r0 + r] = s[r] * post;
         }
     }
 }
@@ -246,6 +227,8 @@ __global__ void __launch_bounds__(TW_THREADS, 2) tw_kernel(TwArgs a) {
     unsigned* bar = reinterpret_cast<unsigned*>(g);
     const int tid = threadIdx.x, lane = tid % VELOX_WARP, warp = tid / VELOX_WARP;
     const float eps = a.eps;
+    const float stop = a.meta[a.tok - 1];
+    float sure = 1.0f;  // product of the confidences so far, the same in every block
 
     for (int st = 0; st <= a.steps; ++st) {
         // ---- this step's token: the anchor, or the previous step's pick (every block finds it) ----
@@ -278,81 +261,56 @@ __global__ void __launch_bounds__(TW_THREADS, 2) tw_kernel(TwArgs a) {
                 top_s = v;
             }
             __syncthreads();
-            if (blockIdx.x == 0) {
+            // Every block that has to know when to stop computes the confidence, from the same values
+            // in the same order: they all leave at the same step.
+            if (blockIdx.x == 0 || stop > 0.0f) {
                 const float m = top_s;
                 float z = 0.0f;
                 if (m > -INFINITY)
                     for (int c = tid; c < TW_CAND; c += blockDim.x) z += expf(ld_cg(scores + c) - m);
                 z = velox_block_sum(z, scratch);
                 if (tid == 0) {
-                    a.meta[a.tok + st] = __int_as_float(tok_s);
-                    a.meta[a.conf + st - 1] = z > 0.0f ? 1.0f / z : 0.0f;
+                    const float c = z > 0.0f ? 1.0f / z : 0.0f;
+                    if (blockIdx.x == 0) {
+                        a.meta[a.tok + st] = __int_as_float(tok_s);
+                        a.meta[a.conf + st - 1] = c;
+                    }
+                    top_s = c;
                 }
+                __syncthreads();
+                sure *= top_s;
+                if (sure < stop) break;
+                __syncthreads();
             }
         }
         if (st == a.steps) break;
         const int t = tok_s;
         {
-            const float es = tw_row_scale(a.emb, t), hs = tw_row_scale(a.head, t);
-            for (int c = blockIdx.x * blockDim.x + tid; c < TW_DIM; c += gridDim.x * blockDim.x) {
+            const float es = tw_row_scale(a.emb, t);
+            for (int c = blockIdx.x * blockDim.x + tid; c < TW_DIM; c += gridDim.x * blockDim.x)
                 g[OFF_EROW + c] = tw_at(a.emb, t, c) * es;
-                g[OFF_HROW + c] = tw_at(a.head, t, c) * hs;
-            }
         }
         tw_sync(bar);
 
-        // ---- P1: innov = [rms(embed[t] - e_in) w_innov, rms(u) w_spine]; idn = silu(innov_down innov) ----
-        {
-            float dv[TW_DIM / TW_THREADS], sd = 0.0f;
-#pragma unroll
-            for (int j = 0; j < TW_DIM / TW_THREADS; ++j) {
-                const int c = tid + j * TW_THREADS;
-                dv[j] = ld_cg(g + OFF_EROW + c) - a.e_in[st * TW_DIM + c];
-                sd += dv[j] * dv[j];
-            }
-            const float uv = a.u[st * TW_SPINE + tid];
-            const float id_ = rsqrtf(velox_block_sum(sd, scratch) / static_cast<float>(TW_DIM) + eps);
-            const float iu = rsqrtf(velox_block_sum(uv * uv, scratch) / static_cast<float>(TW_SPINE) + eps);
-#pragma unroll
-            for (int j = 0; j < TW_DIM / TW_THREADS; ++j) {
-                const int c = tid + j * TW_THREADS;
-                xs[xs_at(c)] = dv[j] * id_ * a.w_innov[c];
-            }
-            xs[xs_at(TW_DIM + tid)] = uv * iu * a.w_spine[tid];
-            __syncthreads();
-            tw_gemv<1>(a.innov_down, TW_IDN, xs, g + OFF_IDN);
-        }
-        tw_sync(bar);
-
-        // ---- P2: idu = innov_up idn ----
-        tw_load(xs, g + OFF_IDN, TW_IDN);
-        tw_gemv<0>(a.innov_up, TW_DIM, xs, g + OFF_IDU);
-        tw_sync(bar);
-
-        // ---- P3: thb = hn + idu; act = swiglu(gate_up [rms(thb) w_h, rms(embed[t]) w_embed, rms(head[t]) w_lm]) ----
+        // ---- P1: act = swiglu(gate_up [rms(hn) w_h, rms(embed[t]) w_embed]) ----
         {
             constexpr int PER = TW_DIM / TW_THREADS;
-            float hv[PER], ev[PER], wv[PER], sh = 0.0f, se = 0.0f, sw = 0.0f;
+            float hv[PER], ev[PER], sh = 0.0f, se = 0.0f;
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const int c = tid + j * TW_THREADS;
-                hv[j] = a.hn[st * TW_DIM + c] + ld_cg(g + OFF_IDU + c);
+                hv[j] = a.hn[st * TW_DIM + c];
                 ev[j] = ld_cg(g + OFF_EROW + c);
-                wv[j] = ld_cg(g + OFF_HROW + c);
                 sh += hv[j] * hv[j];
                 se += ev[j] * ev[j];
-                sw += wv[j] * wv[j];
             }
             const float ih = rsqrtf(velox_block_sum(sh, scratch) / static_cast<float>(TW_DIM) + eps);
             const float ie = rsqrtf(velox_block_sum(se, scratch) / static_cast<float>(TW_DIM) + eps);
-            const float iw = rsqrtf(velox_block_sum(sw, scratch) / static_cast<float>(TW_DIM) + eps);
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const int c = tid + j * TW_THREADS;
-                thb[c] = hv[j];
                 xs[xs_at(c)] = hv[j] * ih * a.w_h[c];
                 xs[xs_at(TW_DIM + c)] = ev[j] * ie * a.w_embed[c];
-                xs[xs_at(2 * TW_DIM + c)] = wv[j] * iw * a.w_lm[c];
             }
             __syncthreads();
             const int gw = blockIdx.x * TW_WARPS + warp, nw = gridDim.x * TW_WARPS;
@@ -378,83 +336,14 @@ __global__ void __launch_bounds__(TW_THREADS, 2) tw_kernel(TwArgs a) {
         }
         tw_sync(bar);
 
-        // ---- P4: tdn = down act ----
+        // ---- P2: tdn = down act ----
         tw_load(xs, g + OFF_ACT, TW_INTER);
-        tw_gemv<0>(a.down, TW_DIM, xs, g + OFF_TDN);
+        tw_gemv(a.down, TW_DIM, xs, g + OFF_TDN);
         tw_sync(bar);
 
-        // ---- P5: thb += tdn; qkv = qkv rms(thb) w_pfx ----
+        // ---- P3: scores[i] = head[cand[i]] . (hn + tdn) ----
         {
-            constexpr int PER = TW_DIM / TW_THREADS;
-            float hv[PER], sh = 0.0f;
-#pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                const int c = tid + j * TW_THREADS;
-                hv[j] = thb[c] + ld_cg(g + OFF_TDN + c);
-                sh += hv[j] * hv[j];
-            }
-            const float ih = rsqrtf(velox_block_sum(sh, scratch) / static_cast<float>(TW_DIM) + eps);
-#pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                const int c = tid + j * TW_THREADS;
-                thb[c] = hv[j];
-                xs[xs_at(c)] = hv[j] * ih * a.w_pfx[c];
-            }
-            __syncthreads();
-            tw_gemv<0>(a.qkv, TW_QKV, xs, g + OFF_QKV);
-        }
-        tw_sync(bar);
-
-        // ---- P6: attention of this step over steps 0..st (warp = head, ALiBi); tpfx = o attn ----
-        {
-            const int h = warp;  // TW_WARPS == TW_HEADS
-            const float* qkv = g + OFF_QKV;
-            const int d0 = h * TW_HD + lane * 4;
-            float q[4], kc[4], vc[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                q[i] = ld_cg(qkv + d0 + i);
-                kc[i] = ld_cg(qkv + TW_DIM + d0 + i);
-                vc[i] = ld_cg(qkv + 2 * TW_DIM + d0 + i);
-            }
-            const float slope = -0.25f * exp2f(static_cast<float>(h) / 15.0f);
-            float sc[TW_MAX_STEPS];
-            float mx = -INFINITY;
-#pragma unroll
-            for (int j = 0; j < TW_MAX_STEPS; ++j) {
-                if (j > st) break;
-                float p = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) p += q[i] * (j == st ? kc[i] : ld_cg(a.kb + j * TW_DIM + d0 + i));
-                sc[j] = velox_warp_sum(p) * rsqrtf(static_cast<float>(TW_HD)) + slope * static_cast<float>(st - j);
-                mx = fmaxf(mx, sc[j]);
-            }
-            float l = 0.0f, o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int j = 0; j < TW_MAX_STEPS; ++j) {
-                if (j > st) break;
-                const float p = expf(sc[j] - mx);
-                l += p;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) o[i] += p * (j == st ? vc[i] : ld_cg(a.vb + j * TW_DIM + d0 + i));
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) xs[xs_at(d0 + i)] = o[i] / l;
-            if (blockIdx.x == 0) {
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    a.kb[st * TW_DIM + d0 + i] = kc[i];
-                    a.vb[st * TW_DIM + d0 + i] = vc[i];
-                }
-            }
-            __syncthreads();
-            tw_gemv<0>(a.o, TW_DIM, xs, g + OFF_TPFX);
-        }
-        tw_sync(bar);
-
-        // ---- P7: thb += tpfx; scores[i] = head[cand[i]] . thb ----
-        {
-            for (int c = tid; c < TW_DIM; c += blockDim.x) thb[c] += ld_cg(g + OFF_TPFX + c);
+            for (int c = tid; c < TW_DIM; c += blockDim.x) thb[c] = a.hn[st * TW_DIM + c] + ld_cg(g + OFF_TDN + c);
             __syncthreads();
             const int gw = blockIdx.x * TW_WARPS + warp, nw = gridDim.x * TW_WARPS;
             for (int i = gw; i < TW_CAND; i += nw) {

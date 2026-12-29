@@ -1464,24 +1464,12 @@ struct VeloxTailWalk {
     meta: *mut f32,
     tok: i32,
     conf: i32,
-    e_in: *const f32,
-    u: *const f32,
     hn: *const f32,
     cand: *const f32,
-    w_embed: *const f32,
-    w_lm: *const f32,
-    w_innov: *const f32,
-    w_spine: *const f32,
     w_h: *const f32,
-    w_pfx: *const f32,
-    innov_down: VeloxTwMat,
-    innov_up: VeloxTwMat,
+    w_embed: *const f32,
     gate_up: VeloxTwMat,
     down: VeloxTwMat,
-    qkv: VeloxTwMat,
-    o: VeloxTwMat,
-    kb: *mut f32,
-    vb: *mut f32,
     g: *mut f32,
     steps: i32,
     eps: f32,
@@ -1536,37 +1524,23 @@ impl Rtx5090Kernels {
             meta,
             tok,
             conf,
-            e_in,
-            u,
             hn,
             cand,
             n_cand,
-            w_embed,
-            w_lm,
-            w_innov,
-            w_spine,
             w_h,
-            w_pfx,
-            innov_down,
-            innov_up,
+            w_embed,
             gate_up,
             down,
-            qkv,
-            o,
-            kb,
-            vb,
             scratch,
             steps,
             dim,
-            spine,
-            heads,
             eps,
         } = op
         else {
             return Err(Error::Unsupported("dspine2: not a tail walk".into()));
         };
-        let (dim, spine, steps) = (*dim, *spine, *steps);
-        if dim != 2048 || spine != 512 || *heads != 16 || *n_cand != 1024 || !(1..=8).contains(&steps) {
+        let (dim, steps) = (*dim, *steps);
+        if dim != 2048 || *n_cand != 1024 || !(1..=8).contains(&steps) {
             return Err(Error::Unsupported("dspine2 tail_walk: shape".into()));
         }
         let args = VeloxTailWalk {
@@ -1575,35 +1549,19 @@ impl Rtx5090Kernels {
             meta: meta.as_mut_ptr(),
             tok: to_i32("tail_walk tok", *tok)?,
             conf: to_i32("tail_walk conf", *conf)?,
-            e_in: e_in.as_ptr(),
-            u: u.as_ptr(),
             hn: hn.as_ptr(),
             cand: cand.as_ptr(),
-            w_embed: w_embed.as_ptr(),
-            w_lm: w_lm.as_ptr(),
-            w_innov: w_innov.as_ptr(),
-            w_spine: w_spine.as_ptr(),
             w_h: w_h.as_ptr(),
-            w_pfx: w_pfx.as_ptr(),
-            innov_down: tw_mat(innov_down, 384, dim + spine, "innov_down")?,
-            innov_up: tw_mat(innov_up, dim, 384, "innov_up")?,
-            gate_up: tw_mat(gate_up, 2 * dim, 3 * dim, "gate_up")?,
-            down: tw_mat(down, dim, dim, "down")?,
-            qkv: tw_mat(qkv, 3 * dim, dim, "qkv")?,
-            o: tw_mat(o, dim, dim, "o")?,
-            kb: kb.as_mut_ptr(),
-            vb: vb.as_mut_ptr(),
+            w_embed: w_embed.as_ptr(),
+            gate_up: tw_mat(gate_up, 4 * dim, 2 * dim, "gate_up")?,
+            down: tw_mat(down, dim, 2 * dim, "down")?,
             g: scratch.as_mut_ptr(),
             steps: steps as i32,
             eps: *eps,
         };
         tw_need(meta, (*tok + steps + 1).max(*conf + steps), "meta")?;
-        tw_need(e_in, steps * dim, "e_in")?;
-        tw_need(u, steps * spine, "u")?;
         tw_need(hn, steps * dim, "hn")?;
         tw_need(cand, steps * *n_cand, "cand")?;
-        tw_need(kb, steps * dim, "kb")?;
-        tw_need(vb, steps * dim, "vb")?;
         tw_need(scratch, velox_core::dspine2::TAIL_WALK_SCRATCH, "scratch")?;
         // SAFETY: extents checked above; the views' payloads were checked at load.
         status(unsafe { velox_5090_dsp2_tail_walk(&args) }, "dspine2 tail_walk")
