@@ -108,7 +108,10 @@ slots from free device memory (`--vram-margin-mib`, serve default 1536; `--exper
 `--cache-interval`, `--cache-moves`). The cache scores weight reads, an expert once per forward
 step however many rows select it (`--cache-score-reads 0` scores selections): a 1024-row prefill
 chunk reads each expert once, and counting its rows let image prompts evict the experts decode
-keeps reading (Qwen3.6-35B-A3B CUA replay, MTP 2: 106 -> 119 tok/s). MTP (`Qwen3_5MoeMTP`) uses
+keeps reading (Qwen3.6-35B-A3B CUA replay, MTP 2: 106 -> 119 tok/s). An update acts on the counts
+of the one before it, so the device never waits for one (`--cache-async 0`: it does), and decode
+updates less often while it finds its experts on the device: `--cache-interval` tokens apart after
+a prompt or once 1 read in 500 misses, else doubling up to 32 times that. MTP (`Qwen3_5MoeMTP`) uses
 the same MoE block.
 
 The FFN (`Qwen35Text::moe_ffn`): the shared expert into `y` (dense SwiGLU scratch), gated by
