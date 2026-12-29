@@ -120,3 +120,12 @@ __device__ __forceinline__ unsigned short velox_bf16_bits(float f) {
     u += 0x7fffu + ((u >> 16) & 1u);
     return static_cast<unsigned short>(u >> 16);
 }
+
+// The windows of a batched recurrence launch, one per sequence (C layout of the Rust `Sessions`):
+// window i is rows row0[i] .. row0[i] + tokens[i], from state[i] (a graph step stages the states).
+constexpr int kVeloxSessions = 8;
+struct VeloxSessions {
+    const float* state[kVeloxSessions];
+    int row0[kVeloxSessions], tokens[kVeloxSessions];
+    int n;
+};

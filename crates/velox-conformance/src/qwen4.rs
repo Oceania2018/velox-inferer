@@ -398,7 +398,7 @@ pub fn qwen4_stack<B: Backend>(b: &B, rng: &mut Rng) -> Result<Vec<CaseResult>> 
 /// Relative L2 error of logits: kernels that round activations as their ops report (bf16, int8)
 /// drift by ~1e-2 through a random model, which the per-op cases check exactly; a wrong layer or
 /// state is O(1).
-fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+pub(crate) fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
     let (num, den) = got.iter().zip(want).fold((0f64, 0f64), |(n, d), (&g, &w)| {
         let e = f64::from(g) - f64::from(w);
         (n + e * e, d + f64::from(w) * f64::from(w))
