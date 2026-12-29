@@ -45,7 +45,7 @@ given.
 | Model | Flag | API | Build its file | Device memory |
 |---|---|---|---|---|
 | FG-CLIP 2 (image-text) | `--clip-artifact <.vi>` | System One image `prefilter` | `import-fgclip2` | 0.19 GB |
-| WeMM-Embedding (text, image, audio) | `--wemm-artifact <.vi>` | `POST /v1/embeddings`, System One `prefilter` | `import-wemm` | 0.83 GB |
+| WeMM-Embedding (text, image; audio with `--wemm-audio true`) | `--wemm-artifact <.vi>` | `POST /v1/embeddings`, System One `prefilter` | `import-wemm` | 0.83 GB |
 | Qwen3-VL-Reranker | `--rerank-artifact <.vi>` | `POST /v1/systemone` (rank and image questions) | `import-qwen3-vl-reranker` | |
 | Qwen3-Reranker (text) | `--text-rerank-artifact <.vi>` | `POST /v1/systemone` (text score questions) | `import-qwen3-reranker` | 0.53 GB |
 | FlexGlue (image matching) | `--flexglue-artifact <.vi>` | `POST /v1/image-match` | `import-flexglue` | |
