@@ -201,8 +201,8 @@ COMMANDS:
       [--cache-prompt 64] (a step of this many pending tokens may move any number; 0: off)
       [--cache-decode-only 0] (1: only decode/verify steps count; prefill reads experts
                             without a slot through the backend's staging)
-      [--cache-async 0] (1: updates queue a counter snapshot and act on the previous one;
-                            the device never waits for an update)
+      [--cache-async 1] (updates queue a counter snapshot and act on the previous one, so the
+                            device never waits for one; 0: every update waits)
       [--cache-lazy auto] (1: decode updates reserve slots, and the step that next misses the
                             expert copies it there, once instead of twice, where the backend does
                             that; 0: off; auto: 1 on cards under 32 GB)
@@ -237,7 +237,8 @@ COMMANDS:
                                 with a dspine2 component (import-dspine2, Qwen4) drafts with DSpine2
       --ple-artifact <.vi>      binding pack (extract) overlaid on --artifact: Qwen4's n-gram table as its own file
       --ple-cache-mib <n>       Qwen4's n-gram table: this much of it (its most used pages) in system RAM, the
-                                rest read from disk on demand (2048; 0: the whole table, 11.7 GB)
+                                rest read from disk on demand (2048; 0: the whole table, 11.7 GB; auto: what the
+                                models and the context store leave of system RAM)
       --ple-profile <file>      pages to load into that cache at start; rewritten every 5 minutes (writable volume)
       --vision-artifact <.vi>   vision tower from its own file (vision-requant), in place of the artifact's
       --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;
