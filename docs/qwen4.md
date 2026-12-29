@@ -68,6 +68,8 @@ The PLE n-gram table is 11.7 GB (NF4, 128 shards of 4 KiB pages). By default onl
 it is in pinned system RAM:
 
 - `--ple-cache-mib <n>` (2048): the cache. 0, or at least the table, keeps the whole table in RAM.
+  `auto` gives it the system RAM that the model files on the command line (side models are parked in
+  RAM while idle), `--host-context-mib` and 6 GiB leave free at start, at least 2048.
   Below 1024 it is raised to 1024 (a 4096-token chunk reads up to 65,536 pages).
 - `--ple-profile <file>`: the resident pages, most recently used first. Written every 5 minutes;
   at start the cache is filled from it (2 GiB in 3.6 s on the laptop's NVMe). Without one the
