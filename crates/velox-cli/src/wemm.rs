@@ -220,7 +220,7 @@ fn audio_vram<B: Backend>(b: &B, model: &mut Wemm<B>, tok: &WemmTokenizer) -> Re
 #[cfg(feature = "cuda")]
 fn profile<B: Backend>(p: &crate::profile::Profiled<B>, a: &Args) -> Result<ExitCode> {
     let art = Artifact::open(Path::new(required(a, "artifact")?)).map_err(|e| Error::Config(e.to_string()))?;
-    let mut model = Wemm::load(p, &art)?;
+    let mut model = Wemm::load(p, &art, true)?;
     let tok = WemmTokenizer::from_artifact(&art)?;
     model.reserve(p, &[])?;
     bench(p, &mut model, &tok, &mut |name| {
@@ -245,7 +245,7 @@ fn check<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let art = Artifact::open(Path::new(required(a, "artifact")?)).map_err(|e| Error::Config(e.to_string()))?;
     let before = used(b);
     let t0 = Instant::now();
-    let mut model = Wemm::load(b, &art)?;
+    let mut model = Wemm::load(b, &art, true)?;
     let tok = WemmTokenizer::from_artifact(&art)?;
     b.synchronize()?;
     let loaded = used(b);
