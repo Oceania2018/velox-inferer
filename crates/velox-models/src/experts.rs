@@ -6,7 +6,8 @@
 //! [`ExpertCache::update`] folds the counts into decayed scores and moves the best non-resident
 //! experts into the slots of the worst resident ones. A move is stream-ordered (unmap, copy, map),
 //! so queued steps read a consistent placement, and a slot is an exact copy: residency changes
-//! speed, never results.
+//! speed, never results. [`ExpertCache::fix_upper`] gives some experts a slot for good, and
+//! those need no copy in system RAM.
 
 use velox_core::backend::{Fence, QueuePoint};
 use velox_core::{ActPolicy, Backend, CopySpec, Error, ExpertBank, ExpertMatrix, Result};
@@ -20,6 +21,9 @@ pub const PROFILE_SEED: f32 = 4.0;
 /// 16) in system RAM the device reads directly.
 pub struct ExpertRecords<B: Backend> {
     pub records: B::Buffer,
+    /// Experts `records` holds: the first ones. The rest live in slots only
+    /// ([`ExpertCache::fix_upper`]).
+    pub held: usize,
     pub record_bytes: usize,
     pub gate: ExpertMatrix,
     pub up: ExpertMatrix,
@@ -114,6 +118,8 @@ pub struct ExpertCache<B: Backend> {
     /// and whether it has them now (no expert lives there then).
     lendable: usize,
     lent: bool,
+    /// Slots after the lendable ones whose experts never leave ([`Self::fix_upper`]).
+    fixed: usize,
     /// Chunks of the pool's tail lent out ([`Self::lend_tail_chunks`]): their slots hold no
     /// experts until they come back.
     tail_out: usize,
@@ -176,6 +182,7 @@ impl<B: Backend> ExpertCache<B> {
             chunks,
             lendable: 0,
             lent: false,
+            fixed: 0,
             tail_out: 0,
             chunk_bytes: vm * 4,
             made: capacity,
@@ -313,11 +320,11 @@ impl<B: Backend> ExpertCache<B> {
         self.settle(b)?;
         let left = self.chunks.len().saturating_sub(n);
         let usable = (left * self.chunk_bytes / self.slot_bytes.max(1)).min(self.capacity);
-        if self.chunks.is_empty() || n > self.chunks.len() || usable < self.lendable {
+        if self.chunks.is_empty() || n > self.chunks.len() || usable < self.lendable + self.fixed {
             return Err(Error::Shape(format!(
-                "expert cache: cannot lend {n} of {} chunks ({usable} slots left, {} lendable)",
+                "expert cache: cannot lend {n} of {} chunks ({usable} slots left, {} lendable or fixed)",
                 self.chunks.len(),
-                self.lendable
+                self.lendable + self.fixed
             )));
         }
         // The tail's experts move into free or colder slots before it goes, so the coldest
@@ -374,6 +381,7 @@ impl<B: Backend> ExpertCache<B> {
             .filter(|&i| self.owner[i].is_none())
             .collect();
         let mut cold: Vec<(f32, usize)> = (first..keep)
+            .filter(|&i| !self.is_fixed(i))
             .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
             .collect();
         cold.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -433,6 +441,57 @@ impl<B: Backend> ExpertCache<B> {
         Ok(())
     }
 
+    /// Gives experts `held..` of every layer a slot for good and drops their copies in system RAM:
+    /// `records` then holds the first `held` only. Their slots are never lent, evicted or given
+    /// back. Call before any expert is placed and before a step is recorded (the records move).
+    /// Returns the bytes of system RAM freed.
+    pub fn fix_upper(&mut self, b: &B, layers: &mut [ExpertRecords<B>], held: usize) -> Result<usize> {
+        let ne = self.host_map.first().map_or(0, Vec::len);
+        let n = ne.saturating_sub(held) * self.maps.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        // The first record stays: the backend tells the memory's kind by the records' address.
+        if held == 0
+            || layers.len() != self.maps.len()
+            || self.lendable + n > self.usable()
+            || self.fixed > 0
+            || self.owner.iter().any(Option::is_some)
+        {
+            return Err(Error::Shape(format!(
+                "expert cache: cannot fix {n} experts in {} slots ({} lendable)",
+                self.usable(),
+                self.lendable
+            )));
+        }
+        let mut slot = self.lendable;
+        let mut freed = 0;
+        for (l, rec) in layers.iter_mut().enumerate() {
+            let words = rec.record_bytes / 4;
+            for e in held..ne {
+                b.copy(&rec.records, e * words, &mut self.slots, slot * self.slot_bytes / 4, words)?;
+                self.host_map[l][e] = slot as i32;
+                self.owner[slot] = Some((l, e));
+                slot += 1;
+            }
+            self.write_map(b, l)?;
+            let mut kept = b.alloc_host(held * words)?;
+            b.copy(&rec.records, 0, &mut kept, 0, held * words)?;
+            // The old records are freed: nothing queued may still read them.
+            b.synchronize()?;
+            rec.records = kept;
+            rec.held = held;
+            freed += (ne - held) * rec.record_bytes;
+        }
+        self.fixed = n;
+        Ok(freed)
+    }
+
+    /// Whether slot `i`'s expert never leaves ([`Self::fix_upper`]).
+    fn is_fixed(&self, i: usize) -> bool {
+        (self.lendable..self.lendable + self.fixed).contains(&i)
+    }
+
     /// The first slot experts may use now.
     fn first_slot(&self) -> usize {
         if self.lent {
@@ -446,6 +505,7 @@ impl<B: Backend> ExpertCache<B> {
     pub fn bank<'a>(&'a self, l: usize, rec: &'a ExpertRecords<B>) -> ExpertBank<'a, B::Buffer> {
         ExpertBank {
             records: &rec.records,
+            held: rec.held,
             slots: &self.slots,
             map: &self.maps[l],
             experts: self.host_map[l].len(),
@@ -469,6 +529,7 @@ impl<B: Backend> ExpertCache<B> {
     ) -> (ExpertBank<'a, B::Buffer>, &'a mut B::Buffer) {
         let bank = ExpertBank {
             records: &rec.records,
+            held: rec.held,
             slots: &self.slots,
             map: &self.maps[l],
             experts: self.host_map[l].len(),
@@ -576,8 +637,8 @@ impl<B: Backend> ExpertCache<B> {
     /// whole chunks past slot `keep` are unmapped. The slots keep their address. Returns the
     /// bytes released; 0 when the slots are not virtual memory or `keep` keeps them all.
     pub fn shrink(&mut self, b: &B, keep: usize) -> Result<usize> {
-        // The lendable slots stay: the backend's staging lives there.
-        let keep = keep.max(self.lendable + self.reserve);
+        // The lendable slots stay (the backend's staging lives there), and the fixed experts.
+        let keep = keep.max(self.lendable + self.fixed + self.reserve);
         if keep >= self.capacity || self.chunks.is_empty() {
             return Ok(0);
         }
@@ -990,7 +1051,7 @@ impl<B: Backend> ExpertCache<B> {
             let records = b
                 .host_bytes(&rec.records)
                 .ok_or_else(|| Error::Config("check_slots: records the host cannot read".into()))?;
-            for e in 0..ne {
+            for e in 0..rec.held.min(ne) {
                 let slot = match map[e].to_bits() as i32 {
                     v if v <= -2 && side[ne + e] != 0.0 => (-2 - v) as usize,
                     v if v >= 0 => v as usize,
@@ -1090,6 +1151,7 @@ impl<B: Backend> ExpertCache<B> {
             .filter(|&i| self.owner[i].is_none())
             .collect();
         let mut residents: Vec<(f32, usize)> = (first..usable)
+            .filter(|&i| !self.is_fixed(i))
             .filter_map(|i| self.owner[i].map(|(l, e)| (self.score[l][e], i)))
             .collect();
         residents.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1135,6 +1197,72 @@ mod tests {
     use velox_core::{ExpertMatrix, WeightFormat};
     use velox_cpu::CpuBackend;
 
+    /// Fixed experts keep their slots through every way slots are taken, are exact copies, and
+    /// system RAM holds the first ones only.
+    #[test]
+    fn fixed_experts_never_leave_their_slots() {
+        let b = CpuBackend;
+        let (layers, experts, words) = (2usize, 4usize, 4usize);
+        let m = ExpertMatrix {
+            offset: 0,
+            rows: 1,
+            k: words,
+            format: WeightFormat::F32,
+        };
+        let data: Vec<Vec<f32>> = (0..layers)
+            .map(|l| (0..experts * words).map(|i| (100 * l + i) as f32).collect())
+            .collect();
+        let mut recs: Vec<_> = data
+            .iter()
+            .map(|d| ExpertRecords {
+                records: b.upload(d).unwrap(),
+                held: experts,
+                record_bytes: words * 4,
+                gate: m,
+                up: m,
+                down: m,
+                on_device: false,
+                act: Default::default(),
+                down_act: Default::default(),
+            })
+            .collect();
+        let mut c = ExpertCache::new(&b, layers, experts, words * 4, 6).unwrap();
+        assert!(c.fix_upper(&b, &mut recs, 0).is_err());
+        (c.lendable, c.lent) = (1, true);
+        assert_eq!(c.fix_upper(&b, &mut recs, 2).unwrap(), 4 * words * 4);
+        assert!(c.fix_upper(&b, &mut recs, 2).is_err());
+        let recs: Vec<_> = recs.iter().collect();
+        for (r, d) in recs.iter().zip(&data) {
+            assert_eq!((r.held, &r.records[..]), (2, &d[..2 * words]));
+        }
+        let check = |c: &ExpertCache<CpuBackend>| {
+            let mut slots = vec![0f32; 6 * words];
+            b.download(&c.slots, &mut slots).unwrap();
+            for l in 0..layers {
+                for e in 2..experts {
+                    let s = c.host_map[l][e] as usize;
+                    assert_eq!(c.owner[s], Some((l, e)));
+                    assert_eq!(slots[s * words..][..words], data[l][e * words..][..words]);
+                }
+            }
+        };
+        check(&c);
+        // The first experts, however hot, take only the slots left.
+        for _ in 0..3 {
+            b.write_at(c.counts_mut(0), 0, &[90.0, 80.0, 0.0, 0.0]).unwrap();
+            b.write_at(c.counts_mut(1), 0, &[70.0, 60.0, 0.0, 0.0]).unwrap();
+            c.update_steps(&b, &recs, usize::MAX, 100, true).unwrap();
+            check(&c);
+        }
+        assert!(c.host_map[0][0] >= 0);
+        c.lend(&b, false).unwrap();
+        c.update_steps(&b, &recs, usize::MAX, 100, true).unwrap();
+        c.lend(&b, true).unwrap();
+        check(&c);
+        c.shrink(&b, 0).unwrap();
+        check(&c);
+    }
+
     /// Slots lent to prefill staging hold no expert and no map names them; taken back, the next
     /// update fills them with the best experts left, as exact copies.
     #[test]
@@ -1150,6 +1278,7 @@ mod tests {
         };
         let rec = ExpertRecords {
             records: b.upload(&data).unwrap(),
+            held: experts,
             record_bytes: words * 4,
             gate: m,
             up: m,
@@ -1208,6 +1337,7 @@ mod tests {
             .iter()
             .map(|d| ExpertRecords {
                 records: b.upload(d).unwrap(),
+                held: experts,
                 record_bytes: words * 4,
                 gate: m,
                 up: m,
@@ -1267,6 +1397,7 @@ mod tests {
         };
         let rec = ExpertRecords {
             records: b.upload(&data).unwrap(),
+            held: experts,
             record_bytes: words * 4,
             gate: m,
             up: m,
@@ -1321,6 +1452,7 @@ mod tests {
         };
         let rec = ExpertRecords {
             records: b.upload(&data).unwrap(),
+            held: experts,
             record_bytes: words * 4,
             gate: m,
             up: m,

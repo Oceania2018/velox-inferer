@@ -359,6 +359,19 @@ fn mixed_chunk() -> usize {
     })
 }
 
+/// What one more row adds to a batched verify round, relative to the round's fixed part (see
+/// [`spec::batch_drafts`]). RTX 5090, Qwen4-35B-A3B: 0.25 ms a row over about 8 ms.
+/// `VELOX_BATCH_ROW_COST` overrides it; 0 verifies every draft.
+fn batch_row_cost() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VELOX_BATCH_ROW_COST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0 / 32.0)
+    })
+}
+
 /// `VELOX_SOLO_DRAFT=1`: batch rounds draft lane by lane (A/B against batched proposals).
 fn solo_draft() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4651,6 +4664,19 @@ impl<B: Backend> Core<B> {
                     let mut window = vec![a.c];
                     window.extend(picked.into_iter().take(budget));
                     windows.push((window, qs));
+                }
+                if room && self.cfg.draft_tau > 0.0 {
+                    let conf: Vec<&[f32]> = idx
+                        .iter()
+                        .map(|&i| match &lanes[active[i].lane].drafter {
+                            Some(Drafter::DFlash(d)) => d.confidences(),
+                            _ => unreachable!("caller checked"),
+                        })
+                        .collect();
+                    let n = spec::batch_drafts(&conf, drafts, batch_row_cost());
+                    for (window, _) in windows.iter_mut() {
+                        window.truncate(n + 1);
+                    }
                 }
             }
             let v: usize = windows.iter().map(|(w, _)| w.len()).sum();

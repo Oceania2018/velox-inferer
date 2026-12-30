@@ -194,6 +194,9 @@ COMMANDS:
       [--vram-margin-mib 768] (device memory left free after the expert slots)
       [--kv-resident <tokens>] (paged Qwen4 caches: attention K/V further behind moves to
                             pinned host memory; env VELOX_KV_RESIDENT_TOKENS; default: all on device)
+      [--expert-ram auto|half|all] (half: the second half of every layer's experts stays on the
+                            device for good, without a copy in system RAM; auto: half when the
+                            slots hold at least 90% of the experts)
       [--expert-slots <n>|auto] (auto: serve gives slots every byte the attention pool's
                             --kv-contexts 2 full contexts leave after warm-up) [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
                             (decode cache updates: tokens between, evictions, score kept)
@@ -238,7 +241,7 @@ COMMANDS:
       --ple-artifact <.vi>      binding pack (extract) overlaid on --artifact: Qwen4's n-gram table as its own file
       --ple-cache-mib <n>       Qwen4's n-gram table: this much of it (its most used pages) in system RAM, the
                                 rest read from disk on demand (2048; 0: the whole table, 11.7 GB; auto: what the
-                                models and the context store leave of system RAM)
+                                models and the context store leave of system RAM). Larger is faster
       --ple-profile <file>      pages to load into that cache at start; rewritten every 5 minutes (writable volume)
       --vision-artifact <.vi>   vision tower from its own file (vision-requant), in place of the artifact's
       --asr-gguf <.gguf>        Qwen3-ASR beside the chat model, same process (with --asr-mmproj, --asr-tokenizer;

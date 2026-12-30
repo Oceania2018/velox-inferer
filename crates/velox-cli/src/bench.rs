@@ -275,6 +275,7 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
     };
     let bank = ExpertBank {
         records: &records,
+        held: c.experts,
         slots: &slots,
         map: &map,
         experts: c.experts,

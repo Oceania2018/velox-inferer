@@ -1329,6 +1329,19 @@ impl<B: Backend> Qwen35Text<B> {
         Ok(())
     }
 
+    /// Keeps the second half of every layer's experts on the device for good, without their copies
+    /// in system RAM ([`ExpertCache::fix_upper`]). Right after [`Self::enable_experts`], before
+    /// [`Self::expert_profile`]. Returns the bytes of system RAM freed.
+    pub fn fix_half_the_experts(&mut self, b: &B) -> Result<usize> {
+        let Some(e) = &self.experts else {
+            return Ok(0);
+        };
+        let mut e = e.lock().expect("expert cache lock");
+        let main = e.main;
+        let held = e.cache.totals().first().map_or(0, Vec::len).div_ceil(2);
+        e.cache.fix_upper(b, &mut self.w.experts[..main], held)
+    }
+
     /// Expert weight reads served from device slots and from system RAM so far (an expert once
     /// per forward step that selects it), and experts moved.
     pub fn expert_report(&self) -> Option<CacheReport> {

@@ -199,6 +199,7 @@ impl<B: Backend> Loader<'_, B> {
         };
         self.experts.push(ExpertRecords {
             records,
+            held: e,
             record_bytes,
             gate: mat(0, wi, h),
             up: mat(offsets[1], wi, h),
