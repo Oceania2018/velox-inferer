@@ -2052,7 +2052,7 @@ fn warm_place<B: Backend>(
     streamed: bool,
 ) -> Result<bool, CoreError> {
     for lane in lanes.iter_mut() {
-        lane.session.stream_resume(b, 0)?;
+        lane.session.stream_resume(b, 0, (0, 0))?;
         if streamed && !lane.session.stream_first(b)? {
             return Ok(false);
         }
@@ -4056,6 +4056,7 @@ impl<B: Backend> Core<B> {
             let Lane {
                 session, drafter, ..
             } = &mut *lane;
+            session.set_ple_context(&p.ids[..from]);
             // Nothing is drafted after a scoring prompt (see `begin`).
             match drafter.as_mut().filter(|_| a.job.score.is_none()) {
                 Some(dr) => {
@@ -4177,6 +4178,10 @@ impl<B: Backend> Core<B> {
             }
             pre.done += n;
             pre.chunks += 1;
+            if next < p.ids.len() {
+                let n2 = prefill_chunk_len(p.ids.len() - next, ws.max_tokens(), self.model.balanced_chunks());
+                self.model.embed_hint(&self.b, &p.ids[next..next + n2])?;
+            }
             if from + n < p.ids.len() {
                 return Ok(());
             }
@@ -5314,9 +5319,6 @@ impl<B: Backend> Core<B> {
         // it can come from a state.
         let limit = keys.len() - usize::from(!whole);
         let shared = common_prefix(&lane.keys, keys);
-        // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
-        // rest goes back to the pool, before anything resumes or restores there.
-        lane.session.stream_resume(&self.b, shared)?;
         let target = shared.min(limit);
         let live = lane.session.pos == lane.keys.len() && lane.keys.len() <= target;
         let best = lane
@@ -5330,7 +5332,13 @@ impl<B: Backend> Core<B> {
             best.map_or(0, |c| c.pos)
         };
         let reach = limit.min(lane.session.capacity);
-        let resident = own.max(store.best_pos(keys, reach));
+        let stored = store.best_pos(keys, reach);
+        let resident = own.max(stored);
+        // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
+        // rest goes back to the pool, before anything resumes or restores there. A prompt that
+        // takes no stored state keeps the chunks it is about to fill.
+        let refill = if stored >= own + STORE_GAIN { (0, 0) } else { (own, keys.len()) };
+        lane.session.stream_resume(&self.b, shared, refill)?;
         if store.promote(
             &self.b,
             &lane.session,
@@ -5339,9 +5347,12 @@ impl<B: Backend> Core<B> {
             resident,
             DISK_GAIN,
             self.dflash.as_ref(),
-        )? && std::env::var_os("VELOX_DEBUG_PREFIX").is_some()
-        {
-            eprintln!("[disk] read back a prefix beyond {resident}");
+        )? {
+            // Its rows come from the entry read back, not from the prompt.
+            lane.session.stream_resume(&self.b, shared, (0, 0))?;
+            if std::env::var_os("VELOX_DEBUG_PREFIX").is_some() {
+                eprintln!("[disk] read back a prefix beyond {resident}");
+            }
         }
         if let Some(e) = store.best(keys, reach) {
             if e.pos() >= own + STORE_GAIN {

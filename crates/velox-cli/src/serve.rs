@@ -108,16 +108,16 @@ where
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
         // replay, 1024 -> 2048: prefill p50 1.40 -> 1.19 s, decode 128 -> 122 tok/s (fewer expert
         // slots), end to end 2.34 -> 2.08 s; 3072 and 4096 lose more slots than they save.
-        // Qwen4-35B-A3B: 2048 too. 4096 (as NInfer runs it) prefills 16K at 13.1K vs 12.5K tok/s
-        // on the laptop 24g, but its scratch leaves no room for a full 64K attention pool.
-        chunk: {
-            let default = if matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)) {
-                2048
-            } else {
-                512
-            };
-            a.parse("prefill-chunk", default)?
-        },
+        // Qwen4-35B-A3B on the laptop 24g: 4096 (as NInfer runs it) prefills 16K at 13.1K vs 12.5K
+        // tok/s, but its scratch leaves no room for a full 64K attention pool. On the 32 GB
+        // desktop a cold 24K prompt takes 11 to 15% less than at 2048, for about 0.9 GB.
+        chunk: a.parse(
+            "prefill-chunk",
+            default_chunk(
+                matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)),
+                b.mem_info().map(|(_, total)| total),
+            ),
+        )?,
         default_max_tokens: a.parse("default-max-tokens", 4096)?,
         enable_thinking: a.get("enable-thinking").is_some_and(|v| v == "true"),
         // --force-tool-call on|off (default off): requests that offer tools answer with a tool
@@ -624,9 +624,37 @@ pub fn run(a: &Args) -> Result<ExitCode> {
 }
 
 /// The last component of `path` (the whole path when it has none).
+/// `--prefill-chunk` when it is not given: a MoE model takes 4096 on cards of 32 GB and up (`total`
+/// device bytes, which such a card reports a little below 32 GiB) and 2048 on smaller ones, whose
+/// memory the larger scratch would take from the experts.
+fn default_chunk(moe: bool, total: Option<usize>) -> usize {
+    match moe {
+        true if total.is_some_and(|t| t >= crate::generate::CARD_32G) => 4096,
+        true => 2048,
+        false => 512,
+    }
+}
+
 pub(crate) fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_chunk;
+
+    #[test]
+    fn default_chunk_follows_the_card() {
+        let mib = |m: usize| Some(m << 20);
+        // As the RTX 5090 desktop (32 GB), an RTX PRO 6000, a 24 GB and a 16 GB card report.
+        assert_eq!(default_chunk(true, mib(32_606)), 4096);
+        assert_eq!(default_chunk(true, mib(97_887)), 4096);
+        assert_eq!(default_chunk(true, mib(24_463)), 2048);
+        assert_eq!(default_chunk(true, mib(16_311)), 2048);
+        assert_eq!(default_chunk(true, None), 2048);
+        assert_eq!(default_chunk(false, mib(32_606)), 512);
+    }
 }
