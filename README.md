@@ -29,12 +29,12 @@ supported card gets its own hardware branch for tuned kernels.
 
 ## Status
 
-Serving Qwen3.8-27B NVFP4 on the RTX 5090 through llm-inference-daemon
-(`"Framework": "velox-inferer"`), with the OpenAI-compatible API, vision, DFlash2 or DSpine
-speculative decoding and up to 6 concurrent requests. Prefixes are reused from a context store in system RAM
-(optional NVMe tier), and attention caches are paged so lanes share identical prefixes. Every op
-is checked against the CPU oracle (`velox selftest`). velox replaces ninfer on a card only when
-the replay gate ([docs/performance.md](docs/performance.md)) shows no regression.
+Serves Qwen4-35B-A3B (the default on the RTX 5090) and Qwen3.8-27B through an OpenAI-compatible
+API, with vision and speculative decoding (DFlash2 by default, DSpine as an option). Prefixes are
+reused from a context store in system RAM (optional NVMe tier), and attention caches are paged so
+lanes share identical prefixes. Small models can run in the same process ([Side
+models](#side-models)). Every op is checked against the CPU oracle (`velox selftest`). See
+[docs/qwen4.md](docs/qwen4.md) for the Qwen4 settings.
 
 ## Side models
 
@@ -89,7 +89,39 @@ POST /segment_measure
 
 ## Performance
 
-RTX 5090 32 GB, Qwen3.8-27B NVFP4 + DFlash2. The host has 63.4 GB RAM (WSL capped at 48 GB),
+Measured on an RTX 5090 32 GB with the `rtx-5090-32g` branch. Other cards have their own kernels
+and have not been measured with 0.3.4.
+
+### Qwen4-35B-A3B (0.3.4, 2026-12-29)
+
+NVFP4 weights with DFlash2 (7 drafts, `--draft-tau 0.3`), 4 lanes, NVFP4 KV, 4096-token prefill
+chunks (the default for this model on cards of 32 GB and more).
+
+One run on an otherwise idle machine, timed at the client, with the chat model alone and every
+expert on the device. Side models take some of that room, so expect less with them loaded. TTFT
+and request latency are medians.
+
+| Cold prompt | TTFT | Prefill (tok/s) |
+|---:|---:|---:|
+| 6K tokens | 209 ms | 28,800 |
+| 24K tokens | 644 ms | 37,300 |
+
+| Workload | Requests at once | Latency | Throughput (tok/s) |
+|---|---:|---:|---:|
+| General prompts, up to 512 output tokens | 1 | 0.88 s | 411 |
+| General prompts, up to 512 output tokens | 4 | 2.33 s | 557 |
+| Computer-use steps | 1 | 205 ms | |
+| Computer-use steps | 2 | 345 ms | |
+| Computer-use steps | 4 | 629 ms | |
+
+Throughput is all requests' output tokens per second of wall time. The computer-use steps are
+recorded ones of about 17K prompt tokens with a screenshot, 92% of them reused from the prefix
+cache, and a short tool call as the answer.
+
+### Qwen3.8-27B (2026-10-21)
+
+NVFP4 weights with DFlash2. These figures predate 0.3.4 and have not been
+rerun. The host has 63.4 GB RAM (WSL capped at 48 GB),
 with a 16 GiB context store in system RAM and the NVMe tier off. Measured with
 computer-autoplay's response speed test run by several clients at once. Every request gets a
 fresh prompt, so nothing is prefix-cached. Latency and decode are medians per request;
@@ -113,7 +145,7 @@ decode at about 270–300 tok/s. For the full matrix, method and notes, see
 [bench/2026-10-21-rtx5090-32g](bench/2026-10-21-rtx5090-32g/README.md); all runs are listed in
 [bench/](bench/README.md).
 
-### DSpine drafter
+### Qwen3.8-27B with the DSpine drafter (2026-11-08)
 
 `--drafter dspine` ([tencent/Qwen3.8-27B-DSpine-b16](docs/weights.md#dspine-drafter-import),
 NVFP4, 15 drafts every round, 4096-row window) compared with the DFlash2 drafter (7 drafts) on a

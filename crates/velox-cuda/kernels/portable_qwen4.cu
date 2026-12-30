@@ -1500,12 +1500,14 @@ VELOX_API int velox_portable_ple_embed_ahead(const void* table, const float* lut
     const long long items = static_cast<long long>(tokens) * 2 * hpn;
     const long long grid = (items + kPleWarps - 1) / kPleWarps;
     if (grid > 0x7fffffffLL) return VELOX_ERR_UNSUPPORTED;
-    // VELOX_PLE_BLOCKS: the side launch's grid cap (default 16 blocks of kPleWarps warps: 8 finishes after the layers it overlaps, 32 and more crowd them).
-    static const long long cap = [] {
+    // VELOX_PLE_BLOCKS: the side launch's grid cap, in blocks of kPleWarps warps. Default 16 for a
+    // host table (32 and more crowded the layers it overlaps); 32 for a paged one, whose lookup at
+    // 16 finished 1.5 ms after the layers before the PLE block (4096 rows, RTX 5090; 256 crowds).
+    static const long long set = [] {
         const char* e = getenv("VELOX_PLE_BLOCKS");
-        const long long v = e ? atoll(e) : 0;
-        return v > 0 ? v : 16LL;
+        return e ? atoll(e) : 0LL;
     }();
+    const long long cap = set > 0 ? set : page_map_bytes > 0 ? 32LL : 16LL;
     PleSide& s = g_ple_side;
     if (!s.stream) {
         if (cudaError_t e = cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking)) return static_cast<int>(e);
