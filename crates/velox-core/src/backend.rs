@@ -1300,7 +1300,8 @@ pub struct ExpertMatrix {
 /// The routed experts of one MoE layer, each a record of `record_bytes` holding its gate and up
 /// (`[width, hidden]`) and down (`[hidden, width]`) projections.
 ///
-/// `records` holds every expert (expert `e` at byte `e * record_bytes`), usually in system RAM
+/// `records` holds the first `held` experts (expert `e` at byte `e * record_bytes`; the others
+/// always have a slot), usually in system RAM
 /// the device reads directly ([`Backend::alloc_host`]). `slots` holds device-resident copies (slot
 /// `i` at byte `i * slot_bytes`; several layers' banks may share one pool of slots), and `map`
 /// (`[experts]`, i32 bits in f32 slots) names each expert's slot, or is negative when only
@@ -1308,6 +1309,8 @@ pub struct ExpertMatrix {
 /// an exact copy of its record, so placement never changes results.
 pub struct ExpertBank<'a, Buf> {
     pub records: &'a Buf,
+    /// Experts in `records` (at most `experts`).
+    pub held: usize,
     pub slots: &'a Buf,
     pub map: &'a Buf,
     pub experts: usize,

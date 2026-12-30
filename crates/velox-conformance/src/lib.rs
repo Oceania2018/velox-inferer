@@ -995,6 +995,7 @@ impl<B: Backend> Suite<'_, B> {
         );
         let bank = ExpertBank {
             records: &rd,
+            held: experts,
             slots: &sd,
             map: &md,
             experts,
@@ -3847,6 +3848,7 @@ impl<B: Backend> Suite<'_, B> {
         );
         let bank = ExpertBank {
             records: &rd,
+            held: experts,
             slots: &sd,
             map: &md,
             experts,

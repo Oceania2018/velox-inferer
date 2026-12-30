@@ -926,6 +926,20 @@ pub(crate) fn enable_experts<B: Backend>(
         (slots * slot) as f64 / 1e9,
         100.0 * slots as f64 / total.max(1) as f64,
     );
+    // Nine slots for ten experts leave the other half room to lend memory (side models, wide steps).
+    let half = match a.get("expert-ram") {
+        None | Some("") | Some("auto") => slots * 10 >= total * 9,
+        Some("half") => true,
+        Some("all") => false,
+        Some(v) => return Err(Error::Config(format!("--expert-ram {v}: auto, half or all"))),
+    };
+    if half {
+        let freed = model.fix_half_the_experts(b)?;
+        eprintln!(
+            "experts: half stay on the device for good, {:.2} GB of system RAM freed",
+            freed as f64 / 1e9
+        );
+    }
     if let Some(path) = a.get("expert-profile").filter(|p| !p.is_empty()) {
         let placed = model.expert_profile(b, path.into())?;
         eprintln!("expert profile {path}: {placed} experts placed from it");

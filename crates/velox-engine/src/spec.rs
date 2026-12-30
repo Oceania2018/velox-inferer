@@ -335,11 +335,16 @@ impl<B: Backend> DFlashDrafter<B> {
         anchor: u32,
         sampler: &Sampler,
     ) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
-        let rng = &mut self.rng;
+        let (rng, conf) = (&mut self.rng, &mut self.conf);
+        conf.clear();
         dm.select(
             bc,
             anchor,
-            &mut |scored, drafts| sampler.proposal(scored, drafts),
+            &mut |scored, drafts| {
+                let q = sampler.proposal(scored, drafts);
+                conf.push(pick_probability(scored, &q));
+                q
+            },
             &mut || rng.uniform() * 0.5 + 0.5,
         )
     }
@@ -478,6 +483,35 @@ impl<B: Backend> DFlashDrafter<B> {
     pub fn confident(&self, tau: f32) -> usize {
         confident_len(&self.conf, tau)
     }
+
+    /// The pick probabilities of the last block's drafts.
+    pub fn confidences(&self) -> &[f32] {
+        &self.conf
+    }
+}
+
+/// Draft counts a batch round cuts its windows to. One length for every window, and few of them:
+/// each set of lanes records a pass per length.
+const BATCH_DRAFTS: [usize; 3] = [3, 5, 7];
+
+/// How many of its `most` drafts every window of a batch round verifies: the count with the most
+/// tokens expected per unit of time. `conf` holds each lane's pick probabilities, `row_cost` what
+/// one more row adds to a round relative to a round's fixed part.
+pub(crate) fn batch_drafts(conf: &[&[f32]], most: usize, row_cost: f32) -> usize {
+    let rate = |n: usize| {
+        let tokens: f32 = conf
+            .iter()
+            .map(|c| {
+                let mut p = 1.0f32;
+                1.0 + c.iter().take(n).map(|&x| { p *= x; p }).sum::<f32>()
+            })
+            .sum();
+        tokens / (1.0 + row_cost * (conf.len() * (n + 1)) as f32)
+    };
+    BATCH_DRAFTS
+        .into_iter()
+        .filter(|&n| n < most)
+        .fold(most, |best, n| if rate(n) > rate(best) { n } else { best })
 }
 
 /// Leading entries of `conf` whose product stays at least `tau`; at least one.
@@ -548,7 +582,18 @@ impl<B: Backend> DSpine2Drafter<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confident_len, pick_probability};
+    use super::{batch_drafts, confident_len, pick_probability};
+
+    #[test]
+    fn a_batch_verifies_the_drafts_worth_their_rows() {
+        let (sure, unsure) = ([0.99f32; 7], [0.4f32; 7]);
+        let (sure, unsure): (&[f32], &[f32]) = (&sure, &unsure);
+        assert_eq!(batch_drafts(&[sure; 4], 7, 1.0 / 32.0), 7);
+        assert_eq!(batch_drafts(&[unsure; 4], 7, 1.0 / 32.0), 3);
+        // Free rows: every draft goes. A shorter block is never lengthened.
+        assert_eq!(batch_drafts(&[unsure; 4], 7, 0.0), 7);
+        assert_eq!(batch_drafts(&[unsure; 4], 2, 1.0), 2);
+    }
 
     #[test]
     fn confident_drafts_stop_where_the_product_drops_below_tau() {
