@@ -20,9 +20,10 @@
 //  3. pf_kernel<down>: tasks (job, 128 output rows) over the packed products. Each pair's
 //     contribution (times its routing weight) goes to its own row of a [pairs, hidden] buffer.
 //  4. By default the down epilogue adds each contribution into y with float atomics (as NInfer),
-//     y zeroed first; the sum order, so the last bits, vary by run. VELOX_MOE_ATOMIC=0 instead
-//     writes each pair's row and pf_sum adds a token's contributions in route order
-//     (deterministic: a pair's dot products never depend on which other pairs share its tiles).
+//     y zeroed first, each rounded to kPfGrid so that the order they land in does not show.
+//     VELOX_MOE_ATOMIC=0 instead writes each pair's row and pf_sum adds a token's contributions in
+//     route order. Both repeat exactly: a pair's dot products never depend on which other pairs
+//     share its tiles.
 //
 // Precision (ActQuant::Nvfp4): x (gate/up's divisor) and the SwiGLU product (down's divisor) are
 // quantized per 16 values exactly as velox_core::quant::quantize_activations, in the same f32
@@ -275,6 +276,28 @@ __global__ void pf_sum(const float* __restrict__ o, const float* __restrict__ id
     }
 }
 
+// The grid contributions are rounded to before they are added into y with float atomics: multiples
+// of 2^-18 add without rounding while every partial sum stays below 2^6, so the sum does not depend
+// on the order the atomics land in. (Qwen4: partial sums reach 6.7, rows' rms is 0.012 and up, so
+// the grid's error is ~1e-4 of the output, far below the FP4 activations'.) An element past 2^6
+// is still summed right; only its last bits may then vary by run.
+constexpr float kPfGrid = 262144.0f;
+__device__ __forceinline__ float pf_on_grid(float v) {
+    return rintf(v * kPfGrid) * (1.0f / kPfGrid);
+}
+__device__ __forceinline__ void pf_add_on_grid(float* dst, float4 v) {
+    atomicAdd(reinterpret_cast<float4*>(dst), make_float4(pf_on_grid(v.x), pf_on_grid(v.y), pf_on_grid(v.z), pf_on_grid(v.w)));
+}
+
+// What y holds already (add mode), put on the grid before the atomics.
+__global__ void pf_grid(float4* y, long long n) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float4 v = y[i];
+        y[i] = make_float4(pf_on_grid(v.x), pf_on_grid(v.y), pf_on_grid(v.z), pf_on_grid(v.w));
+    }
+}
+
 // ---- Grouped block-scaled contraction (NInfer tma.cuh) ------------------------------------------
 
 // A contraction: gate (x [packed, H] against gate and up [W, H], SwiGLU) or down (the product
@@ -341,7 +364,7 @@ struct PfArgs {
     uint8_t* product;        // gate: codes [packed, W / 2]
     uint8_t* product_scales; // gate: scales [packed, W / 16]
     float* out;              // down: contributions [pairs, H]; with atomic_k, y [rows, H]
-    int atomic_k;            // down, > 0: add each contribution into y[pair / atomic_k] (float atomics)
+    int atomic_k;            // down, > 0: add each contribution into y[pair / atomic_k] (atomics on kPfGrid)
 };
 
 template <class S>
@@ -562,9 +585,8 @@ __device__ __forceinline__ void pf_emit_down(const PfArgs& a, const PfJob& job, 
                 const float z = __shfl_xor_sync(0xffffffffu, x, 1), w = __shfl_xor_sync(0xffffffffu, y, 1);
                 if (live && !(lane & 1)) {
                     if (a.atomic_k > 0)
-                        atomicAdd(reinterpret_cast<float4*>(a.out + dst / a.atomic_k * S::hidden + warp_row + n * 8 +
-                                                            (lane & 3) * 2),
-                                  make_float4(x, y, z, w));
+                        pf_add_on_grid(a.out + dst / a.atomic_k * S::hidden + warp_row + n * 8 + (lane & 3) * 2,
+                                       make_float4(x, y, z, w));
                     else
                         *reinterpret_cast<float4*>(a.out + dst * S::hidden + warp_row + n * 8 + (lane & 3) * 2) =
                             make_float4(x, y, z, w);
@@ -606,9 +628,7 @@ __device__ __forceinline__ void pf_emit_coalesced(const PfArgs& a, const PfJob& 
             if (col < job.columns) {
                 const float4 v = *reinterpret_cast<const float4*>(t + lc * stride + row);
                 if (a.atomic_k > 0)
-                    atomicAdd(reinterpret_cast<float4*>(a.out + static_cast<long long>(rows_of[col] / a.atomic_k) *
-                                                                    S::hidden + first_row + row),
-                              v);
+                    pf_add_on_grid(a.out + static_cast<long long>(rows_of[col] / a.atomic_k) * S::hidden + first_row + row, v);
                 else
                     *reinterpret_cast<float4*>(a.out + static_cast<long long>(rows_of[col]) * S::hidden + first_row +
                                                row) = v;
@@ -884,8 +904,8 @@ int pf_columns(int rows) { return rows >= 512 ? 128 : rows >= 128 ? 64 : 32; }
 
 // Scratch layout (byte offsets, 256-aligned): grouping, packed input and product planes (rows
 // padded to kPfRowPad), the [pairs, H] contributions.
-// Contributions go straight into y with float atomics unless VELOX_MOE_ATOMIC=0 (see
-// velox_5090_moe_prefill); only the deterministic path needs the [pairs, H] rows in the scratch.
+// Contributions go straight into y with atomics on kPfGrid unless VELOX_MOE_ATOMIC=0 (see
+// velox_5090_moe_prefill); only that path needs the [pairs, H] rows in the scratch.
 static bool pf_atomic() {
     static const bool atomic = [] {
         const char* e = getenv("VELOX_MOE_ATOMIC");
@@ -1003,6 +1023,8 @@ struct PfStage {
     // The buffers are the first slots of the expert cache; `active`: they are the tier's now
     // (velox_5090_moe_stage_lend), not holding cached experts. Buffers of its own: always active.
     bool in_slots = false, active = true;
+    // Every expert has a slot (velox_5090_moe_stage_whole): the kernels never read `records`.
+    bool whole = false;
     int experts = 0;
     long long record_bytes = 0;
     uint8_t* buf[2] = {nullptr, nullptr};
@@ -1051,7 +1073,7 @@ const uint8_t* pf_stage_layer(const uint8_t* records, const float* map, const in
                               long long record_bytes, int rows) {
     PfStage& s = pf_stage_state();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (!s.reserved || !s.active || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
+    if (!s.reserved || !(s.active || s.whole) || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
     auto it = s.layers.find(map);
     if (it == s.layers.end())
         it = s.layers.emplace(map, PfStageLayer{static_cast<unsigned>(s.layers.size() + 1), records, nullptr}).first;
@@ -1062,6 +1084,8 @@ const uint8_t* pf_stage_layer(const uint8_t* records, const float* map, const in
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(cudaStreamPerThread, &cap);
     const bool capturing = cap != cudaStreamCaptureStatusNone;
+    // Nothing to copy. A recorded graph keeps the pass: it may replay once experts have left.
+    if (s.whole && !capturing) return s.buf[b];
     if (s.pending[b] && !capturing) {
         cudaStreamWaitEvent(cudaStreamPerThread, s.ready[b], 0);
         s.pending[b] = false;
@@ -1156,6 +1180,13 @@ VELOX_API int velox_5090_moe_stage_lend(int lend) {
     return 0;
 }
 
+// whole 1: every expert of every bank the tier serves has a slot, until the next call with 0.
+VELOX_API void velox_5090_moe_stage_whole(int whole) {
+    PfStage& s = pf_stage_state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.whole = whole != 0;
+}
+
 // Bytes of scratch velox_5090_moe_prefill needs; 0 when it does not cover the shape.
 VELOX_API long long velox_5090_moe_prefill_scratch(int rows, int k, int width, int hidden, int experts) {
     if (!pf_supported(rows, k, width, hidden, experts)) return 0;
@@ -1233,14 +1264,17 @@ VELOX_API int velox_5090_moe_prefill(const float* x, const float* ids, const flo
     a.product = p + s.prod_codes;
     a.product_scales = p + s.prod_scales;
     // Contributions go straight into y with float atomics, as NInfer adds them: no [pairs, H] round
-    // trip and no pf_sum (cold 32K Qwen4 prefill 1,221 -> 1,149 ms; 12-session CUA replay 1022 / 915
-    // / 407 valid / same tool / clicks vs 1024 / 907 / 402). The summation order, so the last bits,
-    // vary by run. VELOX_MOE_ATOMIC=0: the deterministic per-pair rows and pf_sum.
+    // trip and no pf_sum. Rounded to kPfGrid first, they add exactly, so the order the atomics land
+    // in does not show. VELOX_MOE_ATOMIC=0: unrounded per-pair rows, added in route order by pf_sum.
     const bool atomic = pf_atomic();
     a.out = atomic ? y : out;
     a.atomic_k = atomic ? k : 0;
     // add: y already holds what the sum goes onto (the gated shared expert): no clearing pass.
     if (atomic && !add) cudaMemsetAsync(y, 0, static_cast<size_t>(rows) * kPfHidden * sizeof(float));
+    if (atomic && add) {
+        const long long n = static_cast<long long>(rows) * (kPfHidden / 4);
+        pf_grid<<<velox_grid_1d(n, 256), 256>>>(reinterpret_cast<float4*>(y), n);
+    }
     const long long off[3] = {gate_off, up_off, down_off};
     int e;
     switch (columns) {
