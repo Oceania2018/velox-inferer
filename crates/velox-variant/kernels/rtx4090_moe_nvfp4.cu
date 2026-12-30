@@ -21,11 +21,16 @@
 //
 // Prefill widths: pairs are grouped by expert (each expert's weights are read once per call) and
 // multiplied on bf16 tensor cores (mma.m16n8k16, f32 accumulate) with activations rounded to bf16
-// (ActQuant::Bf16): code x scale is bf16-exact, the divisor is applied to the f32 result.
+// (ActQuant::Bf16): code x scale is bf16-exact, the divisor is applied to the f32 result. Down adds
+// each weighted contribution into y with float atomics, rounded to kSumGrid first so that the order
+// they land in does not show (as rtx5090_moe_prefill.cu on the Blackwell branches; correctness only
+// checked on an RTX 5090, not timed on an RTX 4090). VELOX_MOE_ATOMIC=0: one row per pair instead,
+// summed in route order by nv_sum_kernel.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "velox_common.cuh"
 
@@ -498,6 +503,19 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// Multiples of 2^-18 add without rounding while every partial sum stays below 2^6, so the sum does
+// not depend on the order the atomics land in (Qwen4-35B-A3B: partial sums reach 6.7, rows' rms is
+// 0.012 and up, so the grid's error is ~1e-4 of the output). An element past 2^6 is still summed
+// right; only its last bits may then vary by run. sm_89 has no float4 atomics.
+constexpr float kSumGrid = 262144.0f;
+
+// Down's result for pair p, weight row r: with `wts`, its weighted share of y [rows, n]; without,
+// its own row of o [pairs, n].
+__device__ __forceinline__ void store_down(float* o, const float* wts, long long p, int k, int n, int r, float v) {
+    if (wts != nullptr) atomicAdd(o + p / k * n + r, rintf(wts[p] * v * kSumGrid) * (1.0f / kSumGrid));
+    else o[p * n + r] = v;
+}
+
 // System RAM experts at prefill widths: a job is (expert, 4 S weight rows {128 t + 32 q + s0 + s},
 // q < 4, s < S). Its weights cross PCIe once, whole K, into shared memory (plain loads, see
 // copy16); the four warps then multiply them against all the expert's pairs from there, so an
@@ -512,8 +530,8 @@ __host__ __device__ __forceinline__ int host_job_smem(int K) {
 template <int NM, int S, int NT, int HB>
 __device__ __forceinline__ void nv_host_jobs(const NvDesc& d, int n, int K, const int* __restrict__ offsets,
                                              const int* __restrict__ list, int k, const __nv_bfloat16* __restrict__ act,
-                                             __nv_bfloat16* __restrict__ hb, float* __restrict__ o, int* ctr,
-                                             uint8_t* sm) {
+                                             __nv_bfloat16* __restrict__ hb, float* __restrict__ o,
+                                             const float* __restrict__ wts, int* ctr, uint8_t* sm) {
     constexpr int R = 4 * S, MT = R / 16;
     const int* routed = offsets + d.experts + 1;
     const int* hl = routed + 2 + d.experts;
@@ -647,7 +665,7 @@ __device__ __forceinline__ void nv_host_jobs(const NvDesc& d, int n, int K, cons
                                 const float v1 = acc[NM - 1][mi][i][2 * hh + u] / dv[NM - 1];
                                 hb[p * n + nv_unperm(r)] = __float2bfloat16_rn(v0 / (1.0f + __expf(-v0)) * v1);
                             } else {
-                                o[p * n + r] = v0;
+                                store_down(o, wts, p, k, n, r, v0);
                             }
                         }
                 }
@@ -663,7 +681,7 @@ struct HostJob {
 };
 
 // NM = 2: gate and up against x rows (act rows p / k), h[p] = silu(g) * u as bf16 in nv_perm order
-// (down's activations). NM = 1: down against h rows p, o[p][r] f32. Blocks along y: the first `hy`
+// (down's activations). NM = 1: down against h rows p, into o (store_down). Blocks along y: the first `hy`
 // rows of blocks take system RAM jobs (nv_host_jobs, shared counter *ctr); the next routed[0] the
 // experts in device slots, one expert per row; the rest join the system RAM jobs, which they reach
 // only after every device block has started. So PCIe streams from the kernel's start while the
@@ -672,8 +690,8 @@ struct HostJob {
 template <int NM>
 __global__ void __launch_bounds__(128)
     nv_mma_kernel(NvDesc d, int n, int K, const int* __restrict__ offsets, const int* __restrict__ list, int k,
-                  const __nv_bfloat16* __restrict__ act, __nv_bfloat16* __restrict__ hb, float* __restrict__ o, int hy,
-                  int* ctr) {
+                  const __nv_bfloat16* __restrict__ act, __nv_bfloat16* __restrict__ hb, float* __restrict__ o,
+                  const float* __restrict__ wts, int hy, int* ctr) {
     extern __shared__ __align__(128) uint8_t smem_raw[];
     auto& S = *reinterpret_cast<MmaSmem<NM>*>(smem_raw);
     const int* routed = offsets + d.experts + 1;
@@ -681,7 +699,8 @@ __global__ void __launch_bounds__(128)
     const int gi = static_cast<int>(blockIdx.y) - hy;
     if (gi < 0 || gi >= nd) {
         if (routed[1] > 0)
-            nv_host_jobs<NM, HostJob<NM>::S, HostJob<NM>::NT, HostJob<NM>::B>(d, n, K, offsets, list, k, act, hb, o, ctr, smem_raw);
+            nv_host_jobs<NM, HostJob<NM>::S, HostJob<NM>::NT, HostJob<NM>::B>(d, n, K, offsets, list, k, act, hb, o, wts, ctr,
+                                                                          smem_raw);
         return;
     }
     const int e = routed[2 + gi], begin = offsets[e], count = offsets[e + 1] - begin;
@@ -811,7 +830,7 @@ __global__ void __launch_bounds__(128)
                             const float v1 = acc[NM - 1][mt][bt][2 * hh + u] / S.div[NM - 1];
                             hb[p * n + nv_unperm(r)] = __float2bfloat16_rn(v0 / (1.0f + __expf(-v0)) * v1);
                         } else {
-                            o[p * n + r] = v0;
+                            store_down(o, wts, p, k, n, r, v0);
                         }
                     }
                 }
@@ -842,7 +861,7 @@ constexpr int kPrefillHostBlocks = 24;
 
 template <int NM>
 int mma_launch(const NvDesc& d, int groups, int n, int K, const int* offsets, const int* list, int k, const __nv_bfloat16* act,
-               __nv_bfloat16* hb, float* o, int* ctr) {
+               __nv_bfloat16* hb, float* o, const float* wts, int* ctr) {
     using HJ = HostJob<NM>;
     const int smem = max(static_cast<int>(sizeof(MmaSmem<NM>)), host_job_smem<NM, HJ::S>(K));
     if (smem > 96 * 1024 || n % 128 != 0 || K % 64 != 0) return VELOX_ERR_UNSUPPORTED;
@@ -850,7 +869,7 @@ int mma_launch(const NvDesc& d, int groups, int n, int K, const int* offsets, co
     if (attr != cudaSuccess) return static_cast<int>(attr);
     const int bx = n / 64, hy = (kPrefillHostBlocks + bx - 1) / bx;
     const dim3 grid(bx, static_cast<unsigned>(groups + hy));
-    nv_mma_kernel<NM><<<grid, 128, smem>>>(d, n, K, offsets, list, k, act, hb, o, hy, ctr);
+    nv_mma_kernel<NM><<<grid, 128, smem>>>(d, n, K, offsets, list, k, act, hb, o, wts, hy, ctr);
     return velox_launch_status();
 }
 
@@ -1221,6 +1240,16 @@ int dec_launch(const NvDesc& d, const float* ids, const float* wts, const float*
 
 }  // namespace
 
+// Whether prefill adds the contributions straight into y (kSumGrid); only VELOX_MOE_ATOMIC=0 needs
+// the [pairs, hidden] rows in the scratch.
+static bool sum_atomic() {
+    static const bool atomic = [] {
+        const char* e = getenv("VELOX_MOE_ATOMIC");
+        return e == nullptr || e[0] != '0';
+    }();
+    return atomic;
+}
+
 // Bytes of scratch velox_4090_moe_nvfp4 needs in `mode` (see there).
 VELOX_API long long velox_4090_moe_nvfp4_scratch(int rows, int k, int width, int hidden, int experts, int mode) {
     const long long pairs = static_cast<long long>(rows) * k;
@@ -1230,7 +1259,8 @@ VELOX_API long long velox_4090_moe_nvfp4_scratch(int rows, int k, int width, int
     if (mode == 3)
         return nv_round(2LL * kSplit * rows * hidden) + nv_round(2LL * kSplit * pairs * width) + route +
                nv_round(4 * pairs * hidden);
-    return nv_round(2LL * rows * hidden) + nv_round(2 * pairs * width) + route + nv_round(4 * pairs * hidden) + 64;
+    return nv_round(2LL * rows * hidden) + nv_round(2 * pairs * width) + route +
+           (sum_atomic() ? 0 : nv_round(4 * pairs * hidden)) + 64;
 }
 
 // moe_experts for NVFP4 gate, up and down matrices at the given record offsets. mode 0: a GEMV
@@ -1264,11 +1294,16 @@ VELOX_API int velox_4090_moe_nvfp4(const float* x, const float* ids, const float
     int* offsets = reinterpret_cast<int*>(p += nv_round(2 * pairs * width));
     int* list = reinterpret_cast<int*>(p += nv_round(4LL * (3 * experts + 3)));
     float* o = reinterpret_cast<float*>(p += nv_round(4 * pairs));
-    int* ctr = reinterpret_cast<int*>(p += nv_round(4 * pairs * hidden));
+    const bool atomic = sum_atomic();
+    int* ctr = reinterpret_cast<int*>(p += atomic ? 0 : nv_round(4 * pairs * hidden));
     nv_sort_kernel<<<1, 1024, 2 * experts * sizeof(int)>>>(ids, d.map, static_cast<int>(pairs), experts, offsets, list, ctr);
     nv_to_bf16_perm<<<velox_grid_1d(xs, threads), threads>>>(x, xs, hidden, xb);
-    if (int e = mma_launch<2>(d, static_cast<int>(groups), width, hidden, offsets, list, k, xb, hb, nullptr, ctr)) return e;
-    if (int e = mma_launch<1>(d, static_cast<int>(groups), hidden, width, offsets, list, k, hb, nullptr, o, ctr + 1)) return e;
+    if (int e = mma_launch<2>(d, static_cast<int>(groups), width, hidden, offsets, list, k, xb, hb, nullptr, nullptr, ctr)) return e;
+    if (atomic) cudaMemsetAsync(y, 0, static_cast<size_t>(xs) * sizeof(float));
+    if (int e = mma_launch<1>(d, static_cast<int>(groups), hidden, width, offsets, list, k, hb, nullptr, atomic ? y : o,
+                              atomic ? wts : nullptr, ctr + 1))
+        return e;
+    if (atomic) return velox_launch_status();
     nv_sum_kernel<<<velox_grid_1d(xs, threads), threads>>>(o, wts, rows, k, hidden, ids, experts, y);
     return velox_launch_status();
 }
