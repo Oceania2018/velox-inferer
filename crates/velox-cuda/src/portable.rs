@@ -105,6 +105,25 @@ extern "C" {
         row_begin: i64,
         out: *mut f32,
     ) -> i32;
+    fn velox_portable_embed_ahead(
+        ids: *const u32,
+        count: i32,
+        w: *const u8,
+        format: i32,
+        n: i64,
+        k: i64,
+        row_begin: i64,
+    ) -> i32;
+    fn velox_portable_embed_take(
+        ids: *const u32,
+        count: i32,
+        w: *const u8,
+        format: i32,
+        n: i64,
+        k: i64,
+        row_begin: i64,
+        out: *mut f32,
+    ) -> i32;
     fn velox_portable_sigmoid_mul(x: *mut f32, gate: *const f32, len: i64) -> i32;
     fn velox_portable_sigmoid_mul_twin(
         x: *mut f32,
@@ -270,6 +289,25 @@ pub fn embed(ids: &[u32], table: &WeightView<'_, CudaBuffer>, out: &mut CudaBuff
     if ids.is_empty() {
         return Ok(());
     }
+    if graph_mode() == GraphMode::None {
+        // SAFETY: as below; the rows read ahead are the same table's.
+        let code = unsafe {
+            velox_portable_embed_take(
+                ids.as_ptr(),
+                to_i32("ids", ids.len())?,
+                table.buf.as_ptr().cast(),
+                format_code(table.format),
+                table.parent_rows as i64,
+                table.k as i64,
+                table.row_begin as i64,
+                out.as_mut_ptr(),
+            )
+        };
+        match status(code, "portable embed_take") {
+            Err(velox_core::Error::Unsupported(_)) => {}
+            r => return r,
+        }
+    }
     let id_bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
     let dev_ids = stage(&id_bytes)?;
     if graph_mode() == GraphMode::Replay {
@@ -291,6 +329,32 @@ pub fn embed(ids: &[u32], table: &WeightView<'_, CudaBuffer>, out: &mut CudaBuff
         },
         "portable embed",
     )
+}
+
+/// See [`velox_core::backend::Backend::embed_ahead`].
+pub fn embed_ahead(ids: &[u32], table: &WeightView<'_, CudaBuffer>) -> Result<()> {
+    check::embed(ids, table, table.buf.len(), ids.len() * table.k)?;
+    // A table on the device reads its rows as fast when they are needed.
+    if ids.is_empty() || !table.buf.host || graph_mode() != GraphMode::None {
+        return Ok(());
+    }
+    // SAFETY: ids are in range (checked) and copied before the call returns; the table outlives the
+    // model's use of it.
+    let code = unsafe {
+        velox_portable_embed_ahead(
+            ids.as_ptr(),
+            to_i32("ids", ids.len())?,
+            table.buf.as_ptr().cast(),
+            format_code(table.format),
+            table.parent_rows as i64,
+            table.k as i64,
+            table.row_begin as i64,
+        )
+    };
+    match status(code, "portable embed_ahead") {
+        Err(velox_core::Error::Unsupported(_)) => Ok(()),
+        r => r,
+    }
 }
 
 /// [`embed`] reading `count` ids at `ids[offset..]` on the device (no staging: the address is

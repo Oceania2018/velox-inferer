@@ -294,6 +294,9 @@ const STATIC_MAX_TOKENS: usize = 15;
 /// layers the rest is one segment: 12 layers of GPU time cover its submission.
 const GRAPH_SEGMENT_STARTS: [usize; 3] = [1, 4, 16];
 
+/// Tokens between expert cache updates while every expert is in a slot.
+const COMPLETE_UPDATE_TOKENS: usize = 1 << 17;
+
 /// Kind bit of a step whose session has K/V rows in host memory: its QSA layers gather them, so
 /// it records apart from the steps before (one path per recording).
 const GRAPH_STREAMED: u64 = 1 << 23;
@@ -1442,7 +1445,15 @@ impl<B: Backend> Qwen35Text<B> {
         let mut reclaimed = false;
         if tokens > self.fuse_rows {
             e.decode_run = 0;
-            e.cache.lend(b, true)?;
+            // Not when the step is about to borrow the pool's tail, nor with sets outside the pool.
+            let borrows = ws.elastic_parts().is_some_and(|(el, _)| el.rows() < tokens);
+            let recs: Vec<_> = self.w.experts[..e.main].iter().collect();
+            let whole = !borrows
+                && e.main == self.w.experts.len()
+                && e.cache.hold_all(b, &recs)?;
+            if !whole {
+                e.cache.lend(b, true)?;
+            }
         } else {
             e.decode_run += 1;
             if e.decode_run >= LEND_DECODE_RUN && e.cache.lent() == Some(true) {
@@ -1473,7 +1484,13 @@ impl<B: Backend> Qwen35Text<B> {
             // A prompt changes which experts are hot: update at the shortest interval again.
             e.wait = e.policy.interval;
         }
-        if e.pending >= e.wait || reclaimed {
+        // With every expert in a slot nothing can move, and an update makes the device wait for the
+        // host (~5 ms under WSL2, between a prompt's chunks): only as often as statistics need.
+        let wait = match e.cache.complete() {
+            true => e.wait.max(COMPLETE_UPDATE_TOKENS),
+            false => e.wait,
+        };
+        if e.pending >= wait || reclaimed {
             let moves = if e.policy.prompt > 0 && e.wide >= e.policy.prompt {
                 usize::MAX
             } else {
@@ -2020,7 +2037,12 @@ impl<B: Backend> Qwen35Text<B> {
             if let Some(&(next, n)) = chunks.get(i + 1).filter(|c| c.0 >= 2) {
                 self.ple_hint(&ids[next - 2..next + n]);
             }
-            self.chunk(b, s, ws, Ids::Host(chunk), base, pos, inserts, snaps)?;
+            if base > 0 {
+                s.set_ple_context(&ids[..base]);
+            }
+            let r = self.chunk(b, s, ws, Ids::Host(chunk), base, pos, inserts, snaps);
+            s.q4.ple_context = None;
+            r?;
             ws.last_row = chunk.len() - 1;
         }
         Ok(())
@@ -2931,6 +2953,9 @@ impl<B: Backend> Qwen35Text<B> {
             let pos = positions.map(|p| &p[base..base + chunk.len()]);
             if let Some(&(next, n)) = chunks.get(i + 1).filter(|c| c.0 >= 2) {
                 self.ple_hint(&ids[next - 2..next + n]);
+            }
+            if base > 0 {
+                s.set_ple_context(&ids[..base]);
             }
             r = self
                 .advance_snap(b, s, ws, chunk, pos, &shift_inserts(inserts, base), snaps)
@@ -4578,6 +4603,12 @@ impl<B: Backend> Qwen35Text<B> {
         if let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) {
             tier.hint(seq);
         }
+    }
+
+    /// The next prompt chunk's ids, once the current chunk is queued: their embedding rows are read
+    /// from host memory while it runs (see [`Backend::embed_ahead`]).
+    pub fn embed_hint(&self, b: &B, ids: &[u32]) -> Result<()> {
+        b.embed_ahead(ids, &self.w.view(&self.w.embed))
     }
 
     /// A prompt about to be fed (`seq`: its two tokens of n-gram context, then the ids past the

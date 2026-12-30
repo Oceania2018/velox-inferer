@@ -1902,6 +1902,19 @@ pub trait CudaKernels: Send + Sync {
         self.linear(gate, w, y, tokens)
     }
 
+    /// See [`Backend::sigmoid_mul_linear`].
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.sigmoid_mul(x, gate, tokens * w.k)?;
+        self.linear(x, w, y, tokens)
+    }
+
     /// `Error::Unsupported` (nothing written) sends the call to the composed ops.
     fn norm_rope(
         &self,
@@ -1950,6 +1963,11 @@ pub trait CudaKernels: Send + Sync {
     /// See [`Backend::moe_lend_slots`].
     fn moe_lend_slots(&self, _lend: bool) -> Result<()> {
         Ok(())
+    }
+
+    /// See [`Backend::moe_bank_whole`].
+    fn moe_bank_whole(&self, _whole: bool) -> Result<bool> {
+        Ok(false)
     }
 
     /// See [`Backend::moe_scratch_len`]; an override must cover its own kernels' needs.
@@ -3922,6 +3940,21 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        check::elementwise("sigmoid_mul_linear", &[x.len, gate.len], tokens * w.k)?;
+        check::linear(x.len, w, w.buf.len, y.len, tokens)?;
+        self.timed("sigmoid_mul_linear", || {
+            self.kernels.sigmoid_mul_linear(x, gate, w, y, tokens)
+        })
+    }
+
     fn norm_rope(
         &self,
         parts: &mut [NormRopePart<'_, '_, CudaBuffer>],
@@ -4003,6 +4036,10 @@ impl Backend for CudaBackend {
 
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
         self.kernels.moe_lend_slots(lend)
+    }
+
+    fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
+        self.kernels.moe_bank_whole(whole)
     }
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
@@ -4902,6 +4939,10 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::embed(ids, table, table.buf.len, out.len)?;
         self.staged("embed", || self.kernels.embed(ids, table, out))
+    }
+
+    fn embed_ahead(&self, ids: &[u32], table: &WeightView<'_, CudaBuffer>) -> Result<()> {
+        portable::embed_ahead(ids, table)
     }
 
     fn embed_from(
