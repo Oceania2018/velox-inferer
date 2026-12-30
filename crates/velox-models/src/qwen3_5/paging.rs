@@ -613,12 +613,22 @@ impl<B: Backend> Session<B> {
     /// Unbacks private chunks wholly past row `keep` (with the margin), returning their memory.
     /// Synchronizes first when anything is unmapped.
     pub fn trim_kv(&mut self, b: &B, keep: usize) -> Result<usize> {
+        self.drop_sets(b, keep, |_, _| false)
+    }
+
+    /// [`Self::trim_kv`], except the chunk indices `hold` names.
+    fn drop_sets(
+        &mut self,
+        b: &B,
+        keep: usize,
+        hold: impl Fn(usize, &Arc<KvChunkSet<B>>) -> bool,
+    ) -> Result<usize> {
         let Some(pg) = self.paging.as_ref() else {
             return Ok(0);
         };
         let from = ((keep + BACK_MARGIN_ROWS).min(self.capacity) * self.kv_row).div_ceil(pg.chunk);
         let drop: Vec<usize> = (from..pg.sets.len())
-            .filter(|&i| pg.sets[i].is_some())
+            .filter(|&i| pg.sets[i].as_ref().is_some_and(|s| !hold(i, s)))
             .collect();
         if drop.is_empty() {
             return Ok(0);
@@ -915,12 +925,20 @@ impl<B: Backend> Session<B> {
     /// streamed session, [`Self::stream_keep`] and every chunk wholly past `keep` back to the
     /// pool, as the pool holds the window's K/V, not the last request's rows as well. Nothing
     /// for other sessions (their rows past the prompt are trimmed later, as before).
-    pub fn stream_resume(&mut self, b: &B, keep: usize) -> Result<()> {
-        if self.stream().is_none() {
+    ///
+    /// `refill`: the request computes rows `refill.0..refill.1` itself. The private chunks
+    /// [`Self::reserve_kv`] would back for them stay mapped: returning and mapping them again
+    /// takes about 6 ms per set. (0, 0) when the rows come from a stored state, whose chunks may
+    /// be other sessions'.
+    pub fn stream_resume(&mut self, b: &B, keep: usize, refill: (usize, usize)) -> Result<()> {
+        let Some((window, lag)) = self.stream().map(|st| (st.window, st.lag)) else {
             return Ok(());
-        }
+        };
         self.stream_keep(b, keep)?;
-        self.trim_kv(b, keep)?;
+        let held = self.kv_sets_for(refill.1.min(refill.0 + window + lag));
+        self.drop_sets(b, keep, |i, set| {
+            i < held && !set.index_only && Arc::strong_count(set) == 1
+        })?;
         Ok(())
     }
 
