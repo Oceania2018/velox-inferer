@@ -2,6 +2,8 @@
 // gating, causal depthwise convolution and the Gated DeltaNet recurrence. Simple and correct on
 // every supported architecture; hardware branches replace them with tuned kernels.
 #include <math.h>
+#include <algorithm>
+#include <vector>
 #include <cuda_fp16.h>
 #include <stdint.h>
 
@@ -1994,6 +1996,101 @@ VELOX_API int velox_portable_linear(const float* x, const uint8_t* w, int format
         linear_kernel<<<grid, kWarps * VELOX_WARP>>>(x, d, row_begin, rows, m, y);
     }
     return velox_launch_status();
+}
+
+// The rows of the next chunk's ids, read ahead on a side stream while the current chunk runs: a
+// table in host memory costs 1 ms of PCIe reads per 4096 rows of 2048, and the chunk's first layer
+// waits for them. The rows land in device memory as a table of their own (codes, then scales).
+namespace {
+struct EmbedSide {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done = nullptr, taken = nullptr;
+    uint8_t* rows = nullptr;    // [count, k] codes, then a bf16 scale per row (256-aligned)
+    uint32_t* ids = nullptr;    // the ids to read
+    uint32_t* order = nullptr;  // 0, 1, 2 ..: the ids of `rows` as a table
+    int cap = 0;
+    long long cap_k = 0;
+    // What `rows` holds; no ids: nothing.
+    std::vector<uint32_t> held;
+    const uint8_t* w = nullptr;
+    long long n = 0, k = 0, row_begin = 0;
+};
+EmbedSide g_embed_side;
+
+__global__ void embed_gather_kernel(const uint32_t* __restrict__ ids, const uint8_t* __restrict__ w, long long n,
+                                    long long k, long long row_begin, uint8_t* __restrict__ out, int count) {
+    for (int t = blockIdx.x; t < count; t += gridDim.x) {
+        const long long row = row_begin + ids[t];
+        for (long long c = threadIdx.x; c < k / 16; c += blockDim.x)
+            reinterpret_cast<uint4*>(out + t * k)[c] = reinterpret_cast<const uint4*>(w + row * k)[c];
+        if (threadIdx.x == 0)
+            reinterpret_cast<uint16_t*>(out + align256(count * k))[t] =
+                reinterpret_cast<const uint16_t*>(w + align256(n * k))[row];
+    }
+}
+__global__ void embed_order_kernel(uint32_t* out, int n) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) out[i] = i;
+}
+}  // namespace
+
+// Reads the rows of `count` host ids (each below the view's rows, checked by the caller) ahead for
+// the next velox_portable_embed_take of the same ids. FP8-row tables with 16-byte aligned rows;
+// VELOX_ERR_UNSUPPORTED otherwise. No graph capture.
+VELOX_API int velox_portable_embed_ahead(const uint32_t* ids, int count, const uint8_t* w, int format, long long n,
+                                         long long k, long long row_begin) {
+    if (count <= 0 || format != VELOX_FMT_FP8_ROW_BF16 || k % 16 != 0 || reinterpret_cast<uintptr_t>(w) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    EmbedSide& s = g_embed_side;
+    s.held.clear();
+    if (!s.stream) {
+        if (cudaError_t e = cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming)) return static_cast<int>(e);
+        if (cudaError_t e = cudaEventCreateWithFlags(&s.taken, cudaEventDisableTiming)) return static_cast<int>(e);
+        if (cudaError_t e = cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking)) return static_cast<int>(e);
+    }
+    if (count > s.cap || k > s.cap_k) {
+        // Rows taken earlier may still be read on the default stream.
+        if (cudaError_t e = cudaEventSynchronize(s.taken)) return static_cast<int>(e);
+        if (cudaError_t e = cudaStreamSynchronize(s.stream)) return static_cast<int>(e);
+        cudaFree(s.rows), cudaFree(s.ids), cudaFree(s.order);
+        s.rows = nullptr, s.ids = s.order = nullptr;
+        const int cap = count > s.cap ? count : s.cap;
+        const long long cap_k = k > s.cap_k ? k : s.cap_k;
+        s.cap = 0, s.cap_k = 0;
+        if (cudaMalloc(&s.rows, ((cap * cap_k + 255) / 256 * 256) + 2ll * cap) != cudaSuccess ||
+            cudaMalloc(&s.ids, 4ll * cap) != cudaSuccess || cudaMalloc(&s.order, 4ll * cap) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return VELOX_ERR_UNSUPPORTED;  // no room: the rows are read when they are needed
+        }
+        s.cap = cap, s.cap_k = cap_k;
+        embed_order_kernel<<<velox_grid_1d(cap, 256), 256, 0, s.stream>>>(s.order, cap);
+    }
+    // Pageable ids: the copy may wait for the stream, so it goes before the wait on the default one.
+    if (cudaError_t e = cudaMemcpyAsync(s.ids, ids, 4ull * count, cudaMemcpyHostToDevice, s.stream)) return static_cast<int>(e);
+    // The last rows are overwritten once the default stream has read them.
+    if (cudaError_t e = cudaStreamWaitEvent(s.stream, s.taken, 0)) return static_cast<int>(e);
+    embed_gather_kernel<<<count < 32 ? count : 32, 128, 0, s.stream>>>(s.ids, w, n, k, row_begin, s.rows, count);
+    if (cudaError_t e = cudaGetLastError()) return static_cast<int>(e);
+    if (cudaError_t e = cudaEventRecord(s.done, s.stream)) return static_cast<int>(e);
+    s.held.assign(ids, ids + count);
+    s.w = w, s.n = n, s.k = k, s.row_begin = row_begin;
+    return 0;
+}
+
+// velox_portable_embed of `count` host ids from the rows read ahead, when they are the ones held
+// (once); VELOX_ERR_UNSUPPORTED otherwise, nothing written.
+VELOX_API int velox_portable_embed_take(const uint32_t* ids, int count, const uint8_t* w, int format, long long n,
+                                        long long k, long long row_begin, float* out) {
+    EmbedSide& s = g_embed_side;
+    if (s.held.empty() || static_cast<size_t>(count) != s.held.size() || w != s.w || format != VELOX_FMT_FP8_ROW_BF16 ||
+        n != s.n || k != s.k || row_begin != s.row_begin || reinterpret_cast<uintptr_t>(out) % 16 != 0 ||
+        !std::equal(s.held.begin(), s.held.end(), ids))
+        return VELOX_ERR_UNSUPPORTED;
+    s.held.clear();
+    if (cudaError_t e = cudaStreamWaitEvent(cudaStreamPerThread, s.done, 0)) return static_cast<int>(e);
+    embed_vec_kernel<VELOX_FMT_FP8_ROW_BF16><<<dim3(count, static_cast<unsigned>((k / 16 + 127) / 128)), 128>>>(
+        s.order, WDesc{s.rows, format, count, k}, 0, out);
+    if (cudaError_t e = cudaGetLastError()) return static_cast<int>(e);
+    return static_cast<int>(cudaEventRecord(s.taken, cudaStreamPerThread));
 }
 
 VELOX_API int velox_portable_embed(const uint32_t* ids, int count, const uint8_t* w, int format, long long n,

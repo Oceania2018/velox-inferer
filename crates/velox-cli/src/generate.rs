@@ -868,9 +868,11 @@ pub(crate) fn expert_slots_arg(a: &Args) -> Result<Option<usize>> {
     }
 }
 
-/// `--cache-lazy auto` reserves slots on cards with less memory than this: those under 32 GB (which
-/// report a little less than 32 GiB). Bigger ones hold nearly every expert, so little moves.
-const LAZY_BELOW: usize = 30 << 30;
+/// `--cache-lazy auto` reserves slots on cards with less memory than this: those under 32 GB. Bigger ones hold nearly every expert, so little moves.
+const LAZY_BELOW: usize = CARD_32G;
+
+/// Least device memory of a 32 GB card: those report a little less than 32 GiB.
+pub(crate) const CARD_32G: usize = 30 << 30;
 
 /// Readies a MoE model's routed experts: device slots for the most selected ones in the memory
 /// left after `margin_mib` (`--vram-margin-mib`; room for what is still to be allocated), or
