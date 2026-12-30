@@ -13,7 +13,7 @@ use velox_core::quant::quantize_activations;
 use velox_core::{graph_kv_index, KvFormat, Op, Result, WeightFormat};
 use velox_cpu::CpuBackend;
 
-use crate::{fetch, max_err, random_weight, Suite};
+use crate::{fetch, max_err, random_weight, Rng, Suite};
 
 /// The Qwen4-35B-A3B op cases.
 pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
@@ -33,6 +33,18 @@ pub(crate) fn cases<B: Backend>(s: &mut Suite<'_, B>) -> Result<()> {
             ..QsaSelectShape::dense_cache(tokens, 4, 128, pos0, 4, budget)
         })?;
     }
+    // A prefill chunk past the budget, on its own seed (the cases after it keep their inputs), then
+    // with rows that repeat: every selection is then decided by ties.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x95a7));
+    let wide = |pos0| QsaSelectShape {
+        pooled_offset: 3 * 1024,
+        pooled_stride: 4 * 1024,
+        bf16: true,
+        ..QsaSelectShape::dense_cache(1100, 4, 128, pos0, 4, 2048)
+    };
+    s.qsa_select_cache(wide(4000))?;
+    s.qsa_select_rows(wide(1500), 40)?;
+    s.rng = rng;
     s.qsa_select_cache(QsaSelectShape {
         pooled_offset: 3,
         pooled_stride: 41,
@@ -1579,7 +1591,63 @@ impl<B: Backend> Suite<'_, B> {
                 String::new()
             }
         );
-        self.record(name, Some(Op::QsaSelect), &got, &as_num(&want), 0.0);
+        let want = as_num(&want);
+        if s.tokens < 1024 || distinct > 0 {
+            self.record(name, Some(Op::QsaSelect), &got, &want, 0.0);
+            return Ok(());
+        }
+        // About 1.4M random scores: some sit within a kernel's rounding of the last selected one, so
+        // a block may be swapped for its near equal. How far apart their exact scores are, relative.
+        let mut worst = 0.0f64;
+        let mut swapped = 0;
+        for t in 0..s.tokens {
+            let row = t * s.sel_len()..(t + 1) * s.sel_len();
+            let (g, w) = (&got[row.clone()], &want[row]);
+            if g == w {
+                continue;
+            }
+            let n = s.complete_blocks(t).min(s.budget / s.ratio) * s.ratio;
+            let blocks = |v: &[f32]| -> Option<Vec<usize>> {
+                let b: Vec<usize> = v[..n].iter().step_by(s.ratio).map(|&p| p as usize / s.ratio).collect();
+                let whole = (0..n).all(|i| v[i] == (b[i / s.ratio] * s.ratio + i % s.ratio) as f32);
+                let ascending = b.windows(2).all(|x| x[0] < x[1]);
+                (whole && ascending && b.iter().all(|&x| x < s.complete_blocks(t))).then_some(b)
+            };
+            let (Some(gb), Some(wb)) = (blocks(g), blocks(w)) else {
+                worst = f64::INFINITY;
+                break;
+            };
+            if g[n..] != w[n..] {
+                worst = f64::INFINITY;
+                break;
+            }
+            let score = |b: usize| -> f64 {
+                let at = s.pooled_offset + b * s.pooled_stride;
+                (0..s.heads)
+                    .map(|h| {
+                        let q = &q[(t * s.heads + h) * s.dim..][..s.dim];
+                        let dot: f64 = (0..s.dim)
+                            .map(|c| {
+                                let x = if s.bf16 {
+                                    let e = at + c;
+                                    f32::from_bits(pooled[e / 2].to_bits() >> (16 * (e % 2)) << 16)
+                                } else {
+                                    pooled[at + c]
+                                };
+                                f64::from(q[c]) * f64::from(x)
+                            })
+                            .sum();
+                        dot.max(0.0)
+                    })
+                    .sum()
+            };
+            let lost = wb.iter().filter(|b| !gb.contains(b)).map(|&b| score(b)).fold(0.0, f64::max);
+            let kept = gb.iter().filter(|b| !wb.contains(b)).map(|&b| score(b)).fold(f64::MAX, f64::min);
+            swapped += gb.iter().filter(|b| !wb.contains(b)).count();
+            worst = worst.max((lost - kept) / lost.max(f64::MIN_POSITIVE));
+        }
+        let name = format!("{name}, {swapped} near ties swapped");
+        self.record(name, Some(Op::QsaSelect), &[worst as f32], &[0.0], 2e-5);
         Ok(())
     }
 

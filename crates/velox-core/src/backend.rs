@@ -2057,6 +2057,11 @@ pub trait Backend {
         table: &WeightView<'_, Self::Buffer>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+    /// The ids a later [`Self::embed`] of `table` will ask for, exactly: a table in host memory may
+    /// read their rows now, beside the work already queued. A hint; the default does nothing.
+    fn embed_ahead(&self, _ids: &[u32], _table: &WeightView<'_, Self::Buffer>) -> Result<()> {
+        Ok(())
+    }
     /// [`Self::embed`] with the ids on the device: `count` u32 ids (their bits in f32 slots) at
     /// `ids[offset..]`, as [`Self::argmax_to`] writes them, so a step can consume the previous
     /// step's choice without the host. Ids must be below the table's rows (a device kernel that
@@ -3894,6 +3899,20 @@ pub trait Backend {
         self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
         self.linear(gate, w, y, tokens)
     }
+    /// [`Self::sigmoid_mul`] of `x` by `gate` over `tokens` rows of `w.k` values, then
+    /// `y = linear(x, w, tokens)`. `x` is scratch after it: a fused implementation may feed the
+    /// projection without storing the gated rows. The default runs the two.
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut Self::Buffer,
+        gate: &Self::Buffer,
+        w: &WeightView<'_, Self::Buffer>,
+        y: &mut Self::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.sigmoid_mul(x, gate, tokens * w.k)?;
+        self.linear(x, w, y, tokens)
+    }
     /// Per-head RMS norm and rotation of several column blocks of projections at once (e.g. the
     /// q, k and index-q of one attention layer); see [`NormRopePart`]. The default runs
     /// `split_cols` / `rms_norm` / `rope` / `copy` per part; fused kernels round as they do.
@@ -3925,6 +3944,12 @@ pub trait Backend {
     /// them any more) or takes them back for experts. Stream-ordered with the queued ops.
     fn moe_lend_slots(&self, _lend: bool) -> Result<()> {
         Ok(())
+    }
+    /// Says whether every expert of the pool's banks has a slot, until the next call. Returns
+    /// whether the backend makes use of it: wide steps then need no staging, so the slots of
+    /// [`Self::moe_lendable_slots`] can keep their experts.
+    fn moe_bank_whole(&self, _whole: bool) -> Result<bool> {
+        Ok(false)
     }
     /// f32 slots of `scratch` [`Self::moe_experts`] needs for `rows` rows of `k` experts (at
     /// least 1).
