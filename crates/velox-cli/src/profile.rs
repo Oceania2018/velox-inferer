@@ -442,6 +442,9 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("embed", || self.inner.embed(ids, table, out))
     }
+    fn embed_ahead(&self, ids: &[u32], table: &WeightView<'_, B::Buffer>) -> Result<()> {
+        self.inner.embed_ahead(ids, table)
+    }
     fn embed_from(
         &self,
         ids: &B::Buffer,
@@ -1463,6 +1466,18 @@ impl<B: Backend> Backend for Profiled<B> {
             )
         })
     }
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut B::Buffer,
+        gate: &B::Buffer,
+        w: &WeightView<'_, B::Buffer>,
+        y: &mut B::Buffer,
+        tokens: usize,
+    ) -> Result<()> {
+        self.time("sigmoid_mul_linear", || {
+            self.inner.sigmoid_mul_linear(x, gate, w, y, tokens)
+        })
+    }
     fn norm_rope(
         &self,
         parts: &mut [NormRopePart<'_, '_, B::Buffer>],
@@ -1487,6 +1502,9 @@ impl<B: Backend> Backend for Profiled<B> {
     }
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
         self.inner.moe_lend_slots(lend)
+    }
+    fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
+        self.inner.moe_bank_whole(whole)
     }
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, B::Buffer>, rows: usize, k: usize) -> usize {
         self.inner.moe_scratch_len(bank, rows, k)

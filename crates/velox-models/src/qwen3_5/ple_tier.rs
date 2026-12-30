@@ -484,6 +484,8 @@ struct State {
     referenced: Vec<bool>,
     hand: usize,
     epoch: u64,
+    /// The first `ensure` whose lookup the device may still run: its pages and later ones' stay.
+    running: u64,
     stats: Stats,
     logged: Instant,
     saved: Instant,
@@ -570,7 +572,7 @@ pub struct Inner {
     hint: Mutex<Option<Vec<u32>>>,
     prefetch: Mutex<Prefetch>,
     prefetch_cv: Condvar,
-    /// The latest `ensure` call's epoch.
+    /// [`State::running`] after the latest `ensure`.
     ensured: AtomicU64,
 }
 
@@ -674,6 +676,7 @@ impl Inner {
                 referenced: vec![false; cache_pages],
                 hand: 0,
                 epoch: 0,
+                running: 0,
                 stats: Stats::default(),
                 logged: Instant::now(),
                 saved: Instant::now(),
@@ -726,11 +729,29 @@ impl Inner {
             )));
         }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = st.epoch + 1;
+        self.ensure_pages(&mut st, &pages)
+    }
+
+    /// [`Self::ensure`] while lookups queued before may still run: true when every page was
+    /// resident (nothing is evicted, and those lookups' pages stay protected until an `ensure`).
+    /// False: nothing changed; the caller waits for the device, then calls `ensure`.
+    pub fn ensure_running(&self, seq: &[u32]) -> Result<bool> {
+        let pages = self.pages_of(seq);
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.iter().any(|&p| self.map_get(p) == PleEmbedShape::ABSENT) {
+            return Ok(false);
+        }
+        self.ensure_pages(&mut st, &pages)?;
+        Ok(true)
+    }
+
+    fn ensure_pages(&self, st: &mut State, pages: &[usize]) -> Result<()> {
         st.epoch += 1;
-        let epoch = st.epoch;
+        let (epoch, running) = (st.epoch, st.running);
         let t0 = Instant::now();
-        let n = self.fill(&mut st, &pages, epoch, epoch, true)?;
-        self.ensured.store(epoch, Ordering::SeqCst);
+        let n = self.fill(st, pages, epoch, running, true)?;
+        self.ensured.store(running, Ordering::SeqCst);
         st.stats.pages += pages.len() as u64;
         st.stats.steps += 1;
         if n > 0 {
@@ -738,10 +759,10 @@ impl Inner {
             st.stats.read += t0.elapsed();
         }
         if let Some(next) = self.hint.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).job = Some((next, epoch));
+            self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).job = Some((next, running));
             self.prefetch_cv.notify_one();
         }
-        self.housekeeping(&mut st);
+        self.housekeeping(st);
         Ok(())
     }
 
@@ -1302,6 +1323,57 @@ mod tests {
             t.st.lock().unwrap().stats.misses,
             before,
             "the hinted chunk was resident"
+        );
+        drop(t);
+        let _ = std::fs::remove_dir_all(&f._dir);
+    }
+
+    /// Lookups that did not wait for the device keep their pages through later prefetches, until
+    /// an `ensure` (which did wait) lets them go.
+    #[test]
+    fn pages_of_running_lookups_are_not_evicted() {
+        let mut rng = Rng(11);
+        let f = fixture(&mut rng, "r");
+        let (a, b, c) = (
+            seq(&mut rng, 6, 100_000),
+            seq(&mut rng, 6, 100_000),
+            seq(&mut rng, 12, 100_000),
+        );
+        let cache = 256;
+        let mut buf = vec![0f32; (f.shape.page_map_bytes_for() + cache * PAGE) / 4];
+        let (t, _) = tier(&f, &mut buf, cache, None);
+        // As the prefetch thread fills: only pages no lookup may still read are evicted. Enough
+        // rounds of new pages to turn the whole cache over.
+        let churn = |rng: &mut Rng| {
+            for _ in 0..12 {
+                let pages = t.pages_of(&seq(rng, 12, 100_000));
+                let mut st = t.st.lock().unwrap();
+                st.epoch += 1;
+                let (epoch, from) = (st.epoch, t.ensured.load(Ordering::SeqCst));
+                let (pages0, last0) = (st.page_of_slot.clone(), st.last.clone());
+                t.fill(&mut st, &pages, epoch, from, false).unwrap();
+                // The pages it read are no running lookup's: free for the next round. Those it
+                // found keep the mark they had.
+                for s in 0..cache {
+                    st.last[s] = if st.page_of_slot[s] == pages0[s] { last0[s] } else { 0 };
+                }
+            }
+        };
+        assert!(!t.ensure_running(&a).unwrap(), "absent pages need a wait");
+        assert_eq!(t.st.lock().unwrap().epoch, 0, "a refusal changes nothing");
+        t.ensure(&a).unwrap();
+        t.ensure(&b).unwrap();
+        assert!(t.ensure_running(&a).unwrap());
+        assert!(t.ensure_running(&b).unwrap());
+        churn(&mut rng);
+        for q in [&a, &b] {
+            assert!(t.pages_of(q).iter().all(|&p| t.map_get(p) != PleEmbedShape::ABSENT));
+        }
+        t.ensure(&c).unwrap();
+        churn(&mut rng);
+        assert!(
+            t.pages_of(&a).iter().any(|&p| t.map_get(p) == PleEmbedShape::ABSENT),
+            "a finished lookup's pages may go"
         );
         drop(t);
         let _ = std::fs::remove_dir_all(&f._dir);

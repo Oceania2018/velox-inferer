@@ -25,6 +25,8 @@ pub use template::ChatTemplate;
 pub use tool_calls::{parse_output, ParsedOutput};
 
 pub struct Frontend {
+    /// See [`splits_after_letters`].
+    splits_after_letters: bool,
     tokenizer: Tokenizer,
     /// Encodings of prompt segments (see [`Frontend::encode`]), keyed by their text.
     segments: Mutex<HashMap<String, Vec<u32>>>,
@@ -91,6 +93,7 @@ impl Frontend {
         source: String,
         vision_pixels: Option<(u64, u64)>,
     ) -> Result<Self> {
+        let splits_after_letters = splits_after_letters(tokenizer);
         let tokenizer = Tokenizer::from_bytes(tokenizer)
             .map_err(|e| Error::Config(format!("tokenizer.json: {e}")))?;
         let gen: Value = serde_json::from_slice(generation_config)
@@ -110,6 +113,7 @@ impl Frontend {
         };
         let public_vocab = tokenizer.get_vocab_size(true);
         Ok(Frontend {
+            splits_after_letters,
             tokenizer,
             segments: Mutex::new(HashMap::new()),
             template: ChatTemplate::new(source)?,
@@ -145,7 +149,7 @@ impl Frontend {
             match cache.get(seg) {
                 Some(v) => ids.extend_from_slice(v),
                 None => {
-                    let v = self.encode_whole(seg)?;
+                    let v = self.encode_parallel(seg)?;
                     ids.extend_from_slice(&v);
                     cache.insert(seg.to_string(), v);
                 }
@@ -209,6 +213,29 @@ impl Frontend {
         (*cut >= MIN_SHARED_CUT && first.is_char_boundary(*cut)).then_some(*cut)
     }
 
+    /// [`Self::encode_whole`] of a long text as pieces on several threads (a cold 24K-token prompt:
+    /// ~37 ms on one). Same ids: see [`splits_after_letters`].
+    fn encode_parallel(&self, text: &str) -> Result<Vec<u32>> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_ENCODE_THREADS));
+        let pieces = match self.splits_after_letters {
+            true => letter_pieces(text, (text.len() / MIN_PIECE).min(threads)),
+            false => vec![text],
+        };
+        let Some((last, rest)) = pieces.split_last().filter(|(_, rest)| !rest.is_empty()) else {
+            return self.encode_whole(text);
+        };
+        std::thread::scope(|s| {
+            let workers: Vec<_> = rest.iter().map(|p| s.spawn(|| self.encode_whole(p))).collect();
+            let tail = self.encode_whole(last);
+            let mut ids = Vec::with_capacity(text.len() / 3);
+            for w in workers {
+                ids.extend(w.join().map_err(|_| Error::Backend("tokenizer thread panicked".into()))??);
+            }
+            ids.extend(tail?);
+            Ok(ids)
+        })
+    }
+
     fn encode_whole(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self
             .tokenizer
@@ -250,6 +277,61 @@ pub fn vision_pixels(art: &Artifact) -> Result<Option<(u64, u64)>> {
             .ok_or_else(|| Error::Config(format!("preprocessor_config.json: size.{k} missing")))
     };
     Ok(Some((get("shortest_edge")?, get("longest_edge")?)))
+}
+
+/// Pieces shorter than this are not worth a thread (4 KiB: about 1 ms of tokenizing).
+const MIN_PIECE: usize = 4096;
+const MAX_ENCODE_THREADS: usize = 8;
+
+/// Qwen's pre-tokenizer patterns (Qwen3.5 and later; Qwen2.5 and Qwen3).
+const QWEN_PATTERNS: [&str; 2] = [
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
+/// Whether `tokenizer.json` always splits between an ASCII letter and a space or newline after
+/// it, so the text before and after such a place tokenizes apart to the same ids. Holds for
+/// [`QWEN_PATTERNS`]: only the word alternatives take a letter and none of them takes whitespace
+/// after one, and no alternative looks back. BPE never merges across pre-tokens. An added token
+/// that holds whitespace, or takes it from its surroundings, would break this: false then.
+fn splits_after_letters(tokenizer: &[u8]) -> bool {
+    let Ok(t) = serde_json::from_slice::<Value>(tokenizer) else {
+        return false;
+    };
+    let pre = &t["pre_tokenizer"];
+    let first = pre["pretokenizers"].get(0).unwrap_or(pre);
+    let known = first["type"] == "Split"
+        && first["behavior"] == "Isolated"
+        && first["invert"] == false
+        && first["pattern"]["Regex"].as_str().is_some_and(|p| QWEN_PATTERNS.contains(&p));
+    let normalizer = &t["normalizer"];
+    let plain = normalizer.is_null() || normalizer["type"] == "NFC";
+    let added = t["added_tokens"].as_array().is_none_or(|a| {
+        a.iter().all(|a| {
+            a["lstrip"] != true
+                && a["rstrip"] != true
+                && a["single_word"] != true
+                && a["content"].as_str().is_some_and(|c| !c.contains(char::is_whitespace))
+        })
+    });
+    known && plain && added
+}
+
+/// `text` in up to `n` pieces of about one length, cut between an ASCII letter and a space or
+/// newline.
+fn letter_pieces(text: &str, n: usize) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let (mut out, mut from) = (Vec::with_capacity(n), 0);
+    for i in 1..n {
+        let at = (text.len() * i / n).max(from + 1);
+        let cut = (at..bytes.len())
+            .find(|&c| bytes[c - 1].is_ascii_alphabetic() && matches!(bytes[c], b' ' | b'\n'));
+        let Some(cut) = cut else { break };
+        out.push(&text[from..cut]);
+        from = cut;
+    }
+    out.push(&text[from..]);
+    out
 }
 
 /// Shared starts shorter than this are tokenized with each text (not worth the check).
@@ -425,6 +507,48 @@ mod tests {
         assert!(check_shared(&fe, cases) as u64 >= cases * 7 * 9 / 10);
     }
 
+    /// Pieces join to the text, and tokenized apart give the ids of the whole.
+    fn check_pieces(fe: &Frontend, cases: u64) {
+        const PARTS: [&str; 24] = [
+            "word", " two", " ", "  ", "\n", "\n\n", "\r\n", "\t", ".", ".\n\n", ",", "12", " 3", "é", "e\u{301}", " \u{301}",
+            "中文", "'s", "'LL", "a", "Z ", "<|im_start|>", "{\"k\": ", "_x",
+        ];
+        assert!(fe.splits_after_letters);
+        for seed in 0..cases {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut text = String::new();
+            for _ in 0..200 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                text.push_str(PARTS[(x >> 32) as usize % PARTS.len()]);
+            }
+            for n in [2, 3, 8, 40] {
+                let pieces = letter_pieces(&text, n);
+                assert!(pieces.len() > 1);
+                assert_eq!(pieces.concat(), text);
+                let ids: Vec<u32> = pieces.iter().flat_map(|p| fe.encode_whole(p).unwrap()).collect();
+                assert_eq!(ids, fe.encode_whole(&text).unwrap(), "seed {seed}, {n} pieces: {text:?}");
+            }
+            let long = text.repeat(40);
+            assert_eq!(fe.encode_parallel(&long).unwrap(), fe.encode_whole(&long).unwrap());
+        }
+    }
+
+    #[test]
+    fn pieces_match_the_whole_text() {
+        check_pieces(&qwen_like(), 40);
+        assert_eq!(letter_pieces("no cut here", 1), ["no cut here"]);
+        assert_eq!(letter_pieces("中文中文", 4), ["中文中文"]);
+        assert_eq!(letter_pieces("", 4), [""]);
+    }
+
+    #[test]
+    fn unknown_tokenizers_are_not_split() {
+        assert!(!splits_after_letters(b"{}"));
+        assert!(!splits_after_letters(b"not json"));
+    }
+
     #[test]
     fn shared_cut_after_punctuation_is_near_the_divergence() {
         let fe = qwen_like();
@@ -473,5 +597,6 @@ mod tests {
         let fe = frontend(&std::fs::read(path).unwrap());
         let cases = 200;
         assert!(check_shared(&fe, cases) as u64 >= cases * 7 * 9 / 10);
+        check_pieces(&fe, 100);
     }
 }
