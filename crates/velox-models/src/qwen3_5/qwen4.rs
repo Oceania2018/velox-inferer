@@ -184,6 +184,18 @@ pub(super) struct Q4Session {
     /// `(pos, tokens)` of the chunk whose n-gram pages were made resident ([`Qwen35Text::ple_prepare`]),
     /// for a paged n-gram table; the chunk takes it.
     pub(super) ple_ready: Option<(usize, usize)>,
+    /// The two tokens before the next chunk, when the caller knows them
+    /// ([`Session::set_ple_context`]); that chunk takes them.
+    pub(super) ple_context: Option<[u32; 2]>,
+}
+
+impl<B: Backend> Session<B> {
+    /// The tokens fed so far end in `before`: the next chunk of host ids then need not read its
+    /// n-gram context back from the device, which waits for every step queued. Fewer than two
+    /// tokens: nothing.
+    pub fn set_ple_context(&mut self, before: &[u32]) {
+        self.q4.ple_context = before.last_chunk::<2>().copied();
+    }
 }
 
 /// Attention layer `ai`'s QSA index cache among `n_attn` attention layers: layers `2j` and
@@ -883,13 +895,32 @@ impl<B: Backend> Qwen35Text<B> {
     /// For a paged n-gram table, makes the pages of the next chunk's lookup resident and marks the
     /// session ready for that chunk (`Q4Session::ple_ready`). Reads the session's n-gram context
     /// (and a device-slot step's ids) back, which waits for the device: no lookup queued earlier
-    /// still reads the cache while slots are reused.
+    /// still reads the cache while slots are reused. Without waiting when the caller gave the
+    /// context and every page is resident. `VELOX_PLE_CHECK=1` compares a given context with the
+    /// device's.
     pub(super) fn ple_prepare(&self, b: &B, s: &mut Session<B>, ws: &Workspace<B>, ids: Ids<'_>) -> Result<()> {
         let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) else {
             return Ok(());
         };
         let n_gdn = s.ssm.len();
         let mut ctx = [0f32; 2];
+        if let (Some(before), Ids::Host(ids)) = (s.q4.ple_context.take(), &ids) {
+            if std::env::var_os("VELOX_PLE_CHECK").is_some() {
+                b.download(&s.conv[n_gdn + 1], &mut ctx)?;
+                if ctx.map(f32::to_bits) != before {
+                    return Err(Error::Backend(format!(
+                        "n-gram context at {}: given {before:?}, device {:?}",
+                        s.pos,
+                        ctx.map(f32::to_bits)
+                    )));
+                }
+            }
+            let seq: Vec<u32> = before.iter().chain(ids.iter()).copied().collect();
+            if tier.ensure_running(&seq)? {
+                s.q4.ple_ready = Some((s.pos, ids.len()));
+                return Ok(());
+            }
+        }
         b.download(&s.conv[n_gdn + 1], &mut ctx)?;
         let mut seq: Vec<u32> = ctx.iter().map(|v| v.to_bits()).collect();
         match ids {
@@ -1109,8 +1140,7 @@ impl<B: Backend> Qwen35Text<B> {
         let Mixer::Attention { output, .. } = mixer else {
             return Err(Error::Config("qsa_out on a GDN layer".into()));
         };
-        b.sigmoid_mul(&mut ws.attn, &ws.g, t * self.cfg.q_dim())?;
-        b.linear(&ws.attn, &self.w.view(output), &mut ws.y, t)
+        b.sigmoid_mul_linear(&mut ws.attn, &ws.g, &self.w.view(output), &mut ws.y, t)
     }
 
     /// The row-wise part of [`Self::qsa_mixer`]: q, gate, k, v and the index key and query of
