@@ -1596,6 +1596,72 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// `embed` of a table in host memory after `embed_ahead`: of the same ids, then of others (the
+    /// rows read ahead must not be used), then of the first ones again, which nothing announced.
+    fn embed_ahead(&mut self, n: usize, k: usize, count: usize) -> Result<()> {
+        let fmt = WeightFormat::Fp8RowBf16;
+        let bytes = random_weight(&mut self.rng, fmt, n, k);
+        let wc = CpuBackend.upload_bytes(&bytes)?;
+        let wd = self.b.upload_bytes_host(&bytes)?;
+        let (cpu, dev) = (WeightView::full(&wc, fmt, n, k), WeightView::full(&wd, fmt, n, k));
+        let a: Vec<u32> = (0..count).map(|i| ((i * 7919 + 3) % n) as u32).collect();
+        let c: Vec<u32> = (0..count).map(|i| ((i * 104_729 + 11) % n) as u32).collect();
+        for (what, ahead, ids) in [
+            ("same ids", Some(&a), &a),
+            ("other ids", Some(&a), &c),
+            ("fewer ids", Some(&a), &a[..count / 2].to_vec()),
+            ("none", None, &a),
+        ] {
+            let mut want = vec![0.0; ids.len() * k];
+            CpuBackend.embed(ids, &cpu, &mut want)?;
+            if let Some(ahead) = ahead {
+                self.b.embed_ahead(ahead, &dev)?;
+            }
+            let mut od = self.b.alloc(ids.len() * k)?;
+            self.b.embed(ids, &dev, &mut od)?;
+            let got = fetch(self.b, &od, ids.len() * k)?;
+            self.record(
+                format!("embed_ahead [{n},{k}] x{count}, {what}"),
+                Some(Op::Embed),
+                &got,
+                &want,
+                1e-6,
+            );
+        }
+        Ok(())
+    }
+
+    /// `sigmoid_mul_linear` against `sigmoid_mul` + `linear` on the same backend, which it must
+    /// match bit for bit.
+    fn sigmoid_mul_linear(&mut self, fmt: WeightFormat, m: usize, k: usize, tokens: usize) -> Result<()> {
+        let bytes = random_weight(&mut self.rng, fmt, m, k);
+        let x = self.rng.vec(tokens * k, 1.0);
+        let gate = self.rng.vec(tokens * k, 4.0);
+        let wd = self.b.upload_bytes(&bytes)?;
+        let w = WeightView::full(&wd, fmt, m, k);
+        let gd = self.b.upload(&gate)?;
+        let mut run = |fused: bool| -> Result<Vec<f32>> {
+            let mut xd = self.b.upload(&x)?;
+            let mut yd = self.b.alloc(tokens * m)?;
+            if fused {
+                self.b.sigmoid_mul_linear(&mut xd, &gd, &w, &mut yd, tokens)?;
+            } else {
+                self.b.sigmoid_mul(&mut xd, &gd, tokens * k)?;
+                self.b.linear(&xd, &w, &mut yd, tokens)?;
+            }
+            fetch(self.b, &yd, tokens * m)
+        };
+        let (want, got) = (run(false)?, run(true)?);
+        self.record(
+            format!("sigmoid_mul_linear {} [{m},{k}] t={tokens}", fmt.name()),
+            Some(Op::Linear),
+            &got,
+            &want,
+            0.0,
+        );
+        Ok(())
+    }
+
     /// `argmax_to` must select the id `top_k` (k = 1) does, ties and NaN included, into the device
     /// slot alone (its neighbours untouched), and `fetch_u32` must return it through the queued
     /// read.
@@ -5145,6 +5211,15 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.embed(WeightFormat::Fp8RowBf16, 9, 2064, &[8, 1])?;
     s.embed(WeightFormat::Bf16, 12, 1032, &[11, 0, 4])?;
     s.embed_from(WeightFormat::Fp8RowBf16, 30, 5120, &[29, 2, 2])?;
+    // On its own seed too: the cases after it keep their inputs.
+    s.rng = Rng::new(0xe3be);
+    s.embed_ahead(300, 2048, 256)?;
+    s.embed_ahead(40, 64, 9)?;
+    for tokens in [1, 8, 40, 300, 1100] {
+        s.sigmoid_mul_linear(WeightFormat::Fp8RowBf16, 512, 1024, tokens)?;
+    }
+    s.sigmoid_mul_linear(WeightFormat::Fp8RowBf16, 2048, 4096, 1100)?;
+    s.sigmoid_mul_linear(WeightFormat::Bf16, 64, 256, 40)?;
     s.rng = rng;
     s.add_rms_norm(8, 5120, NormKind::Offset)?;
     s.rms_norm_gated(8 * 48, 128, NormKind::Plain)?;

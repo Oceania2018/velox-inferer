@@ -225,6 +225,51 @@ impl<B: Backend> ExpertCache<B> {
         Ok(())
     }
 
+    /// Before a wide step: when the pool has a slot for every expert and the backend can then run
+    /// without the lendable ones ([`Backend::moe_bank_whole`]), takes them back, fills the free
+    /// slots and returns true: the step reads no system RAM. False: the caller lends them.
+    /// `layers`: each cache layer's records.
+    pub fn hold_all(&mut self, b: &B, layers: &[&ExpertRecords<B>]) -> Result<bool> {
+        let experts: usize = self.host_map.iter().map(Vec::len).sum();
+        if experts == 0 || self.usable() < experts || !b.moe_bank_whole(false)? {
+            return Ok(false);
+        }
+        self.lend(b, false)?;
+        if self.host_map.iter().flatten().any(|&s| s < 0) {
+            self.settle(b)?;
+            let mut free: Vec<usize> = (0..self.usable())
+                .rev()
+                .filter(|&i| self.owner[i].is_none())
+                .collect();
+            for (l, rec) in layers.iter().enumerate().take(self.maps.len()) {
+                let missing: Vec<usize> = (0..self.host_map[l].len())
+                    .filter(|&e| self.host_map[l][e] < 0)
+                    .collect();
+                for &e in &missing {
+                    let slot = free.pop().expect("a slot for every expert");
+                    b.copy(
+                        &rec.records,
+                        e * rec.record_bytes / 4,
+                        &mut self.slots,
+                        slot * self.slot_bytes / 4,
+                        rec.record_bytes / 4,
+                    )?;
+                    self.host_map[l][e] = slot as i32;
+                    self.owner[slot] = Some((l, e));
+                }
+                if !missing.is_empty() {
+                    self.write_map(b, l)?;
+                }
+            }
+        }
+        b.moe_bank_whole(true)
+    }
+
+    /// Whether every expert is in a slot (then no update can move anything).
+    pub fn complete(&self) -> bool {
+        self.reserved.is_empty() && self.host_map.iter().flatten().all(|&s| s >= 0)
+    }
+
     /// Slots experts may use now: all but those in lent tail chunks.
     fn usable(&self) -> usize {
         if self.tail_out == 0 {
@@ -1142,6 +1187,69 @@ mod tests {
         c.lend(&b, true).unwrap();
         assert_eq!(c.lent(), Some(true));
         check(&c, 2, &[0, 1]);
+    }
+
+    /// A pool with a slot for every expert takes back the lent ones and holds them all, as exact
+    /// copies; a smaller pool changes nothing.
+    #[test]
+    fn whole_pool_holds_every_expert() {
+        let b = CpuBackend;
+        let (layers, experts, words) = (2usize, 4usize, 4usize);
+        let m = ExpertMatrix {
+            offset: 0,
+            rows: 1,
+            k: words,
+            format: WeightFormat::F32,
+        };
+        let data: Vec<Vec<f32>> = (0..layers)
+            .map(|l| (0..experts * words).map(|i| (100 * l + i) as f32).collect())
+            .collect();
+        let recs: Vec<_> = data
+            .iter()
+            .map(|d| ExpertRecords {
+                records: b.upload(d).unwrap(),
+                record_bytes: words * 4,
+                gate: m,
+                up: m,
+                down: m,
+                on_device: false,
+                act: Default::default(),
+                down_act: Default::default(),
+            })
+            .collect();
+        let recs: Vec<_> = recs.iter().collect();
+
+        let mut c = ExpertCache::new(&b, layers, experts, words * 4, layers * experts - 1).unwrap();
+        assert!(!c.hold_all(&b, &recs).unwrap());
+        assert!(!c.complete());
+        assert!(c.host_map.iter().flatten().all(|&s| s < 0));
+
+        let mut c = ExpertCache::new(&b, layers, experts, words * 4, layers * experts).unwrap();
+        (c.lendable, c.lent) = (2, true);
+        b.write_at(c.counts_mut(0), 0, &[0.0, 0.0, 9.0, 8.0]).unwrap();
+        c.update_steps(&b, &recs, usize::MAX, 8, true).unwrap();
+        assert!(!c.complete());
+        assert!(c.hold_all(&b, &recs).unwrap());
+        assert!(c.complete());
+        assert_eq!(c.lent(), Some(false));
+        let mut slots = vec![0f32; layers * experts * words];
+        b.download(&c.slots, &mut slots).unwrap();
+        let mut used = vec![false; layers * experts];
+        for l in 0..layers {
+            let mut map = vec![0f32; experts];
+            b.download(&c.maps[l], &mut map).unwrap();
+            for e in 0..experts {
+                let s = map[e].to_bits() as i32;
+                assert_eq!(s, c.host_map[l][e]);
+                assert!(!std::mem::replace(&mut used[s as usize], true));
+                assert_eq!(slots[s as usize * words..][..words], data[l][e * words..][..words]);
+            }
+        }
+        // Lent again, the experts there go; the next wide step brings them back.
+        c.lend(&b, true).unwrap();
+        assert!(!c.complete());
+        assert!(c.hold_all(&b, &recs).unwrap());
+        assert!(c.complete());
     }
 
     /// Before the tail goes, its hot experts take the slots of the coldest residents, as exact
