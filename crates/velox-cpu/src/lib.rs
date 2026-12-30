@@ -72,6 +72,11 @@ impl Backend for CpuBackend {
     /// No virtual memory: callers allocate whole buffers.
     type Chunk = ();
 
+    /// Every op reads the records it needs in place: no staging, whatever is lent.
+    fn moe_bank_whole(&self, _whole: bool) -> Result<bool> {
+        Ok(true)
+    }
+
     fn kind(&self) -> BackendKind {
         BackendKind::Cpu
     }

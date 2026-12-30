@@ -759,11 +759,12 @@ fn sparse_kv(s: &AttnShape) -> bool {
     }
 }
 
-/// Whether the NVFP4 prefill kernel runs its exact two-term products (AttnPrecision::Exact); with
-/// VELOX_QSA_NVFP4_F16=1 it rounds Q and P to f16 as the FP8 kernel does (AttnPrecision::F16).
+/// Whether the NVFP4 prefill kernel runs its exact two-term products (`VELOX_QSA_NVFP4_F16=0`,
+/// AttnPrecision::Exact). By default it rounds Q and P to f16 as the FP8 kernel does
+/// (AttnPrecision::F16).
 fn sparse_nvfp4_split() -> bool {
     static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").map_or(true, |v| v != "1"))
+    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").is_ok_and(|v| v == "0"))
 }
 
 /// `VELOX_NO_HC_PREFILL=1`: the unfused hyper-connection pre-mix at prefill widths (A/B).

@@ -243,11 +243,11 @@ sparse_attn_fp8_kernel(const float* __restrict__ q, const unsigned char* __restr
 // The same schedule over an NVFP4 cache (144-byte rows: 128 code bytes, element 2i in the low nibble,
 // then one E4M3 scale per 16 values; K and V Hadamard-rotated). A cached value e2m1(code) *
 // e4m3(scale) is exact in f16 (|x| in [2^-10, 2688], at most 6 significant bits), so both products
-// read the cache exactly. With SPLIT (the default, AttnPrecision::Exact) the f32 operands are carried
+// read the cache exactly. With SPLIT (VELOX_QSA_NVFP4_F16=0, AttnPrecision::Exact) the f32 operands are carried
 // as two f16 terms, hi = f16(x) and lo = f16(x - hi), so each product is two MMAs and only the f32
 // accumulation order differs from the portable kernel: Q per head times 2^e (amax below 2^14, the
 // score times 2^-e after the MMAs; powers of two are exact) and the softmax weights times 2^8 (the
-// output times 2^-8) keep the lo terms clear of f16 subnormals. Without SPLIT (VELOX_QSA_NVFP4_F16=1,
+// output times 2^-8) keep the lo terms clear of f16 subnormals. Without SPLIT (the default,
 // AttnPrecision::F16) only the hi terms run, as the FP8 kernel rounds Q and P.
 //
 // Score product: lane (g, qd) holds K rows g and g + 8 and reads channels 64 qd .. 64 qd + 63 of
