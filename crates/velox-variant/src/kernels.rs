@@ -682,6 +682,20 @@ extern "C" {
         params: *const i64,
         capturing: i32,
     ) -> i32;
+    fn velox_5090_qsa_select_wide(
+        q: *const f32,
+        pooled: *const f32,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        pooled_offset: i64,
+        pooled_stride: i64,
+    ) -> i32;
     fn velox_5090_qsa_select(
         q: *const f32,
         pooled: *const f32,
@@ -938,11 +952,11 @@ type VerifySparseFn = unsafe extern "C" fn(
 ) -> i32;
 
 /// The caches the QSA sparse attention kernels read: FP8, and NVFP4 (Qwen4-35B-A3B with
-/// `--kv-format nvfp4`) unless `VELOX_QSA_NVFP4=0` (the portable kernel, for A/B). Over NVFP4 both
-/// widths keep the portable kernel's AttnPrecision::Exact: the verify kernel is f32 throughout and
-/// the prefill kernel carries Q and the softmax weights as two f16 terms (two MMAs per product;
-/// the cached values are exact in f16). `VELOX_QSA_NVFP4_F16=1` drops the second terms at prefill
-/// widths (AttnPrecision::F16, the FP8 kernel's rounding of Q and P; A/B only).
+/// `--kv-format nvfp4`) unless `VELOX_QSA_NVFP4=0` (the portable kernel, for A/B). Over NVFP4 the
+/// verify kernel is f32 throughout (AttnPrecision::Exact) and the prefill kernel rounds Q and the
+/// softmax weights to f16 as the FP8 kernel does (AttnPrecision::F16; the cached values are exact
+/// in f16). `VELOX_QSA_NVFP4_F16=0` carries them as two f16 terms instead (Exact, two MMAs per
+/// product: 35 ms more on a 24K prompt of Qwen4-35B-A3B).
 fn sparse_kv(s: &AttnShape) -> bool {
     static NVFP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match s.kv {
@@ -962,11 +976,23 @@ fn kv_store_nvfp4_on() -> bool {
 /// Whether the NVFP4 prefill kernel runs its exact two-term products (see [`sparse_kv`]).
 fn sparse_nvfp4_split() -> bool {
     static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").map_or(true, |v| v != "1"))
+    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").is_ok_and(|v| v == "0"))
 }
 
 /// Up to this many queries qsa_select takes rtx5090_qsa.cu's scorer and radix select.
 const QSA_VERIFY_MAX_TOKENS: usize = 16;
+/// From this many queries on qsa_select takes rtx5090_qsa_prefill.cu's tensor-core scorer and its
+/// shared-memory pick (`VELOX_QSA_WIDE=0`: the portable pair).
+const QSA_WIDE_MIN_TOKENS: usize = 1024;
+
+fn qsa_wide(s: &QsaSelectShape) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    s.tokens >= QSA_WIDE_MIN_TOKENS
+        && s.bf16
+        && graph_mode() == GraphMode::None
+        && *ON.get_or_init(|| std::env::var("VELOX_QSA_WIDE").map_or(true, |v| v != "0"))
+}
+
 /// Blocks the radix select keeps in registers (32 per thread of a 1024-thread CTA).
 const QSA_VERIFY_MAX_BLOCKS: usize = 32 * 1024;
 
@@ -2124,6 +2150,7 @@ extern "C" {
         slots: *mut u8,
     ) -> i32;
     fn velox_5090_moe_stage_lend(lend: i32) -> i32;
+    fn velox_5090_moe_stage_whole(whole: i32);
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
@@ -2440,6 +2467,12 @@ impl CudaKernels for Rtx5090Kernels {
             )
         };
         Ok(if placed == 2 { n } else { 0 })
+    }
+
+    fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
+        // SAFETY: no pointers; sets a flag the next prefill reads.
+        unsafe { velox_5090_moe_stage_whole(i32::from(whole)) };
+        Ok(true)
     }
 
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
@@ -3342,6 +3375,46 @@ impl CudaKernels for Rtx5090Kernels {
         self.linear(gate, w, y, tokens)
     }
 
+    /// [`velox_core::Backend::sigmoid_mul_linear`]: at prefill widths the gate goes into the
+    /// projection's quantization, so the gated rows never reach memory.
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        if w.k == 32 * 128
+            && w.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(w, tokens), ActQuant::Fp8Row)
+        {
+            // SAFETY: extents validated by CudaBackend (check::linear); a null weight means no norm.
+            let code = unsafe {
+                velox_5090_gated_linear_a8(
+                    x.as_ptr(),
+                    std::ptr::null(),
+                    gate.as_ptr(),
+                    to_i32("tokens", tokens)?,
+                    32,
+                    0.0,
+                    0.0,
+                    w.buf.as_ptr().cast(),
+                    w.parent_rows as i64,
+                    w.row_begin as i64,
+                    to_i32("rows", w.rows)?,
+                    y.as_mut_ptr(),
+                )
+            };
+            match status(code, "rtx5090 gated linear a8") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        self.sigmoid_mul(x, gate, tokens * w.k)?;
+        self.linear(x, w, y, tokens)
+    }
+
     /// [`velox_core::Backend::hc_premix`]: at prefill widths the normalised rows never reach memory
     /// (velox_5090_hc_lo_a8 leaves the inverse norms in `xn`, velox_5090_hc_mix_up_a8 forms the rows
     /// from `r` again, bit for bit, and applies lo's SiLU in its quantization); otherwise hc_lo then
@@ -3668,6 +3741,31 @@ impl CudaKernels for Rtx5090Kernels {
             _ => portable::kv_grid(s.pos0 + s.tokens) / s.ratio,
         };
         if !qsa_verify(&s, grid_blocks) {
+            if qsa_wide(&s) {
+                to_i32("positions", s.pos0 + s.tokens)?;
+                // SAFETY: extents validated by CudaBackend (check::qsa_select).
+                let code = unsafe {
+                    velox_5090_qsa_select_wide(
+                        q.as_ptr(),
+                        pooled.as_ptr(),
+                        sel.as_mut_ptr(),
+                        scratch.as_mut_ptr(),
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("dim", s.dim)?,
+                        s.pos0 as i32,
+                        to_i32("ratio", s.ratio)?,
+                        to_i32("budget", s.budget)?,
+                        s.pooled_offset as i64,
+                        s.pooled_stride as i64,
+                    )
+                };
+                match status(code, "rtx5090 qsa_select_wide") {
+                    // Refused before anything ran.
+                    Err(Error::Unsupported(_)) => {}
+                    r => return r,
+                }
+            }
             return portable::qsa_select(q, pooled, sel, scratch, s);
         }
         to_i32("positions", s.pos0 + s.tokens)?;

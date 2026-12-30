@@ -90,6 +90,30 @@ __device__ __forceinline__ float conv_silu_at(const T* __restrict__ x, ConvIn cv
     return acc / (1.0f + expf(-acc));
 }
 
+// conv_silu_at for channels c .. c + 3 (c a multiple of 4) of bf16 rows, one load per row and per
+// weight row instead of four: the same floats. x on 8 bytes, the weights and the state on 16.
+__device__ __forceinline__ void conv_silu4(float (&out)[4], const __nv_bfloat16* __restrict__ x, ConvIn cv, size_t width,
+                                           int t, int c) {
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int s = t - 3 + j;
+        float4 in;
+        if (s >= 0) {
+            const uint2 v = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(s) * width + c);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+            in = make_float4(a.x, a.y, b.x, b.y);
+        } else {
+            in = *reinterpret_cast<const float4*>(cv.state + static_cast<size_t>(t + j) * width + c);
+        }
+        const float4 w = __ldg(reinterpret_cast<const float4*>(cv.w + static_cast<size_t>(j) * width + c));
+        acc[0] += w.x * in.x, acc[1] += w.y * in.y, acc[2] += w.z * in.z, acc[3] += w.w * in.w;
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) out[e] = acc[e] / (1.0f + expf(-acc[e]));
+}
+
 // One block per (value head, chunk): L2-normalized q/k of the chunk (also stored as bf16 per key
 // head for the recurrence), gates and their scan, A[r][s] = beta_r exp(G_r - G_s) k_r.k_s (s < r),
 // P[r][s] = exp(G_r - G_s) q_r.k_s (s <= r), and T = (I + A)^-1 by forward substitution.
@@ -244,11 +268,22 @@ __global__ void __launch_bounds__(kThreads)
         float q[NJ][4], k[NJ][4], qq = 0.0f, kk = 0.0f;
         const T* row = qkv + static_cast<size_t>(t0 + r) * width;
 #pragma unroll
-        for (int j = 0; j < NJ; ++j)
+        for (int j = 0; j < NJ; ++j) {
+            constexpr bool wide = CONV && sizeof(T) == 2;
+            if constexpr (wide) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) q[j][e] = k[j][e] = 0.0f;
+                if (r < n) {
+                    conv_silu4(q[j], qkv, cv, width, t0 + r, kh * DK + dc * 4 + 32 * j);
+                    conv_silu4(k[j], qkv, cv, width, t0 + r, (k_heads + kh) * DK + dc * 4 + 32 * j);
+                }
+            }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int qc = kh * DK + dc * 4 + 32 * j + e, kc = (k_heads + kh) * DK + dc * 4 + 32 * j + e;
-                if (CONV) {
+                if (wide) {
+                    // read above
+                } else if (CONV) {
                     q[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, qc) : 0.0f;
                     k[j][e] = r < n ? conv_silu_at(qkv, cv, width, t0 + r, kc) : 0.0f;
                 } else {
@@ -258,6 +293,7 @@ __global__ void __launch_bounds__(kThreads)
                 qq += q[j][e] * q[j][e];
                 kk += k[j][e] * k[j][e];
             }
+        }
 #pragma unroll
         for (int o = 1; o < 8; o <<= 1) {
             qq += __shfl_xor_sync(0xffffffffu, qq, o);
@@ -955,6 +991,10 @@ int run_bf16(const __nv_bfloat16* x16, const float* ab, const float* a_log, cons
     float* prep = reinterpret_cast<float*>(base);
     __nv_bfloat16* qk16 = reinterpret_cast<__nv_bfloat16*>(base + prep_bytes);
     const int width = 2 * k_heads * DK + v_heads * v_dim;
+    // conv_silu4's loads.
+    if (width % 4 != 0 || reinterpret_cast<uintptr_t>(x16) % 8 != 0 || reinterpret_cast<uintptr_t>(cv.w) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(cv.state) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
     if (hv == 2)
         gdn_prepare_kh_kernel<DK, true, 2, __nv_bfloat16><<<dim3(k_heads, chunks), kThreads>>>(
             x16, ab, a_log, dt_bias, prep, qk16, tokens, k_heads, v_heads, v_dim, cv);

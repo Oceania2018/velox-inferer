@@ -318,6 +318,117 @@ int launch_tall(const float* x, int m, const __nv_bfloat16* w, int k, int rows, 
     return velox_launch_status();
 }
 
+// Short weights (65..288 rows) at wide prefill chunks in small blocks, several per SM: BM tokens x
+// BN rows x one 1024-value half of K, on activations rounded to bf16 by their own launch. The load
+// ring's latency, not the arithmetic, sets the time, so more blocks in flight finish sooner than
+// one block that holds every row. Every output's mma sequence and fold are bf16_tall_kernel's
+// (KS = 2): bit-identical.
+constexpr int kTileBK = 64;
+
+constexpr int kPackPer = 8;  // float4s per thread, 256 apart
+__global__ void __launch_bounds__(256) bf16_pack_kernel(const float4* __restrict__ x, uint2* __restrict__ out, int n) {
+    const int i0 = blockIdx.x * 256 * kPackPer + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < kPackPer; ++j) {
+        const int i = i0 + 256 * j;
+        if (i >= n) return;
+        const float4 v = x[i];
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
+        out[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+    }
+}
+
+// Byte offset of 16-byte chunk `c` in row `r` of a 128-byte-row stage: conflict-free ldmatrix.
+__device__ __forceinline__ int tile_at(int r, int byte) { return r * kTileBK * 2 + (byte ^ ((r & 7) << 4)); }
+
+template <int BM, int BN, int S, int WM, int WN>
+__global__ void __launch_bounds__(WM * WN * 32)
+    bf16_tile_kernel(const __nv_bfloat16* __restrict__ x, int m, const __nv_bfloat16* __restrict__ w, int rows,
+                     float* __restrict__ y) {
+    constexpr int THREADS = WM * WN * 32, K = 2048, HALF = 1024, MI = BM / 16 / WM, NT = BN / 8 / WN;
+    constexpr int CH = kTileBK / 8, STEPS = HALF / kTileBK;
+    __shared__ __align__(128) uint8_t sa[S][BM * kTileBK * 2];
+    __shared__ __align__(128) uint8_t sb[S][BN * kTileBK * 2];
+    const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, kb = blockIdx.z * HALF;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int wm = (warp % WM) * 16 * MI, wn = (warp / WM) * 8 * NT;
+    auto load = [&](int st, int k0) {
+#pragma unroll
+        for (int i = tid; i < BM * CH; i += THREADS) {
+            const int r = i / CH, c = i % CH;
+            const bool ok = m0 + r < m;
+            cp16_zfill(sa[st] + tile_at(r, c * 16), x + static_cast<long long>(ok ? m0 + r : 0) * K + k0 + c * 8, ok);
+        }
+#pragma unroll
+        for (int i = tid; i < BN * CH; i += THREADS) {
+            const int r = i / CH, c = i % CH;
+            const bool ok = n0 + r < rows;
+            cp16_zfill(sb[st] + tile_at(r, c * 16), w + static_cast<long long>(ok ? n0 + r : 0) * K + k0 + c * 8, ok);
+        }
+    };
+#pragma unroll
+    for (int st = 0; st < S - 1; ++st) {
+        load(st, kb + st * kTileBK);
+        cp_commit();
+    }
+    float acc[MI][NT][4] = {};
+#pragma unroll 1
+    for (int st = 0; st < STEPS; ++st) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2));
+        __syncthreads();
+        if (st + S - 1 < STEPS) load((st + S - 1) % S, kb + (st + S - 1) * kTileBK);
+        cp_commit();
+        const uint8_t *a = sa[st % S], *b = sb[st % S];
+#pragma unroll
+        for (int kk = 0; kk < kTileBK; kk += 16) {
+            uint32_t af[MI][4];
+#pragma unroll
+            for (int i = 0; i < MI; ++i)
+                ldsm_x4(af[i], a + tile_at(wm + i * 16 + (lane % 16), kk * 2 + (lane / 16) * 16));
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                uint32_t bf[4];
+                ldsm_x4(bf, b + tile_at(wn + j * 8 + (lane % 8) + (lane / 16) * 8, kk * 2 + ((lane / 8) % 2) * 16));
+#pragma unroll
+                for (int i = 0; i < MI; ++i) {
+                    mma_bf16(acc[i][j], af[i], bf[0], bf[1]);
+                    mma_bf16(acc[i][j + 1], af[i], bf[2], bf[3]);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    const int g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = m0 + wm + i * 16 + g + h * 8, c = n0 + wn + j * 8 + 2 * t;
+                if (r >= m) continue;
+                float* o = y + static_cast<long long>(r) * rows + c;
+                if (c < rows) atomicAdd(o, acc[i][j][2 * h]);
+                if (c + 1 < rows) atomicAdd(o + 1, acc[i][j][2 * h + 1]);
+            }
+}
+
+// VELOX_ERR_UNSUPPORTED when there is no memory for the rounded activations.
+template <int BM, int BN, int S, int WM, int WN>
+int launch_tile(const float* x, int m, const __nv_bfloat16* w, int rows, float* y) {
+    static VeloxScratch scratch;  // grow-only: recorded graphs may hold it
+    const int n = m * (2048 / 4);
+    auto* xb = static_cast<__nv_bfloat16*>(scratch.get(static_cast<size_t>(n) * 8));
+    if (xb == nullptr) return VELOX_ERR_UNSUPPORTED;
+    if (const cudaError_t e = cudaMemsetAsync(y, 0, static_cast<size_t>(m) * rows * sizeof(float)))
+        return static_cast<int>(e);
+    bf16_pack_kernel<<<(n + 256 * kPackPer - 1) / (256 * kPackPer), 256>>>(reinterpret_cast<const float4*>(x),
+                                                                          reinterpret_cast<uint2*>(xb), n);
+    bf16_tile_kernel<BM, BN, S, WM, WN><<<dim3((m + BM - 1) / BM, (rows + BN - 1) / BN, 2), WM * WN * 32>>>(xb, m, w,
+                                                                                                         rows, y);
+    return velox_launch_status();
+}
+
 }  // namespace
 
 // y[t * ldy + r] = bf16(x[t]) . W[row_begin + r] for bf16 weights of K values per row (k % 16 == 0,
@@ -332,6 +443,15 @@ VELOX_API int velox_5060_linear_bf16_mma(const float* x, int m, const uint16_t* 
     const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(w) + row_begin * k;
     if (m >= 3072 && rows > kBN && rows <= TallCfg<64, 9, 3, 2>::N && k <= (1 << 24) && ldy == rows) {
         const int ki = static_cast<int>(k);
+        // RTX 5090, 257 x 2048: m = 4096 75 -> 54 us, 3548 64 -> 46 us (VELOX_BF16_TILE=0: off).
+        static const bool tile = [] {
+            const char* e = getenv("VELOX_BF16_TILE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (tile && k == 2048) {
+            const int e = launch_tile<64, 96, 2, 4, 2>(x, m, wb, rows, y);
+            if (e != VELOX_ERR_UNSUPPORTED) return e;
+        }
         // Once the 64-token blocks (two K halves each) no longer fit one wave, 128-token blocks
         // that round the activations to bf16 once per stage (not per warp) run in one wave: same
         // values, same mma sequence (bit-identical). RTX 5090, 257 x 2048: m = 6576 123 -> 110 us,
