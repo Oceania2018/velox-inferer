@@ -59,8 +59,7 @@ memory is listed too; an empty cell has not been listed here. System One is desc
 [docs/systemone.md](docs/systemone.md).
 
 After `VELOX_SIDE_PARK_IDLE_S` seconds without a request (default 900; 0: never), a parked side
-model's weights move to system RAM and the chat model borrows the room. SAM 3.1 does not park:
-its weights stay on the device.
+model's weights move to system RAM and the chat model borrows the room, until its next request.
 
 ### SAM 3.1
 
