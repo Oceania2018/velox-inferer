@@ -27,6 +27,7 @@ use velox_core::format::WeightFormat;
 use velox_core::{Error, Result};
 use velox_weights::Artifact;
 
+use crate::parking::Parking;
 use crate::qwen3_5::{Loader, WDesc};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +163,7 @@ struct Ws<B: Backend> {
 pub struct Sam3<B: Backend> {
     pub cfg: Sam3Config,
     parents: Vec<B::Buffer>,
+    parking: Parking<B>,
     params: Vec<B::Buffer>,
     patch: WDesc,
     /// The position table tiled over the grid, in window-major token order.
@@ -446,6 +448,7 @@ impl<B: Backend> Sam3<B> {
         Ok(Sam3 {
             cfg,
             parents,
+            parking: Parking::new(),
             params,
             patch,
             pos,
@@ -465,6 +468,29 @@ impl<B: Backend> Sam3<B> {
             no_mem,
             bytes: bytes + tables,
         })
+    }
+
+    /// Whether the weight matrices wait in system RAM.
+    pub fn is_parked(&self) -> bool {
+        !self.parking.is_empty()
+    }
+
+    /// Device memory [`Self::unpark`] will take.
+    pub fn parked_bytes(&self) -> u64 {
+        self.parking.bytes()
+    }
+
+    /// Moves the weight matrices to pinned system RAM; returns the device bytes freed. The model
+    /// still runs, reading them over PCIe.
+    pub fn park(&mut self, b: &B) -> Result<u64> {
+        let freed = self.parking.park(b, &mut self.parents)?;
+        b.release_unused_memory()?;
+        Ok(freed)
+    }
+
+    /// Brings them back to device memory; returns the bytes allocated.
+    pub fn unpark(&mut self, b: &B) -> Result<u64> {
+        self.parking.unpark(b, &mut self.parents)
     }
 
     fn view(&self, d: &WDesc) -> WeightView<'_, B::Buffer> {
