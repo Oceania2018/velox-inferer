@@ -130,8 +130,22 @@ differently). So a question never resumes from state another request left: its p
 only the questions of one request share state. `VELOX_SCORE_REUSE=1` brings the old reuse back, for comparing.
 `scripts/check_systemone.py` checks a running server.
 
-The same question in another request (with other companion questions) is another computation, and so is another
-hardware branch: both can answer differently.
+Every card gives the same answers too. The tuned kernels of the hardware branches round differently, so scoring
+does not run on them: its prompts, images and windows run on the kernels every build shares
+(`Backend::on_shared_kernels`), in chunks of the same size whatever the card holds. Chat keeps the tuned ones.
+`VELOX_SCORE_KERNELS=tuned` puts scoring back on the card's own: faster, no longer the same across cards.
+`scripts/systemone_reference.json` holds the answers every card must give; the check compares them bit for bit.
+Nodes must agree on what changes the arithmetic: the weights, `--kv-format`, and a `--prefill-chunk` of at least
+1,024 (the shared chunk; every default is larger).
+
+Equal answers are not better ones. When a question leaves the model undecided, any change moves it: with exact
+arithmetic, one more space at the end of the instructions took an answer from 0.67 to 0.95. Word a question so that
+it is about something the text states. "Which order is the talk about now, at its last turns?" got 36 of 42 invented
+calls right and left 5 between 0.3 and 0.7; "What does the LAST caller line bring up? If it names a problem that no
+listed order covers, answer no_order, even when an order was discussed before it." got 41, and left none.
+
+The same question in another request (with other companion questions) is another computation and can answer
+differently. The small models (`judge: rerank`, the prefilter) still run on each card's own kernels.
 
 ## each_image prompt layout (extension)
 

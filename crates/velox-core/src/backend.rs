@@ -1790,6 +1790,9 @@ impl<'a, Buf> WeightView<'a, Buf> {
     }
 }
 
+/// Rows of the widest step [`Backend::on_shared_kernels`] serves (its MoE scratch is sized for them).
+pub const SHARED_KERNEL_ROWS: usize = 1024;
+
 pub trait Backend {
     type Buffer;
     /// Physical device memory that virtual buffers map (see [`Self::alloc_virtual`]).
@@ -2294,6 +2297,12 @@ pub trait Backend {
     /// leaves no holes among request buffers. Backends without a buffer cache just run it.
     fn in_weight_memory<T>(&self, load: impl FnOnce() -> T) -> T {
         load()
+    }
+    /// Runs `run` with this thread's ops on the kernels every build of velox shares instead of the
+    /// card's tuned ones: slower, but the results are the same bits on every card. At most
+    /// [`SHARED_KERNEL_ROWS`] rows per MoE op. Backends with one set of kernels just run it.
+    fn on_shared_kernels<T>(&self, run: impl FnOnce() -> T) -> T {
+        run()
     }
     /// Drops every recorded graph of this backend instance, so the next run of each step records
     /// again: for buffers a recorded step reads that have moved (a parked model back in device

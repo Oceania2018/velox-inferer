@@ -331,6 +331,50 @@ __device__ float weight_at(const WDesc& d, long long row, long long col) {
     }
 }
 
+// Whole pieces of a weight row at a time, for the tiled kernels: the same bits as weight_at, which decodes
+// one value per call (two loads and, for NVFP4, a division each).
+
+// NVFP4 codes c (sign | 2-bit exponent | mantissa) times scale over divisor: code * scale is exact, and
+// every magnitude is 1 or 1.5 times a power of two, so two divisions serve all 16 codes of a scale.
+struct NvScale {
+    float one, three_halves;
+};
+__device__ __forceinline__ NvScale nv_scale(float scale, float divisor) {
+    return {scale / divisor, 1.5f * scale / divisor};
+}
+__device__ __forceinline__ float nv_value(uint32_t c, const NvScale& s) {
+    const uint32_t e = (c >> 1) & 3u;
+    const float v = ((c & 1u) != 0u && e != 0u ? s.three_halves : s.one) * __uint_as_float((e + 126u) << 23);
+    return __uint_as_float(((c & 7u) != 0u ? __float_as_uint(v) : 0u) | ((c & 8u) << 28));
+}
+
+// Columns [col, col + 4) of a row into out[4]; col a multiple of 4, d.base 4-byte aligned.
+template <int F>
+__device__ __forceinline__ void weight_x4(const WDesc& d, long long row, long long col, float* out) {
+    if (F == VELOX_FMT_FP8_ROW_BF16) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(d.base + row * d.k + col);
+        const float scale = bf16_to_f32(reinterpret_cast<const uint16_t*>(d.base + align256(d.n * d.k))[row]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = e4m3fn_to_f32(static_cast<uint8_t>(w >> (8 * i))) * scale;
+    } else if (F == VELOX_FMT_NVFP4) {
+        const uint32_t w = *reinterpret_cast<const uint16_t*>(d.base + (row * d.k + col) / 2);
+        const long long plane = align256(d.n * d.k / 2);
+        const NvScale s = nv_scale(e4m3fn_to_f32(d.base[plane + nvfp4_scale_offset(row, col / 16, d.k)]),
+                                   *reinterpret_cast<const float*>(d.base + plane + d.n * d.k / 16));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = nv_value((w >> (4 * i)) & 15u, s);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = weight_at(d, row, col + i);
+    }
+}
+
+// The format weight_x4 has a path for, or -1 (weight_at).
+int weight_x4_format(const WDesc& d) {
+    const bool fits = d.k % 16 == 0 && reinterpret_cast<uintptr_t>(d.base) % 4 == 0;
+    return fits && (d.format == VELOX_FMT_FP8_ROW_BF16 || d.format == VELOX_FMT_NVFP4) ? d.format : -1;
+}
+
 // y[m, rows] = x[m, k] . W[row_begin + r, :]^T, one warp per output element.
 __global__ void linear_kernel(const float* __restrict__ x, WDesc w, long long row_begin, int rows, int m,
                               float* __restrict__ y) {
@@ -350,6 +394,7 @@ __global__ void linear_kernel(const float* __restrict__ x, WDesc w, long long ro
 // into shared memory per K step, so weights are read m/64 times instead of m times.
 constexpr int kTile = 64, kTileK = 16;
 
+template <int F>
 __global__ void __launch_bounds__(256)
 linear_tiled_kernel(const float* __restrict__ x, WDesc w, long long row_begin, int rows, int m, float* __restrict__ y,
                     long long k_split) {
@@ -357,30 +402,30 @@ linear_tiled_kernel(const float* __restrict__ x, WDesc w, long long row_begin, i
     const long long k_begin = blockIdx.z * k_split;
     const long long k_end = k_begin + k_split < w.k ? k_begin + k_split : w.k;
     y += static_cast<size_t>(blockIdx.z) * m * rows;
-    __shared__ float Xs[kTileK][kTile + 4];
-    __shared__ float Ws[kTileK][kTile + 4];
+    __shared__ __align__(16) float Xs[kTileK][kTile + 4];
+    __shared__ __align__(16) float Ws[kTileK][kTile + 4];
     const int t = threadIdx.x;
     const int m0 = blockIdx.y * kTile, n0 = blockIdx.x * kTile;
     const int lr = t / 4, lk = (t % 4) * 4;
     const int ty = t / 16, tx = t % 16;
     float acc[4][4] = {};
     for (long long k0 = k_begin; k0 < k_end; k0 += kTileK) {
+        float wv[4] = {};
+        // Weights of one format are read whole pieces at a time; k_split is a multiple of 16 there.
+        if (F >= 0 && n0 + lr < rows && k0 + lk < k_end) weight_x4<F>(w, row_begin + n0 + lr, k0 + lk, wv);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const long long kk = k0 + lk + i;
             const int xm = m0 + lr, wn = n0 + lr;
             Xs[lk + i][lr] = (xm < m && kk < k_end) ? x[static_cast<size_t>(xm) * w.k + kk] : 0.0f;
-            Ws[lk + i][lr] = (wn < rows && kk < k_end) ? weight_at(w, row_begin + wn, kk) : 0.0f;
+            Ws[lk + i][lr] = F >= 0 ? wv[i] : (wn < rows && kk < k_end) ? weight_at(w, row_begin + wn, kk) : 0.0f;
         }
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < kTileK; ++kk) {
-            float a[4], b[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a[i] = Xs[kk][ty * 4 + i];
-                b[i] = Ws[kk][tx * 4 + i];
-            }
+            const float4 av = *reinterpret_cast<const float4*>(&Xs[kk][ty * 4]);
+            const float4 bv = *reinterpret_cast<const float4*>(&Ws[kk][tx * 4]);
+            const float a[4] = {av.x, av.y, av.z, av.w}, b[4] = {bv.x, bv.y, bv.z, bv.w};
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -1992,12 +2037,21 @@ VELOX_API int velox_portable_linear(const float* x, const uint8_t* w, int format
         while (tiles * splits < 256 && k / (splits * 2) >= 256) splits *= 2;
         const long long k_split = (k + splits - 1) / splits;
         const dim3 grid((rows + kTile - 1) / kTile, (m + kTile - 1) / kTile, splits);
+        const int fast = k_split % 16 == 0 ? weight_x4_format(d) : -1;
+        const auto launch = [&](float* out) {
+            if (fast == VELOX_FMT_FP8_ROW_BF16)
+                linear_tiled_kernel<VELOX_FMT_FP8_ROW_BF16><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
+            else if (fast == VELOX_FMT_NVFP4)
+                linear_tiled_kernel<VELOX_FMT_NVFP4><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
+            else
+                linear_tiled_kernel<-1><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
+        };
         if (splits == 1) {
-            linear_tiled_kernel<<<grid, 256>>>(x, d, row_begin, rows, m, y, k_split);
+            launch(y);
         } else {
             float* part = linear_split_scratch(static_cast<size_t>(splits) * m * rows);
             if (part == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
-            linear_tiled_kernel<<<grid, 256>>>(x, d, row_begin, rows, m, part, k_split);
+            launch(part);
             const long long n = static_cast<long long>(m) * rows;
             sum_splits_kernel<<<velox_grid_1d(n, 256), 256>>>(part, splits, n, y);
         }
@@ -2819,9 +2873,10 @@ VELOX_API int velox_portable_add_bias_add_layer_norm(float* acc, float* x, const
 // ---- MoE experts (Backend::moe_experts) ----
 //
 // Pairs p = r * k + j (row r, its j-th expert) are grouped by expert with a counting sort, then each
-// expert runs tiled GEMMs over its gathered rows, so its weights are read once per 64 rows whether
-// they sit in a device slot or in mapped system RAM. Every pair writes its own scratch row and the
-// final sum runs over j in order, so results do not depend on the grouping order.
+// expert runs tiled GEMMs over its gathered rows: jobs of 16 pairs (few rows choose any one expert) for one
+// in a device slot, of 64 for one in mapped system RAM, whose weights cross PCIe once per job. Every pair
+// writes its own scratch row, each dot product runs over k in order, and the final sum runs over j in
+// order, so results depend neither on the grouping order nor on where an expert is.
 namespace {
 
 struct ExpertDesc {
@@ -2847,17 +2902,27 @@ __global__ void moe_count_kernel(const float* __restrict__ ids, int pairs, int e
     }
 }
 
-// Single thread: offsets[e] = sum of counts below e; cursors reset.
-__global__ void moe_scan_kernel(const int* __restrict__ counts, int* __restrict__ offsets, int* __restrict__ cursor,
-                                int experts) {
+// Pairs of a job: of an expert in a device slot, and of one in system RAM.
+constexpr int kMoeNear = 16, kMoeFar = 64;
+
+// Jobs a list must have room for: one part-filled per expert.
+__host__ __device__ __forceinline__ int moe_jobs(int experts, int pairs) { return experts + pairs / kMoeNear + 1; }
+
+// Single thread: offsets[e] = sum of counts below e; cursors reset. The jobs (expert, first of its pairs):
+// the near ones from the front of `jobs`, the far ones from its back, the rest -1.
+__global__ void moe_scan_kernel(const int* __restrict__ counts, const float* __restrict__ map, int* __restrict__ offsets,
+                                int* __restrict__ cursor, int2* __restrict__ jobs, int experts, int room) {
     if (threadIdx.x != 0) return;
-    int acc = 0;
+    int acc = 0, near = 0, far = room;
     for (int e = 0; e < experts; ++e) {
         offsets[e] = acc;
         cursor[e] = 0;
         acc += counts[e];
+        const bool here = static_cast<int>(__float_as_uint(map[e])) >= 0;
+        for (int p0 = 0; p0 < counts[e]; p0 += here ? kMoeNear : kMoeFar) jobs[here ? near++ : --far] = make_int2(e, p0);
     }
     offsets[experts] = acc;
+    for (int i = near; i < far; ++i) jobs[i].x = -1;
 }
 
 __global__ void moe_fill_kernel(const float* __restrict__ ids, int pairs, int experts, const int* __restrict__ offsets,
@@ -2868,124 +2933,93 @@ __global__ void moe_fill_kernel(const float* __restrict__ ids, int pairs, int ex
     }
 }
 
-// Gate and up of expert blockIdx.y for output rows [64 blockIdx.x, +64) over its pairs, 64 at a time:
-// h[p][i] = silu(gate_i . x[p / k]) * (up_i . x[p / k]).
-__global__ void __launch_bounds__(256)
-moe_up_kernel(const float* __restrict__ x, ExpertDesc d, const int* __restrict__ offsets,
-              const int* __restrict__ list, int k, float* __restrict__ h) {
-    const int e = blockIdx.y;
-    const int begin = offsets[e], count = offsets[e + 1] - begin;
-    if (count == 0) return;
+// One job (P pairs of an expert) for 64 output rows of its gate and up (MATS 2, input x of the pair's token:
+// out[p][i] = silu(gate_i . x) * (up_i . x)) or of its down (MATS 1, input the pair's own row of `in`).
+// F: the format of the matrices (weight_x4), or -1.
+template <int F, int MATS, int P>
+__global__ void __launch_bounds__(4 * P)
+moe_job_kernel(const float* __restrict__ in, ExpertDesc d, const int* __restrict__ offsets, const int* __restrict__ list,
+               const int2* __restrict__ jobs, int k, float* __restrict__ out) {
+    const long long rows = MATS == 2 ? d.width : d.hidden, cols = MATS == 2 ? d.hidden : d.width;
+    const int tiles = static_cast<int>((rows + kTile - 1) / kTile);
+    const int2 job = jobs[blockIdx.x / tiles];
+    const int e = job.x;
+    // A job of the other size (its expert is elsewhere) is the other launch's.
+    if (e < 0 || (static_cast<int>(__float_as_uint(d.map[e])) >= 0) != (P == kMoeNear)) return;
     const uint8_t* rec = expert_record(d, e);
-    const WDesc wg{rec + d.gate_off, d.gate_fmt, d.width, d.hidden};
-    const WDesc wu{rec + d.up_off, d.up_fmt, d.width, d.hidden};
-    __shared__ float Xs[kTileK][kTile + 4];
-    __shared__ float Gs[kTileK][kTile + 4];
-    __shared__ float Us[kTileK][kTile + 4];
-    const int t = threadIdx.x, n0 = blockIdx.x * kTile;
-    const int lr = t / 4, lk = (t % 4) * 4;
+    const WDesc w[2] = {{rec + (MATS == 2 ? d.gate_off : d.down_off), MATS == 2 ? d.gate_fmt : d.down_fmt, rows, cols},
+                        {rec + d.up_off, d.up_fmt, rows, cols}};
+    const int begin = offsets[e] + job.y, count = min(offsets[e + 1] - begin, P);
+    const int n0 = blockIdx.x % tiles * kTile, t = threadIdx.x;
+    __shared__ __align__(16) float Xs[kTileK][P + 4];
+    __shared__ __align__(16) float Ws[MATS][kTileK][kTile + 4];
+    // Staging: a thread takes 4 columns of a pair's input and 4 P / 64 pieces of 4 weights.
+    const int xr = t / 4, xk = (t % 4) * 4;
+    const int xp = xr < count ? list[begin + xr] : -1;
+    const float* xin = in + static_cast<size_t>(xp < 0 ? 0 : MATS == 2 ? xp / k : xp) * cols;
+    constexpr int kPieces = P == 64 ? 1 : 4;  // 64 rows x 4 pieces of 4 columns over 4 P threads
     const int ty = t / 16, tx = t % 16;
-    for (int p0 = 0; p0 < count; p0 += kTile) {
-        float ag[4][4] = {}, au[4][4] = {};
-        const int xp = p0 + lr < count ? list[begin + p0 + lr] : -1;
-        for (long long k0 = 0; k0 < d.hidden; k0 += kTileK) {
+    float acc[MATS][4][4] = {};
+    for (long long k0 = 0; k0 < cols; k0 += kTileK) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const long long kk = k0 + lk + i;
-                const int wn = n0 + lr;
-                const bool kin = kk < d.hidden;
-                Xs[lk + i][lr] = (xp >= 0 && kin) ? x[static_cast<size_t>(xp / k) * d.hidden + kk] : 0.0f;
-                Gs[lk + i][lr] = (wn < d.width && kin) ? weight_at(wg, wn, kk) : 0.0f;
-                Us[lk + i][lr] = (wn < d.width && kin) ? weight_at(wu, wn, kk) : 0.0f;
-            }
-            __syncthreads();
+        for (int i = 0; i < 4; ++i) {
+            const long long kk = k0 + xk + i;
+            Xs[xk + i][xr] = xp >= 0 && kk < cols ? xin[kk] : 0.0f;
+        }
 #pragma unroll
-            for (int kk = 0; kk < kTileK; ++kk) {
-                float a[4], g[4], u[4];
+        for (int q = 0; q < kPieces; ++q) {
+            const int piece = t + q * 4 * P, wr = piece / 4, wk = (piece % 4) * 4;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    a[i] = Xs[kk][ty * 4 + i];
-                    g[i] = Gs[kk][tx * 4 + i];
-                    u[i] = Us[kk][tx * 4 + i];
+            for (int a = 0; a < MATS; ++a) {
+                float v[4] = {};
+                if (n0 + wr < rows) {
+                    if (F >= 0) {
+                        weight_x4<F>(w[a], n0 + wr, k0 + wk, v);
+                    } else {
+                        for (int i = 0; i < 4; ++i) v[i] = k0 + wk + i < cols ? weight_at(w[a], n0 + wr, k0 + wk + i) : 0.0f;
+                    }
                 }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) Ws[a][wk + i][wr] = v[i];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileK; ++kk) {
+            const float4 xv = *reinterpret_cast<const float4*>(&Xs[kk][ty * 4]);
+            const float x4[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+            for (int a = 0; a < MATS; ++a) {
+                const float4 wv = *reinterpret_cast<const float4*>(&Ws[a][kk][tx * 4]);
+                const float w4[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        ag[i][j] += a[i] * g[j];
-                        au[i][j] += a[i] * u[j];
-                    }
+                    for (int j = 0; j < 4; ++j) acc[a][i][j] += x4[i] * w4[j];
             }
-            __syncthreads();
         }
+        __syncthreads();
+    }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (p0 + ty * 4 + i >= count) continue;
-            const int p = list[begin + p0 + ty * 4 + i];
+    for (int i = 0; i < 4; ++i) {
+        if (ty * 4 + i >= count) continue;
+        float* row = out + static_cast<size_t>(list[begin + ty * 4 + i]) * rows;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = n0 + tx * 4 + j;
-                if (c < d.width) {
-                    const float g = ag[i][j];
-                    h[static_cast<size_t>(p) * d.width + c] = g / (1.0f + expf(-g)) * au[i][j];
-                }
-            }
+        for (int j = 0; j < 4; ++j) {
+            const int c = n0 + tx * 4 + j;
+            if (c >= rows) continue;
+            const float g = acc[0][i][j];
+            row[c] = MATS == 2 ? g / (1.0f + expf(-g)) * acc[MATS - 1][i][j] : g;
         }
     }
 }
 
-// Down of expert blockIdx.y for output columns [64 blockIdx.x, +64): o[p][c] = down_c . h[p].
-__global__ void __launch_bounds__(256)
-moe_down_kernel(const float* __restrict__ h, ExpertDesc d, const int* __restrict__ offsets,
-                const int* __restrict__ list, float* __restrict__ o) {
-    const int e = blockIdx.y;
-    const int begin = offsets[e], count = offsets[e + 1] - begin;
-    if (count == 0) return;
-    const WDesc wd{expert_record(d, e) + d.down_off, d.down_fmt, d.hidden, d.width};
-    __shared__ float Xs[kTileK][kTile + 4];
-    __shared__ float Ws[kTileK][kTile + 4];
-    const int t = threadIdx.x, n0 = blockIdx.x * kTile;
-    const int lr = t / 4, lk = (t % 4) * 4;
-    const int ty = t / 16, tx = t % 16;
-    for (int p0 = 0; p0 < count; p0 += kTile) {
-        float acc[4][4] = {};
-        const int xp = p0 + lr < count ? list[begin + p0 + lr] : -1;
-        for (long long k0 = 0; k0 < d.width; k0 += kTileK) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const long long kk = k0 + lk + i;
-                const int wn = n0 + lr;
-                const bool kin = kk < d.width;
-                Xs[lk + i][lr] = (xp >= 0 && kin) ? h[static_cast<size_t>(xp) * d.width + kk] : 0.0f;
-                Ws[lk + i][lr] = (wn < d.hidden && kin) ? weight_at(wd, wn, kk) : 0.0f;
-            }
-            __syncthreads();
-#pragma unroll
-            for (int kk = 0; kk < kTileK; ++kk) {
-                float a[4], b[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    a[i] = Xs[kk][ty * 4 + i];
-                    b[i] = Ws[kk][tx * 4 + i];
-                }
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (p0 + ty * 4 + i >= count) continue;
-            const int p = list[begin + p0 + ty * 4 + i];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = n0 + tx * 4 + j;
-                if (c < d.hidden) o[static_cast<size_t>(p) * d.hidden + c] = acc[i][j];
-            }
-        }
-    }
+template <int F, int MATS>
+void launch_moe_jobs(const float* in, const ExpertDesc& d, const int* offsets, const int* list, const int2* jobs,
+                     int room, int k, float* out) {
+    const int blocks = ((MATS == 2 ? d.width : d.hidden) + kTile - 1) / kTile * room;
+    moe_job_kernel<F, MATS, kMoeNear><<<blocks, 4 * kMoeNear>>>(in, d, offsets, list, jobs, k, out);
+    moe_job_kernel<F, MATS, kMoeFar><<<blocks, 4 * kMoeFar>>>(in, d, offsets, list, jobs, k, out);
 }
 
 __global__ void moe_combine_kernel(const float* __restrict__ o, const float* __restrict__ w, int rows, int k,
@@ -3004,7 +3038,8 @@ __global__ void moe_combine_kernel(const float* __restrict__ o, const float* __r
 
 // f32 slots of scratch velox_portable_moe_experts needs.
 VELOX_API long long velox_portable_moe_scratch(int experts, int pairs, int width, int hidden) {
-    return 3LL * experts + 1 + pairs + static_cast<long long>(pairs) * (width + hidden);
+    // counts, offsets, cursors, the pair list, the jobs (8-byte aligned), then h and o.
+    return 3LL * experts + 1 + pairs + 1 + 2LL * moe_jobs(experts, pairs) + static_cast<long long>(pairs) * (width + hidden);
 }
 
 VELOX_API int velox_portable_moe_experts(const float* x, const float* ids, const float* w, const uint8_t* records,
@@ -3018,16 +3053,28 @@ VELOX_API int velox_portable_moe_experts(const float* x, const float* ids, const
     int* offsets = counts + experts;
     int* cursor = offsets + experts + 1;
     int* list = cursor + experts;
-    float* h = scratch + 3LL * experts + 1 + pairs;
+    const int room = moe_jobs(experts, pairs);
+    int2* jobs = reinterpret_cast<int2*>((reinterpret_cast<uintptr_t>(list + pairs) + 7) / 8 * 8);
+    float* h = scratch + 3LL * experts + 1 + pairs + 1 + 2LL * room;
     float* o = h + static_cast<size_t>(pairs) * width;
     if (cudaError_t e = cudaMemsetAsync(counts, 0, sizeof(int) * experts, 0)) return static_cast<int>(e);
     moe_count_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, counts);
-    moe_scan_kernel<<<1, 32>>>(counts, offsets, cursor, experts);
+    moe_scan_kernel<<<1, 32>>>(counts, map, offsets, cursor, jobs, experts, room);
     moe_fill_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, offsets, cursor, list);
     const ExpertDesc d{records, slots,  map,     record_bytes, slot_bytes, gate_fmt, up_fmt,
                        down_fmt, gate_off, up_off, down_off, width,      hidden};
-    moe_up_kernel<<<dim3((width + kTile - 1) / kTile, experts), 256>>>(x, d, offsets, list, k, h);
-    moe_down_kernel<<<dim3((hidden + kTile - 1) / kTile, experts), 256>>>(h, d, offsets, list, o);
+    const auto nv = [&](int fmt, long long off, long long cols) {
+        return weight_x4_format(WDesc{records + off, fmt, 1, cols}) == VELOX_FMT_NVFP4 &&
+               weight_x4_format(WDesc{slots + off, fmt, 1, cols}) == VELOX_FMT_NVFP4 && record_bytes % 4 == 0 && slot_bytes % 4 == 0;
+    };
+    if (nv(gate_fmt, gate_off, hidden) && nv(up_fmt, up_off, hidden))
+        launch_moe_jobs<VELOX_FMT_NVFP4, 2>(x, d, offsets, list, jobs, room, k, h);
+    else
+        launch_moe_jobs<-1, 2>(x, d, offsets, list, jobs, room, k, h);
+    if (nv(down_fmt, down_off, width))
+        launch_moe_jobs<VELOX_FMT_NVFP4, 1>(h, d, offsets, list, jobs, room, k, o);
+    else
+        launch_moe_jobs<-1, 1>(h, d, offsets, list, jobs, room, k, o);
     moe_combine_kernel<<<velox_grid_1d(static_cast<long long>(rows) * hidden, 256), 256>>>(o, w, rows, k, hidden, y);
     return velox_launch_status();
 }
