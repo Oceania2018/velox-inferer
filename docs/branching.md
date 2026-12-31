@@ -82,7 +82,11 @@ No branch adds dependencies, so `Cargo.lock` is identical across branches too.
    `native_ops`, then:
    - `velox selftest` passes (correctness against the oracle);
    - `velox bench` and the replay gate show no regression against the previous branch head
-     ([performance.md](performance.md)).
+     ([performance.md](performance.md));
+   - `python3 scripts/check_systemone.py` against a server of the branch passes: System One answers do not
+     depend on when or beside what they are asked. Required before every release and after any change to a
+     kernel, the prefix cache, the expert cache or batching. It needs the card and the model, so CI cannot
+     run it.
 
 A trait method without a default would break every branch at once; only do that for a deliberate
 contract change, and then update every branch in the same release.
