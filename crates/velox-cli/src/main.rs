@@ -547,20 +547,24 @@ fn selftest(a: &Args) -> Result<ExitCode> {
     let sel = select::backend(a)?;
     println!("backend {}", sel.with(|b| b.describe()));
     let suite = a.get("suite").unwrap_or("all");
+    let shared = suite == "shared-ops";
     let (qwen4_ops, image) = match suite {
-        "all" => (false, false),
+        "all" | "shared-ops" => (false, false),
         "qwen4-ops" => (true, false),
         "image" => (false, true),
         other => {
             return Err(velox_core::Error::Config(format!(
-                "unknown --suite {other} (all, qwen4-ops, image)"
+                "unknown --suite {other} (all, qwen4-ops, shared-ops, image)"
             )))
         }
     };
     let results = match &sel {
+        Selected::Cpu(b) if shared => velox_conformance::run_shared_ops(b)?,
         Selected::Cpu(b) if image => velox_conformance::run_image_ops(b)?,
         Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         Selected::Cpu(b) => velox_conformance::run(b)?,
+        #[cfg(feature = "cuda")]
+        Selected::Cuda(b) if shared => velox_conformance::run_shared_ops(b)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) if image => velox_conformance::run_image_ops(b)?,
         #[cfg(feature = "cuda")]

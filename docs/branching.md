@@ -80,11 +80,14 @@ No branch adds dependencies, so `Cargo.lock` is identical across branches too.
    "portable fallback".
 3. **Fill in the implementation**: override the method in the branch's kernel set, add the op to
    `native_ops`, then:
-   - `velox selftest` passes (correctness against the oracle);
+   - `velox selftest` passes (correctness against the oracle), and so does `velox selftest --suite shared-ops` (the
+     kernels System One scoring runs on: the same bits on every card);
    - `velox bench` and the replay gate show no regression against the previous branch head
      ([performance.md](performance.md));
    - `python3 scripts/check_systemone.py` against a server of the branch passes: System One answers do not
-     depend on when or beside what they are asked. Required before every release and after any change to a
+     depend on when or beside what they are asked, and are bit for bit those of
+     `scripts/systemone_reference.json`, the same on every card. Required on **every hardware branch**, on its
+     own card, before every release and after any change to the shared kernels (`crates/velox-cuda/kernels`), a
      kernel, the prefix cache, the expert cache or batching. It needs the card and the model, so CI cannot
      run it.
 
