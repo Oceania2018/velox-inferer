@@ -7,6 +7,7 @@
 // the previous pick), else by a bitonic sort in shared memory; both give the same top k.
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <mutex>
@@ -153,6 +154,82 @@ __global__ void __launch_bounds__(1024) top_k_merge(const float* __restrict__ ca
     block_top_k<1024, kMergePer>(sv, si, n, k, out_v + static_cast<long long>(row) * k, out_i + static_cast<long long>(row) * k);
 }
 
+// The top k through a threshold, without sorting the slices: the k-th largest of the maxima of
+// disjoint groups is at most the row's k-th largest value (k groups hold a value that large), so
+// the row's top k are among the values at or above it, usually a few hundred. Exact; a row where
+// more than kPassCap values pass (flat logits) is reported and the caller sorts the slices.
+constexpr int kGroupMax = 256;                      // values per group
+constexpr int kSliceGroups = kSlice / kGroupMax;
+constexpr int kPassCap = 1024;                      // values a row may pass on; also its most groups
+
+__global__ void __launch_bounds__(256) top_k_group_max(const float* __restrict__ x, long long row_len, int limit,
+                                                       float* __restrict__ gmax) {
+    const int row = blockIdx.y, slice = blockIdx.x, lo = slice * kSlice, n = min(kSlice, limit - lo);
+    const float* xr = x + row * row_len + lo;
+    constexpr int PER = kSliceGroups / 8, VALS = kGroupMax / 32;  // groups per warp, values per lane of one
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float m[PER];
+#pragma unroll
+    for (int g = 0; g < PER; ++g) {
+        m[g] = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < VALS; ++i) {
+            const int j = (warp * PER + g) * kGroupMax + i * 32 + lane;
+            if (j < n) m[g] = fmaxf(m[g], rank_key(xr[j]));
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < PER; ++g) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m[g] = fmaxf(m[g], __shfl_xor_sync(0xffffffffu, m[g], o));
+        if (lane == 0)
+            gmax[(static_cast<long long>(row) * gridDim.x + slice) * kSliceGroups + warp * PER + g] = m[g];
+    }
+}
+
+// thr[row] = the k-th largest group maximum; clears the row's count.
+__global__ void __launch_bounds__(1024) top_k_threshold(const float* __restrict__ gmax, int n, int k,
+                                                        float* __restrict__ thr, int* __restrict__ count) {
+    __shared__ float sv[kPassCap];
+    __shared__ int si[kPassCap];
+    const int row = blockIdx.x;
+    for (int j = threadIdx.x; j < n; j += 1024) sv[j] = gmax[static_cast<long long>(row) * n + j], si[j] = j;
+    __syncthreads();
+    block_top_k<1024, 1>(sv, si, n, 0, nullptr, nullptr);  // sorts sv; copies nothing out
+    if (threadIdx.x == 0) thr[row] = sv[k - 1], count[row] = 0;
+}
+
+__global__ void __launch_bounds__(256) top_k_filter(const float* __restrict__ x, long long row_len, int limit,
+                                                    const float* __restrict__ thr, int* __restrict__ count,
+                                                    float* __restrict__ cand_v, int* __restrict__ cand_i) {
+    const int row = blockIdx.y, lo = blockIdx.x * kSlice, n = min(kSlice, limit - lo), lane = threadIdx.x % 32;
+    const float* xr = x + row * row_len + lo;
+    const float t = thr[row];
+#pragma unroll
+    for (int p = 0; p < kSlicePer; ++p) {
+        const int j = p * 256 + threadIdx.x;
+        const float v = j < n ? rank_key(xr[j]) : -INFINITY;
+        const unsigned pass = __ballot_sync(0xffffffffu, j < n && v >= t);
+        if (pass == 0) continue;
+        int at = lane == 0 ? atomicAdd(count + row, __popc(pass)) : 0;
+        at = __shfl_sync(0xffffffffu, at, 0) + __popc(pass & ((1u << lane) - 1));
+        if (((pass >> lane) & 1) && at < kPassCap)
+            cand_v[static_cast<long long>(row) * kPassCap + at] = v, cand_i[static_cast<long long>(row) * kPassCap + at] = lo + j;
+    }
+}
+
+__global__ void __launch_bounds__(1024) top_k_passed(const float* __restrict__ cand_v, const int* __restrict__ cand_i,
+                                                     const int* __restrict__ count, int k, float* __restrict__ out_v,
+                                                     int* __restrict__ out_i) {
+    __shared__ float sv[kPassCap];
+    __shared__ int si[kPassCap];
+    const long long row = blockIdx.x;
+    const int n = min(count[row], kPassCap);
+    for (int j = threadIdx.x; j < n; j += 1024) sv[j] = cand_v[row * kPassCap + j], si[j] = cand_i[row * kPassCap + j];
+    __syncthreads();
+    block_top_k<1024, 1>(sv, si, n, k, out_v + row * k, out_i + row * k);
+}
+
 // k = 1 (greedy argmax, e.g. speculative verify): a reduction instead of sorting each slice.
 // Same order as `before`: value desc, then index asc; NaN ranks lowest; index -1 is padding.
 
@@ -228,7 +305,104 @@ struct HostStage {
 };
 HostStage g_topk_host;
 
+// Whether top_k_by_threshold serves this selection: enough groups that the k-th maximum is a cut.
+bool top_k_threshold_fits(int limit, int k) {
+    static const bool on = [] {
+        const char* v = getenv("VELOX_TOPK_THRESHOLD");
+        return v == nullptr || v[0] != '0';
+    }();
+    const int slices = (limit + kSlice - 1) / kSlice;
+    return on && k > 1 && slices * k <= kMergeCap && slices * kSliceGroups <= kPassCap && limit / kGroupMax >= 2 * k;
+}
+
+// Queues the selection and the copy of its results to `stage`: values, indices, then per row how
+// many values passed the threshold (more than kPassCap: that row's results are not valid).
+int top_k_by_threshold(const float* x, int rows, long long row_len, int limit, int k, Scratch& scratch,
+                       HostStage& host, uint8_t** staged) {
+    const int slices = (limit + kSlice - 1) / kSlice, groups = slices * kSliceGroups;
+    const size_t nr = static_cast<size_t>(rows), outn = nr * k, pass = nr * kPassCap;
+    uint8_t* p = scratch.get((pass + outn) * 8 + nr * 8 + nr * groups * 4);
+    uint8_t* stage = host.get(outn * 8 + nr * 4);
+    if (!p || !stage) return static_cast<int>(cudaErrorMemoryAllocation);
+    float* pass_v = reinterpret_cast<float*>(p);
+    int* pass_i = reinterpret_cast<int*>(p + pass * 4);
+    uint8_t* out = p + pass * 8;  // values, indices, counts: one copy brings them all
+    int* count = reinterpret_cast<int*>(out + outn * 8);
+    float* thr = reinterpret_cast<float*>(count + nr);
+    float* gmax = thr + nr;
+    top_k_group_max<<<dim3(slices, rows), 256>>>(x, row_len, limit, gmax);
+    top_k_threshold<<<rows, 1024>>>(gmax, groups, k, thr, count);
+    top_k_filter<<<dim3(slices, rows), 256>>>(x, row_len, limit, thr, count, pass_v, pass_i);
+    top_k_passed<<<rows, 1024>>>(pass_v, pass_i, count, k, reinterpret_cast<float*>(out),
+                                 reinterpret_cast<int*>(out + outn * 4));
+    if (const int e = velox_launch_status()) return e;
+    *staged = stage;
+    return static_cast<int>(cudaMemcpyAsync(stage, out, outn * 8 + nr * 4, cudaMemcpyDeviceToHost, 0));
+}
+
+// The staged results of top_k_by_threshold, once its copy has finished; false: a row overflowed.
+bool top_k_staged(const uint8_t* stage, size_t rows, int k, int* host_idx, float* host_val) {
+    const size_t outn = rows * k;
+    const int* n = reinterpret_cast<const int*>(stage + outn * 8);
+    for (size_t r = 0; r < rows; ++r)
+        if (n[r] > kPassCap) return false;
+    memcpy(host_val, stage, outn * 4);
+    memcpy(host_idx, stage + outn * 4, outn * 4);
+    return true;
+}
+
+// A selection queued by velox_portable_top_k_queue, with memory of its own.
+struct QueuedTopK {
+    std::mutex mu;
+    Scratch scratch;
+    HostStage host;
+    cudaEvent_t done = nullptr;
+    uint8_t* stage = nullptr;
+    size_t rows = 0;
+    int k = 0;
+};
+constexpr int kQueuedTopK = 2;
+QueuedTopK g_topk_queued[kQueuedTopK];
+
 }  // namespace
+
+// velox_portable_top_k without waiting for the results: velox_portable_top_k_wait(slot) reads
+// them. A slot holds the last selection queued on it. VELOX_ERR_UNSUPPORTED (nothing queued) for
+// shapes the threshold selection does not take.
+VELOX_API int velox_portable_top_k_queue(const float* x, int rows, long long row_len, int limit, int k, int slot) {
+    if (slot < 0 || slot >= kQueuedTopK || rows <= 0 || rows > 65535 || !top_k_threshold_fits(limit, k))
+        return VELOX_ERR_UNSUPPORTED;
+    QueuedTopK& q = g_topk_queued[slot];
+    std::lock_guard<std::mutex> lock(q.mu);
+    if (q.done == nullptr)
+        if (cudaError_t e = cudaEventCreateWithFlags(&q.done, cudaEventDisableTiming)) return static_cast<int>(e);
+    // A selection never read may still be running in the memory a larger one would replace.
+    if (q.stage != nullptr)
+        if (cudaError_t e = cudaEventSynchronize(q.done)) return static_cast<int>(e);
+    q.stage = nullptr;
+    uint8_t* stage = nullptr;
+    if (const int e = top_k_by_threshold(x, rows, row_len, limit, k, q.scratch, q.host, &stage)) return e;
+    if (cudaError_t e = cudaEventRecord(q.done, cudaStreamPerThread)) return static_cast<int>(e);
+    q.stage = stage;
+    q.rows = static_cast<size_t>(rows);
+    q.k = k;
+    // WDDM (Windows, WSL) batches submissions until something flushes them.
+    const cudaError_t s = cudaStreamQuery(cudaStreamPerThread);
+    return s == cudaErrorNotReady ? 0 : static_cast<int>(s);
+}
+
+// Waits for slot `slot`'s selection (not for work queued after it) and reads it.
+// VELOX_ERR_UNSUPPORTED: none of this shape is queued, or a row overflowed.
+VELOX_API int velox_portable_top_k_wait(int slot, int rows, int k, int* host_idx, float* host_val) {
+    if (slot < 0 || slot >= kQueuedTopK) return VELOX_ERR_UNSUPPORTED;
+    QueuedTopK& q = g_topk_queued[slot];
+    std::lock_guard<std::mutex> lock(q.mu);
+    if (q.stage == nullptr || q.rows != static_cast<size_t>(rows) || q.k != k) return VELOX_ERR_UNSUPPORTED;
+    if (cudaError_t e = cudaEventSynchronize(q.done)) return static_cast<int>(e);
+    const uint8_t* stage = q.stage;
+    q.stage = nullptr;
+    return top_k_staged(stage, q.rows, k, host_idx, host_val) ? 0 : VELOX_ERR_UNSUPPORTED;
+}
 
 // Writes rows * k (index, value) pairs to host arrays; index -1 marks a missing value. Returns
 // VELOX_ERR_UNSUPPORTED when the candidates of one row do not fit the merge block.
@@ -237,7 +411,14 @@ VELOX_API int velox_portable_top_k(const float* x, int rows, long long row_len, 
     const int slices = (limit + kSlice - 1) / kSlice;
     if (slices * k > kMergeCap || rows <= 0 || rows > 65535) return VELOX_ERR_UNSUPPORTED;
     std::lock_guard<std::mutex> lock(g_topk.mu);
-    const size_t cand = static_cast<size_t>(rows) * slices * k, outn = static_cast<size_t>(rows) * k;
+    const size_t outn = static_cast<size_t>(rows) * k;
+    if (top_k_threshold_fits(limit, k)) {
+        uint8_t* stage = nullptr;
+        if (const int e = top_k_by_threshold(x, rows, row_len, limit, k, g_topk, g_topk_host, &stage)) return e;
+        if (cudaError_t e = cudaStreamSynchronize(0)) return static_cast<int>(e);
+        if (top_k_staged(stage, rows, k, host_idx, host_val)) return 0;
+    }
+    const size_t cand = static_cast<size_t>(rows) * slices * k;
     uint8_t* base = g_topk.get((cand + outn) * 8);
     if (!base) return static_cast<int>(cudaErrorMemoryAllocation);
     float* cand_v = reinterpret_cast<float*>(base);

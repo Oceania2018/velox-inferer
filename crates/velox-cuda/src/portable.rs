@@ -8,7 +8,7 @@ use velox_core::backend::ProbePoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
-    Activation, AttnShape, BlockAttnShape, Conv2dShape, ConvShape, Copy2dShape, DeformShape,
+    Activation, AttnShape, BlockAttnShape, BlockWindow, Conv2dShape, ConvShape, Copy2dShape, DeformShape,
     DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape, GdnReplayLayer,
     GdnShape, GeluKind, HcCombineShape, HcPreShape, Im2colShape, KvGatherShape, KvStoreShape,
     MoeRouteShape, NormKind, NormRopePart, NormRopeShape, PleEmbedShape, PrevGateShape,
@@ -1926,6 +1926,60 @@ extern "C" {
         host_idx: *mut i32,
         host_val: *mut f32,
     ) -> i32;
+    fn velox_portable_top_k_queue(x: *const f32, rows: i32, row_len: i64, limit: i32, k: i32, slot: i32) -> i32;
+    fn velox_portable_top_k_wait(slot: i32, rows: i32, k: i32, host_idx: *mut i32, host_val: *mut f32) -> i32;
+}
+
+/// [`velox_core::Backend::top_k_queue`].
+pub fn top_k_queue(x: &CudaBuffer, rows: usize, row_len: usize, limit: usize, k: usize, slot: usize) -> Result<bool> {
+    check::top_k(x.len(), rows, row_len, limit, k)?;
+    // SAFETY: x holds rows * row_len values (checked).
+    let code = unsafe {
+        velox_portable_top_k_queue(
+            x.as_ptr(),
+            to_i32("rows", rows)?,
+            row_len as i64,
+            to_i32("limit", limit)?,
+            to_i32("k", k.min(limit))?,
+            to_i32("slot", slot)?,
+        )
+    };
+    match status(code, "portable top_k queue") {
+        Err(velox_core::Error::Unsupported(_)) => Ok(false),
+        r => r.map(|()| true),
+    }
+}
+
+/// [`velox_core::Backend::top_k_wait`].
+pub fn top_k_wait(rows: usize, limit: usize, k: usize, slot: usize) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+    let k = k.min(limit);
+    let mut idx = vec![0i32; rows * k];
+    let mut val = vec![0f32; rows * k];
+    // SAFETY: the host arrays hold rows * k entries.
+    let code = unsafe {
+        velox_portable_top_k_wait(
+            to_i32("slot", slot)?,
+            to_i32("rows", rows)?,
+            to_i32("k", k)?,
+            idx.as_mut_ptr(),
+            val.as_mut_ptr(),
+        )
+    };
+    match status(code, "portable top_k wait") {
+        Err(velox_core::Error::Unsupported(_)) => Ok(None),
+        r => r.map(|()| Some(top_k_pairs(&idx, &val, rows, k))),
+    }
+}
+
+fn top_k_pairs(idx: &[i32], val: &[f32], rows: usize, k: usize) -> Vec<Vec<(u32, f32)>> {
+    (0..rows)
+        .map(|r| {
+            (r * k..(r + 1) * k)
+                .filter(|&j| idx[j] >= 0)
+                .map(|j| (idx[j] as u32, val[j]))
+                .collect()
+        })
+        .collect()
 }
 
 pub fn top_k(
@@ -1973,14 +2027,7 @@ pub fn top_k(
             .collect());
     }
     status(code, "portable top_k")?;
-    Ok((0..rows)
-        .map(|r| {
-            (0..k)
-                .filter(|&j| idx[r * k + j] >= 0)
-                .map(|j| (idx[r * k + j] as u32, val[r * k + j]))
-                .collect()
-        })
-        .collect())
+    Ok(top_k_pairs(&idx, &val, rows, k))
 }
 
 extern "C" {
@@ -2158,6 +2205,21 @@ extern "C" {
         window: i32,
         ring: i32,
         causal: i32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_portable_attention_block_sessions(
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        window: i32,
+        ring: i32,
+        causal: i32,
+        sequences: i32,
         params: *const i64,
     ) -> i32;
     fn velox_portable_prev_gate(
@@ -2433,6 +2495,71 @@ pub fn attention_block(
             )
         },
         "portable attention_block",
+    )
+}
+
+/// The shapes `velox_portable_attention_block_sessions` takes.
+pub fn serves_attention_block_sessions(s: &BlockAttnShape) -> bool {
+    (1..=16).contains(&s.tokens)
+        && s.head_dim <= 256
+        && s.head_dim.is_multiple_of(32)
+        && s.kv_heads > 0
+        && s.heads.is_multiple_of(s.kv_heads)
+        && s.heads / s.kv_heads > 1
+}
+
+pub fn attention_block_sessions(
+    q: &CudaBuffer,
+    windows: &[BlockWindow<'_, CudaBuffer>],
+    k_blk: &CudaBuffer,
+    v_blk: &CudaBuffer,
+    out: &mut CudaBuffer,
+    s: BlockAttnShape,
+) -> Result<()> {
+    let n = windows.len();
+    if n == 0 || n * s.tokens > 65535 || !serves_attention_block_sessions(&s) {
+        return Err(Error::Unsupported(format!("attention_block_sessions: {n} blocks of {s:?}")));
+    }
+    let mut table = Vec::with_capacity(4 * n);
+    for w in windows {
+        // Each block's rows are an n-th of the shared buffers.
+        check::attention_block(
+            q.len() / n,
+            w.k_ctx.len(),
+            w.v_ctx.len(),
+            k_blk.len() / n,
+            v_blk.len() / n,
+            out.len() / n,
+            &BlockAttnShape { pos0: w.pos0, ctx_lo: w.ctx_lo, ..s },
+        )?;
+        table.extend([w.pos0 as i64, w.ctx_lo as i64, w.k_ctx.as_ptr() as i64, w.v_ctx.as_ptr() as i64]);
+    }
+    // Staged outside graphs too: the kernel reads every sequence's context from the table.
+    let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let params = stage(&bytes)?.cast::<i64>();
+    if graph_mode() == GraphMode::Replay {
+        return Ok(());
+    }
+    // SAFETY: extents validated above; params holds four values per block.
+    status(
+        unsafe {
+            velox_portable_attention_block_sessions(
+                q.as_ptr(),
+                k_blk.as_ptr(),
+                v_blk.as_ptr(),
+                out.as_mut_ptr(),
+                to_i32("tokens", s.tokens)?,
+                to_i32("heads", s.heads)?,
+                to_i32("kv_heads", s.kv_heads)?,
+                to_i32("head_dim", s.head_dim)?,
+                to_i32("window", s.window)?,
+                to_i32("ring", s.ring)?,
+                i32::from(s.causal),
+                to_i32("sequences", n)?,
+                params,
+            )
+        },
+        "portable attention_block_sessions",
     )
 }
 

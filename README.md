@@ -90,9 +90,9 @@ POST /segment_measure
 ## Performance
 
 Measured on an RTX 5090 32 GB with the `rtx-5090-32g` branch. Other cards have their own kernels
-and have not been measured with 0.3.4.
+and have not been measured with 0.3.5.
 
-### Qwen4-35B-A3B (0.3.4, 2026-12-29)
+### Qwen4-35B-A3B (0.3.5, 2026-12-30)
 
 NVFP4 weights with DFlash2 (7 drafts, `--draft-tau 0.3`), 4 lanes, NVFP4 KV, 4096-token prefill
 chunks (the default for this model on cards of 32 GB and more).
@@ -103,24 +103,32 @@ and request latency are medians.
 
 | Cold prompt | TTFT | Prefill (tok/s) |
 |---:|---:|---:|
-| 6K tokens | 209 ms | 28,800 |
-| 24K tokens | 644 ms | 37,300 |
+| 6K tokens | 194 ms | 31,000 |
+| 24K tokens | 639 ms | 37,600 |
 
 | Workload | Requests at once | Latency | Throughput (tok/s) |
 |---|---:|---:|---:|
-| General prompts, up to 512 output tokens | 1 | 0.88 s | 411 |
-| General prompts, up to 512 output tokens | 4 | 2.33 s | 557 |
-| Computer-use steps | 1 | 205 ms | |
-| Computer-use steps | 2 | 345 ms | |
-| Computer-use steps | 4 | 629 ms | |
+| General prompts, up to 512 output tokens | 1 | 0.83 s | 442 |
+| General prompts, up to 512 output tokens | 4 | 1.64 s | 824 |
+| The same, whole n-gram table in RAM | 1 | 0.76 s | 460 |
+| The same, whole n-gram table in RAM | 4 | 1.35 s | 1,005 |
+
+The n-gram table is on disk behind a 2 GiB cache in system RAM by default. `--ple-cache-mib 0` keeps all
+of it (11.7 GB) in RAM; sizes in between help too ([docs/qwen4.md](docs/qwen4.md)).
+
+| Computer-use steps, requests at once | Latency | 24 steps take |
+|---:|---:|---:|
+| 1 | 206 ms | 6.4 s |
+| 2 | 326 ms | 5.0 s |
+| 4 | 580 ms | 5.8 s |
 
 Throughput is all requests' output tokens per second of wall time. The computer-use steps are
 recorded ones of about 17K prompt tokens with a screenshot, 92% of them reused from the prefix
-cache, and a short tool call as the answer.
+cache, and a short tool call as the answer. Four at once do not finish the 24 steps sooner than two.
 
 ### Qwen3.8-27B (2026-10-21)
 
-NVFP4 weights with DFlash2. These figures predate 0.3.4 and have not been
+NVFP4 weights with DFlash2. These figures predate 0.3.5 and have not been
 rerun. The host has 63.4 GB RAM (WSL capped at 48 GB),
 with a 16 GiB context store in system RAM and the NVMe tier off. Measured with
 computer-autoplay's response speed test run by several clients at once. Every request gets a

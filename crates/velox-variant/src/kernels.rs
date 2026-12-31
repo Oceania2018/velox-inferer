@@ -575,6 +575,33 @@ extern "C" {
         dim: i32,
         eps: f32,
     ) -> i32;
+    fn velox_5090_hc_premix_a8v(
+        r: *mut f32,
+        norm: *const f32,
+        down: *const u8,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        up: *const u8,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        inv: *mut f32,
+        inj: *mut f32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+        a8: i32,
+    ) -> i32;
     fn velox_5090_hc_mix_up(
         xn: *const f32,
         lo: *const f32,
@@ -869,6 +896,27 @@ fn hc_prefill_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
 }
 
+/// Activations of the hyper-connection pre-mix of up to 32 rows, `VELOX_HC_ACT`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HcVerifyAct {
+    /// `exact` (default): two f16 terms each (rtx5090_hc.cu's hc5 kernels).
+    Exact,
+    /// `f16`: one f16 term, finer than the bf16 the other projections of a window round to.
+    F16,
+    /// `fp8`: E4M3, the rounding prefill widths have. No faster in service than f16 (four lanes,
+    /// 1024 tok/s both) with a hundred times its rounding error.
+    Fp8,
+}
+
+fn hc_verify_act() -> HcVerifyAct {
+    static ON: std::sync::OnceLock<HcVerifyAct> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VELOX_HC_ACT").as_deref() {
+        Ok("f16") => HcVerifyAct::F16,
+        Ok("fp8") => HcVerifyAct::Fp8,
+        _ => HcVerifyAct::Exact,
+    })
+}
+
 /// Above this many rows the tiled SGEMM beats re-streaming weights per 8-row tile.
 const SMALL_M_MAX: usize = 8;
 
@@ -1058,9 +1106,10 @@ fn a16_fp8_bk(m: usize) -> usize {
     if m <= 16 { 512 } else { 256 }
 }
 
-/// Batched speculative verify (up to 6 sequences x 16 rows) keeps the bf16-activation path: one
-/// pass over the weights per 64 rows.
-const A16_FP8_MAX_M: usize = 96;
+/// Batched speculative verify (4 sequences x 16 rows) keeps the bf16-activation path: one pass over
+/// the weights. Wider passes are short prompts: under FP8 activations they take the fused prefill
+/// kernels (a 66..91-token Qwen4 prompt beside three decoding lanes: 39..67 -> 27..39 ms).
+const A16_FP8_MAX_M: usize = 64;
 const A16_FP8_BLOCK_M: usize = 64;
 
 /// Decode and verify widths of FP8 row-scaled weights with few rows: rtx5090_stream.cu's one-launch
@@ -2061,6 +2110,8 @@ extern "C" {
         logits: *const f32,
         row_len: i32,
         counts: *mut f32,
+        phase: i32,
+        live: *const f32,
     ) -> i32;
 }
 
@@ -2296,6 +2347,82 @@ impl Rtx5090Kernels {
             && matches!(self.linear_act(w, m), ActQuant::Fp8Row)
     }
 
+    /// moe_route_experts_shared: whole (`phase` 0), up to the SwiGLU product (1) or from it (2).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_shared_phase(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        phase: i32,
+        live: Option<&CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, k) = (route.rows, route.k);
+        let Some(act) = moe_verify(bank, rows) else {
+            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
+        };
+        if route.experts != bank.experts {
+            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
+        }
+        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+            _ => (0, 0.0, 0.0),
+        };
+        let d = &shared.down;
+        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
+        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
+        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
+        // this row count. The kernel writes ids and weights (moe_route's outputs).
+        status(
+            unsafe {
+                velox_5090_moe_verify_shared(
+                    x.as_ptr(),
+                    ids.as_mut_ptr(),
+                    weights.as_mut_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    a4,
+                    divisor,
+                    down_divisor,
+                    d.buf.as_ptr().cast(),
+                    d.parent_rows as i64,
+                    d.row_begin as i64,
+                    to_i32("shared k", d.k)?,
+                    shared.mid.as_ptr(),
+                    shared.gate.as_ptr(),
+                    shared.shape.gate_offset as i64,
+                    shared.shape.gate_stride as i64,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    logits.as_ptr(),
+                    to_i32("row_len", route.row_len)?,
+                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
+                    phase,
+                    live.map_or(std::ptr::null(), |l| l.as_ptr()),
+                )
+            },
+            "rtx5090 moe_route_experts_shared (verify)",
+        )
+    }
+
     /// The prefill hyper-connection pre-mix's first half (velox_5090_hc_lo_a8): write-back, norm,
     /// E4M3 codes and bf16 inject logits in one pass, then down from those codes into `lo` (before
     /// SiLU). `write_xn` false: `xn` receives the per-stream inverse norms `[rows, streams]` in place
@@ -2382,6 +2509,91 @@ impl Rtx5090Kernels {
             )
         };
         match status(code, "rtx5090 hc_lo a8") {
+            Err(Error::Unsupported(_)) => Ok(false),
+            Ok(()) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The whole pre-mix of a verify window with f16 or FP8 activations (velox_5090_hc_premix_a8v), as
+    /// `VELOX_HC_ACT` asks and where the artifact allows them on both projections. `xn` is scratch.
+    /// False: not served, nothing written.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_verify_a8(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: &mut Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: &Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<bool> {
+        let a8 = |w: &WeightView<'_, CudaBuffer>| {
+            w.format == WeightFormat::Fp8RowBf16
+                && matches!(w.act, ActPolicy::AllowA8 | ActPolicy::AllowA4 { .. })
+        };
+        let act = hc_verify_act();
+        if !(act != HcVerifyAct::Exact
+            && (2..=32).contains(&shape.rows)
+            && a8(down)
+            && a8(up)
+            && inject.as_ref().is_none_or(|(w, _)| w.format == WeightFormat::Bf16))
+        {
+            return Ok(false);
+        }
+        let (injw, irow0, irows, inj) = match inject.as_mut() {
+            Some((w, inj)) => (
+                w.buf.as_ptr().cast::<u8>(),
+                w.row_begin as i64,
+                to_i32("inject rows", w.rows)?,
+                inj.as_mut_ptr(),
+            ),
+            None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+        };
+        let (y, injp, ld, col) = match combine {
+            Some(c) => (
+                c.y.as_ptr(),
+                c.inject.as_ptr(),
+                to_i32("inject_ld", c.inject_ld)?,
+                to_i32("inject_col", c.inject_col)?,
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
+        // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up; xn holds
+        // rows * wide >= rows * streams); VELOX_ERR_UNSUPPORTED returns before anything is written.
+        let code = unsafe {
+            velox_5090_hc_premix_a8v(
+                r.as_mut_ptr(),
+                norm.as_ptr(),
+                down.buf.as_ptr().cast(),
+                down.parent_rows as i64,
+                down.row_begin as i64,
+                to_i32("down rows", down.rows)?,
+                up.buf.as_ptr().cast(),
+                up.parent_rows as i64,
+                up.row_begin as i64,
+                to_i32("rank", up.k)?,
+                injw,
+                irow0,
+                irows,
+                y,
+                injp,
+                ld,
+                col,
+                xn.as_mut_ptr(),
+                inj,
+                h.as_mut_ptr(),
+                to_i32("rows", shape.rows)?,
+                to_i32("streams", shape.streams)?,
+                to_i32("dim", shape.dim)?,
+                shape.eps,
+                i32::from(act == HcVerifyAct::Fp8),
+            )
+        };
+        match status(code, "rtx5090 hc_premix a8 (verify)") {
             Err(Error::Unsupported(_)) => Ok(false),
             Ok(()) => Ok(true),
             Err(e) => Err(e),
@@ -2630,6 +2842,8 @@ impl CudaKernels for Rtx5090Kernels {
                     std::ptr::null(),
                     0,
                     std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
                 )
             },
             "rtx5090 moe_experts_shared (verify)",
@@ -2762,61 +2976,42 @@ impl CudaKernels for Rtx5090Kernels {
         route: MoeRouteShape,
         counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
-        let (rows, k) = (route.rows, route.k);
-        let Some(act) = moe_verify(bank, rows) else {
-            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
-        };
-        if route.experts != bank.experts {
-            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
-        }
-        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
-            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
-            _ => (0, 0.0, 0.0),
-        };
-        let d = &shared.down;
-        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
-        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
-        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
-        // this row count. The kernel writes ids and weights (moe_route's outputs).
-        status(
-            unsafe {
-                velox_5090_moe_verify_shared(
-                    x.as_ptr(),
-                    ids.as_mut_ptr(),
-                    weights.as_mut_ptr(),
-                    bank.records.as_ptr().cast(),
-                    bank.slots.as_ptr().cast(),
-                    bank.map.as_ptr(),
-                    bank.record_bytes as i64,
-                    bank.slot_bytes as i64,
-                    bank.gate.offset as i64,
-                    bank.up.offset as i64,
-                    bank.down.offset as i64,
-                    to_i32("width", bank.width())?,
-                    to_i32("hidden", bank.hidden())?,
-                    to_i32("rows", rows)?,
-                    to_i32("k", k)?,
-                    to_i32("experts", bank.experts)?,
-                    a4,
-                    divisor,
-                    down_divisor,
-                    d.buf.as_ptr().cast(),
-                    d.parent_rows as i64,
-                    d.row_begin as i64,
-                    to_i32("shared k", d.k)?,
-                    shared.mid.as_ptr(),
-                    shared.gate.as_ptr(),
-                    shared.shape.gate_offset as i64,
-                    shared.shape.gate_stride as i64,
-                    y.as_mut_ptr(),
-                    scratch.as_mut_ptr(),
-                    logits.as_ptr(),
-                    to_i32("row_len", route.row_len)?,
-                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
-                )
-            },
-            "rtx5090 moe_route_experts_shared (verify)",
-        )
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, counts, 0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_begin(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        live: Option<&CudaBuffer>,
+    ) -> Result<bool> {
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, counts, 1, live)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_finish(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, None, 2, None)
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
@@ -3434,6 +3629,9 @@ impl CudaKernels for Rtx5090Kernels {
         h: &mut CudaBuffer,
         shape: HcPreShape,
     ) -> Result<()> {
+        if self.hc_premix_verify_a8(r, norm, down, up, &mut inject, &combine, xn, h, shape)? {
+            return Ok(());
+        }
         if self.hc_mix_prefill_ok(up, shape)
             && self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, false, None)?
         {

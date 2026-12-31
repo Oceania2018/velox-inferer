@@ -77,6 +77,8 @@ COMMANDS:
                           of each row's experts in device slots (Qwen3.8-Flash-Next geometry)
       --gate <ggml_type> (ggml_iq2_s) --down <ggml_type> (ggml_q2_0) --experts 512 --width 640
       --hidden 2560 --k 10 --rows <list> (1,4,16,128) --resident <list> (0,0.5,1) --iters 64
+      [--pool <n>] (rows pick from n experts) [--a4 true] (NVFP4 activations)
+      [--shared true] (with routing and the shared expert's down, experts <= 512)
   bench-gdn               Time one gated_delta_net at a model head geometry with random inputs
       --k-heads <n> --v-heads <n> --k-dim <n> --v-dim <n>  default 16/48 heads, 128/128 (Qwen3.8)
       --tokens <list>       token counts, comma separated (default 1,8,64,512)
@@ -92,6 +94,7 @@ COMMANDS:
   bench-verify            Time batched speculative verify rounds against one sequence at a time
       --artifact <path> --batch <n> (3) --window <n> (12) --context <n> (13000) --rounds <n> (40)
       [--keep <n>] [--kv-format nvfp4] [--prefill <n>] (mixed rounds) [--distinct true] [--only batched]
+      [--dump <file> [--text <file>]]  the rounds' candidates, and with a text what a prompt gives
   inspect                 Validate and summarise a weight file (.vi or .ninfer)
       --artifact <path> [--component <id>] (prints its config) [--bindings <prefix>] [--uses true]
   convert                 Convert between .ninfer v3 and .vi v1 (lossless)
@@ -194,6 +197,9 @@ COMMANDS:
       [--vram-margin-mib 768] (device memory left free after the expert slots)
       [--kv-resident <tokens>] (paged Qwen4 caches: attention K/V further behind moves to
                             pinned host memory; env VELOX_KV_RESIDENT_TOKENS; default: all on device)
+      [--expert-ram auto|half|all] (half: the second half of every layer's experts stays on the
+                            device for good, without a copy in system RAM; auto: half when the
+                            slots hold at least 90% of the experts)
       [--expert-slots <n>|auto] (auto: serve gives slots every byte the attention pool's
                             --kv-contexts 2 full contexts leave after warm-up) [--cache-interval 8] [--cache-moves 512] [--cache-decay 0.7]
                             (decode cache updates: tokens between, evictions, score kept)
@@ -661,6 +667,8 @@ fn bench_moe(a: &Args) -> Result<ExitCode> {
         resident: list("resident", "0,0.5,1")?,
         iters: a.parse("iters", 64)?,
         pool: a.parse("pool", 0)?,
+        a4: a.parse("a4", false)?,
+        shared: a.parse("shared", false)?,
     };
     let sel = select::backend(a)?;
     match &sel {
