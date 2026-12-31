@@ -22,3 +22,14 @@
 .vp-doc th {
   vertical-align: top;
 }
+
+.VPHero .image-src {
+  width: 100%;
+  max-width: 220px;
+}
+
+@media (max-width: 959px) {
+  .VPHero .image-src {
+    max-width: 140px;
+  }
+}

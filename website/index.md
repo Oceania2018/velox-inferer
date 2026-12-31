@@ -6,6 +6,9 @@ hero:
   name: velox-inferer
   text: Fast LLM inference on one GPU
   tagline: Serve Qwen chat, vision, speech and embedding models from a single process, behind an OpenAI-compatible API.
+  image:
+    src: /logo.svg
+    alt: velox-inferer logo
   actions:
     - theme: brand
       text: Quick start
