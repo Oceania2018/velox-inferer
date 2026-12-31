@@ -13,7 +13,7 @@ use velox_core::backend::{
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
     RowGateShape, VitLayer, VitShape, WeightView, RESIZE_PATCH, RESIZE_PATCH_FEATURES,
 };
-use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
+use velox_core::format::{align256, decode_rows, e4m3fn_to_f32, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
 use velox_core::model::{HostLayer, Stack};
 use velox_core::quant::{
@@ -35,6 +35,13 @@ pub struct CaseResult {
     /// Max of |got - want| / (1 + |want|); infinite for NaN or length mismatch.
     pub max_err: f64,
     pub tol: f64,
+    /// FNV-1a of the bits of the result, to compare one card with another.
+    pub bits: u64,
+}
+
+/// FNV-1a over the bits of `v`.
+fn bits_of(v: &[f32]) -> u64 {
+    v.iter().flat_map(|x| x.to_bits().to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 impl CaseResult {
@@ -264,6 +271,8 @@ struct Suite<'a, B: Backend> {
     b: &'a B,
     rng: Rng,
     results: Vec<CaseResult>,
+    /// The oracle rounds FP8 weights as the shared int8 kernels do ([`round_fp8_groups`]).
+    fp8_as_int8: bool,
 }
 
 impl<B: Backend> Suite<'_, B> {
@@ -273,6 +282,7 @@ impl<B: Backend> Suite<'_, B> {
             op,
             max_err: max_err(got, want),
             tol,
+            bits: bits_of(got),
         });
     }
 
@@ -372,7 +382,11 @@ impl<B: Backend> Suite<'_, B> {
         let permitted = permitted(act, policy);
         let mut xq = x.clone();
         quantize_activations(&mut xq, k, act);
-        let wc = CpuBackend.upload_bytes(&bytes)?;
+        let mut exact = bytes.clone();
+        if self.fp8_as_int8 && act == ActQuant::Int8G256 && fmt == WeightFormat::Fp8RowBf16 {
+            round_fp8_groups(&mut exact[..n * k]);
+        }
+        let wc = CpuBackend.upload_bytes(&exact)?;
         let mut want = vec![0.0; m * rows];
         CpuBackend.linear(
             &xq,
@@ -4978,6 +4992,65 @@ fn moe_reference(
     Ok(y)
 }
 
+/// Rounds E4M3 codes as the shared int8 kernels do (kernels/shared_int8.cu): per 16 values, to multiples of
+/// 2^-6 of the power of two at or under the largest magnitude, nearest even. The results are E4M3 values.
+fn round_fp8_groups(codes: &mut [u8]) {
+    for g in codes.chunks_mut(16) {
+        let top = g.iter().map(|c| c & 0x7f).max().unwrap_or(0);
+        let unit = f32::powi(2.0, i32::from(top >> 3).max(1) - 7 - 6);
+        for c in g {
+            *c = velox_core::quant::f32_to_e4m3fn((e4m3fn_to_f32(*c) / unit).round_ties_even() * unit);
+        }
+    }
+}
+
+/// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
+pub const SHARED_OPS_BITS: u64 = 0xe5227b8e3d88fe27;
+
+/// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
+/// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
+/// shared-ops`; no model needed). A change that means to move results updates the constant.
+pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    b.on_shared_kernels(|| {
+        let mut s = Suite { b, rng: Rng::new(36), results: Vec::new(), fp8_as_int8: true };
+        let (a8, a16) = (ActPolicy::AllowA8, ActPolicy::A16Only);
+        for (fmt, n, k, begin, rows, m, policy) in [
+            (WeightFormat::Fp8RowBf16, 2048, 2048, 0, 2048, 512, a8),
+            (WeightFormat::Fp8RowBf16, 300, 8192, 17, 201, 130, a8),
+            (WeightFormat::Fp8RowBf16, 1024, 256, 0, 1024, 100, a8),
+            (WeightFormat::Fp8RowBf16, 512, 2048, 3, 500, 40, a16),
+            (WeightFormat::Fp8RowBf16, 512, 2048, 0, 512, 9, a8),
+            (WeightFormat::Nvfp4, 512, 2048, 64, 300, 77, a8),
+            (WeightFormat::Nvfp4, 512, 2048, 0, 512, 17, a16),
+            (WeightFormat::Nvfp4, 256, 1024, 0, 256, 7, a8),
+            (WeightFormat::Bf16, 96, 2048, 0, 96, 200, a16),
+        ] {
+            s.linear_act(fmt, n, k, begin, rows, m, policy)?;
+        }
+        let nv = WeightFormat::Nvfp4;
+        s.moe_experts(nv, nv, 24, 512, 2048, 300, 8, a8, a8)?;
+        s.moe_experts(nv, nv, 40, 512, 1024, 33, 4, a8, a8)?;
+        s.moe_experts(nv, nv, 24, 512, 2048, 5, 8, a8, a8)?;
+        s.moe_experts(nv, nv, 24, 512, 512, 40, 3, a16, a16)?;
+        for (tokens, heads, kv_heads, head_dim, pos0) in [(512, 16, 2, 256, 700), (100, 16, 4, 256, 0), (77, 6, 2, 128, 40)] {
+            for kv in [KvFormat::F32, KvFormat::Nvfp4] {
+                s.attention(AttnShape { tokens, heads, kv_heads, head_dim, pos0, kv })?;
+            }
+        }
+        qwen4_ops::cases(&mut s)?;
+        s.hc_premix_case(400)?;
+        let bits = bits_of(&s.results.iter().flat_map(|r| [r.bits as u32, (r.bits >> 32) as u32]).map(f32::from_bits).collect::<Vec<_>>());
+        s.results.push(CaseResult {
+            name: format!("every card gives the same bits: {bits:016x}"),
+            op: None,
+            max_err: if bits == SHARED_OPS_BITS { 0.0 } else { f64::INFINITY },
+            tol: 0.0,
+            bits,
+        });
+        Ok(s.results)
+    })
+}
+
 /// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
 /// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
 /// Image preprocessing alone (`velox selftest --suite image`): little device memory, a second.
@@ -4986,6 +5059,7 @@ pub fn run_image_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     s.image_cases()?;
     Ok(s.results)
@@ -4996,6 +5070,7 @@ pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     qwen4_ops::cases(&mut s)?;
     s.hc_premix_case(1600)?;
@@ -5011,6 +5086,7 @@ pub fn run_q6_k_heads<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     let q6 = WeightFormat::Ggml(velox_core::ggml::GgmlType::Q6K);
     for m in [1, 3, 8] {
@@ -5024,6 +5100,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     for (m, n, k) in [
         (1, 77, 130),
