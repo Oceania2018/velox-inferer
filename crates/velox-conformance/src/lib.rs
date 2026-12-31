@@ -5138,7 +5138,7 @@ fn round_fp8_groups(codes: &mut [u8]) {
 }
 
 /// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
-pub const SHARED_OPS_BITS: u64 = 0xe5227b8e3d88fe27;
+pub const SHARED_OPS_BITS: u64 = 0x6eb7e21e454efeb9;
 
 /// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
 /// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
@@ -5172,6 +5172,12 @@ pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         for (tokens, heads, kv_heads, head_dim, pos0) in [(512, 16, 2, 256, 700), (100, 16, 4, 256, 0), (77, 6, 2, 128, 40)] {
             for kv in [KvFormat::F32, KvFormat::Nvfp4] {
                 s.attention(AttnShape { tokens, heads, kv_heads, head_dim, pos0, kv })?;
+            }
+        }
+        // The few rows a prompt just over a chunk ends on.
+        for (tokens, pos0) in [(1, 1024), (7, 1024), (16, 1500)] {
+            for kv in [KvFormat::Bf16, KvFormat::Fp8, KvFormat::Nvfp4] {
+                s.attention(AttnShape { tokens, heads: 16, kv_heads: 2, head_dim: 256, pos0, kv })?;
             }
         }
         qwen4_ops::cases(&mut s)?;
