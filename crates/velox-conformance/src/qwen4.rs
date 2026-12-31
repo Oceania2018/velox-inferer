@@ -307,6 +307,7 @@ pub fn qwen4_stack<B: Backend>(b: &B, rng: &mut Rng) -> Result<Vec<CaseResult>> 
             op: None,
             max_err: rel,
             tol: 3e-2,
+            bits: 0,
         });
         pos += n;
         cd.update(
@@ -340,6 +341,7 @@ pub fn qwen4_stack<B: Backend>(b: &B, rng: &mut Rng) -> Result<Vec<CaseResult>> 
         op: None,
         max_err: max_err(&once, &chunked),
         tol: 1e-4,
+        bits: 0,
     });
     // Speculative windows: verify 3 tokens, keep a prefix, go on. Every row's logits match the
     // oracle's token-by-token run at that position, and so does every later step (the commits
@@ -384,12 +386,14 @@ pub fn qwen4_stack<B: Backend>(b: &B, rng: &mut Rng) -> Result<Vec<CaseResult>> 
         op: None,
         max_err: worst_o,
         tol: 1e-5,
+        bits: 0,
     });
     out.push(CaseResult {
         name: format!("qwen4 synthetic verify windows + commits ({pos} tokens), relative L2"),
         op: None,
         max_err: worst_d,
         tol: 3e-2,
+        bits: 0,
     });
     let _ = std::fs::remove_dir_all(&dir);
     Ok(out)
