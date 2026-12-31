@@ -26,7 +26,7 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/getting-started', activeMatch: '/guide/' },
       { text: 'API', link: '/api/overview', activeMatch: '/api/' },
       { text: 'Reference', link: '/reference/serve', activeMatch: '/reference/' },
-      { text: 'Changes', link: `${repo}/blob/main/CHANGES.md` },
+      { text: 'Changes', link: '/changes' },
     ],
     sidebar: [
       {
@@ -66,6 +66,7 @@ export default defineConfig({
           { text: 'Command line', link: '/reference/cli' },
           { text: 'Environment variables', link: '/reference/environment' },
           { text: 'Performance', link: '/reference/performance' },
+          { text: 'Changes', link: '/changes' },
         ],
       },
     ],
