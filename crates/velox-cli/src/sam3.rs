@@ -193,18 +193,26 @@ fn check_on<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let bits = |o: &velox_models::sam3::Sam3Masks| -> Vec<u32> {
         o.masks.concat().iter().chain(&o.iou).map(|v| v.to_bits()).collect()
     };
+    let mut report = |name: &str, o: &velox_models::sam3::Sam3Masks| {
+        let same = bits(o) == bits(&out);
+        ok &= same;
+        println!("{name}: {}", if same { "same bits" } else { "DIFFERENT" });
+    };
     let freed = m.park(b)?;
     let t = Instant::now();
     let parked = m.run(b, &pixels, px, py, None)?;
     let parked_ms = t.elapsed().as_secs_f64() * 1e3;
+    report("from system RAM", &parked);
     let t = Instant::now();
     m.unpark(b)?;
     let back_ms = t.elapsed().as_secs_f64() * 1e3;
-    let back = m.run(b, &pixels, px, py, None)?;
-    for (name, o) in [("from system RAM", &parked), ("brought back", &back)] {
-        let same = bits(o) == bits(&out);
-        ok &= same;
-        println!("{name}: {}", if same { "same bits" } else { "DIFFERENT" });
+    report("brought back", &m.run(b, &pixels, px, py, None)?);
+    // Several times over: each return puts the matrices at other addresses, some of them where
+    // another matrix was before.
+    for i in 2..=4 {
+        m.park(b)?;
+        m.unpark(b)?;
+        report(&format!("brought back, time {i}"), &m.run(b, &pixels, px, py, None)?);
     }
     println!(
         "parked {:.1} MB; a run from system RAM {parked_ms:.1} ms, bringing them back {back_ms:.1} ms",
