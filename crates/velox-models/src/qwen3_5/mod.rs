@@ -301,6 +301,13 @@ const COMPLETE_UPDATE_TOKENS: usize = 1 << 17;
 /// it records apart from the steps before (one path per recording).
 const GRAPH_STREAMED: u64 = 1 << 23;
 
+/// `VELOX_MOE_BESIDE=0`: the shared expert's product before the routed experts instead of beside
+/// them (A/B).
+fn moe_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VELOX_MOE_BESIDE").is_ok_and(|v| v == "0"))
+}
+
 fn graph_key(kind: u64, shape: u64, s: &Session<impl Backend>, kv_len: Option<usize>) -> u64 {
     let mut key = kind | shape | (s.id & 0xffff) << 40;
     if s.kv_streamed() {
@@ -425,6 +432,14 @@ struct PrefillRows<'a, B: Backend> {
 }
 
 impl<B: Backend> Workspace<B> {
+    /// For the next [`Qwen35Text::verify_batch`]: how many leading rows of each window the caller
+    /// reads. The rows after them keep the pass's shape (one recording per shape) but may skip
+    /// work: a fused Qwen4 pass sends them through no routed expert. Their candidates are then
+    /// meaningless, and no more than the read rows may be committed.
+    pub fn set_live(&mut self, live: Vec<usize>) {
+        self.live = live;
+    }
+
     /// The elastic buffers (in declaration order, see [`Qwen35Text::workspace_in`]) and their
     /// mapping state; `None` for whole buffers.
     fn elastic_parts(&mut self) -> Option<(&mut Elastic<B>, Vec<&mut B::Buffer>)> {
@@ -953,10 +968,18 @@ struct MoeBufs<B: Backend> {
     wts: B::Buffer,
     scratch: B::Buffer,
     routed: B::Buffer,
+    /// Per row, 0 for one that routes to no expert; read by a batched verify (`masked`).
+    live: B::Buffer,
+    masked: bool,
 }
 
 pub struct Workspace<B: Backend> {
     max_tokens: usize,
+    /// See [`Workspace::set_live`].
+    live: Vec<usize>,
+    /// The last [`Qwen35Text::verify_batch_queue`]'s candidates are being selected by a queued
+    /// `Backend::top_k_queue`.
+    queued: bool,
     x: B::Buffer,
     h: B::Buffer,
     y: B::Buffer,
@@ -1327,6 +1350,19 @@ impl<B: Backend> Qwen35Text<B> {
             profile: None,
         }));
         Ok(())
+    }
+
+    /// Keeps the second half of every layer's experts on the device for good, without their copies
+    /// in system RAM ([`ExpertCache::fix_upper`]). Right after [`Self::enable_experts`], before
+    /// [`Self::expert_profile`]. Returns the bytes of system RAM freed.
+    pub fn fix_half_the_experts(&mut self, b: &B) -> Result<usize> {
+        let Some(e) = &self.experts else {
+            return Ok(0);
+        };
+        let mut e = e.lock().expect("expert cache lock");
+        let main = e.main;
+        let held = e.cache.totals().first().map_or(0, Vec::len).div_ceil(2);
+        e.cache.fix_upper(b, &mut self.w.experts[..main], held)
     }
 
     /// Expert weight reads served from device slots and from system RAM so far (an expert once
@@ -1786,6 +1822,8 @@ impl<B: Backend> Qwen35Text<B> {
         }
         Ok(Workspace {
             max_tokens,
+            live: Vec::new(),
+            queued: false,
             x,
             h,
             y,
@@ -1862,6 +1900,8 @@ impl<B: Backend> Qwen35Text<B> {
             wts: b.alloc(t * k)?,
             scratch: b.alloc(scratch.max(1))?,
             routed,
+            live: b.alloc(t)?,
+            masked: false,
         }))
     }
 
@@ -2729,6 +2769,76 @@ impl<B: Backend> Qwen35Text<B> {
                 k,
             );
         }
+        // Verify widths: the shared expert's product beside the routing and the routed experts'
+        // gate and up, which do not read it; the down projections after both.
+        if fuse_shared && t <= self.fuse_rows && moe_beside() {
+            let (gate, up) = (self.w.view(&shared_ffn.gate), self.w.view(&shared_ffn.up));
+            let one = shared_ffn.gate_up.is_some() || b.fuses_swiglu(&gate, &up, t);
+            // SAFETY: dropped before the workspace; only the shared branch touches ws.mg's rows
+            // until both are done, through this view.
+            let mid = one.then(|| unsafe { b.alias(&ws.mg, 0, t * shared_ffn.gate.rows) }).flatten();
+            if let Some(mut mid) = mid {
+                let (bank, cnt) = cache.bank_counting(l, &self.w.experts[m.experts]);
+                let mut cnt = counts.then_some(cnt);
+                let mb = ws
+                    .moe
+                    .as_mut()
+                    .ok_or_else(|| Error::Config("workspace has no MoE buffers".into()))?;
+                let route = MoeRouteShape { rows: t, row_len, experts: e, k };
+                let mut begun = false;
+                let r = b.graph_branches(2, &mut |i| {
+                    b.scratch_lane(i);
+                    if i == 0 {
+                        return b.linear_swiglu(&ws.h, &gate, &up, &mut mid, t, &mut ws.gu);
+                    }
+                    match &m.router_score {
+                        Some(d) => b.linear(&ws.h, &self.w.view(d), &mut mb.logits, t)?,
+                        None => {
+                            b.linear(&ws.h, &self.w.view(&m.router), &mut mb.logits, t)?;
+                            b.linear(&ws.h, &self.w.view(&m.shared_score), &mut mb.score, t)?;
+                        }
+                    }
+                    let sd = MoeSharedDown {
+                        mid: &ws.mg,
+                        down: shared_down,
+                        gate: if fused { &mb.logits } else { &mb.score },
+                        shape: gate_shape,
+                    };
+                    begun = b.moe_route_experts_shared_begin(
+                        &ws.h,
+                        &mb.logits,
+                        &mut mb.ids,
+                        &mut mb.wts,
+                        &bank,
+                        &sd,
+                        &mut ws.y,
+                        &mut mb.scratch,
+                        route,
+                        cnt.as_deref_mut(),
+                        mb.masked.then_some(&mb.live),
+                    )?;
+                    Ok(())
+                });
+                b.scratch_lane(0);
+                r?;
+                let sd = MoeSharedDown {
+                    mid: &ws.mg,
+                    down: shared_down,
+                    gate: if fused { &mb.logits } else { &mb.score },
+                    shape: gate_shape,
+                };
+                let (ids, wts, scratch) = (&mut mb.ids, &mut mb.wts, &mut mb.scratch);
+                return if begun {
+                    b.moe_route_experts_shared_finish(
+                        &ws.h, &mb.logits, ids, wts, &bank, &sd, &mut ws.y, scratch, route,
+                    )
+                } else {
+                    b.moe_route_experts_shared(
+                        &ws.h, &mb.logits, ids, wts, &bank, &sd, &mut ws.y, scratch, route, cnt,
+                    )
+                };
+            }
+        }
         // The shared expert first (it uses the dense FFN's scratch and writes ws.y, or only its
         // product ws.mg when fused); the routed experts' sum goes to mb.routed, and one pass forms
         // ws.y = routed + gate * shared.
@@ -3241,6 +3351,7 @@ impl<B: Backend> Qwen35Text<B> {
         if self.cfg.qwen4.is_some() {
             return self.verify_batch_qwen4(b, sessions, ws, windows, k, limit, 0);
         }
+        ws.live.clear();
         let n = windows.len();
         if bw.scoring {
             return Err(Error::Config(

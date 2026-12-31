@@ -621,22 +621,33 @@ __device__ __forceinline__ void conv1d_silu_small(const float* __restrict__ x, c
         wt[j] = j < width ? w[static_cast<size_t>(j) * channels + c] : 0.0f;
         win[j] = j < width - 1 ? state_in[static_cast<size_t>(j) * channels + c] : 0.0f;
     }
-    for (int t = 0; t < tokens; ++t) {
-        const float in = x[static_cast<size_t>(t) * channels + c];
-        float acc = 0.0f;
+    // The inputs come eight tokens at a time, requested together: one at a time, each would wait out
+    // the previous one's trip to memory.
+    constexpr int AHEAD = 8;
+    for (int t0 = 0; t0 < tokens; t0 += AHEAD) {
+        float xs[AHEAD];
 #pragma unroll
-        for (int j = 0; j < kMaxConvWidth - 1; ++j)
-            if (j < width - 1) acc += wt[j] * win[j];
+        for (int i = 0; i < AHEAD; ++i) xs[i] = t0 + i < tokens ? x[static_cast<size_t>(t0 + i) * channels + c] : 0.0f;
 #pragma unroll
-        for (int j = 0; j < kMaxConvWidth; ++j)
-            if (j == width - 1) acc += wt[j] * in;
-        out[static_cast<size_t>(t) * channels + c] = acc / (1.0f + expf(-acc));
+        for (int i = 0; i < AHEAD; ++i) {
+            const int t = t0 + i;
+            if (t >= tokens) break;
+            const float in = xs[i];
+            float acc = 0.0f;
 #pragma unroll
-        for (int j = 0; j < kMaxConvWidth - 2; ++j)
-            if (j < width - 2) win[j] = win[j + 1];
+            for (int j = 0; j < kMaxConvWidth - 1; ++j)
+                if (j < width - 1) acc += wt[j] * win[j];
 #pragma unroll
-        for (int j = 0; j < kMaxConvWidth - 1; ++j)
-            if (j == width - 2) win[j] = in;
+            for (int j = 0; j < kMaxConvWidth; ++j)
+                if (j == width - 1) acc += wt[j] * in;
+            out[static_cast<size_t>(t) * channels + c] = acc / (1.0f + expf(-acc));
+#pragma unroll
+            for (int j = 0; j < kMaxConvWidth - 2; ++j)
+                if (j < width - 2) win[j] = win[j + 1];
+#pragma unroll
+            for (int j = 0; j < kMaxConvWidth - 1; ++j)
+                if (j == width - 2) win[j] = in;
+        }
     }
     if (state == nullptr) return;
 #pragma unroll
