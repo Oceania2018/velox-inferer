@@ -34,6 +34,7 @@ the RTX 5090 build does not run on an RTX 4090.
 
 - **System One** questions judged by the chat model use kernels that every build shares, so the
   same weights and settings are designed to give the same probabilities on every card.
-  [Checked](../reference/performance#system-one) on an RTX 5090, 5090 Laptop and 5060 Ti.
+  [Checked](../reference/performance#system-one) on an RTX 5090, 5090 Laptop,
+  4090 and 5060 Ti.
 - **Chat** uses each card's own kernels. Rounding differs, so two different cards can word an
   answer differently even at temperature 0.
