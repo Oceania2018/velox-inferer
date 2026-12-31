@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="velox">
+  <!-- A V whose right arm is a lightning bolt: velox is Latin for fast. -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#0f5f6b"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#g)"/>
+  <path d="M9 14h11.5L29 37l-3 14h-3z" fill="#99f6e4"/>
+  <path d="M44 10 31 33h9L26 54l29-28H45l9-16z" fill="#fff"/>
+</svg>

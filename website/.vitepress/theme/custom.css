@@ -1,0 +1,35 @@
+/* Teal brand colours. Text on and in them keeps at least 4.5:1 contrast in both themes. */
+:root {
+  --vp-c-brand-1: #0f766e;
+  --vp-c-brand-2: #115e59;
+  --vp-c-brand-3: #0f766e;
+  --vp-c-brand-soft: rgba(15, 118, 110, 0.12);
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
+  /* White text on these in both themes. */
+  --vp-button-brand-bg: #0f766e;
+  --vp-button-brand-hover-bg: #115e59;
+  --vp-button-brand-active-bg: #134e4a;
+}
+
+.dark {
+  --vp-c-brand-1: #5eead4;
+  --vp-c-brand-2: #2dd4bf;
+  --vp-c-brand-3: #0f766e;
+  --vp-c-brand-soft: rgba(94, 234, 212, 0.14);
+}
+
+.vp-doc td,
+.vp-doc th {
+  vertical-align: top;
+}
+
+.VPHero .image-src {
+  width: 100%;
+  max-width: 220px;
+}
+
+@media (max-width: 959px) {
+  .VPHero .image-src {
+    max-width: 140px;
+  }
+}
