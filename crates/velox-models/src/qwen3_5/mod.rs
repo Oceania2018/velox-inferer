@@ -1487,7 +1487,7 @@ impl<B: Backend> Qwen35Text<B> {
             let whole = !borrows
                 && e.main == self.w.experts.len()
                 && e.cache.hold_all(b, &recs)?;
-            if !whole {
+            if !whole && b.moe_uses_lent_slots() {
                 e.cache.lend(b, true)?;
             }
         } else {
