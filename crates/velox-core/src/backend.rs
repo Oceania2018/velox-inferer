@@ -434,6 +434,15 @@ pub struct BlockAttnShape {
     pub causal: bool,
 }
 
+/// One sequence's context in [`Backend::attention_block_sessions`]: `pos0`, `ctx_lo` and the ring
+/// caches as [`BlockAttnShape`] describes them.
+pub struct BlockWindow<'a, Buf> {
+    pub k_ctx: &'a Buf,
+    pub v_ctx: &'a Buf,
+    pub pos0: usize,
+    pub ctx_lo: usize,
+}
+
 /// DSpine's adjacent message ([`Backend::prev_gate`]) over `rows` rows in blocks of `block` rows
 /// (one block per sequence's draft block). `packed` is `[rows, 3 rank]`, each row `(q | s | v)`;
 /// `bias` is `[rank]`. Row `r` past its block's first gets `out[r] = sigmoid(q[r] + s[r - 1] +
@@ -3063,6 +3072,30 @@ pub trait Backend {
         limit: usize,
         k: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>>;
+    /// Queues [`Backend::top_k`] without waiting for its result, so the caller can queue more work
+    /// behind it; [`Backend::top_k_wait`] with the same shape reads it. A `slot` (0 or 1) holds the
+    /// last selection queued on it. `false`: nothing was queued (the shape or the backend has no
+    /// such path); call [`Backend::top_k`].
+    fn top_k_queue(
+        &self,
+        x: &Self::Buffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        k: usize,
+        slot: usize,
+    ) -> Result<bool> {
+        let _ = (x, rows, row_len, limit, k, slot);
+        Ok(false)
+    }
+    /// The result of the selection queued on `slot`, waiting for it but not for what was queued
+    /// after it. `None`: it has no valid result (too many ties at the cut); call
+    /// [`Backend::top_k`], which reads the same `x` again.
+    #[allow(clippy::type_complexity)]
+    fn top_k_wait(&self, rows: usize, limit: usize, k: usize, slot: usize) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+        let _ = (rows, limit, k, slot);
+        Ok(None)
+    }
     /// Log-softmax over the first `limit` values of each row of `x` (`[rows, row_len]`), read at
     /// `ids` and returned to the host as `[rows, ids.len()]`: `x[r][id] - log(sum(exp(x[r][..limit])))`.
     /// NaN counts as -inf. An id at or past `limit`, and every id of a row without a finite value,
@@ -4055,6 +4088,48 @@ pub trait Backend {
         self.moe_route(logits, ids, weights, counts, route)?;
         self.moe_experts_shared(x, ids, weights, bank, shared, y, scratch, route.rows, route.k)
     }
+    /// The part of [`Self::moe_route_experts_shared`] that does not read `shared.mid` (routing, the
+    /// routed experts' gate and up), so a caller can compute the shared expert's product beside it
+    /// ([`Self::graph_branches`]). Returns whether it ran; then
+    /// [`Self::moe_route_experts_shared_finish`] with the same operands completes the op, and
+    /// nothing may use `scratch` or `y` in between. `false`: nothing was done, call the whole op.
+    ///
+    /// `live` (`[rows]`): a row at 0 routes nothing (ids `u32::MAX`, weights 0, not counted) and
+    /// its `y` is the shared expert's part alone: for rows whose output nobody reads, which would
+    /// still cost the read of every expert only they chose.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_begin(
+        &self,
+        _x: &Self::Buffer,
+        _logits: &Self::Buffer,
+        _ids: &mut Self::Buffer,
+        _weights: &mut Self::Buffer,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _y: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _route: MoeRouteShape,
+        _counts: Option<&mut Self::Buffer>,
+        _live: Option<&Self::Buffer>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// The rest of [`Self::moe_route_experts_shared_begin`]: `y` as the whole op writes it.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_finish(
+        &self,
+        _x: &Self::Buffer,
+        _logits: &Self::Buffer,
+        _ids: &mut Self::Buffer,
+        _weights: &mut Self::Buffer,
+        _bank: &ExpertBank<'_, Self::Buffer>,
+        _shared: &MoeSharedDown<'_, Self::Buffer>,
+        _y: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _route: MoeRouteShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_route_experts_shared_finish".into()))
+    }
     /// Whether a MoE layer at `rows` rows should form its output as [`Self::linear_row_gate`] of
     /// the shared expert's down projection into `y`, then [`Self::moe_experts_add`] onto it, instead
     /// of `moe_experts` and [`Self::sigmoid_scale_rows_add`]: true only where both are served
@@ -4338,6 +4413,24 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: BlockAttnShape,
     ) -> Result<()>;
+    /// Whether [`Self::attention_block_sessions`] serves blocks of this shape.
+    fn serves_attention_block_sessions(&self, _shape: BlockAttnShape) -> bool {
+        false
+    }
+    /// [`Self::attention_block`] of several sequences' blocks in one op: block `i` of `q`, `k_blk`,
+    /// `v_blk` and `out` (each `shape.tokens` rows) attends over `windows[i]`, whose `pos0` and
+    /// `ctx_lo` replace `shape`'s. Only where [`Self::serves_attention_block_sessions`].
+    fn attention_block_sessions(
+        &self,
+        _q: &Self::Buffer,
+        _windows: &[BlockWindow<'_, Self::Buffer>],
+        _k_blk: &Self::Buffer,
+        _v_blk: &Self::Buffer,
+        _out: &mut Self::Buffer,
+        _shape: BlockAttnShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("attention_block_sessions".into()))
+    }
     /// One of the DSpine2 drafter's fused pieces; see [`crate::dspine2::Dsp2Op`]. Device backends
     /// only.
     fn dspine2(&self, op: crate::dspine2::Dsp2Op<'_, Self::Buffer>) -> Result<()> {

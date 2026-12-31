@@ -118,6 +118,8 @@ pub struct ExpertCache<B: Backend> {
     /// and whether it has them now (no expert lives there then).
     lendable: usize,
     lent: bool,
+    /// What the backend was last told: every expert has a slot ([`Self::tell_whole`]).
+    whole: bool,
     /// Slots after the lendable ones whose experts never leave ([`Self::fix_upper`]).
     fixed: usize,
     /// Chunks of the pool's tail lent out ([`Self::lend_tail_chunks`]): their slots hold no
@@ -182,6 +184,7 @@ impl<B: Backend> ExpertCache<B> {
             chunks,
             lendable: 0,
             lent: false,
+            whole: false,
             fixed: 0,
             tail_out: 0,
             chunk_bytes: vm * 4,
@@ -209,6 +212,9 @@ impl<B: Backend> ExpertCache<B> {
     /// Lends the lendable slots to the backend (their experts go back to system RAM; scores stay,
     /// so the hot ones return first) or takes them back as free slots the next update fills.
     pub fn lend(&mut self, b: &B, lend: bool) -> Result<()> {
+        if lend {
+            self.tell_whole(b, false)?;
+        }
         if self.lendable == 0 || self.lent == lend {
             return Ok(());
         }
@@ -238,7 +244,9 @@ impl<B: Backend> ExpertCache<B> {
     /// `layers`: each cache layer's records.
     pub fn hold_all(&mut self, b: &B, layers: &[&ExpertRecords<B>]) -> Result<bool> {
         let experts: usize = self.host_map.iter().map(Vec::len).sum();
-        if experts == 0 || self.usable() < experts || !b.moe_bank_whole(false)? {
+        // Told first: a pool that lost slots since the last wide step must not leave the backend
+        // believing it is whole.
+        if !self.tell_whole(b, false)? || experts == 0 || self.usable() < experts {
             return Ok(false);
         }
         self.lend(b, false)?;
@@ -269,7 +277,16 @@ impl<B: Backend> ExpertCache<B> {
                 }
             }
         }
-        b.moe_bank_whole(true)
+        self.tell_whole(b, true)
+    }
+
+    /// [`Backend::moe_bank_whole`]. A backend told that the pool is whole reads no record from
+    /// system RAM at prefill widths, so whatever takes a slot from an expert says otherwise first:
+    /// the step would read another expert's weights.
+    fn tell_whole(&mut self, b: &B, whole: bool) -> Result<bool> {
+        let used = b.moe_bank_whole(whole)?;
+        self.whole = whole && used;
+        Ok(used)
     }
 
     /// Whether every expert is in a slot (then no update can move anything).
@@ -318,6 +335,7 @@ impl<B: Backend> ExpertCache<B> {
             return Ok(Vec::new());
         }
         self.settle(b)?;
+        self.tell_whole(b, false)?;
         let left = self.chunks.len().saturating_sub(n);
         let usable = (left * self.chunk_bytes / self.slot_bytes.max(1)).min(self.capacity);
         if self.chunks.is_empty() || n > self.chunks.len() || usable < self.lendable + self.fixed {
@@ -646,6 +664,7 @@ impl<B: Backend> ExpertCache<B> {
             return Err(Error::Shape("expert cache: shrink with tail chunks lent".into()));
         }
         self.settle(b)?;
+        self.tell_whole(b, false)?;
         let mut dirty = vec![false; self.maps.len()];
         for i in keep..self.capacity {
             if let Some((l, e)) = self.owner[i].take() {
@@ -686,6 +705,7 @@ impl<B: Backend> ExpertCache<B> {
             return Err(Error::Shape("expert cache: resize with tail chunks lent".into()));
         }
         self.settle(b)?;
+        self.tell_whole(b, false)?;
         let (own, own_slots) = *self.own.get_or_insert((self.chunks.len(), self.capacity));
         let most = (self.made * self.slot_bytes).div_ceil(self.chunk_bytes);
         let want = (own + extra / self.chunk_bytes).min(most).max(own);
@@ -1360,7 +1380,7 @@ mod tests {
         c.update_steps(&b, &recs, usize::MAX, 8, true).unwrap();
         assert!(!c.complete());
         assert!(c.hold_all(&b, &recs).unwrap());
-        assert!(c.complete());
+        assert!(c.complete() && c.whole);
         assert_eq!(c.lent(), Some(false));
         let mut slots = vec![0f32; layers * experts * words];
         b.download(&c.slots, &mut slots).unwrap();
@@ -1377,9 +1397,16 @@ mod tests {
         }
         // Lent again, the experts there go; the next wide step brings them back.
         c.lend(&b, true).unwrap();
-        assert!(!c.complete());
+        assert!(!c.complete() && !c.whole);
         assert!(c.hold_all(&b, &recs).unwrap());
-        assert!(c.complete());
+        assert!(c.complete() && c.whole);
+        // A pool that lost a slot is no longer whole, and the backend hears of it.
+        let gone = c.capacity - 1;
+        let (l, e) = c.owner.pop().unwrap().unwrap();
+        c.host_map[l][e] = UNMAPPED;
+        c.capacity = gone;
+        assert!(!c.hold_all(&b, &recs).unwrap());
+        assert!(!c.whole);
     }
 
     /// Before the tail goes, its hot experts take the slots of the coldest residents, as exact

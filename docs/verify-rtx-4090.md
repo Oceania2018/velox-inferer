@@ -1,0 +1,86 @@
+# To verify on an RTX 4090: System One answers must repeat
+
+Status: **open**. Run this on every RTX 4090 node after it updates to 0.3.5 or later, then record the result
+at the end. Nobody has run 0.3.5 on this card yet: its kernels do not load on the RTX 50 cards velox is
+developed on.
+
+## The problem
+
+Two RTX 4090 nodes on the `rtx-4090` branch, asked the same five `choice` questions of `POST /v1/systemone`
+(Qwen4-35B-A3B), gave different probabilities for the same option:
+
+| Question | Node 1 | Node 2 |
+|---|---:|---:|
+| new problem, no order covers it | 0.451 | 0.316 |
+| talk returns to the first order | 0.964 | 0.919 |
+| second opinion by another company | 0.658 | 0.235 |
+| not a maintenance question | 0.125 | 0.145 |
+| caller reads out an order number | 0.978 | 0.959 |
+
+Every question has one clear answer, and the third one changes sides. Their versions and settings were not
+compared.
+
+What is known from the other cards:
+
+- 0.3.4 had a bug that let a prompt read other experts' weights once the expert pool gave slots back
+  (CHANGES.md, "prefill read the wrong experts"). It needs `Backend::moe_bank_whole`, which the `rtx-4090`
+  kernels do not implement, so it should **not** be the cause here.
+- An answer is one next-token distribution. It moves with any change of rounding: KV format, activation
+  format, or another kernel for another prompt width.
+- Until 0.3.5 a question resumed from the few prompt tokens it shares with the lane's previous request. When that
+  request was short, those tokens had been computed by other kernels, and the answer moved: on an RTX 5090 one option
+  went from 0.99 to 0.04 by asking in another order. 0.3.5 feeds every question from the start. This is the **likely
+  cause** here (the two nodes had served different requests), but it was not confirmed on this card.
+- The card itself matters little if at all: one branch on two different cards gave equal numbers for two of the
+  three questions compared (the third, 0.022 against 0.048, may be a difference in settings). Two nodes with one
+  build and one configuration should therefore agree.
+
+## Reproduce
+
+`scripts/check_systemone.py` needs Python 3 and nothing else. Its questions are invented. It asks them in eight
+ways (three passes, reverse order, each alone twice, all at once, beside three chats) and clears the server's answer
+cache before each, because an exact repeat is otherwise answered from it.
+
+1. Update and rebuild, then check the version. It must be 0.3.5 or later:
+
+   ```sh
+   curl -s http://127.0.0.1:8010/version
+   ```
+
+2. With no other traffic on the node:
+
+   ```sh
+   python3 scripts/check_systemone.py --url http://127.0.0.1:8010 --model qwen4-35b-a3b | tee check-1.txt
+   ```
+
+3. Restart the server and run it again (`check-2.txt`).
+4. Restart it with a fixed, smaller `--expert-slots` (half of the number in the `expert slots` log line) and
+   run it again (`check-3.txt`). Then restore the setting.
+5. Do steps 1 to 4 on the second RTX 4090 node.
+
+## Pass
+
+- Every run ends with `RESULT: every pass the same`.
+- The `fingerprint` is the same in all three runs of a node, and on both nodes.
+
+The `ok` / `WRONG` column says whether the right answer came first. It is information, not part of the pass.
+Fingerprints of different hardware branches are expected to differ for now.
+
+## If it fails
+
+| What differs | Look at |
+|---|---|
+| only `beside 3 chats` or `all at once` | prompts fed next to decoding lanes, or several prompts in one pass |
+| only `reverse order` or `alone again` | state left by another request (`VELOX_SCORE_REUSE` must be unset) |
+| runs before and after a restart | expert placement, uninitialised memory |
+| only the run with fewer slots | experts read from system RAM |
+| the two nodes, each steady | commit, server arguments, `VELOX_*` variables, driver version; make them equal and run again |
+
+Useful to compare on both nodes: `GET /version`, the server's arguments, `env | grep VELOX_`, `nvidia-smi`.
+`VELOX_MOE_ATOMIC` and `--kv-format` change the arithmetic, so they must be equal.
+
+## Result
+
+| Date | Node | Commit | Run 1 / 2 / 3 | Fingerprint | Notes |
+|---|---|---|---|---|---|
+| | | | | | |
