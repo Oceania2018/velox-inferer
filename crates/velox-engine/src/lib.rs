@@ -292,6 +292,18 @@ struct Lanes<B: Backend> {
     lent_experts: usize,
     /// The spare bytes [`Core::settle_room`] last fitted the loans to.
     settled_for: usize,
+    /// The next round's drafts, queued behind the last one (see [`QueuedDrafts`]).
+    ahead: Option<QueuedDrafts>,
+}
+
+/// Drafts a batch round queued for the round after it, before its own commits: the GPU then works
+/// on the commits while the host picks from the drafts, instead of waiting for it. They stand if
+/// that round drafts for the same lanes, positions and pending tokens.
+#[derive(PartialEq)]
+struct QueuedDrafts {
+    /// Per window: lane, position, pending token.
+    seqs: Vec<(usize, usize, u32)>,
+    drafts: usize,
 }
 
 /// Device checkpoint storage kept for reuse across lanes.
@@ -356,6 +368,21 @@ fn mixed_chunk() -> usize {
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
             .unwrap_or(usize::MAX)
+    })
+}
+
+/// What rows add to a batched verify round (see [`spec::batch_drafts`]). RTX 5090,
+/// Qwen4-35B-A3B. `VELOX_BATCH_COST=row,live,keep` overrides it.
+fn batch_cost() -> spec::RowCost {
+    static V: std::sync::OnceLock<spec::RowCost> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let set: Vec<f32> = std::env::var("VELOX_BATCH_COST")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        match set[..] {
+            [row, live, keep] => spec::RowCost { row, live, keep },
+            _ => spec::RowCost { row: 1.0 / 64.0, live: 1.0 / 64.0, keep: 0.1 },
+        }
     })
 }
 
@@ -1889,6 +1916,7 @@ where
             pool: None,
             lent_experts: 0,
             settled_for: 0,
+            ahead: None,
         };
         let slots = SlotBoard {
             status: Mutex::new(SlotStatus {
@@ -3694,6 +3722,8 @@ impl<B: Backend> Core<B> {
     /// or chunk by chunk alongside other requests' decoding (see `batch_round`).
     fn begin(&self, st: &mut Lanes<B>, li: usize, job: Job) -> Result<Active<B>, (Job, ApiError)> {
         let debug = std::env::var_os("VELOX_DEBUG_PREFIX").is_some();
+        // Queued for the lanes' last requests.
+        st.ahead = None;
         let Lanes {
             lanes,
             store,
@@ -4338,11 +4368,13 @@ impl<B: Backend> Core<B> {
                 // The next prompt chunk rides with every decoding request's window.
                 return self.batch_round(st, active, &dflash, Some(pi));
             }
+            st.ahead = None;
             self.prefill_rest(st, &mut active[pi]).map_err(core)?;
         }
         if dflash.len() > 1 {
             self.batch_round(st, active, &dflash, None)?;
         } else if let Some(&i) = dflash.first() {
+            st.ahead = None;
             self.dflash_round(st, &mut active[i])?;
         }
         // DSpine2 requests verify together: one forward pass for the windows that fit it.
@@ -4484,6 +4516,7 @@ impl<B: Backend> Core<B> {
         feat_row: usize,
         next: Option<u32>,
         lookup: bool,
+        stored: bool,
     ) -> Result<(), ApiError> {
         let dm = self
             .dflash
@@ -4495,8 +4528,10 @@ impl<B: Backend> Core<B> {
         lane.spec_stats.0 += 1;
         lane.spec_stats.1 += window.len() - 1;
         lane.spec_stats.2 += keep - 1;
-        d.commit_rows(&self.b, dm, dw, ws, feat_row, p, keep)
-            .map_err(core)?;
+        if !stored {
+            d.commit_rows(&self.b, dm, dw, ws, feat_row, p, keep)
+                .map_err(core)?;
+        }
         if lookup {
             // A copied window says nothing about how well DFlash predicts: no adaptation.
             lane.lookup_stats.0 += 1;
@@ -4551,7 +4586,7 @@ impl<B: Backend> Core<B> {
         self.model
             .commit(&self.b, &mut lane.session, ws, keep)
             .map_err(core)?;
-        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup)
+        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup, false)
     }
 
     /// Several DFlash requests' round: every window verified in one forward pass, with the next
@@ -4568,8 +4603,14 @@ impl<B: Backend> Core<B> {
         let mut done_prefill = None;
         let (n_rows, tp) = {
             let Lanes {
-                ws, lanes, dw, bw, ..
+                ws,
+                lanes,
+                dw,
+                bw,
+                ahead: queued_drafts,
+                ..
             } = &mut *st;
+            let ahead = queued_drafts.take();
             let dw = dw.as_mut().expect("DFlash lanes have a workspace");
             let bw = bw.as_mut().expect("several lanes have a batch workspace");
             // Every sequence drafts the short block (ninfer's fixed 7 drafts): one shape, so one
@@ -4594,6 +4635,8 @@ impl<B: Backend> Core<B> {
                 lanes[active[i].lane].session.pos + drafts < lanes[active[i].lane].session.capacity
             });
             let mut windows = Vec::with_capacity(idx.len());
+            // Rows of each window that are verified (all, or those worth it).
+            let mut live: Vec<usize> = Vec::new();
             if idx.len() == 1 || solo_draft() {
                 // One drafter at a time: the recorded proposal step.
                 for &i in idx {
@@ -4617,7 +4660,17 @@ impl<B: Backend> Core<B> {
                         d.align(dm, lane.session.pos);
                     }
                 }
-                let proposals = {
+                let wanted = QueuedDrafts {
+                    seqs: idx
+                        .iter()
+                        .map(|&i| (active[i].lane, lanes[active[i].lane].session.pos, active[i].c))
+                        .collect(),
+                    drafts,
+                };
+                let proposals = if ahead.as_ref() == Some(&wanted) {
+                    dm.propose_wait(&self.b, &self.model, dw, idx.len(), drafts, self.fe.public_vocab)
+                        .map_err(core)?
+                } else {
                     let states: Vec<&DFlashState<B>> = idx
                         .iter()
                         .map(|&i| match &lanes[active[i].lane].drafter {
@@ -4652,6 +4705,23 @@ impl<B: Backend> Core<B> {
                     window.extend(picked.into_iter().take(budget));
                     windows.push((window, qs));
                 }
+                if room && self.cfg.draft_tau > 0.0 {
+                    let conf: Vec<&[f32]> = idx
+                        .iter()
+                        .map(|&i| match &lanes[active[i].lane].drafter {
+                            Some(Drafter::DFlash(d)) => d.confidences(),
+                            _ => unreachable!("caller checked"),
+                        })
+                        .collect();
+                    let (n, worth) = spec::batch_drafts(&conf, drafts, batch_cost());
+                    for ((window, _), worth) in windows.iter_mut().zip(worth) {
+                        window.truncate(n + 1);
+                        live.push(window.len().min(worth + 1));
+                    }
+                }
+            }
+            if live.is_empty() || pre.is_some() {
+                live = windows.iter().map(|(w, _)| w.len()).collect();
             }
             let v: usize = windows.iter().map(|(w, _)| w.len()).sum();
             // Disjoint lanes of this batch, in `idx` order, and the prefilling lane.
@@ -4666,6 +4736,8 @@ impl<B: Backend> Core<B> {
             let t_draft = t0.elapsed();
             let ids: Vec<&[u32]> = windows.iter().map(|(w, _)| &w[..]).collect();
             let mut tp = 0;
+            // The drafters' contexts hold every row of the windows already.
+            let mut projected = false;
             let rows = match (pre, plane.as_deref_mut()) {
                 (Some(pi), Some(pl)) => {
                     let mut pstate = active[pi].pre.take().expect("a prefilling request");
@@ -4683,6 +4755,7 @@ impl<B: Backend> Core<B> {
                         let row0 = pl.session.pos;
                         let mut sessions: Vec<&mut Session<B>> =
                             batch.iter_mut().map(|l| &mut l.session).collect();
+                        ws.set_live(live.clone());
                         let (cands, rows) = self.model.mixed_step(
                             &self.b,
                             PrefillChunk {
@@ -4736,32 +4809,113 @@ impl<B: Backend> Core<B> {
                 _ => {
                     let mut sessions: Vec<&mut Session<B>> =
                         batch.iter_mut().map(|l| &mut l.session).collect();
-                    self.model
-                        .verify_batch(
-                            &self.b,
-                            &mut sessions,
-                            ws,
-                            bw,
-                            &ids,
-                            CANDIDATES,
-                            self.fe.public_vocab,
-                        )
-                        .map_err(core)?
+                    ws.set_live(live.clone());
+                    let limit = self.fe.public_vocab;
+                    let queued = self
+                        .model
+                        .verify_batch_queue(&self.b, &mut sessions, ws, &ids, CANDIDATES, limit)
+                        .map_err(core)?;
+                    if queued {
+                        let dm = self
+                            .dflash
+                            .as_ref()
+                            .expect("a DFlash drafter has its model");
+                        // Every row goes into the drafters' contexts before its verdict, while
+                        // the GPU would otherwise wait for the host; the rejected ones are taken
+                        // back below.
+                        let mut seqs = Vec::with_capacity(idx.len());
+                        let mut r0 = 0;
+                        for (j, lane) in batch.iter_mut().enumerate() {
+                            let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
+                                unreachable!("caller checked");
+                            };
+                            let n = windows[j].0.len();
+                            seqs.push((d.context_mut(), r0, starts[j], n));
+                            r0 += n;
+                        }
+                        projected = dm.materialize_batch(&self.b, dw, ws, 0, v, &mut seqs).map_err(core)?;
+                        self.model.verify_batch_wait(&self.b, ws, &ids, CANDIDATES, limit)
+                    } else {
+                        self.model
+                            .verify_batch(&self.b, &mut sessions, ws, bw, &ids, CANDIDATES, limit)
+                    }
+                    .map_err(core)?
                 }
             };
             let t_verify = t0.elapsed();
             // Window features follow the prefill rows.
             let mut feat_row = tp;
+            let mut accepted = Vec::with_capacity(idx.len());
+            for (j, &i) in idx.iter().enumerate() {
+                let (window, qs) = &windows[j];
+                let n = live[j];
+                accepted.push(self.accept(&mut active[i], &window[..n], &rows[j][..n], Some(qs)));
+            }
+            // The drafters' contexts take their kept rows from one projection of every window.
+            let stored = idx.len() > 1 && {
+                let dm = self
+                    .dflash
+                    .as_ref()
+                    .expect("a DFlash drafter has its model");
+                if projected {
+                    for (j, lane) in batch.iter_mut().enumerate() {
+                        if let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() {
+                            dm.rewind(d.context_mut(), starts[j] + accepted[j].0);
+                        }
+                    }
+                }
+                let mut seqs = Vec::with_capacity(idx.len());
+                let mut r0 = 0;
+                for (j, lane) in batch.iter_mut().enumerate() {
+                    let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
+                        unreachable!("caller checked");
+                    };
+                    seqs.push((d.context_mut(), r0, starts[j], accepted[j].0));
+                    r0 += windows[j].0.len();
+                }
+                projected || dm.materialize_batch(&self.b, dw, ws, tp, v, &mut seqs).map_err(core)?
+            };
+            // The next round's drafts go before the commits, which they do not depend on.
+            if stored && pre.is_none() && !solo_draft() {
+                let seqs: Option<Vec<_>> = idx
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &i)| {
+                        let a = &active[i];
+                        let (keep, next) = accepted[j];
+                        let ends = a.finish.is_some() || a.out.len() + 1 >= a.job.max_tokens;
+                        next.filter(|&c| !ends && !self.fe.is_eos(c))
+                            .map(|c| (a.lane, starts[j] + keep, c))
+                    })
+                    .collect();
+                if let Some(seqs) = seqs {
+                    let dm = self
+                        .dflash
+                        .as_ref()
+                        .expect("a DFlash drafter has its model");
+                    let states: Vec<&DFlashState<B>> = batch
+                        .iter()
+                        .map(|l| match &l.drafter {
+                            Some(Drafter::DFlash(d)) => d.context(),
+                            _ => unreachable!("caller checked"),
+                        })
+                        .collect();
+                    let anchors: Vec<u32> = seqs.iter().map(|s| s.2).collect();
+                    dm.propose_queue(&self.b, &self.model, &states, dw, &anchors, drafts, self.fe.public_vocab)
+                        .map_err(core)?;
+                    *queued_drafts = Some(QueuedDrafts { seqs, drafts });
+                }
+            }
             for (j, &i) in idx.iter().enumerate() {
                 let a = &mut active[i];
-                let (window, qs) = &windows[j];
-                let (keep, next) = self.accept(a, window, &rows[j], Some(qs));
+                let (window, _) = &windows[j];
+                let (keep, next) = accepted[j];
                 let lane = &mut *batch[j];
                 self.model
                     .commit_batched(&self.b, &mut lane.session, bw, keep)
                     .map_err(core)?;
                 self.after_commit(
-                    lane, dw, ws, a, window, starts[j], keep, feat_row, next, false,
+                    lane, dw, ws, a, window, starts[j], keep, feat_row, next, false, stored,
                 )?;
                 feat_row += window.len();
             }
