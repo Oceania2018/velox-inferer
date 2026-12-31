@@ -34,6 +34,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use velox_core::backend::SHARED_KERNEL_ROWS;
 use velox_core::{Backend, Error as CoreError, KvFormat, StateFormat};
 use velox_frontend::image::{
     decode_bytes, decode_data_url, preprocess, smart_resize, ImagePatches, MERGE, PATCH, TEMPORAL,
@@ -219,6 +220,33 @@ fn score_reuse() -> bool {
 /// prompt, but for one that follows another of its own request and resumes where they part.
 fn starts_fresh(score: Option<&Scoring>, reuse: bool) -> bool {
     score.is_some_and(|s| !s.follows) && !reuse
+}
+
+/// Whether scoring requests run on the kernels every build shares ([`Backend::on_shared_kernels`]),
+/// so that every card gives the same answers. `VELOX_SCORE_KERNELS=tuned` runs them on the card's own,
+/// as before: faster, but an answer near a threshold may differ between card models.
+fn score_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_SCORE_KERNELS").map_or(true, |v| v != "tuned"))
+}
+
+/// Tokens of the widest prompt chunk with a workspace of `max` rows. On the shared kernels it does not
+/// depend on the card, whose workspace may hold 2048 or 8192: another split is another computation.
+fn widest_chunk(max: usize, shared: bool) -> usize {
+    if shared {
+        max.min(SHARED_KERNEL_ROWS)
+    } else {
+        max
+    }
+}
+
+/// Runs a step of a request: a scoring one on the shared kernels ([`score_shared`]).
+fn on_kernels_for<B: Backend, T>(b: &B, scoring: bool, run: impl FnOnce() -> T) -> T {
+    if scoring && score_shared() {
+        b.on_shared_kernels(run)
+    } else {
+        run()
+    }
 }
 
 /// Decoder layers System One scoring runs (`VELOX_SYSTEMONE_LAYERS`, early exit): the answer is read
@@ -4096,14 +4124,16 @@ impl<B: Backend> Core<B> {
             let pre = a.pre.as_mut().expect("a prefilling request");
             let p = &a.job.p;
             let from = pre.start + pre.done;
-            let n = prefill_chunk_len(p.ids.len() - from, ws.max_tokens(), self.model.balanced_chunks());
+            // The same chunks on every card, whatever its workspace holds.
+            let widest = widest_chunk(ws.max_tokens(), a.job.score.is_some() && score_shared());
+            let n = prefill_chunk_len(p.ids.len() - from, widest, self.model.balanced_chunks());
             let inserts = shift_inserts(&prefill_inserts(&pre.embeds, pre.start, p), pre.done);
             let ids = &p.ids[from..from + n];
             let positions = p.positions.as_ref().map(|v| &v[from..from + n]);
             // The next round's chunk: its n-gram pages are read while this one runs.
             let next = from + n;
             if next < p.ids.len() && next >= 2 {
-                let n2 = prefill_chunk_len(p.ids.len() - next, ws.max_tokens(), self.model.balanced_chunks());
+                let n2 = prefill_chunk_len(p.ids.len() - next, widest, self.model.balanced_chunks());
                 self.model.ple_hint(&p.ids[next - 2..next + n2]);
             }
             let Lane {
@@ -4232,7 +4262,7 @@ impl<B: Backend> Core<B> {
             pre.done += n;
             pre.chunks += 1;
             if next < p.ids.len() {
-                let n2 = prefill_chunk_len(p.ids.len() - next, ws.max_tokens(), self.model.balanced_chunks());
+                let n2 = prefill_chunk_len(p.ids.len() - next, widest, self.model.balanced_chunks());
                 self.model.embed_hint(&self.b, &p.ids[next..next + n2])?;
             }
             if from + n < p.ids.len() {
@@ -4336,7 +4366,7 @@ impl<B: Backend> Core<B> {
                     .as_ref()
                     .is_some_and(|p| p.start + p.done == a.job.p.ids.len())
             {
-                self.finish_prefill(st, a, Vec::new()).map_err(core)?;
+                on_kernels_for(&self.b, true, || self.finish_prefill(st, a, Vec::new())).map_err(core)?;
             }
         }
         let live: Vec<usize> = (0..active.len())
@@ -4382,17 +4412,19 @@ impl<B: Backend> Core<B> {
             });
         if let Some(pi) = next {
             // An early-exit scoring prompt runs fewer layers than the decode windows, so it is fed alone.
+            // One on the shared kernels cannot share a pass with windows on the card's own.
             let early = active[pi]
                 .job
                 .score
                 .as_ref()
-                .is_some_and(|s| s.layers.is_some());
+                .is_some_and(|s| s.layers.is_some() || score_shared());
             if !dflash.is_empty() && st.bw.is_some() && !early {
                 // The next prompt chunk rides with every decoding request's window.
                 return self.batch_round(st, active, &dflash, Some(pi));
             }
             st.ahead = None;
-            self.prefill_rest(st, &mut active[pi]).map_err(core)?;
+            let a = &mut active[pi];
+            on_kernels_for(&self.b, a.job.score.is_some(), || self.prefill_rest(st, a)).map_err(core)?;
         }
         if dflash.len() > 1 {
             self.batch_round(st, active, &dflash, None)?;
@@ -5750,7 +5782,9 @@ impl<B: Backend> Core<B> {
                     .as_ref()
                     .ok_or_else(|| CoreError::Unsupported("no vision tower".into()))?;
                 let img = &images[run.image];
-                let (rows, _) = vision.encode_parts(&self.b, &[img.source()], img.grid_h, img.grid_w, 1, &[])?;
+                let (rows, _) = on_kernels_for(&self.b, scoring, || {
+                    vision.encode_parts(&self.b, &[img.source()], img.grid_h, img.grid_w, 1, &[])
+                })?;
                 embeds.push((r, rows));
             }
         }
@@ -7467,6 +7501,24 @@ mod tests {
         score.follows = true;
         assert!(!starts_fresh(Some(&score), false));
         assert!(!starts_fresh(None, false));
+    }
+
+    /// Cards differ in how many rows their workspace holds; a scoring prompt is split alike on all.
+    #[test]
+    fn scoring_chunks_are_the_same_on_every_card() {
+        let split = |max: usize, shared: bool| {
+            let (mut left, mut out) = (3000usize, Vec::new());
+            while left > 0 {
+                let n = prefill_chunk_len(left, widest_chunk(max, shared), true);
+                out.push(n);
+                left -= n;
+            }
+            out
+        };
+        for max in [SHARED_KERNEL_ROWS, 2048, 4096, 8192] {
+            assert_eq!(split(max, true), split(2048, true), "{max} rows");
+        }
+        assert_ne!(split(2048, false), split(4096, false));
     }
 
     #[test]

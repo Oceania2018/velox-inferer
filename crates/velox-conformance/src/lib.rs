@@ -13,7 +13,7 @@ use velox_core::backend::{
     QsaPoolShape, QsaSelectShape, RmsResidualShape, RopeLayout, RopePosShape, RopeShape,
     RowGateShape, VitLayer, VitShape, WeightView, RESIZE_PATCH, RESIZE_PATCH_FEATURES,
 };
-use velox_core::format::{align256, decode_rows, f32_to_bf16, RowSplit, WeightFormat};
+use velox_core::format::{align256, decode_rows, e4m3fn_to_f32, f32_to_bf16, RowSplit, WeightFormat};
 use velox_core::kv::{decode_cache, encode_cache, KvFormat};
 use velox_core::model::{HostLayer, Stack};
 use velox_core::quant::{
@@ -35,6 +35,13 @@ pub struct CaseResult {
     /// Max of |got - want| / (1 + |want|); infinite for NaN or length mismatch.
     pub max_err: f64,
     pub tol: f64,
+    /// FNV-1a of the bits of the result, to compare one card with another.
+    pub bits: u64,
+}
+
+/// FNV-1a over the bits of `v`.
+fn bits_of(v: &[f32]) -> u64 {
+    v.iter().flat_map(|x| x.to_bits().to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 impl CaseResult {
@@ -264,6 +271,8 @@ struct Suite<'a, B: Backend> {
     b: &'a B,
     rng: Rng,
     results: Vec<CaseResult>,
+    /// The oracle rounds FP8 weights as the shared int8 kernels do ([`round_fp8_groups`]).
+    fp8_as_int8: bool,
 }
 
 impl<B: Backend> Suite<'_, B> {
@@ -273,6 +282,7 @@ impl<B: Backend> Suite<'_, B> {
             op,
             max_err: max_err(got, want),
             tol,
+            bits: bits_of(got),
         });
     }
 
@@ -372,7 +382,11 @@ impl<B: Backend> Suite<'_, B> {
         let permitted = permitted(act, policy);
         let mut xq = x.clone();
         quantize_activations(&mut xq, k, act);
-        let wc = CpuBackend.upload_bytes(&bytes)?;
+        let mut exact = bytes.clone();
+        if self.fp8_as_int8 && act == ActQuant::Int8G256 && fmt == WeightFormat::Fp8RowBf16 {
+            round_fp8_groups(&mut exact[..n * k]);
+        }
+        let wc = CpuBackend.upload_bytes(&exact)?;
         let mut want = vec![0.0; m * rows];
         CpuBackend.linear(
             &xq,
@@ -3899,6 +3913,112 @@ impl<B: Backend> Suite<'_, B> {
         )
     }
 
+    /// Experts in system RAM copied into lent slots first ([`Backend::moe_lend_slots`]): three banks in turn, as
+    /// layers run, with other routes on every round, give the bits of reading them in place. The variant's own
+    /// kernels may stage in the same slots: what they compute is the same before and after the shared ones had them.
+    /// Nothing to check where the backend stages nothing.
+    fn staged_experts(&mut self) -> Result<()> {
+        let nv = WeightFormat::Nvfp4;
+        let (experts, width, hidden, rows, k, layers) = (24usize, 512usize, 2048usize, 200usize, 4usize, 3usize);
+        let al = |x: usize| x.div_ceil(256) * 256;
+        let (gb, db) = (al(nv.payload_bytes(width, hidden)), al(nv.payload_bytes(hidden, width)));
+        let record_bytes = 2 * gb + db;
+        let slot_count = 2 * experts + 2;
+        let mut slots = vec![0u8; slot_count * record_bytes];
+        let (mut records, mut maps) = (Vec::new(), Vec::new());
+        for l in 0..layers {
+            let mut all = vec![0u8; experts * record_bytes];
+            for rec in all.chunks_exact_mut(record_bytes) {
+                for (at, n, k) in [(0, width, hidden), (gb, width, hidden), (2 * gb, hidden, width)] {
+                    let w = random_weight(&mut self.rng, nv, n, k);
+                    rec[at..at + w.len()].copy_from_slice(&w);
+                }
+            }
+            // The first two layers have one expert each in a slot past the lent ones.
+            let mut map = vec![f32::from_bits(-1i32 as u32); experts];
+            if l < 2 {
+                let slot = 2 * experts + l;
+                map[5] = f32::from_bits(slot as u32);
+                slots[slot * record_bytes..][..record_bytes].copy_from_slice(&all[5 * record_bytes..][..record_bytes]);
+            }
+            records.push((self.b.upload_bytes_host(&all)?, all));
+            maps.push(self.b.upload(&map)?);
+        }
+        let sd = self.b.upload_bytes(&slots)?;
+        let mat = |offset, rows, k| ExpertMatrix { format: nv, offset, rows, k };
+        let banks: Vec<_> = (0..layers)
+            .map(|l| ExpertBank {
+                records: &records[l].0,
+                held: experts,
+                slots: &sd,
+                map: &maps[l],
+                experts,
+                slot_count,
+                record_bytes,
+                slot_bytes: record_bytes,
+                gate: mat(0, width, hidden),
+                up: mat(gb, width, hidden),
+                down: mat(2 * gb, hidden, width),
+                act: ActPolicy::AllowA4 { divisor: 1.0 },
+                down_act: ActPolicy::AllowA4 { divisor: 1.0 },
+            })
+            .collect();
+        // Rounds select from a few experts each, so that some were never copied before.
+        let mut calls = Vec::new();
+        for round in 0..4 {
+            for l in 0..layers {
+                let ids: Vec<f32> = (0..rows * k)
+                    .map(|p| (p / k * 7 + p % k * 5 + round * 3 + l) % if round % 2 == 0 { 9 } else { experts })
+                    .map(|e| f32::from_bits(e as u32))
+                    .collect();
+                let (w, x) = (self.rng.vec(rows * k, 0.5), self.rng.vec(rows * hidden, 0.1));
+                calls.push((l, self.b.upload(&ids)?, self.b.upload(&w)?, self.b.upload(&x)?));
+            }
+        }
+        if self.b.moe_lendable_slots(&banks[0])? != 2 * experts {
+            return Ok(());
+        }
+        let mut scratch = self.b.alloc(self.b.moe_scratch_len(&banks[0], rows, k))?;
+        let mut run = |b: &B, shared: bool| -> Result<Vec<f32>> {
+            let mut out = Vec::new();
+            for (l, ids, w, x) in &calls {
+                let mut y = b.alloc(rows * hidden)?;
+                let mut step = || b.moe_experts(x, ids, w, &banks[*l], &mut y, &mut scratch, rows, k);
+                if shared { b.on_shared_kernels(step)? } else { step()? }
+                out.extend(fetch(b, &y, rows * hidden)?);
+            }
+            Ok(out)
+        };
+        self.b.moe_lend_slots(false)?;
+        let want = run(self.b, true)?;
+        self.b.moe_lend_slots(true)?;
+        let tuned = run(self.b, false)?;
+        // One scope a step, as scoring runs, then all steps in one.
+        let got = run(self.b, true)?;
+        let again = self.b.on_shared_kernels(|| run(self.b, true))?;
+        let tuned_after = run(self.b, false)?;
+        self.b.on_shared_kernels(|| run(self.b, true))?;
+        let held = fetch(self.b, &sd, slots.len() / 4)?;
+        let copied = (0..2 * experts).filter(|&i| {
+            let slot = &held[i * record_bytes / 4..][..record_bytes / 4];
+            records.iter().any(|(_, all)| {
+                let rec = all[i % experts * record_bytes..][..record_bytes].chunks_exact(4);
+                rec.zip(slot).all(|(r, h)| r == h.to_bits().to_le_bytes())
+            })
+        });
+        let copied = copied.count();
+        // Taken back: read in place again.
+        self.b.moe_lend_slots(false)?;
+        let after = run(self.b, true)?;
+        let name = format!("moe_experts staged in lent slots == read in place ({copied} of {} slots hold a record)", 2 * experts);
+        self.record(name, Some(Op::MoeExperts), &got, &want, 0.0);
+        self.record("moe_experts staged, all steps in one scope == read in place".into(), Some(Op::MoeExperts), &again, &want, 0.0);
+        self.record("moe_experts of the variant is the same after shared staging".into(), Some(Op::MoeExperts), &tuned_after, &tuned, 0.0);
+        self.record("moe_experts after the slots are taken back == read in place".into(), Some(Op::MoeExperts), &after, &want, 0.0);
+        self.record("moe_experts staging copied experts".into(), None, &[f32::from(copied > experts)], &[1.0], 0.0);
+        Ok(())
+    }
+
     /// [`Self::moe_experts`] with the records in system RAM (packed matrices), or with
     /// `device_records` in device memory with each matrix 256-aligned in its record (the Qwen4
     /// loader's layout).
@@ -4978,6 +5098,70 @@ fn moe_reference(
     Ok(y)
 }
 
+/// Rounds E4M3 codes as the shared int8 kernels do (kernels/shared_int8.cu): per 16 values, to multiples of
+/// 2^-6 of the power of two at or under the largest magnitude, nearest even. The results are E4M3 values.
+fn round_fp8_groups(codes: &mut [u8]) {
+    for g in codes.chunks_mut(16) {
+        let top = g.iter().map(|c| c & 0x7f).max().unwrap_or(0);
+        let unit = f32::powi(2.0, i32::from(top >> 3).max(1) - 7 - 6);
+        for c in g {
+            *c = velox_core::quant::f32_to_e4m3fn((e4m3fn_to_f32(*c) / unit).round_ties_even() * unit);
+        }
+    }
+}
+
+/// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
+pub const SHARED_OPS_BITS: u64 = 0xe5227b8e3d88fe27;
+
+/// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
+/// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
+/// shared-ops`; no model needed). A change that means to move results updates the constant.
+pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    // First: the lent slots are placed once a process. Not in the bits below.
+    let mut s = Suite { b, rng: Rng::new(37), results: Vec::new(), fp8_as_int8: true };
+    s.staged_experts()?;
+    let staged = s.results;
+    b.on_shared_kernels(|| {
+        let mut s = Suite { b, rng: Rng::new(36), results: Vec::new(), fp8_as_int8: true };
+        let (a8, a16) = (ActPolicy::AllowA8, ActPolicy::A16Only);
+        for (fmt, n, k, begin, rows, m, policy) in [
+            (WeightFormat::Fp8RowBf16, 2048, 2048, 0, 2048, 512, a8),
+            (WeightFormat::Fp8RowBf16, 300, 8192, 17, 201, 130, a8),
+            (WeightFormat::Fp8RowBf16, 1024, 256, 0, 1024, 100, a8),
+            (WeightFormat::Fp8RowBf16, 512, 2048, 3, 500, 40, a16),
+            (WeightFormat::Fp8RowBf16, 512, 2048, 0, 512, 9, a8),
+            (WeightFormat::Nvfp4, 512, 2048, 64, 300, 77, a8),
+            (WeightFormat::Nvfp4, 512, 2048, 0, 512, 17, a16),
+            (WeightFormat::Nvfp4, 256, 1024, 0, 256, 7, a8),
+            (WeightFormat::Bf16, 96, 2048, 0, 96, 200, a16),
+        ] {
+            s.linear_act(fmt, n, k, begin, rows, m, policy)?;
+        }
+        let nv = WeightFormat::Nvfp4;
+        s.moe_experts(nv, nv, 24, 512, 2048, 300, 8, a8, a8)?;
+        s.moe_experts(nv, nv, 40, 512, 1024, 33, 4, a8, a8)?;
+        s.moe_experts(nv, nv, 24, 512, 2048, 5, 8, a8, a8)?;
+        s.moe_experts(nv, nv, 24, 512, 512, 40, 3, a16, a16)?;
+        for (tokens, heads, kv_heads, head_dim, pos0) in [(512, 16, 2, 256, 700), (100, 16, 4, 256, 0), (77, 6, 2, 128, 40)] {
+            for kv in [KvFormat::F32, KvFormat::Nvfp4] {
+                s.attention(AttnShape { tokens, heads, kv_heads, head_dim, pos0, kv })?;
+            }
+        }
+        qwen4_ops::cases(&mut s)?;
+        s.hc_premix_case(400)?;
+        let bits = bits_of(&s.results.iter().flat_map(|r| [r.bits as u32, (r.bits >> 32) as u32]).map(f32::from_bits).collect::<Vec<_>>());
+        s.results.push(CaseResult {
+            name: format!("every card gives the same bits: {bits:016x}"),
+            op: None,
+            max_err: if bits == SHARED_OPS_BITS { 0.0 } else { f64::INFINITY },
+            tol: 0.0,
+            bits,
+        });
+        s.results.extend(staged);
+        Ok(s.results)
+    })
+}
+
 /// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
 /// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
 /// Image preprocessing alone (`velox selftest --suite image`): little device memory, a second.
@@ -4986,6 +5170,7 @@ pub fn run_image_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     s.image_cases()?;
     Ok(s.results)
@@ -4996,6 +5181,7 @@ pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     qwen4_ops::cases(&mut s)?;
     s.hc_premix_case(1600)?;
@@ -5011,6 +5197,7 @@ pub fn run_q6_k_heads<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     let q6 = WeightFormat::Ggml(velox_core::ggml::GgmlType::Q6K);
     for m in [1, 3, 8] {
@@ -5024,6 +5211,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
         b,
         rng: Rng::new(7),
         results: Vec::new(),
+        fp8_as_int8: false,
     };
     for (m, n, k) in [
         (1, 77, 130),
