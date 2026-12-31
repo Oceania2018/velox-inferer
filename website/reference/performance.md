@@ -46,26 +46,28 @@ the tables above.
 |---|---:|---:|
 | RTX 5090 32 GB | 0.17 s | 510 tok/s |
 | RTX 5090 Laptop 24 GB | 0.68 s | 190 tok/s |
+| RTX 4090 24 GB | 0.89 s | 169 tok/s |
 | RTX 5060 Ti 16 GB | 0.92 s | 107 tok/s |
 
 Writing speed is the average over eight general prompts with up to 384 tokens of output each. The
-24 GB and 16 GB cards keep part of the model in system RAM. The RTX 4090 and RTX PRO 6000 have not
-been measured with this version.
+24 GB and 16 GB cards keep part of the model in system RAM. The RTX 4090 numbers are the average of
+two machines that also run other GPU services, so it had less memory for the model than it could.
+The RTX PRO 6000 has not been measured with this version.
 
 ## System One
 
 Time to answer one true/false question judged by the chat model, for text that is not cached. Same
 servers and version as [By card](#by-card); median of 11 requests, network time subtracted.
 
-| Text length | RTX 5090 32 GB | RTX 5090 Laptop 24 GB | RTX 5060 Ti 16 GB |
-|---:|---:|---:|---:|
-| 500 tokens | 79 ms | 203 ms | 350 ms |
-| 1K tokens | 114 ms | 295 ms | 498 ms |
-| 2K tokens | 227 ms | 525 ms | 1,049 ms |
-| 4K tokens | 510 ms | 1,161 ms | 2,297 ms |
+| Text length | RTX 5090 32 GB | RTX 5090 Laptop 24 GB | RTX 4090 24 GB | RTX 5060 Ti 16 GB |
+|---:|---:|---:|---:|---:|
+| 500 tokens | 79 ms | 203 ms | 213 ms | 350 ms |
+| 1K tokens | 114 ms | 295 ms | 238 ms | 498 ms |
+| 2K tokens | 227 ms | 525 ms | 532 ms | 1,049 ms |
+| 4K tokens | 510 ms | 1,161 ms | 968 ms | 2,297 ms |
 
 **Same answers on every card tested.** A set of 98 answers came out identical, with no difference in
-any probability, on the three cards above. System One uses kernels that all builds share to get
+any probability, on the four cards above. System One uses kernels that all builds share to get
 this, which is slower than chat on the same prompt.
 
 The same answer is not always the right one: how a question is worded matters. See
