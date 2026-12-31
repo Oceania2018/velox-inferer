@@ -115,7 +115,7 @@ fn load<B: Backend>(b: &B, a: &Args) -> Result<Sam3<B>> {
 }
 
 fn check_on<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
-    let m = load(b, a)?;
+    let mut m = load(b, a)?;
     let dir = Path::new(required(a, "ref")?);
     let pixels = read_f32(&dir.join("pixels_chw.f32"))?;
     let summary: Value = serde_json::from_slice(
@@ -189,6 +189,27 @@ fn check_on<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
             ms[0], ms[1], ms[2]
         );
     }
+    // Unloaded when idle: the weights in system RAM, then back, must not change a bit.
+    let bits = |o: &velox_models::sam3::Sam3Masks| -> Vec<u32> {
+        o.masks.concat().iter().chain(&o.iou).map(|v| v.to_bits()).collect()
+    };
+    let freed = m.park(b)?;
+    let t = Instant::now();
+    let parked = m.run(b, &pixels, px, py, None)?;
+    let parked_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    m.unpark(b)?;
+    let back_ms = t.elapsed().as_secs_f64() * 1e3;
+    let back = m.run(b, &pixels, px, py, None)?;
+    for (name, o) in [("from system RAM", &parked), ("brought back", &back)] {
+        let same = bits(o) == bits(&out);
+        ok &= same;
+        println!("{name}: {}", if same { "same bits" } else { "DIFFERENT" });
+    }
+    println!(
+        "parked {:.1} MB; a run from system RAM {parked_ms:.1} ms, bringing them back {back_ms:.1} ms",
+        freed as f64 / 1e6
+    );
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
