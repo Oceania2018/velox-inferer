@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Is a node's System One answer the same however and whenever it is asked?
+"""Is a node's System One answer the same however and whenever it is asked, and the same as on other cards?
 
 Asks seven invented questions in different ways and compares every option's probability bit for bit.
 Before each pass 258 other questions push the answers out of the server's cache (256 entries), so
@@ -7,14 +7,19 @@ every pass is computed again. Standard library only. Read docs/verify-rtx-4090.m
 
     python3 scripts/check_systemone.py --url http://127.0.0.1:8010 --model qwen4-35b-a3b
 
-Exit code 0: every pass gave the same answers. The last line is a fingerprint of them: two nodes
-with the same fingerprint answer alike. SYSTEMONE_API_KEY is sent as a bearer token when set.
+Then compares them with scripts/systemone_reference.json, the answers every card must give (every
+option's probability, bit for bit). A change meant to move answers rewrites that file with
+--write-reference, on one card, and the other cards are checked against it.
+
+Exit code 0: every pass gave the same answers, and they are the reference's. The last line is a
+fingerprint of them: two nodes with the same fingerprint answer alike. SYSTEMONE_API_KEY is sent as a bearer token when set.
 """
 import argparse
 import concurrent.futures as cf
 import hashlib
 import json
 import os
+import pathlib
 import random
 import sys
 import threading
@@ -107,6 +112,25 @@ class Client:
             k += 1
 
 
+REFERENCE = pathlib.Path(__file__).with_name("systemone_reference.json")
+
+
+def against_reference(path, got):
+    """Prints how the answers differ from the reference's; returns how many do."""
+    want, bad = json.loads(path.read_text(encoding="utf-8"))["answers"], 0
+    if sorted(want) != sorted(got):
+        print(f"reference {path.name}: it holds other questions, write it again (--write-reference)")
+        return 1
+    for name, answer in got.items():
+        off = max(abs(answer.get(o, 0) - want[name].get(o, 0)) for o in {*answer, *want[name]})
+        if answer != want[name]:
+            bad += 1
+            flips = max(answer, key=answer.get) != max(want[name], key=want[name].get)
+            print(f"  {name}: off by {off:.6f}{', ANOTHER ANSWER' if flips else ''}")
+    print(f"reference: {len(got) - bad}/{len(got)} answers the same")
+    return bad
+
+
 def beside_chats(c, n):
     stop = threading.Event()
     threads = [threading.Thread(target=c.chat, args=(stop, k)) for k in range(n)]
@@ -131,6 +155,9 @@ def main():
     p.add_argument("--url", default="http://127.0.0.1:8010")
     p.add_argument("--model", default="qwen4-35b-a3b")
     p.add_argument("--chats", type=int, default=3, help="chat requests beside the last pass (0: skip it)")
+    p.add_argument("--reference", type=pathlib.Path, default=REFERENCE, help="answers every card must give")
+    p.add_argument("--no-reference", action="store_true", help="check this node only against itself")
+    p.add_argument("--write-reference", action="store_true", help="make this node's answers the reference")
     a = p.parse_args()
     c = Client(a.url, a.model)
     try:
@@ -164,8 +191,22 @@ def main():
         top = max(x, key=x.get)
         print(f"{name:18s} {'ok   ' if top == right else 'WRONG'} right {right} {x[right]:.4f}, top {top} {x[top]:.4f}")
     print("\nRESULT:", "every pass the same" if not bad else f"{bad} answers differ between passes")
+    answers = {**{x[0]: y for x, y in zip(CASES, first)}, **{x[0] + ", alone": y for x, y in zip(CASES, alone)}}
+    off = 0
+    if a.write_reference:
+        if bad:
+            print("reference not written: the passes must agree first")
+        else:
+            a.reference.write_text(json.dumps({"version": version, "answers": answers}, indent=1) + "\n", encoding="utf-8")
+            print("reference written:", a.reference)
+    elif not a.no_reference:
+        if a.reference.exists():
+            off = against_reference(a.reference, answers)
+        else:
+            print("reference:", a.reference, "is missing")
+            off = 1
     print("fingerprint:", hashlib.sha256(json.dumps(first, sort_keys=True).encode()).hexdigest()[:16])
-    return 1 if bad else 0
+    return 1 if bad or off else 0
 
 
 if __name__ == "__main__":
