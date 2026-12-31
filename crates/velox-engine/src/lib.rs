@@ -337,6 +337,32 @@ struct Lanes<B: Backend> {
     settled_for: usize,
     /// The next round's drafts, queued behind the last one (see [`QueuedDrafts`]).
     ahead: Option<QueuedDrafts>,
+    chat_turn: ChatTurn,
+}
+
+/// Time scoring passes took while a chat request was waiting or decoding, which chat gets back before
+/// the next scoring pass. Scoring prompts go first, so without it a steady stream of them kept a chat
+/// prompt waiting until it stopped (3.6 s for 34 tokens), and a decoding chat got one round per pass.
+/// Each side now gets at least half of the time while both have work, and a lone question still runs
+/// at once.
+#[derive(Default)]
+struct ChatTurn {
+    owed: Duration,
+}
+
+impl ChatTurn {
+    /// Whether scoring prompts wait in the coming round. `chat`: a chat request has work to do.
+    fn holds_scoring(&mut self, chat: bool) -> bool {
+        if !chat {
+            self.owed = Duration::ZERO;
+        }
+        !self.owed.is_zero()
+    }
+
+    /// Books a round of `took`, `scoring` of it in scoring passes, with chat work at hand.
+    fn book(&mut self, took: Duration, scoring: Duration) {
+        self.owed = (self.owed + scoring).saturating_sub(took.saturating_sub(scoring));
+    }
 }
 
 /// Drafts a batch round queued for the round after it, before its own commits: the GPU then works
@@ -1966,6 +1992,7 @@ where
             lent_experts: 0,
             settled_for: 0,
             ahead: None,
+            chat_turn: ChatTurn::default(),
         };
         let slots = SlotBoard {
             status: Mutex::new(SlotStatus {
@@ -4359,7 +4386,31 @@ impl<B: Backend> Core<B> {
     /// One step for every active request: decoding requests take their pending token, then draft,
     /// verify (batched when several DFlash requests decode) and commit; a prefilling request feeds
     /// its next prompt chunk in the same forward pass, or its whole prompt when nothing decodes.
+    /// Scoring and chat requests take turns (see [`ChatTurn`]).
     fn round(&self, st: &mut Lanes<B>, active: &mut [Active<B>]) -> Result<(), ApiError> {
+        let holder_on = active.iter().any(|a| a.held && a.finish.is_none());
+        let chat = active
+            .iter()
+            .any(|a| a.job.score.is_none() && a.finish.is_none() && (a.held || !holder_on));
+        let hold_scoring = st.chat_turn.holds_scoring(chat);
+        let t = Instant::now();
+        let mut scoring = Duration::ZERO;
+        self.passes(st, active, hold_scoring, &mut scoring)?;
+        if chat {
+            st.chat_turn.book(t.elapsed(), scoring);
+        }
+        Ok(())
+    }
+
+    /// The passes of one [`Self::round`]. `hold_scoring`: scoring prompts wait. Adds the time of
+    /// scoring passes to `scoring`.
+    fn passes(
+        &self,
+        st: &mut Lanes<B>,
+        active: &mut [Active<B>],
+        hold_scoring: bool,
+        scoring: &mut Duration,
+    ) -> Result<(), ApiError> {
         // Compute priority for reserved slots: while a holder's request is unfinished, it runs
         // ALONE — every other lane is frozen for these rounds (no prompt chunk, no decode step;
         // its state simply waits) and resumes once the holder is done. Batched with others a
@@ -4392,7 +4443,9 @@ impl<B: Backend> Core<B> {
                     .as_ref()
                     .is_some_and(|p| p.start + p.done == a.job.p.ids.len())
             {
+                let t = Instant::now();
                 on_kernels_for(&self.b, true, || self.finish_prefill(st, a, Vec::new())).map_err(core)?;
+                *scoring += t.elapsed();
             }
         }
         let live: Vec<usize> = (0..active.len())
@@ -4409,12 +4462,12 @@ impl<B: Backend> Core<B> {
         // while it is fed, every other prompt waits (no outsider is admitted meanwhile either,
         // see `run`), and the other lanes' decode steps keep riding in the same passes. While a
         // holder is unfinished (prompt or decode), outsiders' prompt chunks wait: see `holder_on`
-        // above. Otherwise scoring prompts go first: their answer follows right after them, while
-        // a chat prompt is followed by its whole decode. Then the prompt with the fewest tokens
+        // above. Otherwise scoring prompts go first, unless chat is owed time (`hold_scoring`): their
+        // answer follows right after them, while a chat prompt is followed by its whole decode. Then the prompt with the fewest tokens
         // left: taking the oldest made a short prompt admitted beside a 125K one wait for all of
         // its ~60 chunks (52 s on the RTX 5090 Laptop); finished, the short request decodes and
         // the long prompt's chunks ride with its windows (`batch_round`).
-        let prefilling = |i: &usize| active[*i].pre.is_some();
+        let prefilling = |i: &usize| active[*i].pre.is_some() && !(hold_scoring && active[*i].job.score.is_some());
         let left = |i: usize| {
             active[i].pre.as_ref().map_or(usize::MAX, |p| {
                 active[i].job.p.ids.len().saturating_sub(p.start + p.done)
@@ -4450,7 +4503,11 @@ impl<B: Backend> Core<B> {
             }
             st.ahead = None;
             let a = &mut active[pi];
+            let t = Instant::now();
             on_kernels_for(&self.b, a.job.score.is_some(), || self.prefill_rest(st, a)).map_err(core)?;
+            if a.job.score.is_some() {
+                *scoring += t.elapsed();
+            }
         }
         if dflash.len() > 1 {
             self.batch_round(st, active, &dflash, None)?;
@@ -7323,6 +7380,28 @@ mod tests {
             out.push(t);
         }
         out
+    }
+
+    /// A steady stream of 90 ms scoring passes beside a chat request with 10 ms rounds.
+    #[test]
+    fn chat_gets_half_of_the_time_beside_scoring() {
+        let ms = Duration::from_millis;
+        let mut turn = ChatTurn::default();
+        let (mut chat, mut scoring) = (0, 0);
+        for _ in 0..1000 {
+            // One round: a scoring pass unless it waits, then a decode round.
+            let pass = if turn.holds_scoring(true) { 0 } else { 90 };
+            turn.book(ms(pass + 10), ms(pass));
+            scoring += pass;
+            chat += 10;
+        }
+        assert!((0.45..=0.55).contains(&(chat as f64 / (chat + scoring) as f64)), "{chat} of {}", chat + scoring);
+        // A chat round longer than the debt leaves no credit, and none is owed without chat work.
+        turn.book(ms(500), ms(0));
+        assert!(!turn.holds_scoring(true));
+        turn.book(ms(90), ms(90));
+        assert!(turn.holds_scoring(true));
+        assert!(!turn.holds_scoring(false) && !turn.holds_scoring(true));
     }
 
     #[test]
