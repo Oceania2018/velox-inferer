@@ -3990,6 +3990,11 @@ pub trait Backend {
     fn moe_lend_slots(&self, _lend: bool) -> Result<()> {
         Ok(())
     }
+    /// Whether a wide step on this thread's kernels stages experts in the lent slots. False: lending them
+    /// would only push experts out.
+    fn moe_uses_lent_slots(&self) -> bool {
+        true
+    }
     /// Says whether every expert of the pool's banks has a slot, until the next call. Returns
     /// whether the backend makes use of it: wide steps then need no staging, so the slots of
     /// [`Self::moe_lendable_slots`] can keep their experts.

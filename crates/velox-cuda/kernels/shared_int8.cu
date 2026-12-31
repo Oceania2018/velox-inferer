@@ -14,6 +14,10 @@
 // mma.m16n8k16.s8 is one scale group per step. It is inline PTX, which portable code otherwise avoids: a
 // port without it can form the same integers with plain loops and get the same results.
 #include <stdint.h>
+#include <stdlib.h>
+
+#include <mutex>
+#include <unordered_map>
 
 #include "velox_common.cuh"
 
@@ -328,6 +332,7 @@ struct Experts {
     long long record_bytes, slot_bytes;
     long long off[3];  // gate, up, down
     int width, hidden;
+    bool local;  // `records` is the staging buffer: device memory
 };
 
 // Pairs of a job. A wide one decodes its weights once for 64 pairs: used while more than 32 of the expert's
@@ -346,14 +351,14 @@ __global__ void count_kernel(const float* __restrict__ ids, int pairs, int exper
 // Single thread: offsets (the sums of the counts below), cursors reset, and the jobs (expert, first pair):
 // narrow ones from the front, wide ones from the back, -1 between.
 __global__ void plan_kernel(const int* __restrict__ counts, const float* __restrict__ map, int* __restrict__ offsets,
-                            int* __restrict__ cursor, int2* __restrict__ jobs, int experts, int room) {
+                            int* __restrict__ cursor, int2* __restrict__ jobs, int experts, int room, bool local) {
     if (threadIdx.x != 0) return;
     int acc = 0, near = 0, far = room;
     for (int e = 0; e < experts; ++e) {
         offsets[e] = acc;
         cursor[e] = 0;
         acc += counts[e];
-        const bool here = static_cast<int>(__float_as_uint(map[e])) >= 0;
+        const bool here = local || static_cast<int>(__float_as_uint(map[e])) >= 0;
         for (int p0 = 0; p0 < counts[e];) {
             const bool wide = wide_job(here, counts[e] - p0);
             jobs[wide ? --far : near++] = make_int2(e, p0);
@@ -385,7 +390,7 @@ job_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Expert
     if (e < 0) return;
     const int slot = static_cast<int>(__float_as_uint(d.map[e]));
     const int left = offsets[e + 1] - offsets[e] - job.y;
-    if (wide_job(slot >= 0, left) != (P == kFar)) return;  // the other launch's
+    if (wide_job(d.local || slot >= 0, left) != (P == kFar)) return;  // the other launch's
     const uint8_t* rec = slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
                                    : d.records + static_cast<long long>(e) * d.record_bytes;
     Mat w[MATS];
@@ -434,6 +439,132 @@ void launch_jobs(const uint32_t* xq, const float* sx, const Experts& d, const in
     const int blocks = ((MATS == 2 ? d.width : d.hidden) + kN - 1) / kN * room;
     job_kernel<MATS, kNear><<<blocks, 4 * kNear>>>(xq, sx, d, offsets, list, jobs, k, out);
     job_kernel<MATS, kFar><<<blocks, 4 * kFar>>>(xq, sx, d, offsets, list, jobs, k, out);
+}
+
+// ---- staging: experts in system RAM -----------------------------------------------------------
+//
+// The jobs above read a weight in small pieces, which PCIe serves slowly. So the experts a chunk selected that
+// have no slot are first copied whole into a buffer of one record per expert, and the jobs read it as `records`.
+// Two buffers alternate by layer: while layer l computes, a side stream fills layer l + 1's with the experts that
+// layer selected last time. tags[e] names the layer whose record buf[e] holds (0: none); before a layer's jobs a
+// pass in stream copies what the guess missed. Only where bytes are read from changes, never a result.
+//
+// The buffers are slots the expert cache lends (Backend::moe_lend_slots). A variant may stage there too, so the
+// caller hands them over: velox_shared_moe_stage_take / _leave.
+constexpr int kStageLayers = 128;
+
+__global__ void stage_kernel(const uint8_t* __restrict__ records, const float* __restrict__ map,
+                             const int* __restrict__ counts, int experts, long long record_bytes,
+                             uint8_t* __restrict__ buf, unsigned* tags, unsigned tag) {
+    for (int e = blockIdx.x; e < experts; e += gridDim.x) {
+        if (static_cast<int>(__float_as_uint(map[e])) >= 0 || tags[e] == tag || counts[e] == 0) continue;
+        const int4* src = reinterpret_cast<const int4*>(records + e * record_bytes);
+        int4* dst = reinterpret_cast<int4*>(buf + e * record_bytes);
+        for (long long i = threadIdx.x; i < record_bytes / 16; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+        if (threadIdx.x == 0) tags[e] = tag;
+        __syncthreads();
+    }
+}
+
+struct StageLayer {
+    unsigned tag;  // 1 + first-seen order of the layer's map
+    const uint8_t* records;
+    const float* next;  // the map of the layer that ran after this one
+};
+
+struct Stage {
+    std::mutex mu;
+    const uint8_t* slots = nullptr;  // null: none
+    int experts = 0;
+    long long record_bytes = 0;
+    bool lent = false, mine = false;  // the cache lent the slots; the shared kernels hold them
+    uint8_t* buf[2] = {};
+    unsigned* tags[2] = {};
+    int* seen = nullptr;  // [kStageLayers, experts]: selections of the layer's last chunk
+    cudaStream_t side = nullptr;
+    cudaEvent_t go = nullptr, ready[2] = {};
+    bool pending[2] = {};
+    std::unordered_map<const float*, StageLayer> layers;
+    const float* last = nullptr;
+
+    // Copies in flight land before anything queued from here on.
+    int settle() {
+        for (int b = 0; b < 2; ++b)
+            if (pending[b]) {
+                if (cudaError_t e = cudaStreamWaitEvent(cudaStreamPerThread, ready[b], 0)) return static_cast<int>(e);
+                pending[b] = false;
+            }
+        return 0;
+    }
+};
+
+Stage& stage() {
+    static Stage s;
+    return s;
+}
+
+bool capturing() {
+    cudaStreamCaptureStatus c = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(cudaStreamPerThread, &c);
+    return c != cudaStreamCaptureStatusNone;
+}
+
+bool host_mapped(const void* p) {
+    cudaPointerAttributes a;
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return a.type == cudaMemoryTypeHost && a.devicePointer == p;
+}
+
+bool stage_ahead() {
+    static const bool on = [] {
+        const char* v = getenv("VELOX_SHARED_STAGE_AHEAD");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// The buffer to read as records for this chunk, its missing experts copied; null: read them in place.
+const uint8_t* stage_layer(const uint8_t* records, const uint8_t* slots, const float* map, const int* counts,
+                           int experts, long long record_bytes) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.mine || slots != s.slots || experts != s.experts || record_bytes != s.record_bytes || capturing() ||
+        !host_mapped(records))
+        return nullptr;
+    auto it = s.layers.find(map);
+    if (it == s.layers.end())
+        it = s.layers.emplace(map, StageLayer{static_cast<unsigned>(s.layers.size() + 1), records, nullptr}).first;
+    if (s.last != nullptr && s.last != map) s.layers[s.last].next = map;
+    s.last = map;
+    const StageLayer L = it->second;
+    const int b = static_cast<int>(L.tag % 2);
+    if (s.pending[b]) {
+        cudaStreamWaitEvent(cudaStreamPerThread, s.ready[b], 0);
+        s.pending[b] = false;
+    }
+    stage_kernel<<<64, 512>>>(records, map, counts, experts, record_bytes, s.buf[b], s.tags[b], L.tag);
+    if (stage_ahead() && L.next != nullptr) {
+        const StageLayer N = s.layers[L.next];
+        const int nb = static_cast<int>(N.tag % 2);
+        // Not from the last layer to the first: the pass may be the request's last.
+        if (nb != b && !s.pending[nb] && N.tag > L.tag && N.tag <= kStageLayers) {
+            // After what is queued so far (the previous layer read buffer nb), beside this layer's jobs.
+            cudaEventRecord(s.go, cudaStreamPerThread);
+            cudaStreamWaitEvent(s.side, s.go, 0);
+            stage_kernel<<<16, 512, 0, s.side>>>(N.records, L.next, s.seen + (N.tag - 1) * static_cast<size_t>(experts),
+                                                 experts, record_bytes, s.buf[nb], s.tags[nb], N.tag);
+            cudaEventRecord(s.ready[nb], s.side);
+            s.pending[nb] = true;
+        }
+    }
+    if (L.tag <= kStageLayers)
+        cudaMemcpyAsync(s.seen + (L.tag - 1) * static_cast<size_t>(experts), counts, sizeof(int) * experts,
+                        cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+    return velox_launch_status() == 0 ? s.buf[b] : nullptr;
 }
 
 // ---- attention --------------------------------------------------------------------------------
@@ -754,6 +885,66 @@ VELOX_API int velox_shared_hc_premix(float* r, const float* norm, const uint8_t*
 }
 
 
+// Says that the first 2 x `experts` slots of the pool at `slots` are the ones the cache lends for staging `records`
+// (system RAM). They start lent. 1: placed (or placed before), 0: not these.
+VELOX_API int velox_shared_moe_stage_place(const uint8_t* records, uint8_t* slots, long long record_bytes, int experts) {
+    if (experts <= 0 || record_bytes % 16 != 0 || !aligned(records, 16) || !aligned(slots, 16) || !host_mapped(records)) return 0;
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.slots != nullptr) return s.slots == slots && s.experts == experts && s.record_bytes == record_bytes;
+    const size_t n = static_cast<size_t>(experts);
+    int low = 0, high = 0;
+    cudaDeviceGetStreamPriorityRange(&low, &high);
+    unsigned* mem = nullptr;
+    if (cudaMalloc(&mem, sizeof(int) * n * (2 + kStageLayers)) != cudaSuccess ||
+        cudaMemset(mem, 0, sizeof(int) * n * (2 + kStageLayers)) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&s.side, cudaStreamNonBlocking, high) != cudaSuccess ||
+        cudaEventCreateWithFlags(&s.go, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&s.ready[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&s.ready[1], cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        if (mem != nullptr) cudaFree(mem);
+        return 0;
+    }
+    s.tags[0] = mem, s.tags[1] = mem + n, s.seen = reinterpret_cast<int*>(mem + 2 * n);
+    s.buf[0] = slots, s.buf[1] = slots + n * record_bytes;
+    s.slots = slots, s.experts = experts, s.record_bytes = record_bytes, s.lent = true;
+    return 1;
+}
+
+// The cache lends the slots (1) or takes them back (0). Stream-ordered.
+VELOX_API int velox_shared_moe_stage_lend(int lend) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.lent = lend != 0, s.mine = false;
+    return s.settle();
+}
+
+// 1 when the slots are lent and not the shared kernels' yet.
+VELOX_API int velox_shared_moe_stage_free(void) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.slots != nullptr && s.lent && !s.mine && !capturing();
+}
+
+// The shared kernels stage in the lent slots from here on; what they held is unknown.
+VELOX_API int velox_shared_moe_stage_take(void) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (cudaError_t e = cudaMemsetAsync(s.tags[0], 0, 2 * sizeof(unsigned) * s.experts, cudaStreamPerThread)) return static_cast<int>(e);
+    s.mine = true, s.last = nullptr;
+    return 0;
+}
+
+// Ends that. 1 when they had them, 0 when not, negative on an error.
+VELOX_API int velox_shared_moe_stage_leave(void) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.mine) return 0;
+    s.mine = false;
+    return s.settle() == 0 ? 1 : -1;
+}
+
 // f32 slots of scratch velox_shared_moe_experts needs: the plan, h and o, and the quantized inputs.
 VELOX_API long long velox_shared_moe_scratch(int experts, int rows, int k, int width, int hidden) {
     const long long pairs = static_cast<long long>(rows) * k, plan = 3LL * experts + 1 + pairs + 2LL * job_room(experts, static_cast<int>(pairs));
@@ -786,9 +977,11 @@ VELOX_API int velox_shared_moe_experts(const float* x, const float* ids, const f
     int* list = cursor + experts;
     if (cudaError_t e = cudaMemsetAsync(counts, 0, sizeof(int) * experts, 0)) return static_cast<int>(e);
     count_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, counts);
-    plan_kernel<<<1, 32>>>(counts, map, offsets, cursor, jobs, experts, room);
+    const uint8_t* staged = stage_layer(records, slots, map, counts, experts, record_bytes);
+    if (staged != nullptr) records = staged;
+    plan_kernel<<<1, 32>>>(counts, map, offsets, cursor, jobs, experts, room, staged != nullptr);
     fill_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, offsets, cursor, list);
-    const Experts d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden};
+    const Experts d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, staged != nullptr};
     quantize(x, rows, hidden, xq, sx);
     launch_jobs<2>(xq, sx, d, offsets, list, jobs, room, k, h);
     quantize(h, pairs, width, hq, sh);

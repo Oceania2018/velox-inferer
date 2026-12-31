@@ -61,6 +61,11 @@ extern "C" {
         dim: i32,
         eps: f32,
     ) -> i32;
+    fn velox_shared_moe_stage_place(records: *const u8, slots: *mut u8, record_bytes: i64, experts: i32) -> i32;
+    fn velox_shared_moe_stage_lend(lend: i32) -> i32;
+    fn velox_shared_moe_stage_free() -> i32;
+    fn velox_shared_moe_stage_take() -> i32;
+    fn velox_shared_moe_stage_leave() -> i32;
     fn velox_shared_moe_scratch(experts: i32, rows: i32, k: i32, width: i32, hidden: i32) -> i64;
     fn velox_shared_moe_experts(
         x: *const f32,
@@ -89,6 +94,57 @@ const INT8_ROWS: usize = 17;
 
 /// Longest quantized cache the shared attention decodes (32 MiB of f32 at 2 x 256 a row).
 const ATTENTION_KEYS: usize = 8192;
+
+/// Staging for experts in system RAM (`kernels/shared_int8.cu`, "staging"): the slots it wants at the head of
+/// `bank`'s pool, 0 when it has no use for them. `VELOX_MOE_LEND=0`: none, as for the variants' own staging.
+pub(crate) fn stage_place(bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
+    let n = 2 * bank.experts;
+    if std::env::var("VELOX_MOE_LEND").is_ok_and(|v| v == "0")
+        || bank.slot_bytes != bank.record_bytes
+        || bank.slot_count <= n
+        || !int8_experts(bank, INT8_ROWS)
+    {
+        return Ok(0);
+    }
+    // SAFETY: the pool holds slot_count > n slots of record_bytes; the cache keeps experts out of the first n
+    // while they are lent.
+    let placed = unsafe {
+        velox_shared_moe_stage_place(
+            bank.records.as_ptr().cast(),
+            bank.slots.as_ptr().cast_mut().cast(),
+            bank.record_bytes as i64,
+            to_i32("experts", bank.experts)?,
+        )
+    };
+    Ok(if placed == 1 { n } else { 0 })
+}
+
+/// The cache lends the slots or takes them back.
+pub(crate) fn stage_lend(lend: bool) -> Result<()> {
+    // SAFETY: no pointers; stream-ordered.
+    status(unsafe { velox_shared_moe_stage_lend(i32::from(lend)) }, "shared moe staging lend")
+}
+
+/// Whether the slots are lent and [`stage_take`] would make them the shared kernels'.
+pub(crate) fn stage_free() -> bool {
+    // SAFETY: no arguments.
+    unsafe { velox_shared_moe_stage_free() != 0 }
+}
+
+pub(crate) fn stage_take() -> Result<()> {
+    // SAFETY: no arguments; stream-ordered.
+    status(unsafe { velox_shared_moe_stage_take() }, "shared moe staging take")
+}
+
+/// Gives the slots up; whether the shared kernels had them.
+pub(crate) fn stage_leave() -> Result<bool> {
+    // SAFETY: no arguments; stream-ordered.
+    match unsafe { velox_shared_moe_stage_leave() } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Backend("shared moe staging: waiting for its copies failed".into())),
+    }
+}
 
 fn allows_a8(p: ActPolicy) -> bool {
     p != ActPolicy::A16Only

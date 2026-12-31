@@ -2332,6 +2332,8 @@ pub struct CudaBackend {
     profile: Option<&'static DeviceProfile>,
     variant: &'static VariantInfo,
     kernels: Arc<dyn CudaKernels>,
+    /// Only the shared kernels stage experts in lent slots: the variant has no use for them.
+    lend_for_shared: std::sync::atomic::AtomicBool,
     timing: Option<timing::Timing>,
     /// CUDA graph slots by key, and keys seen once (run eagerly as warm-up); `None` when graphs
     /// are off (op timing, or `VELOX_NO_GRAPHS`).
@@ -2700,6 +2702,7 @@ impl CudaBackend {
                 },
             ),
             timing,
+            lend_for_shared: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3198,13 +3201,20 @@ impl Backend for CudaBackend {
 
     fn on_shared_kernels<T>(&self, run: impl FnOnce() -> T) -> T {
         /// Restores the thread's setting, also when `run` panics.
-        struct Scope(bool);
-        impl Drop for Scope {
+        struct Scope<'a>(bool, &'a CudaBackend);
+        impl Drop for Scope<'_> {
             fn drop(&mut self) {
                 SHARED_KERNELS.set(self.0);
+                if self.0 {
+                    return;
+                }
+                // The lent slots go back to the variant, which forgets what it had staged there.
+                if let Err(e) = shared::stage_leave().and_then(|had| if had { self.1.kernels.moe_lend_slots(true) } else { Ok(()) }) {
+                    eprintln!("expert staging: {e}");
+                }
             }
         }
-        let _scope = Scope(SHARED_KERNELS.replace(true));
+        let _scope = Scope(SHARED_KERNELS.replace(true), self);
         run()
     }
 
@@ -4167,11 +4177,22 @@ impl Backend for CudaBackend {
     }
 
     fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
-        self.kernels.moe_lendable_slots(bank)
+        let own = self.kernels.moe_lendable_slots(bank)?;
+        if own != 0 && own != 2 * bank.experts {
+            return Ok(own); // not the shared kernels' two buffers
+        }
+        let shared = shared::stage_place(bank)?;
+        self.lend_for_shared.store(own == 0 && shared > 0, std::sync::atomic::Ordering::Relaxed);
+        Ok(own.max(shared))
     }
 
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
+        shared::stage_lend(lend)?;
         self.kernels.moe_lend_slots(lend)
+    }
+
+    fn moe_uses_lent_slots(&self) -> bool {
+        SHARED_KERNELS.get() || !self.lend_for_shared.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
@@ -4199,6 +4220,10 @@ impl Backend for CudaBackend {
         let bufs = (bank.records.len, bank.slots.len, bank.map.len);
         check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
         self.timed("moe_experts", || {
+            if SHARED_KERNELS.get() && shared::stage_free() {
+                self.kernels.moe_lend_slots(false)?;
+                shared::stage_take()?;
+            }
             self.kernels()
                 .moe_experts(x, ids, weights, bank, y, scratch, rows, k)
         })
