@@ -14,8 +14,6 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
-#include <mutex>
-#include <unordered_map>
 
 #include "rtx_device.cuh"
 #include "velox_common.cuh"
@@ -404,19 +402,10 @@ VELOX_API int velox_5060_linear_skinny16(const float* x, int m, const uint8_t* w
         if (k % 128 != 0 || row_begin % 64 != 0) return VELOX_ERR_UNSUPPORTED;
         p.kp = static_cast<int>(k);
         p.scale_off = align256(parent_rows * k / 2);
-        // The tensor divisor is the FP32 word after the scale plane; read once per parent (a read
-        // per call would synchronize).
-        static std::mutex mu;
-        static std::unordered_map<const uint8_t*, float> cache;
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(w);
-        if (it == cache.end()) {
-            float divisor = 0.0f;
-            if (const cudaError_t e = cudaMemcpy(&divisor, w + p.scale_off + parent_rows * k / 16, 4, cudaMemcpyDeviceToHost))
-                return static_cast<int>(e);
-            it = cache.emplace(w, divisor).first;
-        }
-        p.alpha = 1.0f / it->second;
+        // The tensor divisor is the FP32 word after the scale plane.
+        float divisor = 0.0f;
+        if (const int e = velox_cuda_weight_word(w + p.scale_off + parent_rows * k / 16, &divisor)) return e;
+        p.alpha = 1.0f / divisor;
         return launch<kNvfp4>(p, x, static_cast<int>(k));
     }
     if (format != 4 && format != 5 && format != 8) return VELOX_ERR_UNSUPPORTED;
