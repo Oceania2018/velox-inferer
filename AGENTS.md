@@ -36,4 +36,5 @@ Commits use Conventional Commit subjects.
 A PR to main that changes behaviour (performance, API, defaults, fixes) adds an entry at the top
 of [CHANGES.md](CHANGES.md): `## YYYY-MM-DD · #PR · type: title`, then what changed and its
 measured effect. The server embeds the file (`GET /version`, `GET /changes`), so a node shows what
-its build contains.
+its build contains. A version bump also adds that version's section to
+[website/changes.md](website/changes.md), the user-facing notes.
