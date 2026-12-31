@@ -1365,6 +1365,8 @@ extern "C" {
         logits: *const f32,
         row_len: i32,
         counts: *mut f32,
+        phase: i32,
+        live: *const f32,
     ) -> i32;
 }
 
@@ -2015,6 +2017,84 @@ impl Rtx5090Kernels {
     }
 }
 
+impl Rtx5090Kernels {
+    /// moe_route_experts_shared: whole (`phase` 0), up to the SwiGLU product (1) or from it (2).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_shared_phase(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        phase: i32,
+        live: Option<&CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, k) = (route.rows, route.k);
+        let Some(act) = moe_verify(bank, rows) else {
+            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
+        };
+        if route.experts != bank.experts {
+            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
+        }
+        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+            _ => (0, 0.0, 0.0),
+        };
+        let d = &shared.down;
+        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
+        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
+        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
+        // this row count. The kernel writes ids and weights (moe_route's outputs).
+        status(
+            unsafe {
+                velox_5090_moe_verify_shared(
+                    x.as_ptr(),
+                    ids.as_mut_ptr(),
+                    weights.as_mut_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    a4,
+                    divisor,
+                    down_divisor,
+                    d.buf.as_ptr().cast(),
+                    d.parent_rows as i64,
+                    d.row_begin as i64,
+                    to_i32("shared k", d.k)?,
+                    shared.mid.as_ptr(),
+                    shared.gate.as_ptr(),
+                    shared.shape.gate_offset as i64,
+                    shared.shape.gate_stride as i64,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    logits.as_ptr(),
+                    to_i32("row_len", route.row_len)?,
+                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
+                    phase,
+                    live.map_or(std::ptr::null(), |l| l.as_ptr()),
+                )
+            },
+            "rtx5090 moe_route_experts_shared (verify)",
+        )
+    }
+}
+
 impl CudaKernels for Rtx5090Kernels {
     fn dspine2(&self, op: &mut Dsp2Op<'_, CudaBuffer>) -> Result<()> {
         match op {
@@ -2247,6 +2327,8 @@ impl CudaKernels for Rtx5090Kernels {
                     std::ptr::null(),
                     0,
                     std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
                 )
             },
             "rtx5090 moe_experts_shared (verify)",
@@ -2276,61 +2358,42 @@ impl CudaKernels for Rtx5090Kernels {
         route: MoeRouteShape,
         counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
-        let (rows, k) = (route.rows, route.k);
-        let Some(act) = moe_verify(bank, rows) else {
-            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
-        };
-        if route.experts != bank.experts {
-            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
-        }
-        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
-            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
-            _ => (0, 0.0, 0.0),
-        };
-        let d = &shared.down;
-        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
-        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
-        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
-        // this row count. The kernel writes ids and weights (moe_route's outputs).
-        status(
-            unsafe {
-                velox_5090_moe_verify_shared(
-                    x.as_ptr(),
-                    ids.as_mut_ptr(),
-                    weights.as_mut_ptr(),
-                    bank.records.as_ptr().cast(),
-                    bank.slots.as_ptr().cast(),
-                    bank.map.as_ptr(),
-                    bank.record_bytes as i64,
-                    bank.slot_bytes as i64,
-                    bank.gate.offset as i64,
-                    bank.up.offset as i64,
-                    bank.down.offset as i64,
-                    to_i32("width", bank.width())?,
-                    to_i32("hidden", bank.hidden())?,
-                    to_i32("rows", rows)?,
-                    to_i32("k", k)?,
-                    to_i32("experts", bank.experts)?,
-                    a4,
-                    divisor,
-                    down_divisor,
-                    d.buf.as_ptr().cast(),
-                    d.parent_rows as i64,
-                    d.row_begin as i64,
-                    to_i32("shared k", d.k)?,
-                    shared.mid.as_ptr(),
-                    shared.gate.as_ptr(),
-                    shared.shape.gate_offset as i64,
-                    shared.shape.gate_stride as i64,
-                    y.as_mut_ptr(),
-                    scratch.as_mut_ptr(),
-                    logits.as_ptr(),
-                    to_i32("row_len", route.row_len)?,
-                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
-                )
-            },
-            "rtx5090 moe_route_experts_shared (verify)",
-        )
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, counts, 0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_begin(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        live: Option<&CudaBuffer>,
+    ) -> Result<bool> {
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, counts, 1, live)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_finish(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        self.moe_route_shared_phase(x, logits, ids, weights, bank, shared, y, scratch, route, None, 2, None)
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
