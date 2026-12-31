@@ -65,14 +65,14 @@ the full change log of the build. Include the version when you report a problem.
 
 ## Update
 
-1. Read the [change log](https://github.com/Oceania2018/velox-inferer/blob/main/CHANGES.md).
+1. Read [Changes](../changes) from your version to the new one, in particular "Before you update".
 2. Tag the image you run now, so that you can go back:
    `docker tag velox:rtx-5090-32g velox:previous`
 3. Build again with the same command as in the [quick start](./getting-started#_1-build-the-image).
 4. Replace the container: `docker rm -f velox`, then run the start command again.
 
-A branch moves as work is merged. To build the same version every time, put a commit or a tag after
-the `#` instead of the branch name.
+A branch moves as work is merged. To build the same version every time, put a commit of that
+branch or a tag such as `v0.3.6-rtx-5090-32g` after the `#` instead of the branch name.
 
 Before switching a machine that people depend on, compare the new build with the old one on your
 own requests.

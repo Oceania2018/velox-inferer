@@ -21,7 +21,7 @@ Weights on an RTX 5090, where measured:
 
 | Model | Memory |
 |---|---:|
-| WeMM-Embedding | 0.83 GB |
+| WeMM-Embedding | 0.61 GB, or 0.83 GB with audio |
 | Qwen3-Reranker | 0.53 GB |
 | SAM 3.1 | 0.3 GB, plus 0.43 GB during a request |
 | FG-CLIP 2 | 0.19 GB |
