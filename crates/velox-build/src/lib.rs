@@ -30,22 +30,24 @@ pub fn nvcc() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(exe))
 }
 
-/// `-gencode` flags for a `;`-separated list such as `89;120a`: SASS for each entry plus PTX of
-/// the last one, so newer cards can still JIT the portable kernels.
+/// The architecture the portable kernels' intermediate code (PTX) is generated for, whatever card it is
+/// then assembled for.
+const PORTABLE_PTX: &str = "89";
+
+/// nvcc flags of the portable kernels for a `;`-separated list of cards such as `89;120`: machine code for
+/// each, all assembled from the same PTX, plus that PTX so newer cards can JIT it. One PTX and no
+/// multiply-add contraction by the assembler mean every card runs the same float operations: nvcc's front
+/// end contracts differently per architecture, which rounds differently.
 pub fn gencode_flags(archs: &str) -> Vec<String> {
-    let list: Vec<&str> = archs
-        .split(';')
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .collect();
     let mut flags = Vec::new();
-    for a in &list {
+    for a in archs.split(';').map(str::trim).filter(|a| !a.is_empty()) {
         flags.push("-gencode".into());
-        flags.push(format!("arch=compute_{a},code=sm_{a}"));
+        flags.push(format!("arch=compute_{PORTABLE_PTX},code=sm_{a}"));
     }
-    if let Some(last) = list.last() {
+    if !flags.is_empty() {
         flags.push("-gencode".into());
-        flags.push(format!("arch=compute_{last},code=compute_{last}"));
+        flags.push(format!("arch=compute_{PORTABLE_PTX},code=compute_{PORTABLE_PTX}"));
+        flags.extend(["-Xptxas".into(), "-fmad=false".into()]);
     }
     flags
 }
@@ -191,16 +193,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gencode_adds_ptx_for_last_arch() {
+    fn portable_kernels_share_one_ptx() {
         assert_eq!(
             gencode_flags("89; 120"),
             [
                 "-gencode",
                 "arch=compute_89,code=sm_89",
                 "-gencode",
-                "arch=compute_120,code=sm_120",
+                "arch=compute_89,code=sm_120",
                 "-gencode",
-                "arch=compute_120,code=compute_120"
+                "arch=compute_89,code=compute_89",
+                "-Xptxas",
+                "-fmad=false"
             ]
         );
         assert!(gencode_flags("").is_empty());
