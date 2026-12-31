@@ -1,9 +1,8 @@
 # To verify on an RTX 4090: System One answers must repeat, and equal every other card's
 
-Status: **open**. Run this on every RTX 4090 node after it updates to 0.3.6 or later, then record the result
-at the end. The first part (answers repeat) passed on two nodes with 0.3.5. The second (0.3.6: scoring runs on
-kernels every card shares, so answers equal the other cards' bit for bit) was never run on an RTX 40 card: only
-RTX 50 cards were at hand, and machine code for this card does not load there.
+Status: **passed on two nodes with 0.3.6** (result at the end), without the restarts of steps 4 and 5. Run it on
+every RTX 4090 node after an update and record the result. The first part is that answers repeat, the second that
+they equal the other cards' bit for bit: since 0.3.6 scoring runs on kernels every card shares.
 
 ## The problem
 
@@ -93,4 +92,4 @@ Useful to compare on both nodes: `GET /version`, the server's arguments, `env | 
 
 | Date | Node | Commit | Run 1 / 2 / 3 | Fingerprint | Notes |
 |---|---|---|---|---|---|
-| | | | | | |
+| 2026-12-31 | 1 and 2 | `5fc290f` (0.3.6) | passed / not run / not run | `b905399e6ed39641` | equal to the reference; 98 of 98 further answers equal an RTX 5090's; 4,500 expert slots, `--prefill-chunk 4096`; `shared-ops` not run on the nodes |

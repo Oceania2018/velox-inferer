@@ -1500,6 +1500,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_lendable_slots(&self, bank: &ExpertBank<'_, B::Buffer>) -> Result<usize> {
         self.inner.moe_lendable_slots(bank)
     }
+    fn moe_uses_lent_slots(&self) -> bool {
+        self.inner.moe_uses_lent_slots()
+    }
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
         self.inner.moe_lend_slots(lend)
     }
