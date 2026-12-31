@@ -197,6 +197,10 @@ velox serve --artifact model.vi --port 8010
 
 ## Documentation
 
+User documentation: <https://oceania2018.github.io/velox-inferer/> (source in [website/](website/README.md)).
+
+For contributors:
+
 - [Architecture](docs/architecture.md): crates, the three layers of hardware specificity, roadmap
 - [Hardware branches](docs/branching.md): the branch rule and the main-first feature workflow
 - [Weight files](docs/weights.md): `.vi` and `.ninfer`
