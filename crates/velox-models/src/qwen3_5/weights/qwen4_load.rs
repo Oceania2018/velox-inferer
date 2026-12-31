@@ -168,15 +168,15 @@ impl<B: Backend> Loader<'_, B> {
             act = act.meet(ActPolicy::AllowA8);
             down_act = down_act.meet(ActPolicy::AllowA8);
         }
-        // Each matrix 256-aligned in its record, records a multiple of 16 bytes (as
-        // `expert_records`).
+        // Each matrix 256-aligned in its record and each record in its bank: a 128-byte weight read
+        // of an expert at an odd 16 bytes straddles two cache lines.
         let al = |x: usize| x.div_ceil(256) * 256;
         let (g_bytes, d_bytes) = (
             WeightFormat::Nvfp4.payload_bytes(wi, h),
             WeightFormat::Nvfp4.payload_bytes(h, wi),
         );
         let offsets = [0, al(g_bytes), 2 * al(g_bytes)];
-        let record_bytes = (offsets[2] + d_bytes).div_ceil(16) * 16;
+        let record_bytes = al(offsets[2] + d_bytes);
         let mut bytes = vec![0u8; e * record_bytes];
         for x in 0..e {
             let rec = &mut bytes[x * record_bytes..(x + 1) * record_bytes];
@@ -199,6 +199,7 @@ impl<B: Backend> Loader<'_, B> {
         };
         self.experts.push(ExpertRecords {
             records,
+            held: e,
             record_bytes,
             gate: mat(0, wi, h),
             up: mat(offsets[1], wi, h),

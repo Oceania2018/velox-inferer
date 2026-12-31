@@ -2468,14 +2468,11 @@ impl<B: Backend> Qwen35Text<B> {
             if let (Some(pc), [state, hist]) = (self.q4().ple, ple) {
                 // History: the last `h` rows of [history before the window; kept gn rows].
                 let (h, wide) = (pc.history(), c.wide());
-                for j in 0..h {
-                    let r = keep + j;
-                    if r < h {
-                        b.copy(state, r * wide, &mut rec.ple_state, j * wide, wide)?;
-                    } else {
-                        b.copy(&rec.ple_gn, (r - h) * wide, &mut rec.ple_state, j * wide, wide)?;
-                    }
+                let old = h.saturating_sub(keep);
+                if old > 0 {
+                    b.copy(state, keep * wide, &mut rec.ple_state, 0, old * wide)?;
                 }
+                b.copy(&rec.ple_gn, (keep + old - h) * wide, &mut rec.ple_state, old * wide, (h - old) * wide)?;
                 b.copy(&rec.ple_state, 0, state, 0, h * wide)?;
                 // n-gram context: the last two ids of [context; kept ids].
                 let ids = &rec.ids;
@@ -2523,6 +2520,7 @@ impl<B: Backend> Qwen35Text<B> {
                 b.copy(f, 0, tmp, 0, feat0 * cols)?;
             }
         }
+        let live = std::mem::take(&mut ws.live);
         let mut out = Vec::with_capacity(windows.len());
         let mut row = feat0;
         let mut i = 0;
@@ -2534,6 +2532,7 @@ impl<B: Backend> Qwen35Text<B> {
                 j += 1;
             }
             if j - i >= 2 {
+                ws.live = live.get(i..j).map_or(Vec::new(), <[usize]>::to_vec);
                 out.extend(self.verify_fused_qwen4(b, &mut sessions[i..j], ws, &windows[i..j], k, limit)?);
             } else {
                 (j, n) = (i + 1, windows[i].len());
