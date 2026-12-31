@@ -12,7 +12,7 @@ use velox_core::backend::PoolShape;
 use velox_core::backend::QkvRopeShape;
 use velox_core::backend::{PrefixSeq, SeqsAttnShape};
 use velox_core::backend::{
-    ActQuant, Activation, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape,
+    ActQuant, Activation, AttnPrecision, AttnShape, Backend, BackendKind, BlockAttnShape, BlockWindow,
     Conv2dShape, ConvShape, Copy2dShape, CopySpec, DeformShape, DilatedConvShape, DynConvShape,
     ExpertBank, FullAttnShape, GdnReplayLayer, GdnShape, GeluKind, HcCombineIn, HcCombineShape,
     HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind,
@@ -2162,6 +2162,42 @@ pub trait CudaKernels: Send + Sync {
         Err(Error::Unsupported("moe_route_experts_shared".into()))
     }
 
+    /// See [`Backend::moe_route_experts_shared_begin`]; same operands as `moe_route_experts_shared`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_begin(
+        &self,
+        _x: &CudaBuffer,
+        _logits: &CudaBuffer,
+        _ids: &mut CudaBuffer,
+        _weights: &mut CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _route: MoeRouteShape,
+        _counts: Option<&mut CudaBuffer>,
+        _live: Option<&CudaBuffer>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// See [`Backend::moe_route_experts_shared_finish`]; only after a `begin` that returned true.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_finish(
+        &self,
+        _x: &CudaBuffer,
+        _logits: &CudaBuffer,
+        _ids: &mut CudaBuffer,
+        _weights: &mut CudaBuffer,
+        _bank: &ExpertBank<'_, CudaBuffer>,
+        _shared: &MoeSharedDown<'_, CudaBuffer>,
+        _y: &mut CudaBuffer,
+        _scratch: &mut CudaBuffer,
+        _route: MoeRouteShape,
+    ) -> Result<()> {
+        Err(Error::Unsupported("moe_route_experts_shared_finish".into()))
+    }
+
     fn qsa_pool(
         &self,
         raw: Option<&CudaBuffer>,
@@ -2327,6 +2363,36 @@ struct GraphStep {
     /// Slots adopted from a sibling step (see [`GraphKeys::adopt`]) not yet given to a segment,
     /// last segment first.
     adopted: Vec<i32>,
+}
+
+/// The operand checks of `moe_route_experts_shared` and its two halves.
+#[allow(clippy::too_many_arguments)]
+fn check_moe_route_shared(
+    x: &CudaBuffer,
+    logits: &CudaBuffer,
+    ids: &CudaBuffer,
+    weights: &CudaBuffer,
+    bank: &ExpertBank<'_, CudaBuffer>,
+    shared: &MoeSharedDown<'_, CudaBuffer>,
+    y: &CudaBuffer,
+    route: MoeRouteShape,
+    counts: Option<&CudaBuffer>,
+) -> Result<()> {
+    let (rows, k) = (route.rows, route.k);
+    check::moe_route(logits.len, ids.len, weights.len, counts.map(|c| c.len), &route)?;
+    let bufs = (bank.records.len, bank.slots.len, bank.map.len);
+    check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
+    let s = &shared.shape;
+    if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
+        return Err(Error::Shape(format!(
+            "moe_route_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
+            shared.down.rows,
+            shared.down.k,
+            bank.hidden()
+        )));
+    }
+    check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
+    check::row_gate(y.len, shared.gate.len, s)
 }
 
 /// Default size of the kernel scratch arena (`VELOX_SCRATCH_ARENA_MIB`): Qwen4-35B-A3B's CUA
@@ -2573,6 +2639,13 @@ impl Skipped for Result<()> {
     }
 }
 
+/// `moe_route_experts_shared_begin`: the op that follows is skipped as well, whichever it is.
+impl Skipped for Result<bool> {
+    fn skipped() -> Self {
+        Ok(true)
+    }
+}
+
 impl<T> Skipped for Result<Vec<T>> {
     fn skipped() -> Self {
         Err(Error::Backend(
@@ -2692,6 +2765,22 @@ impl Backend for CudaBackend {
         k: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         self.timed("top_k", || self.kernels.top_k(x, rows, row_len, limit, k))
+    }
+
+    fn top_k_queue(
+        &self,
+        x: &CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        limit: usize,
+        k: usize,
+        slot: usize,
+    ) -> Result<bool> {
+        portable::top_k_queue(x, rows, row_len, limit, k, slot)
+    }
+
+    fn top_k_wait(&self, rows: usize, limit: usize, k: usize, slot: usize) -> Result<Option<Vec<Vec<(u32, f32)>>>> {
+        portable::top_k_wait(rows, limit, k, slot)
     }
 
     fn log_softmax_gather(
@@ -3567,6 +3656,24 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn serves_attention_block_sessions(&self, shape: BlockAttnShape) -> bool {
+        portable::serves_attention_block_sessions(&shape)
+    }
+
+    fn attention_block_sessions(
+        &self,
+        q: &CudaBuffer,
+        windows: &[BlockWindow<'_, CudaBuffer>],
+        k_blk: &CudaBuffer,
+        v_blk: &CudaBuffer,
+        out: &mut CudaBuffer,
+        shape: BlockAttnShape,
+    ) -> Result<()> {
+        self.staged("attention block sessions", || {
+            portable::attention_block_sessions(q, windows, k_blk, v_blk, out, shape)
+        })
+    }
+
     fn write_at(&self, dst: &mut CudaBuffer, offset: usize, data: &[f32]) -> Result<()> {
         check::copy(data.len(), 0, dst.len, offset, data.len())?;
         if data.is_empty() {
@@ -4149,20 +4256,7 @@ impl Backend for CudaBackend {
             );
         }
         let (rows, k) = (route.rows, route.k);
-        check::moe_route(logits.len, ids.len, weights.len, counts.as_ref().map(|c| c.len), &route)?;
-        let bufs = (bank.records.len, bank.slots.len, bank.map.len);
-        check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
-        let s = &shared.shape;
-        if s.rows != rows || s.dim != bank.hidden() || shared.down.rows != s.dim {
-            return Err(Error::Shape(format!(
-                "moe_route_experts_shared: gate shape {s:?}, down [{}, {}] for {rows} rows of hidden {}",
-                shared.down.rows,
-                shared.down.k,
-                bank.hidden()
-            )));
-        }
-        check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
-        check::row_gate(y.len, shared.gate.len, s)?;
+        check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, counts.as_deref())?;
         if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
             return Err(Error::Unsupported("moe_route_experts_shared operands".into()));
         }
@@ -4170,6 +4264,54 @@ impl Backend for CudaBackend {
             self.kernels.moe_route_experts_shared(
                 x, logits, ids, weights, bank, shared, y, scratch, route, counts,
             )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_begin(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        live: Option<&CudaBuffer>,
+    ) -> Result<bool> {
+        if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
+            return Ok(false);
+        }
+        check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, counts.as_deref())?;
+        if live.is_some_and(|l| l.len < route.rows) {
+            return Err(Error::Shape(format!("moe_route_experts_shared: live flags for {} rows", route.rows)));
+        }
+        self.timed(&format!("moe_route_experts_shared begin m={}", route.rows), || {
+            self.kernels
+                .moe_route_experts_shared_begin(x, logits, ids, weights, bank, shared, y, scratch, route, counts, live)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_experts_shared_finish(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+    ) -> Result<()> {
+        check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, None)?;
+        self.timed(&format!("moe_route_experts_shared finish m={}", route.rows), || {
+            self.kernels
+                .moe_route_experts_shared_finish(x, logits, ids, weights, bank, shared, y, scratch, route)
         })
     }
 

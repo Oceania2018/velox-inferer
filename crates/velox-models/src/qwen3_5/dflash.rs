@@ -28,7 +28,8 @@ mod dspine;
 use serde_json::Value;
 use velox_core::backend::KvStoreShape;
 use velox_core::backend::{
-    Backend, BlockAttnShape, DynConvShape, NormKind, NormRopePart, NormRopeShape, RopeShape,
+    Backend, BlockAttnShape, BlockWindow, DynConvShape, NormKind, NormRopePart, NormRopeShape, RopeLayout,
+    RopePosShape, RopeShape,
     WeightView,
 };
 use velox_core::format::WeightFormat;
@@ -52,6 +53,9 @@ fn graph_id<B: Backend>(dw: &DFlashWorkspace<B>, st: &DFlashState<B>) -> u64 {
 }
 /// Context rows up to this many (decode commits) materialize as a recorded step.
 const GRAPH_ROWS: usize = 16;
+
+/// Most rows of a batched verify whose features are projected together.
+const BATCH_CTX_ROWS: usize = 32;
 
 /// Which block drafter a [`DFlashModel`] runs (its artifact component).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +292,12 @@ pub struct DFlashWorkspace<B: Backend> {
     ctx_raw: B::Buffer,
     /// Feature rows staged from an offset of the target's capture (batched verify).
     feat: B::Buffer,
+    /// Keys then values of every layer for a batched verify's rows ([`BATCH_CTX_ROWS`] each);
+    /// allocated by the first [`DFlashModel::materialize_batch`].
+    batch_ctx: Vec<B::Buffer>,
+    /// [`DFlashModel::propose_queue`]'s unary candidates are being selected by a queued
+    /// `Backend::top_k_queue`.
+    queued: bool,
     ctx: B::Buffer,
     kr: B::Buffer,
     kn: B::Buffer,
@@ -349,6 +359,24 @@ fn host_rows<B: Backend>(b: &B, buf: &B::Buffer, n: usize) -> Result<Vec<f32>> {
         }
     }
 }
+
+/// `sum(a * b)` with `b` as bf16 bits, in 16 partial sums: one running sum cannot be vectorized,
+/// and the GPU waits for the 450 products of this kind a four-lane round takes.
+fn dot_bf16(a: &[f32], b: &[u16]) -> f32 {
+    let bf = |v: u16| f32::from_bits(u32::from(v) << 16);
+    let (ac, bc) = (a.chunks_exact(16), b.chunks_exact(16));
+    let rest: f32 = ac.remainder().iter().zip(bc.remainder()).map(|(&x, &y)| x * bf(y)).sum();
+    let mut acc = [0f32; 16];
+    for (x, y) in ac.zip(bc) {
+        for i in 0..16 {
+            acc[i] += x[i] * bf(y[i]);
+        }
+    }
+    acc.iter().sum::<f32>() + rest
+}
+
+/// The `Backend::top_k_queue` slot of the proposals (a verify's candidates take slot 0).
+const PROPOSAL_TOP_K: usize = 1;
 
 /// One block's proposal: per mask column, the unary candidates (global id, score) and the
 /// projected selector hidden (`rank` values).
@@ -559,6 +587,8 @@ impl<B: Backend> DFlashModel<B> {
             rv: b.alloc(self.ring_decode_len())?,
             ctx_raw: b.alloc(r * h)?,
             feat: b.alloc(r.max(super::VERIFY_MAX) * self.feature_projection.k)?,
+            batch_ctx: Vec::new(),
+            queued: false,
             ctx: b.alloc(r * h)?,
             kr: b.alloc(r * c.kv_dim())?,
             kn: b.alloc(r * c.kv_dim())?,
@@ -969,6 +999,136 @@ impl<B: Backend> DFlashModel<B> {
         Ok(())
     }
 
+    /// The projection of [`Self::materialize_batch`]; `false` (nothing done) when this drafter or
+    /// backend has no such path.
+    fn project_batch(
+        &self,
+        b: &B,
+        dw: &mut DFlashWorkspace<B>,
+        ws: &Workspace<B>,
+        feat0: usize,
+        rows: usize,
+    ) -> Result<bool> {
+        let c = &self.cfg;
+        let kvd = c.kv_dim();
+        if self.ctx_format != KvFormat::F32
+            || self.cfg.kind != DraftKind::DFlash2
+            || rows == 0
+            || rows > BATCH_CTX_ROWS
+            || rows > dw.ctx_rows
+        {
+            return Ok(false);
+        }
+        let features = ws
+            .features
+            .as_ref()
+            .ok_or_else(|| Error::Config("target workspace captures no features".into()))?;
+        if dw.batch_ctx.is_empty() {
+            for _ in 0..2 * self.layers.len() {
+                dw.batch_ctx.push(b.alloc(BATCH_CTX_ROWS * kvd)?);
+            }
+        }
+        // Every window's rows, kept or not: the same work for any acceptance, so one recorded
+        // step per width.
+        let cols = self.feature_projection.k;
+        let staged = feat0 > 0;
+        if staged {
+            b.copy(features, feat0 * cols, &mut dw.feat, 0, rows * cols)?;
+        }
+        let key = GRAPH_CONTEXT
+            | rows as u64
+            | 1 << 10
+            | u64::from(staged) << 9
+            | (dw.id.wrapping_mul(97) & 0xffff) << 40
+            | GRAPH_STATIC;
+        b.graph(key, &mut || {
+            let src = if staged { &dw.feat } else { features };
+            b.linear(src, &self.view(&self.feature_projection), &mut dw.ctx_raw, rows)?;
+            let norm = &self.params[self.context_norm];
+            b.rms_norm(&dw.ctx_raw, norm, &mut dw.ctx, rows, self.hidden, c.eps, NormKind::Plain)?;
+            for (l, kv) in self.layers.iter().zip(dw.batch_ctx.chunks_mut(2)) {
+                b.linear(&dw.ctx, &self.view(&l.context_key), &mut kv[0], rows)?;
+                b.linear(&dw.ctx, &self.view(&l.context_value), &mut kv[1], rows)?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// [`Self::materialize`] for several sequences after a batched verify of `rows` rows (features
+    /// at rows `feat0 ..`): the features of all of them are projected once in one recorded
+    /// step, then each `(state, first row, pos0, kept)` of `seqs` stores its rows. The caller may
+    /// store a whole window before its verdict and [`Self::rewind`] to the kept rows after it.
+    /// `false` (nothing done) when this drafter or backend has no such path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_batch(
+        &self,
+        b: &B,
+        dw: &mut DFlashWorkspace<B>,
+        ws: &Workspace<B>,
+        feat0: usize,
+        rows: usize,
+        seqs: &mut [(&mut DFlashState<B>, usize, usize, usize)],
+    ) -> Result<bool> {
+        let c = &self.cfg;
+        let kvd = c.kv_dim();
+        if seqs.iter().any(|&(_, r0, _, n)| r0 + n > rows || n > c.window)
+            || !self.project_batch(b, dw, ws, feat0, rows)?
+        {
+            return Ok(false);
+        }
+        for (st, r0, pos0, n) in seqs.iter_mut() {
+            let (r0, pos0, n) = (*r0, *pos0, *n);
+            if n == 0 {
+                continue;
+            }
+            if pos0 < st.end {
+                self.rewind(st, pos0);
+            } else if pos0 > st.end {
+                st.lo = pos0;
+            }
+            for (row, slot, m) in self.ring_runs(pos0, pos0 + n) {
+                let from = r0 + row - pos0;
+                // SAFETY: dropped before the workspace; the op below only reads through them.
+                let views = dw
+                    .batch_ctx
+                    .iter()
+                    .map(|x| unsafe { b.alias(x, from * kvd, m * kvd) })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::Config("the backend has no buffer views".into()))?;
+                let mut parts = Vec::with_capacity(views.len());
+                for (((l, k), v), x) in self.layers.iter().zip(&mut st.k).zip(&mut st.v).zip(views.chunks(2)) {
+                    let part = |x, norm, y| NormRopePart {
+                        x,
+                        x_ld: kvd,
+                        x_col: 0,
+                        norm,
+                        y,
+                        y_offset: slot * kvd,
+                        heads: c.kv_heads,
+                        head_dim: c.head_dim,
+                        rope: norm.is_some(),
+                    };
+                    parts.push(part(&x[0], Some((&self.params[l.k_norm], NormKind::Plain)), k));
+                    parts.push(part(&x[1], None, v));
+                }
+                b.norm_rope(
+                    &mut parts,
+                    NormRopeShape {
+                        tokens: m,
+                        rotary_dim: c.head_dim,
+                        pos0: row,
+                        theta: c.theta,
+                        eps: c.eps,
+                    },
+                )?;
+            }
+            st.end = pos0 + n;
+            st.lo = st.lo.max(st.end.saturating_sub(c.window));
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// One masked block at cache positions `st.end ..`: `anchor` then `drafts` masks. Returns the
     /// unary candidates of every mask column and their projected selector hiddens.
@@ -1117,6 +1277,27 @@ impl<B: Backend> DFlashModel<B> {
         if self.cfg.kind == DraftKind::DSpine {
             return self.dspine_propose(b, target, states, dw, anchors, drafts, limit);
         }
+        self.propose_queue(b, target, states, dw, anchors, drafts, limit)?;
+        self.propose_wait(b, target, dw, states.len(), drafts, limit)
+    }
+
+    /// The first half of [`Self::propose_batch`] (DFlash2 only): queues the block forward and the
+    /// candidate selection, so the caller can queue more work before [`Self::propose_wait`] reads
+    /// the result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_queue(
+        &self,
+        b: &B,
+        target: &Qwen35Text<B>,
+        states: &[&DFlashState<B>],
+        dw: &mut DFlashWorkspace<B>,
+        anchors: &[u32],
+        drafts: usize,
+        limit: usize,
+    ) -> Result<()> {
+        if self.cfg.kind != DraftKind::DFlash2 {
+            return Err(Error::Unsupported("only a DFlash2 proposal is queued".into()));
+        }
         let c = &self.cfg;
         let n = states.len();
         let (h, w) = (self.hidden, drafts + 1);
@@ -1138,7 +1319,8 @@ impl<B: Backend> DFlashModel<B> {
         for (i, &a) in anchors.iter().enumerate() {
             ids[i * w] = a;
         }
-        let (head, map) = self.proposal_head(target);
+        let positions: Vec<u32> = states.iter().flat_map(|st| (st.end..st.end + w).map(|p| p as u32)).collect();
+        let (head, _) = self.proposal_head(target);
         let head = tw.view(head);
         let (qd, kvd) = (c.q_dim(), c.kv_dim());
         let k = drafts;
@@ -1167,6 +1349,51 @@ impl<B: Backend> DFlashModel<B> {
                         eps: c.eps,
                     },
                 )?;
+                // Every sequence's rows at once, rotated at its own positions and attended over its
+                // own context.
+                let shape = BlockAttnShape {
+                    tokens: w,
+                    heads: c.heads,
+                    kv_heads: c.kv_heads,
+                    head_dim: c.head_dim,
+                    pos0: 0,
+                    ctx_lo: 0,
+                    window: c.window,
+                    ring: c.window,
+                    causal: c.causal,
+                };
+                if self.ctx_format == KvFormat::F32 && b.serves_attention_block_sessions(shape) {
+                    b.graph_branches(2, &mut |i| {
+                        let (x, heads) = if i == 0 { (&mut dw.qn, c.heads) } else { (&mut dw.bkn, c.kv_heads) };
+                        b.rope_positions(
+                            x,
+                            &positions,
+                            RopePosShape {
+                                tokens: rows,
+                                heads,
+                                head_dim: c.head_dim,
+                                rotary_dim: c.head_dim,
+                                theta: c.theta,
+                                axes: 1,
+                                layout: RopeLayout::Interleaved,
+                            },
+                        )
+                    })?;
+                    let windows: Vec<_> = states
+                        .iter()
+                        .map(|st| BlockWindow {
+                            k_ctx: &st.k[li],
+                            v_ctx: &st.v[li],
+                            pos0: st.end,
+                            ctx_lo: st.lo,
+                        })
+                        .collect();
+                    b.attention_block_sessions(&dw.qn, &windows, &dw.bkn, &dw.v, &mut dw.attn, shape)?;
+                    b.linear(&dw.attn, &self.view(&l.output), &mut dw.z, rows)?;
+                    self.finish(b, dw, conv(&l.attn_conv), rows, w)?;
+                    self.block_mlp(b, dw, l, rows, w)?;
+                    continue;
+                }
                 for (i, st) in states.iter().enumerate() {
                     // Sequence i's block rows, staged for its rotation and context.
                     let r = i * w;
@@ -1207,22 +1434,7 @@ impl<B: Backend> DFlashModel<B> {
                 }
                 b.linear(&dw.attn, &self.view(&l.output), &mut dw.z, rows)?;
                 self.finish(b, dw, conv(&l.attn_conv), rows, w)?;
-                // MLP branch.
-                self.prepare(b, dw, l.post_norm, conv(&l.mlp_conv), rows, w)?;
-                match &l.gate_up {
-                    Some(f) => {
-                        b.linear(&dw.prep, &self.view(f), &mut dw.gu, rows)?;
-                        let (g, u) = (l.gate.row_begin - f.row_begin, l.up.row_begin - f.row_begin);
-                        b.swiglu(&dw.gu, rows, f.rows, g, u, c.intermediate, &mut dw.mg)?;
-                    }
-                    None => {
-                        b.linear(&dw.prep, &self.view(&l.gate), &mut dw.mg, rows)?;
-                        b.linear(&dw.prep, &self.view(&l.up), &mut dw.mu, rows)?;
-                        b.silu_mul(&mut dw.mg, &dw.mu, rows * c.intermediate)?;
-                    }
-                }
-                b.linear(&dw.mg, &self.view(&l.down), &mut dw.z, rows)?;
-                self.finish(b, dw, conv(&l.mlp_conv), rows, w)?;
+                self.block_mlp(b, dw, l, rows, w)?;
             }
             // Mask columns 1 .. w of every block: final norm, proposal head, unary top-k, selector.
             for i in 0..n {
@@ -1247,16 +1459,45 @@ impl<B: Backend> DFlashModel<B> {
             )?;
             b.copy(&dw.g, 0, &mut dw.g_host, 0, m * c.rank)
         })?;
+        let (rows, len, pick, fetch) = self.proposal_shape(target, n * k, limit);
+        dw.queued = b.top_k_queue(&dw.logits, rows, len, pick, fetch, PROPOSAL_TOP_K)?;
+        Ok(())
+    }
+
+    /// `(rows, row length, limit, k)` of the candidate selection over `m` mask columns.
+    fn proposal_shape(&self, target: &Qwen35Text<B>, m: usize, limit: usize) -> (usize, usize, usize, usize) {
+        let (head, map) = self.proposal_head(target);
+        let nh = target.w.view(head).rows;
+        match map {
+            Some(_) => (m, nh, nh, self.cfg.top_k + 8),
+            None => (m, nh, limit.min(nh), self.cfg.top_k),
+        }
+    }
+
+    /// The proposals of the `n` blocks last queued by [`Self::propose_queue`] with the same
+    /// `drafts` and `limit`.
+    pub fn propose_wait(
+        &self,
+        b: &B,
+        target: &Qwen35Text<B>,
+        dw: &mut DFlashWorkspace<B>,
+        n: usize,
+        drafts: usize,
+        limit: usize,
+    ) -> Result<Vec<BlockCandidates>> {
+        let c = &self.cfg;
+        let k = drafts;
         let m = n * k;
-        let nh = head.rows;
-        let fetch = c.top_k + if map.is_some() { 8 } else { 0 };
-        let all = b.top_k(
-            &dw.logits,
-            m,
-            nh,
-            if map.is_some() { nh } else { limit.min(nh) },
-            fetch,
-        )?;
+        let (_, map) = self.proposal_head(target);
+        let (rows, len, pick, fetch) = self.proposal_shape(target, m, limit);
+        let queued = match std::mem::take(&mut dw.queued) {
+            true => b.top_k_wait(rows, pick, fetch, PROPOSAL_TOP_K)?,
+            false => None,
+        };
+        let all = match queued {
+            Some(all) => all,
+            None => b.top_k(&dw.logits, rows, len, pick, fetch)?,
+        };
         let g = host_rows(b, &dw.g_host, m * c.rank)?;
         let mut rows_iter = all.into_iter();
         let mut out = Vec::with_capacity(n);
@@ -1278,6 +1519,26 @@ impl<B: Backend> DFlashModel<B> {
             });
         }
         Ok(out)
+    }
+
+    /// The MLP branch of layer `l` over `rows` rows in blocks of `w`.
+    fn block_mlp(&self, b: &B, dw: &mut DFlashWorkspace<B>, l: &DLayer, rows: usize, w: usize) -> Result<()> {
+        let c = &self.cfg;
+        self.prepare(b, dw, l.post_norm, conv(&l.mlp_conv), rows, w)?;
+        match &l.gate_up {
+            Some(f) => {
+                b.linear(&dw.prep, &self.view(f), &mut dw.gu, rows)?;
+                let (g, u) = (l.gate.row_begin - f.row_begin, l.up.row_begin - f.row_begin);
+                b.swiglu(&dw.gu, rows, f.rows, g, u, c.intermediate, &mut dw.mg)?;
+            }
+            None => {
+                b.linear(&dw.prep, &self.view(&l.gate), &mut dw.mg, rows)?;
+                b.linear(&dw.prep, &self.view(&l.up), &mut dw.mu, rows)?;
+                b.silu_mul(&mut dw.mg, &dw.mu, rows * c.intermediate)?;
+            }
+        }
+        b.linear(&dw.mg, &self.view(&l.down), &mut dw.z, rows)?;
+        self.finish(b, dw, conv(&l.mlp_conv), rows, w)
     }
 
     /// The `norm_rope` parts of a block's fused `q | k | v` rows: q and k per-head plain-normed
@@ -1412,7 +1673,7 @@ impl<B: Backend> DFlashModel<B> {
                     let s = &self.succ[id as usize * r..][..r];
                     (
                         id,
-                        u + pg.iter().zip(s).map(|(&a, &b)| a * bf(b)).sum::<f32>(),
+                        u + dot_bf16(&pg, s),
                     )
                 })
                 .collect();

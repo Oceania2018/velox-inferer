@@ -6,7 +6,7 @@
 //! must fall back correctly.
 
 use velox_core::backend::{
-    ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, ConvShape, Copy2dShape,
+    ActPolicy, ActQuant, AttnPrecision, AttnShape, Backend, BlockAttnShape, BlockWindow, ConvShape, Copy2dShape,
     CopySpec, DilatedConvShape, DynConvShape, ExpertBank, ExpertMatrix, FullAttnShape,
     GdnReplayLayer, GdnShape, GeluKind, HcCombineShape, KvStoreShape, LinearDst, LinearPart,
     MoeRouteShape, MoeSharedDown, NormKind, NormRopePart, NormRopeShape, PrevGateShape, ProbePoolShape,
@@ -995,6 +995,7 @@ impl<B: Backend> Suite<'_, B> {
         );
         let bank = ExpertBank {
             records: &rd,
+            held: experts,
             slots: &sd,
             map: &md,
             experts,
@@ -1121,6 +1122,76 @@ impl<B: Backend> Suite<'_, B> {
             &want,
             2e-4,
         );
+        // In two halves, the shared product written only between them: the same routes and y.
+        let mut late = self.b.upload(&vec![f32::NAN; mid.len()])?;
+        let halves = MoeSharedDown { mid: &late, down, gate: &gate_d, shape };
+        self.b.write_at(&mut gid, 0, &vec![0.0; rows * k])?;
+        self.b.write_at(&mut gwt, 0, &vec![0.0; rows * k])?;
+        self.b.write_at(&mut got_d, 0, &vec![0.0; rows * hidden])?;
+        if self.b.moe_route_experts_shared_begin(
+            &xd, &gate_d, &mut gid, &mut gwt, &bank, &halves, &mut got_d, &mut scratch, route, None, None,
+        )? {
+            self.b.write_at(&mut late, 0, &mid)?;
+            let halves = MoeSharedDown { mid: &late, down, gate: &gate_d, shape };
+            self.b.moe_route_experts_shared_finish(
+                &xd, &gate_d, &mut gid, &mut gwt, &bank, &halves, &mut got_d, &mut scratch, route,
+            )?;
+            let split = fetch(self.b, &got_d, rows * hidden)?;
+            self.record(
+                format!("moe_route_experts_shared in two halves y == whole {dims}"),
+                Some(Op::MoeExperts),
+                &split,
+                &got,
+                1e-6,
+            );
+            let (ids, wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);
+            self.record(
+                format!("moe_route_experts_shared in two halves routes == whole {dims}"),
+                Some(Op::MoeRoute),
+                &[bits(&ids), wts].concat(),
+                &[bits(&got_ids), got_wts.clone()].concat(),
+                0.0,
+            );
+            // Every third row off: it routes nothing and keeps the shared part; the others as before.
+            let off = |r: usize| r % 3 == 1;
+            let flags: Vec<f32> = (0..rows).map(|r| if off(r) { 0.0 } else { 1.0 }).collect();
+            let live = self.b.upload(&flags)?;
+            let halves = MoeSharedDown { mid: &mid_d, down, gate: &gate_d, shape };
+            self.b.moe_route_experts_shared_begin(
+                &xd, &gate_d, &mut gid, &mut gwt, &bank, &halves, &mut got_d, &mut scratch, route, None, Some(&live),
+            )?;
+            self.b.moe_route_experts_shared_finish(
+                &xd, &gate_d, &mut gid, &mut gwt, &bank, &halves, &mut got_d, &mut scratch, route,
+            )?;
+            let part = fetch(self.b, &got_d, rows * hidden)?;
+            let none = self.b.upload(&vec![0.0; rows * hidden])?;
+            self.b.linear(&mid_d, &down, &mut want_d, rows)?;
+            self.b.sigmoid_scale_rows_add(&mut want_d, &gate_d, &none, shape)?;
+            let shared_only = fetch(self.b, &want_d, rows * hidden)?;
+            let want: Vec<f32> = (0..rows)
+                .flat_map(|r| if off(r) { &shared_only } else { &got }[r * hidden..][..hidden].iter().copied())
+                .collect();
+            self.record(
+                format!("moe_route_experts_shared with rows off y {dims}"),
+                Some(Op::MoeExperts),
+                &part,
+                &want,
+                2e-4,
+            );
+            let (ids, wts) = (fetch(self.b, &gid, rows * k)?, fetch(self.b, &gwt, rows * k)?);
+            let mut want: Vec<f32> = [bits(&got_ids), got_wts.clone()].concat();
+            for p in (0..rows * k).filter(|p| off(p / k)) {
+                want[p] = u32::MAX as f32;
+                want[rows * k + p] = 0.0;
+            }
+            self.record(
+                format!("moe_route_experts_shared with rows off routes {dims}"),
+                Some(Op::MoeRoute),
+                &[bits(&ids), wts].concat(),
+                &want,
+                0.0,
+            );
+        }
         if experts % 2 != 0 || !self.b.fills_reserved_slots(&bank, rows) {
             return Ok(());
         }
@@ -1534,6 +1605,30 @@ impl<B: Backend> Suite<'_, B> {
             &[0.0],
             0.0,
         );
+        // Queued, with a selection of other values on the other slot queued behind it: the same
+        // result, or none (too many ties at the cut).
+        let mut flipped = x.clone();
+        flipped.iter_mut().for_each(|v| *v = -*v);
+        let fd = self.b.upload(&flipped)?;
+        if self.b.top_k_queue(&xd, rows, row_len, limit, k, 0)? && self.b.top_k_queue(&fd, rows, row_len, limit, k, 1)? {
+            let other = self.b.top_k_wait(rows, limit, k, 1)?;
+            let first = self.b.top_k_wait(rows, limit, k, 0)?;
+            let agrees = |queued: &Option<Vec<Vec<(u32, f32)>>>, direct: &[Vec<(u32, f32)>]| {
+                queued.as_ref().is_none_or(|q| {
+                    q.len() == direct.len()
+                        && q.iter().flatten().map(|p| (p.0, p.1.to_bits())).eq(direct.iter().flatten().map(|p| (p.0, p.1.to_bits())))
+                })
+            };
+            let flipped_direct = self.b.top_k(&fd, rows, row_len, limit, k)?;
+            let ok = agrees(&first, &got) && agrees(&other, &flipped_direct) && (coarse || first.is_some());
+            self.record(
+                format!("top_k queued rows={rows} len={row_len} limit={limit} k={k}"),
+                Some(Op::TopK),
+                &[if ok { 0.0 } else { f32::NAN }],
+                &[0.0],
+                0.0,
+            );
+        }
         Ok(())
     }
 
@@ -2232,6 +2327,44 @@ impl<B: Backend> Suite<'_, B> {
             s.window,
             s.ring,
             if s.causal { " causal" } else { "" }
+        );
+        self.record(name, Some(Op::AttentionBlock), &got, &want, 2e-4);
+        Ok(())
+    }
+
+    /// `attention_block_sessions`: blocks of `s.tokens` rows over contexts at `(pos0, ctx_lo)`, each
+    /// against `attention_block` on the CPU.
+    fn attention_block_sessions(&mut self, s: BlockAttnShape, at: &[(usize, usize)]) -> Result<()> {
+        if !self.b.serves_attention_block_sessions(s) {
+            return Ok(());
+        }
+        let (q_len, blk_len) = (s.tokens * s.heads * s.head_dim, s.tokens * s.kv_heads * s.head_dim);
+        let ctx_len = s.ring * s.kv_heads * s.head_dim;
+        let (mut q, mut kb, mut vb, mut want) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut ctx = Vec::with_capacity(at.len());
+        for &(pos0, ctx_lo) in at {
+            let (qi, ki, vi) = (self.rng.vec(q_len, 2.0), self.rng.vec(blk_len, 2.0), self.rng.vec(blk_len, 1.0));
+            let (kc, vc) = (self.rng.vec(ctx_len, 2.0), self.rng.vec(ctx_len, 1.0));
+            let mut w = vec![0.0; q_len];
+            CpuBackend.attention_block(&qi, &kc, &vc, &ki, &vi, &mut w, BlockAttnShape { pos0, ctx_lo, ..s })?;
+            ctx.push((self.b.upload(&kc)?, self.b.upload(&vc)?));
+            q.extend(qi);
+            kb.extend(ki);
+            vb.extend(vi);
+            want.extend(w);
+        }
+        let (qd, kd, vd) = (self.b.upload(&q)?, self.b.upload(&kb)?, self.b.upload(&vb)?);
+        let mut od = self.b.alloc(want.len())?;
+        let windows: Vec<_> = ctx
+            .iter()
+            .zip(at)
+            .map(|((k_ctx, v_ctx), &(pos0, ctx_lo))| BlockWindow { k_ctx, v_ctx, pos0, ctx_lo })
+            .collect();
+        self.b.attention_block_sessions(&qd, &windows, &kd, &vd, &mut od, s)?;
+        let got = fetch(self.b, &od, want.len())?;
+        let name = format!(
+            "attention_block_sessions t={} h={}/{} d={} window={} at {at:?}",
+            s.tokens, s.heads, s.kv_heads, s.head_dim, s.window
         );
         self.record(name, Some(Op::AttentionBlock), &got, &want, 2e-4);
         Ok(())
@@ -3847,6 +3980,7 @@ impl<B: Backend> Suite<'_, B> {
         );
         let bank = ExpertBank {
             records: &rd,
+            held: experts,
             slots: &sd,
             map: &md,
             experts,
@@ -5141,6 +5275,16 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             causal: true,
         })?;
     }
+    // Four lanes' draft blocks in one op: a wrapped ring, a short context, none, a clamped one.
+    // Then several row groups per block, causal. On their own seed, so the cases after them keep their data.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0xb10c));
+    for (tokens, head_dim, window, causal) in [(8, 128, 2048, false), (16, 128, 512, true), (5, 256, 256, false)] {
+        s.attention_block_sessions(
+            BlockAttnShape { tokens, heads: 32, kv_heads: 8, head_dim, pos0: 0, ctx_lo: 0, window, ring: window, causal },
+            &[(9000, 9000 - window), (3, 0), (0, 0), (700, 600)],
+        )?;
+    }
+    s.rng = rng;
     s.dspine_bridge(1, 16, 512, 5120)?;
     s.dspine_bridge(3, 8, 64, 300)?;
     // Other GQA geometries of the shared-tile kernel: d64 with a partial row group, d256 at 16 tokens.
@@ -5170,6 +5314,11 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.top_k(7, 131_072, 130_001, 12, true)?;
     s.top_k(2, 20_000, 20_000, 32, true)?;
     s.top_k(2, 20_000, 20_000, 33, true)?;
+    // On their own seed too. Speculative verify's candidates at its widest; coarse: more ties at the cut than one pass holds.
+    let rng = std::mem::replace(&mut s.rng, Rng::new(0x70b6));
+    s.top_k(32, 248_320, 248_077, 64, false)?;
+    s.top_k(2, 248_320, 248_077, 64, true)?;
+    s.rng = rng;
     // System One scoring: rating digits over the Qwen head, ids past the public vocabulary, NaN.
     // On their own seed, so the cases after them keep their data.
     let rng = std::mem::replace(&mut s.rng, Rng::new(0x5157));

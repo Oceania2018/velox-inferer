@@ -71,6 +71,13 @@ it is in pinned system RAM:
   `auto` gives it the system RAM that the model files on the command line (side models are parked in
   RAM while idle), `--host-context-mib` and 6 GiB leave free at start, at least 2048.
   Below 1024 it is raised to 1024 (a 4096-token chunk reads up to 65,536 pages).
+  Larger is faster, so give it the RAM the machine can spare; the whole table is fastest, as no round
+  then waits for the disk. RTX 5090 32 GB, chat model only, 4 requests at a time, warm cache: 643 tok/s
+  with 2048, 670 with 4096, 662 with 8192 (it had filled 58% of it), 749 with the whole table. With every
+  side model loaded, 2048 and 8192 measured the same.
+- `--expert-ram auto|half|all`: with `half` the second half of every layer's experts stays on the device
+  for good and has no copy in system RAM (9.06 GB less). `auto` does that when the expert slots hold at
+  least 90% of the experts. The other half can still leave the device for side models and wide steps.
 - `--ple-profile <file>`: the resident pages, most recently used first. Written every 5 minutes;
   at start the cache is filled from it (2 GiB in 3.6 s on the laptop's NVMe). Without one the
   cache fills as requests run. Keep it on a writable volume.
