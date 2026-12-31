@@ -471,9 +471,23 @@ __global__ void __launch_bounds__(kVerifyWarps* VELOX_WARP, kVerifyMinBlocks<RW>
     }
 }
 
+// The SMs a step on the shared kernels is split for, whatever the card has (an RTX 5090's): the
+// partial sums of another split round differently.
+constexpr int kSharedSms = 170;
+thread_local bool t_shared_kernels = false;
+
 int kvq_sm_count() {
+    // VELOX_SHARED_SMS=0: as before, split for the card (to reproduce what cards answered then).
+    static const bool fixed = [] {
+        const char* v = std::getenv("VELOX_SHARED_SMS");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (t_shared_kernels && fixed) return kSharedSms;
     static int sms = 0;
     if (sms == 0) {
+        // VELOX_SM_COUNT: split as a card with so many SMs would (tests).
+        const char* pretend = std::getenv("VELOX_SM_COUNT");
+        if (pretend != nullptr && std::atoi(pretend) > 0) return sms = std::atoi(pretend);
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0)
@@ -618,6 +632,9 @@ int kvq_dispatch(const float* q, const unsigned char* k, const unsigned char* v,
 }
 
 }  // namespace
+
+// Whether this thread's steps run on the kernels every build shares (`Backend::on_shared_kernels`).
+VELOX_API void velox_cuda_shared_kernels(int on) { t_shared_kernels = on != 0; }
 
 // Rotated formats need head_dim a power of two in 32..256 (validated by velox_core::check).
 // params: null, or device [pos0, k_cache, v_cache] staged by a graph step.
