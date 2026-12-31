@@ -18,7 +18,7 @@ use velox_core::backend::{
     HcPreShape, Im2colShape, KvGatherShape, KvStoreShape, LinearDst, MoeRouteShape, NormKind,
     NormRopePart, NormRopeShape, PleEmbedShape, PrevGateShape, QsaPoolShape, QsaSelectShape,
     RmsResidualShape, RopePosShape, RopeShape, RowGateShape, SessionWindow, StoreRowsShape, UpsampleShape,
-    WeightView, GRAPH_STATIC,
+    WeightView, GRAPH_STATIC, SHARED_KERNEL_ROWS,
 };
 use velox_core::backend::{MoeSharedDown, ProbePoolShape, VitLayer, VitShape};
 use velox_core::{
@@ -26,6 +26,7 @@ use velox_core::{
 };
 
 pub mod portable;
+mod shared;
 mod dspine2;
 mod flexglue;
 pub use dspine2::table as dspine2_table;
@@ -2321,11 +2322,18 @@ pub struct PortableKernels;
 
 impl CudaKernels for PortableKernels {}
 
+thread_local! {
+    /// Inside [`Backend::on_shared_kernels`].
+    static SHARED_KERNELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct CudaBackend {
     device: DeviceInfo,
     profile: Option<&'static DeviceProfile>,
     variant: &'static VariantInfo,
     kernels: Arc<dyn CudaKernels>,
+    /// Only the shared kernels stage experts in lent slots: the variant has no use for them.
+    lend_for_shared: std::sync::atomic::AtomicBool,
     timing: Option<timing::Timing>,
     /// CUDA graph slots by key, and keys seen once (run eagerly as warm-up); `None` when graphs
     /// are off (op timing, or `VELOX_NO_GRAPHS`).
@@ -2694,11 +2702,23 @@ impl CudaBackend {
                 },
             ),
             timing,
+            lend_for_shared: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn device(&self) -> &DeviceInfo {
         &self.device
+    }
+
+    /// The kernels this thread's ops run on: the variant's, or the shared ones inside
+    /// [`Backend::on_shared_kernels`]. The expert pool's bookkeeping (lent slots, the whole flag)
+    /// always goes to the variant, whose state it is.
+    fn kernels(&self) -> &dyn CudaKernels {
+        if SHARED_KERNELS.get() {
+            &shared::SharedKernels
+        } else {
+            &*self.kernels
+        }
     }
 
     /// Runs an op; a replay skips it (its launches are in the recorded graph).
@@ -2764,7 +2784,7 @@ impl Backend for CudaBackend {
         limit: usize,
         k: usize,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.timed("top_k", || self.kernels.top_k(x, rows, row_len, limit, k))
+        self.timed("top_k", || self.kernels().top_k(x, rows, row_len, limit, k))
     }
 
     fn top_k_queue(
@@ -2792,7 +2812,7 @@ impl Backend for CudaBackend {
         ids: &[u32],
     ) -> Result<Vec<f32>> {
         self.timed("log_softmax_gather", || {
-            self.kernels
+            self.kernels()
                 .log_softmax_gather(x, rows, row_len, limit, ids)
         })
     }
@@ -2808,7 +2828,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::concat_cols(a.len, b.len, out.len, rows, a_cols, b_cols)?;
         self.timed("concat_cols", || {
-            self.kernels.concat_cols(a, b, out, rows, a_cols, b_cols)
+            self.kernels().concat_cols(a, b, out, rows, a_cols, b_cols)
         })
     }
 
@@ -2820,7 +2840,7 @@ impl Backend for CudaBackend {
         outs: &mut [(&mut CudaBuffer, usize, usize)],
     ) -> Result<()> {
         self.timed("split_cols", || {
-            self.kernels.split_cols(src, rows, src_cols, outs)
+            self.kernels().split_cols(src, rows, src_cols, outs)
         })
     }
 
@@ -2837,7 +2857,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::swiglu(src.len, rows, src_cols, gate, up, width, out.len)?;
         self.timed("swiglu", || {
-            self.kernels
+            self.kernels()
                 .swiglu(src, rows, src_cols, gate, up, width, out)
         })
     }
@@ -2851,7 +2871,7 @@ impl Backend for CudaBackend {
         scratch: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
-        if !self.kernels.serves_linears(dsts, m) {
+        if !self.kernels().serves_linears(dsts, m) {
             return velox_core::backend::linears_composed(self, x, dsts, scratch, m);
         }
         for d in dsts.iter() {
@@ -2881,9 +2901,9 @@ impl Backend for CudaBackend {
             check::elementwise("linears bf16 twin", &[xb.len * 2], m * k)?;
         }
         if let Some((xq, layout)) = xq {
-            check_q8_twin("linears", xq, self.kernels.int8_twin_slots(m, k, layout))?;
+            check_q8_twin("linears", xq, self.kernels().int8_twin_slots(m, k, layout))?;
         }
-        self.timed(&op, || self.kernels.linears(x, xb, xq, dsts, m))
+        self.timed(&op, || self.kernels().linears(x, xb, xq, dsts, m))
     }
 
     fn bf16_twins(&self) -> bool {
@@ -2907,7 +2927,7 @@ impl Backend for CudaBackend {
         check::elementwise("add_rms_norm", &[x.len], rows * dim)?;
         check::elementwise("add_rms_norm twin", &[yb.len * 2], rows * dim)?;
         self.timed("add_rms_norm", || {
-            self.kernels
+            self.kernels()
                 .add_rms_norm_twin(acc, x, weight, y, yb, rows, dim, eps, kind)
         })
     }
@@ -2927,7 +2947,7 @@ impl Backend for CudaBackend {
         check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
         check::elementwise("rms_norm_gated twin", &[gb.len * 2], rows * dim)?;
         self.timed("rms_norm_gated", || {
-            self.kernels
+            self.kernels()
                 .rms_norm_gated_twin(x, weight, gate, gb, rows, dim, eps, kind)
         })
     }
@@ -2942,12 +2962,12 @@ impl Backend for CudaBackend {
         check::elementwise("sigmoid_mul", &[x.len, gate.len], len)?;
         check::elementwise("sigmoid_mul twin", &[xb.len * 2], len)?;
         self.timed("sigmoid_mul", || {
-            self.kernels.sigmoid_mul_twin(x, gate, xb, len)
+            self.kernels().sigmoid_mul_twin(x, gate, xb, len)
         })
     }
 
     fn takes_bf16(&self, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
-        self.kernels.takes_bf16(w, m)
+        self.kernels().takes_bf16(w, m)
     }
 
     fn linear_bf16(
@@ -2957,7 +2977,7 @@ impl Backend for CudaBackend {
         y: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
-        if !self.kernels.takes_bf16(w, m) {
+        if !self.kernels().takes_bf16(w, m) {
             return Err(Error::Unsupported("linear_bf16 view".into()));
         }
         check::linear(xb.len * 2, w, w.buf.len, y.len, m)?;
@@ -2966,7 +2986,7 @@ impl Backend for CudaBackend {
             w.format.name(),
             if m <= 16 { "<=16" } else { ">16" }
         );
-        self.timed(&op, || self.kernels.linear_bf16(xb, w, y, m))
+        self.timed(&op, || self.kernels().linear_bf16(xb, w, y, m))
     }
 
     fn swiglu_twin(
@@ -2975,7 +2995,7 @@ impl Backend for CudaBackend {
         up: &WeightView<'_, CudaBuffer>,
         m: usize,
     ) -> bool {
-        self.kernels.swiglu_twin(gate, up, m)
+        self.kernels().swiglu_twin(gate, up, m)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2988,7 +3008,7 @@ impl Backend for CudaBackend {
         outb: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
-        if !self.kernels.swiglu_twin(gate, up, m) {
+        if !self.kernels().swiglu_twin(gate, up, m) {
             return Err(Error::Unsupported("linear_swiglu_twin views".into()));
         }
         check::linear(xb.len * 2, gate, gate.buf.len, out.len, m)?;
@@ -3001,16 +3021,16 @@ impl Backend for CudaBackend {
             gate.k
         );
         self.timed(&op, || {
-            self.kernels.linear_swiglu_twin(xb, gate, up, out, outb, m)
+            self.kernels().linear_swiglu_twin(xb, gate, up, out, outb, m)
         })
     }
 
     fn int8_twin_layout(&self, w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<u32> {
-        self.kernels.int8_twin_layout(w, m)
+        self.kernels().int8_twin_layout(w, m)
     }
 
     fn int8_twin_slots(&self, m: usize, k: usize, layout: u32) -> usize {
-        self.kernels.int8_twin_slots(m, k, layout)
+        self.kernels().int8_twin_slots(m, k, layout)
     }
 
     fn add_rms_norm_q8(
@@ -3031,10 +3051,10 @@ impl Backend for CudaBackend {
         check_q8_twin(
             "add_rms_norm",
             yq,
-            self.kernels.int8_twin_slots(rows, dim, layout),
+            self.kernels().int8_twin_slots(rows, dim, layout),
         )?;
         self.timed("add_rms_norm", || {
-            self.kernels
+            self.kernels()
                 .add_rms_norm_q8(acc, x, weight, y, yq, layout, rows, dim, eps, kind)
         })
     }
@@ -3047,13 +3067,13 @@ impl Backend for CudaBackend {
         y: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
-        if self.kernels.int8_twin_layout(w, m) != Some(layout) {
+        if self.kernels().int8_twin_layout(w, m) != Some(layout) {
             return Err(Error::Unsupported("linear_q8 view".into()));
         }
-        check_q8_twin("linear", xq, self.kernels.int8_twin_slots(m, w.k, layout))?;
+        check_q8_twin("linear", xq, self.kernels().int8_twin_slots(m, w.k, layout))?;
         check::linear(m * w.k, w, w.buf.len, y.len, m)?;
         let op = format!("linear {} m=>16 q8 in", w.format.name());
-        self.timed(&op, || self.kernels.linear_q8(xq, layout, w, y, m))
+        self.timed(&op, || self.kernels().linear_q8(xq, layout, w, y, m))
     }
 
     fn linear_swiglu_q8(
@@ -3065,13 +3085,13 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
-        if self.kernels.int8_twin_layout(gate, m) != Some(layout) {
+        if self.kernels().int8_twin_layout(gate, m) != Some(layout) {
             return Err(Error::Unsupported("linear_swiglu_q8 views".into()));
         }
         check_q8_twin(
             "linear_swiglu",
             xq,
-            self.kernels.int8_twin_slots(m, gate.k, layout),
+            self.kernels().int8_twin_slots(m, gate.k, layout),
         )?;
         check::linear(m * gate.k, gate, gate.buf.len, out.len, m)?;
         check::linear(m * up.k, up, up.buf.len, out.len, m)?;
@@ -3082,7 +3102,7 @@ impl Backend for CudaBackend {
             gate.k
         );
         self.timed(&op, || {
-            self.kernels.linear_swiglu_q8(xq, layout, gate, up, out, m)
+            self.kernels().linear_swiglu_q8(xq, layout, gate, up, out, m)
         })
     }
 
@@ -3097,14 +3117,14 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::linear(x.len, gate, gate.buf.len, out.len, m)?;
         check::linear(x.len, up, up.buf.len, out.len, m)?;
-        if self.kernels.linear_swiglu_act(gate, up, m).is_some() {
+        if self.kernels().linear_swiglu_act(gate, up, m).is_some() {
             let op = format!(
                 "linear_swiglu {} m={m} [{}x{}]",
                 gate.format.name(),
                 gate.rows,
                 gate.k
             );
-            return self.timed(&op, || self.kernels.linear_swiglu(x, gate, up, out, m));
+            return self.timed(&op, || self.kernels().linear_swiglu(x, gate, up, out, m));
         }
         velox_core::backend::linear_swiglu_composed(self, x, gate, up, out, m, scratch)
     }
@@ -3123,7 +3143,7 @@ impl Backend for CudaBackend {
         // VELOX_SWIGLU_DOWN=0: always the two calls (A/B; the fused kernel is bit-identical).
         static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fused = *FUSED.get_or_init(|| std::env::var("VELOX_SWIGLU_DOWN").map_or(true, |v| v != "0"));
-        if fused && self.kernels.linear_swiglu_act(gate, up, m).is_some() {
+        if fused && self.kernels().linear_swiglu_act(gate, up, m).is_some() {
             check::linear(x.len, gate, gate.buf.len, mid.len, m)?;
             check::linear(x.len, up, up.buf.len, mid.len, m)?;
             check::linear(mid.len, down, down.buf.len, y.len, m)?;
@@ -3133,7 +3153,7 @@ impl Backend for CudaBackend {
                 gate.rows,
                 gate.k
             );
-            match self.timed(&op, || self.kernels.swiglu_down(x, gate, up, down, y, m)) {
+            match self.timed(&op, || self.kernels().swiglu_down(x, gate, up, down, y, m)) {
                 Err(Error::Unsupported(_)) => {}
                 r => return r,
             }
@@ -3148,7 +3168,7 @@ impl Backend for CudaBackend {
         up: &WeightView<'_, CudaBuffer>,
         m: usize,
     ) -> bool {
-        self.kernels.linear_swiglu_act(gate, up, m).is_some()
+        self.kernels().linear_swiglu_act(gate, up, m).is_some()
     }
 
     fn linear_swiglu_act(
@@ -3157,7 +3177,7 @@ impl Backend for CudaBackend {
         up: &WeightView<'_, CudaBuffer>,
         m: usize,
     ) -> ActQuant {
-        self.kernels
+        self.kernels()
             .linear_swiglu_act(gate, up, m)
             .unwrap_or_else(|| match velox_core::backend::swiglu_pair(gate, up) {
                 Some((both, _, _)) => self.linear_act(&both, m),
@@ -3177,6 +3197,25 @@ impl Backend for CudaBackend {
         // SAFETY: plain value argument.
         let _scope = Scope(unsafe { ffi::velox_cuda_weight_memory(1) });
         load()
+    }
+
+    fn on_shared_kernels<T>(&self, run: impl FnOnce() -> T) -> T {
+        /// Restores the thread's setting, also when `run` panics.
+        struct Scope<'a>(bool, &'a CudaBackend);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                SHARED_KERNELS.set(self.0);
+                if self.0 {
+                    return;
+                }
+                // The lent slots go back to the variant, which forgets what it had staged there.
+                if let Err(e) = shared::stage_leave().and_then(|had| if had { self.1.kernels.moe_lend_slots(true) } else { Ok(()) }) {
+                    eprintln!("expert staging: {e}");
+                }
+            }
+        }
+        let _scope = Scope(SHARED_KERNELS.replace(true), self);
+        run()
     }
 
     fn release_unused_memory(&self) -> Result<()> {
@@ -3354,7 +3393,7 @@ impl Backend for CudaBackend {
     }
 
     fn fused_verify_rows(&self) -> usize {
-        self.kernels.fused_verify_rows()
+        self.kernels().fused_verify_rows()
     }
 
     fn graph_branches(&self, n: usize, f: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
@@ -3430,7 +3469,7 @@ impl Backend for CudaBackend {
 
     fn copy2d(&self, src: &CudaBuffer, dst: &mut CudaBuffer, shape: Copy2dShape) -> Result<()> {
         check::copy2d(src.len, dst.len, &shape)?;
-        self.staged("copy2d", || self.kernels.copy2d(src, dst, shape))
+        self.staged("copy2d", || self.kernels().copy2d(src, dst, shape))
     }
 
     fn transpose_heads(
@@ -3444,7 +3483,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::transpose_heads(x.len, y.len, rows, a, b, dim)?;
         self.staged("transpose_heads", || {
-            self.kernels.transpose_heads(x, y, rows, a, b, dim)
+            self.kernels().transpose_heads(x, y, rows, a, b, dim)
         })
     }
 
@@ -3457,7 +3496,7 @@ impl Backend for CudaBackend {
         shape: Conv2dShape,
     ) -> Result<()> {
         check::conv2d(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
-        self.staged("conv2d", || self.kernels.conv2d(x, weight, bias, y, shape))
+        self.staged("conv2d", || self.kernels().conv2d(x, weight, bias, y, shape))
     }
 
     fn conv2d_f16(
@@ -3469,12 +3508,12 @@ impl Backend for CudaBackend {
         shape: Conv2dShape,
     ) -> Result<()> {
         check::conv2d_f16(x.len, weight.len, bias.map(|b| b.len), y.len, &shape)?;
-        self.staged("conv2d_f16", || self.kernels.conv2d_f16(x, weight, bias, y, shape))
+        self.staged("conv2d_f16", || self.kernels().conv2d_f16(x, weight, bias, y, shape))
     }
 
     fn max_pool2d(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Conv2dShape) -> Result<()> {
         check::max_pool2d(x.len, y.len, &shape)?;
-        self.staged("max_pool2d", || self.kernels.max_pool2d(x, y, shape))
+        self.staged("max_pool2d", || self.kernels().max_pool2d(x, y, shape))
     }
 
     fn upsample_bilinear(
@@ -3485,7 +3524,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::upsample_bilinear(x.len, y.len, &shape)?;
         self.staged("upsample_bilinear", || {
-            self.kernels.upsample_bilinear(x, y, shape)
+            self.kernels().upsample_bilinear(x, y, shape)
         })
     }
 
@@ -3498,18 +3537,18 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::deform_sample(x.len, offsets.len, y.len, &shape)?;
         self.staged("deform_sample", || {
-            self.kernels.deform_sample(x, offsets, y, shape)
+            self.kernels().deform_sample(x, offsets, y, shape)
         })
     }
 
     fn activate(&self, x: &CudaBuffer, y: &mut CudaBuffer, f: Activation, n: usize) -> Result<()> {
         check::activate(x.len, y.len, n)?;
-        self.staged("activate", || self.kernels.activate(x, y, f, n))
+        self.staged("activate", || self.kernels().activate(x, y, f, n))
     }
 
     fn im2col_3x3s2(&self, x: &CudaBuffer, y: &mut CudaBuffer, shape: Im2colShape) -> Result<()> {
         check::im2col_3x3s2(x.len, y.len, &shape)?;
-        self.staged("im2col_3x3s2", || self.kernels.im2col_3x3s2(x, y, shape))
+        self.staged("im2col_3x3s2", || self.kernels().im2col_3x3s2(x, y, shape))
     }
 
     fn kv_scatter(
@@ -3523,7 +3562,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::kv_scatter(k.len, v.len, kp.len, vp.len, dst, &shape)?;
         self.staged("kv_scatter", || {
-            self.kernels.kv_scatter(k, v, kp, vp, dst, shape)
+            self.kernels().kv_scatter(k, v, kp, vp, dst, shape)
         })
     }
 
@@ -3536,7 +3575,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rope_cos_sin(table.len, positions.len(), head_dim)?;
         self.staged("rope_cos_sin", || {
-            self.kernels.rope_cos_sin(positions, head_dim, theta, table)
+            self.kernels().rope_cos_sin(positions, head_dim, theta, table)
         })
     }
 
@@ -3561,7 +3600,7 @@ impl Backend for CudaBackend {
             &shape,
         )?;
         self.staged("qk_norm_rope_kv", || {
-            self.kernels
+            self.kernels()
                 .qk_norm_rope_kv(qkv, qn, kn, table, q_out, kp, vp, dst, shape)
         })
     }
@@ -3577,7 +3616,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_ranges(q.len, kp.len, vp.len, out.len, ranges, &shape)?;
         self.staged("attention_ranges", || {
-            self.kernels.attention_ranges(q, kp, vp, out, ranges, shape)
+            self.kernels().attention_ranges(q, kp, vp, out, ranges, shape)
         })
     }
 
@@ -3592,7 +3631,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_causal_seqs(q.len, k.len, v.len, out.len, starts, &shape)?;
         self.staged("attention_causal_seqs", || {
-            self.kernels.attention_causal_seqs(q, k, v, out, starts, shape)
+            self.kernels().attention_causal_seqs(q, k, v, out, starts, shape)
         })
     }
 
@@ -3607,7 +3646,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_prefix_seqs(q.len, k.len, v.len, out.len, seqs, &shape)?;
         if self.staged("attention_prefix_seqs", || {
-            self.kernels.attention_prefix_seqs(q, k, v, out, seqs, shape)
+            self.kernels().attention_prefix_seqs(q, k, v, out, seqs, shape)
         })? {
             return Ok(());
         }
@@ -3633,7 +3672,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::dyn_conv(x.len, base.len, delta.len, out.len, &shape)?;
         self.timed("dyn_conv", || {
-            self.kernels.dyn_conv(x, base, delta, out, shape)
+            self.kernels().dyn_conv(x, base, delta, out, shape)
         })
     }
 
@@ -3651,7 +3690,7 @@ impl Backend for CudaBackend {
             q.len, k_ctx.len, v_ctx.len, k_blk.len, v_blk.len, out.len, &shape,
         )?;
         self.staged("attention block", || {
-            self.kernels
+            self.kernels()
                 .attention_block(q, k_ctx, v_ctx, k_blk, v_blk, out, shape)
         })
     }
@@ -3722,14 +3761,14 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rms_norm_groups(x.len, weight.len, y.len, rows, groups, dim)?;
         self.timed("rms_norm_groups", || {
-            self.kernels
+            self.kernels()
                 .rms_norm_groups(x, weight, y, rows, groups, dim, eps)
         })
     }
 
     fn silu(&self, x: &mut CudaBuffer, len: usize) -> Result<()> {
         check::elementwise("silu", &[x.len], len)?;
-        self.timed("silu", || self.kernels.silu(x, len))
+        self.timed("silu", || self.kernels().silu(x, len))
     }
 
     fn hc_mix(
@@ -3743,7 +3782,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::hc_mix(xn.len, gate.len, out.len, rows, streams, dim)?;
         self.timed("hc_mix", || {
-            self.kernels.hc_mix(xn, gate, out, rows, streams, dim)
+            self.kernels().hc_mix(xn, gate, out, rows, streams, dim)
         })
     }
 
@@ -3771,7 +3810,7 @@ impl Backend for CudaBackend {
             &shape,
         )?;
         self.timed("hc_lo", || {
-            self.kernels
+            self.kernels()
                 .hc_lo(r, norm, down, inject, combine, xn, lo, shape)
         })
     }
@@ -3787,7 +3826,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
         self.timed("hc_mix_up", || {
-            self.kernels.hc_mix_up(xn, lo, up, gate, h, shape)
+            self.kernels().hc_mix_up(xn, lo, up, gate, h, shape)
         })
     }
 
@@ -3819,23 +3858,23 @@ impl Backend for CudaBackend {
         )?;
         check::hc_mix_up(xn.len, lo.len, up, up.buf.len, gate.len, h.len, &shape)?;
         self.timed("hc_premix", || {
-            self.kernels
+            self.kernels()
                 .hc_premix(r, norm, down, up, inject, combine, xn, lo, gate, h, shape)
         })
     }
 
     fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
-        self.kernels.serves_hc_bf16r(shape)
+        self.kernels().serves_hc_bf16r(shape)
     }
 
     fn f32_to_bf16(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
         check::bf16_packed("f32_to_bf16", src.len, dst.len, n)?;
-        self.timed("f32_to_bf16", || self.kernels.f32_to_bf16(src, dst, n))
+        self.timed("f32_to_bf16", || self.kernels().f32_to_bf16(src, dst, n))
     }
 
     fn bf16_to_f32(&self, src: &CudaBuffer, dst: &mut CudaBuffer, n: usize) -> Result<()> {
         check::bf16_packed("bf16_to_f32", dst.len, src.len, n)?;
-        self.timed("bf16_to_f32", || self.kernels.bf16_to_f32(src, dst, n))
+        self.timed("bf16_to_f32", || self.kernels().bf16_to_f32(src, dst, n))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3875,7 +3914,7 @@ impl Backend for CudaBackend {
         let n = shape.rows * shape.streams * shape.dim;
         check::bf16_packed("hc_premix_bf16r rb", r.len, rb.len, n)?;
         self.timed("hc_premix", || {
-            self.kernels.hc_premix_bf16r(
+            self.kernels().hc_premix_bf16r(
                 rb, r, r_live, norm, down, up, inject, combine, xn, lo, gate, h, shape,
             )
         })
@@ -3890,7 +3929,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::hc_combine(res.len, y.len, inject.len, &shape)?;
         self.timed("hc_combine", || {
-            self.kernels.hc_combine(res, y, inject, shape)
+            self.kernels().hc_combine(res, y, inject, shape)
         })
     }
 
@@ -3907,7 +3946,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::ple_gate(key_n.len, q_n.len, value.len, out.len, rows, streams, dim)?;
         self.timed("ple_gate", || {
-            self.kernels
+            self.kernels()
                 .ple_gate(key_n, q_n, value, out, rows, streams, dim)
         })
     }
@@ -3923,7 +3962,7 @@ impl Backend for CudaBackend {
         check::conv1d_dilated(x.len, weight.len, state.len, out.len, &shape)?;
         // Stages its state for graph steps: runs (to stage) in replays too.
         self.staged("conv1d_dilated_silu", || {
-            self.kernels
+            self.kernels()
                 .conv1d_dilated_silu(x, weight, state, out, shape)
         })
     }
@@ -3956,7 +3995,7 @@ impl Backend for CudaBackend {
             dim,
         )?;
         self.timed("ple_mix", || {
-            self.kernels.ple_mix(
+            self.kernels().ple_mix(
                 key_gv, r, value, norm_key, norm_query, norm_conv, xn, q_scratch, rows, streams, dim, eps,
             )
         })
@@ -3976,7 +4015,7 @@ impl Backend for CudaBackend {
         check::elementwise("conv1d_dilated_silu_add", &[r.len, gv.len], shape.tokens * shape.channels)?;
         // Stages its state for graph steps: runs (to stage) in replays too.
         self.staged("conv1d_dilated_silu_add", || {
-            self.kernels.conv1d_dilated_silu_add(x, weight, state, r, gv, shape)
+            self.kernels().conv1d_dilated_silu_add(x, weight, state, r, gv, shape)
         })
     }
 
@@ -3988,7 +4027,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::row_gate(x.len, gate.len, &shape)?;
         self.timed("sigmoid_scale_rows", || {
-            self.kernels.sigmoid_scale_rows(x, gate, shape)
+            self.kernels().sigmoid_scale_rows(x, gate, shape)
         })
     }
 
@@ -4002,7 +4041,7 @@ impl Backend for CudaBackend {
         check::row_gate(x.len, gate.len, &shape)?;
         check::elementwise("sigmoid_scale_rows_add", &[add.len], shape.rows * shape.dim)?;
         self.timed("sigmoid_scale_rows_add", || {
-            self.kernels.sigmoid_scale_rows_add(x, gate, add, shape)
+            self.kernels().sigmoid_scale_rows_add(x, gate, add, shape)
         })
     }
 
@@ -4019,7 +4058,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
         self.timed("rms_norm_sigmoid_gated", || {
-            self.kernels
+            self.kernels()
                 .rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)
         })
     }
@@ -4041,7 +4080,7 @@ impl Backend for CudaBackend {
         check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
         check::linear(gate.len, w, w.buf.len, y.len, tokens)?;
         self.timed("rms_norm_sigmoid_gated_linear", || {
-            self.kernels.rms_norm_sigmoid_gated_linear(
+            self.kernels().rms_norm_sigmoid_gated_linear(
                 x, weight, gate, rows, dim, eps, kind, w, y, tokens,
             )
         })
@@ -4058,7 +4097,7 @@ impl Backend for CudaBackend {
         check::elementwise("sigmoid_mul_linear", &[x.len, gate.len], tokens * w.k)?;
         check::linear(x.len, w, w.buf.len, y.len, tokens)?;
         self.timed("sigmoid_mul_linear", || {
-            self.kernels.sigmoid_mul_linear(x, gate, w, y, tokens)
+            self.kernels().sigmoid_mul_linear(x, gate, w, y, tokens)
         })
     }
 
@@ -4071,7 +4110,7 @@ impl Backend for CudaBackend {
             check::norm_rope_part(p.x.len, p.norm.map(|(w, _)| w.len), p.y.len, p, &shape)?;
         }
         // Staged: a replay refreshes the positions and output offsets.
-        match self.staged("norm_rope", || self.kernels.norm_rope(parts, shape)) {
+        match self.staged("norm_rope", || self.kernels().norm_rope(parts, shape)) {
             Err(Error::Unsupported(_)) => {
                 velox_core::backend::norm_rope_composed(self, parts, shape)
             }
@@ -4081,7 +4120,7 @@ impl Backend for CudaBackend {
 
     fn dspine2(&self, op: velox_core::dspine2::Dsp2Op<'_, CudaBuffer>) -> Result<()> {
         let mut op = op;
-        self.timed(dspine2::name(&op), || match self.kernels.dspine2(&mut op) {
+        self.timed(dspine2::name(&op), || match self.kernels().dspine2(&mut op) {
             Err(Error::Unsupported(_)) => dspine2::run(op),
             r => r,
         })
@@ -4100,7 +4139,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::prev_gate(packed.len, bias.len, out.len, &shape)?;
         self.timed("prev_gate", || {
-            self.kernels.prev_gate(packed, bias, out, shape)
+            self.kernels().prev_gate(packed, bias, out, shape)
         })
     }
 
@@ -4113,7 +4152,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rms_residual(x.len, delta.len, rms.len, &shape)?;
         self.timed("rms_residual_add", || {
-            self.kernels.rms_residual_add(x, delta, rms, shape)
+            self.kernels().rms_residual_add(x, delta, rms, shape)
         })
     }
 
@@ -4133,16 +4172,27 @@ impl Backend for CudaBackend {
             &shape,
         )?;
         self.timed("moe_route", || {
-            self.kernels.moe_route(logits, ids, weights, counts, shape)
+            self.kernels().moe_route(logits, ids, weights, counts, shape)
         })
     }
 
     fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
-        self.kernels.moe_lendable_slots(bank)
+        let own = self.kernels.moe_lendable_slots(bank)?;
+        if own != 0 && own != 2 * bank.experts {
+            return Ok(own); // not the shared kernels' two buffers
+        }
+        let shared = shared::stage_place(bank)?;
+        self.lend_for_shared.store(own == 0 && shared > 0, std::sync::atomic::Ordering::Relaxed);
+        Ok(own.max(shared))
     }
 
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
+        shared::stage_lend(lend)?;
         self.kernels.moe_lend_slots(lend)
+    }
+
+    fn moe_uses_lent_slots(&self) -> bool {
+        SHARED_KERNELS.get() || !self.lend_for_shared.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
@@ -4150,7 +4200,9 @@ impl Backend for CudaBackend {
     }
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
-        self.kernels.moe_scratch_len(bank, rows, k)
+        // Enough for the shared kernels too, whichever kernels the step runs on.
+        let shared = shared::SharedKernels.moe_scratch_len(bank, rows.min(SHARED_KERNEL_ROWS), k);
+        self.kernels.moe_scratch_len(bank, rows, k).max(shared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4168,13 +4220,17 @@ impl Backend for CudaBackend {
         let bufs = (bank.records.len, bank.slots.len, bank.map.len);
         check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
         self.timed("moe_experts", || {
-            self.kernels
+            if SHARED_KERNELS.get() && shared::stage_free() {
+                self.kernels.moe_lend_slots(false)?;
+                shared::stage_take()?;
+            }
+            self.kernels()
                 .moe_experts(x, ids, weights, bank, y, scratch, rows, k)
         })
     }
 
     fn moe_experts_act(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> ActQuant {
-        self.kernels.moe_experts_act(bank, rows)
+        self.kernels().moe_experts_act(bank, rows)
     }
 
     fn serves_moe_experts_shared(
@@ -4184,7 +4240,7 @@ impl Backend for CudaBackend {
         rows: usize,
         k: usize,
     ) -> bool {
-        self.kernels.serves_moe_experts_shared(bank, shared, rows, k)
+        self.kernels().serves_moe_experts_shared(bank, shared, rows, k)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4213,11 +4269,11 @@ impl Backend for CudaBackend {
         }
         check::linear(shared.mid.len, &shared.down, shared.down.buf.len, y.len, rows)?;
         check::row_gate(y.len, shared.gate.len, s)?;
-        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+        if !self.kernels().serves_moe_experts_shared(bank, shared, rows, k) {
             return Err(Error::Unsupported("moe_experts_shared operands".into()));
         }
         self.timed("moe_experts_shared", || {
-            self.kernels
+            self.kernels()
                 .moe_experts_shared(x, ids, weights, bank, shared, y, scratch, rows, k)
         })
     }
@@ -4228,11 +4284,11 @@ impl Backend for CudaBackend {
         shared: &MoeSharedDown<'_, CudaBuffer>,
         route: MoeRouteShape,
     ) -> bool {
-        self.kernels.serves_moe_route_experts_shared(bank, shared, route)
+        self.kernels().serves_moe_route_experts_shared(bank, shared, route)
     }
 
     fn fills_reserved_slots(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
-        self.kernels.fills_reserved_slots(bank, rows)
+        self.kernels().fills_reserved_slots(bank, rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4249,7 +4305,7 @@ impl Backend for CudaBackend {
         route: MoeRouteShape,
         counts: Option<&mut CudaBuffer>,
     ) -> Result<()> {
-        if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
+        if !self.kernels().serves_moe_route_experts_shared(bank, shared, route) {
             self.moe_route(logits, ids, weights, counts, route)?;
             return self.moe_experts_shared(
                 x, ids, weights, bank, shared, y, scratch, route.rows, route.k,
@@ -4257,11 +4313,11 @@ impl Backend for CudaBackend {
         }
         let (rows, k) = (route.rows, route.k);
         check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, counts.as_deref())?;
-        if !self.kernels.serves_moe_experts_shared(bank, shared, rows, k) {
+        if !self.kernels().serves_moe_experts_shared(bank, shared, rows, k) {
             return Err(Error::Unsupported("moe_route_experts_shared operands".into()));
         }
         self.timed(&format!("moe_route_experts_shared m={rows}"), || {
-            self.kernels.moe_route_experts_shared(
+            self.kernels().moe_route_experts_shared(
                 x, logits, ids, weights, bank, shared, y, scratch, route, counts,
             )
         })
@@ -4282,7 +4338,7 @@ impl Backend for CudaBackend {
         counts: Option<&mut CudaBuffer>,
         live: Option<&CudaBuffer>,
     ) -> Result<bool> {
-        if !self.kernels.serves_moe_route_experts_shared(bank, shared, route) {
+        if !self.kernels().serves_moe_route_experts_shared(bank, shared, route) {
             return Ok(false);
         }
         check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, counts.as_deref())?;
@@ -4290,7 +4346,7 @@ impl Backend for CudaBackend {
             return Err(Error::Shape(format!("moe_route_experts_shared: live flags for {} rows", route.rows)));
         }
         self.timed(&format!("moe_route_experts_shared begin m={}", route.rows), || {
-            self.kernels
+            self.kernels()
                 .moe_route_experts_shared_begin(x, logits, ids, weights, bank, shared, y, scratch, route, counts, live)
         })
     }
@@ -4310,7 +4366,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check_moe_route_shared(x, logits, ids, weights, bank, shared, y, route, None)?;
         self.timed(&format!("moe_route_experts_shared finish m={}", route.rows), || {
-            self.kernels
+            self.kernels()
                 .moe_route_experts_shared_finish(x, logits, ids, weights, bank, shared, y, scratch, route)
         })
     }
@@ -4324,7 +4380,7 @@ impl Backend for CudaBackend {
         rows: usize,
         k: usize,
     ) -> bool {
-        self.kernels.serves_moe_add(bank, gate, up, down, rows, k)
+        self.kernels().serves_moe_add(bank, gate, up, down, rows, k)
     }
 
     fn linear_row_gate(
@@ -4346,7 +4402,7 @@ impl Backend for CudaBackend {
         }
         let op = format!("linear_row_gate {} m={m}", w.format.name());
         match self.timed(&op, || {
-            self.kernels.linear_row_gate(x, w, y, m, gate, shape)
+            self.kernels().linear_row_gate(x, w, y, m, gate, shape)
         }) {
             Err(Error::Unsupported(_)) => {}
             r => return r,
@@ -4371,7 +4427,7 @@ impl Backend for CudaBackend {
         let bufs = (bank.records.len, bank.slots.len, bank.map.len);
         check::moe_experts(x.len, ids.len, weights.len, bank, bufs, y.len, rows, k)?;
         match self.timed("moe_experts_add", || {
-            self.kernels
+            self.kernels()
                 .moe_experts_add(x, ids, weights, bank, y, scratch, rows, k)
         }) {
             Err(Error::Unsupported(_)) => {}
@@ -4382,7 +4438,7 @@ impl Backend for CudaBackend {
     }
 
     fn gdn_bf16(&self, tokens: usize) -> bool {
-        graph_mode() == GraphMode::None && self.kernels.gdn_bf16(tokens)
+        graph_mode() == GraphMode::None && self.kernels().gdn_bf16(tokens)
     }
 
     fn linears_bf16(
@@ -4414,7 +4470,7 @@ impl Backend for CudaBackend {
             }
         }
         self.timed("linears_bf16", || {
-            self.kernels.linears_bf16(x, dsts, bf16, m)
+            self.kernels().linears_bf16(x, dsts, bf16, m)
         })
     }
 
@@ -4450,7 +4506,7 @@ impl Backend for CudaBackend {
             &gdn,
         )?;
         self.timed("conv1d_silu + gated_delta_net bf16", || {
-            self.kernels.conv1d_silu_gated_delta_net_bf16(
+            self.kernels().conv1d_silu_gated_delta_net_bf16(
                 x16,
                 conv_weight,
                 conv_state,
@@ -4482,7 +4538,7 @@ impl Backend for CudaBackend {
         check::rms_norm(x16.len * 2, weight.len, gate16.len * 2, rows, dim)?;
         check::linear(rows * dim, w, w.buf.len, y.len, tokens)?;
         self.timed("rms_norm_sigmoid_gated_linear bf16", || {
-            self.kernels.rms_norm_sigmoid_gated_linear_bf16(
+            self.kernels().rms_norm_sigmoid_gated_linear_bf16(
                 x16, weight, gate16, rows, dim, eps, kind, w, y, tokens,
             )
         })
@@ -4509,7 +4565,7 @@ impl Backend for CudaBackend {
         // Stages its first block, caches and positions for graph steps: runs (to stage) in
         // replays too.
         self.staged("qsa_pool", || {
-            self.kernels.qsa_pool(raw, weight, positions, pooled, shape)
+            self.kernels().qsa_pool(raw, weight, positions, pooled, shape)
         })
     }
 
@@ -4521,7 +4577,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::store_rows_bf16(src.len, dst.len, &shape)?;
         self.staged("store_rows_bf16", || {
-            self.kernels.store_rows_bf16(src, dst, shape)
+            self.kernels().store_rows_bf16(src, dst, shape)
         })
     }
 
@@ -4551,7 +4607,7 @@ impl Backend for CudaBackend {
         )?;
         // Stages its caches, far pair and split for graph steps: runs (to stage) in replays too.
         self.staged("kv_gather", || {
-            self.kernels
+            self.kernels()
                 .kv_gather(k, v, k_far, v_far, sel, k_out, v_out, sel_out, shape)
         })
     }
@@ -4581,7 +4637,7 @@ impl Backend for CudaBackend {
             &shape,
         )?;
         self.staged("ple_embed", || {
-            self.kernels.ple_embed(
+            self.kernels().ple_embed(
                 table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
             )
         })
@@ -4608,14 +4664,14 @@ impl Backend for CudaBackend {
             );
         }
         self.timed("ple_embed_ahead", || {
-            self.kernels.ple_embed_ahead(
+            self.kernels().ple_embed_ahead(
                 table, lut, ctl, ids, ids_offset, hist_in, hist_out, out, shape,
             )
         })
     }
 
     fn ple_join(&self) -> Result<()> {
-        self.kernels.ple_join()
+        self.kernels().ple_join()
     }
 
     fn qsa_select(
@@ -4629,7 +4685,7 @@ impl Backend for CudaBackend {
         check::qsa_select(q.len, pooled.len, sel.len, scratch.len, &shape)?;
         // Stages its position and pooled cache for graph steps: runs (to stage) in replays too.
         self.staged("qsa_select", || {
-            self.kernels.qsa_select(q, pooled, sel, scratch, shape)
+            self.kernels().qsa_select(q, pooled, sel, scratch, shape)
         })
     }
 
@@ -4661,7 +4717,7 @@ impl Backend for CudaBackend {
         check::attention_sparse(q.len, k.len, v.len, sel.len, sel_len, out.len, &shape)?;
         // Stages its caches for graph steps: runs (to stage) in replays too.
         self.staged("attention_sparse", || {
-            self.kernels
+            self.kernels()
                 .attention_sparse(q, k, v, sel, sel_len, out, shape)
         })
     }
@@ -4688,7 +4744,7 @@ impl Backend for CudaBackend {
     }
 
     fn native_ops(&self) -> Vec<Op> {
-        self.kernels.native_ops().to_vec()
+        self.kernels().native_ops().to_vec()
     }
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer> {
@@ -4910,7 +4966,7 @@ impl Backend for CudaBackend {
         s: ConvShape,
     ) -> Result<()> {
         self.staged("conv1d_silu_sessions", || {
-            self.kernels.conv1d_silu_sessions(x, weight, windows, out, s)
+            self.kernels().conv1d_silu_sessions(x, weight, windows, out, s)
         })
     }
 
@@ -4926,7 +4982,7 @@ impl Backend for CudaBackend {
         s: GdnShape,
     ) -> Result<()> {
         self.staged("gated_delta_net_sessions", || {
-            self.kernels
+            self.kernels()
                 .gated_delta_net_sessions(qkv, ab, a_log, dt_bias, windows, out, s)
         })
     }
@@ -5049,7 +5105,7 @@ impl Backend for CudaBackend {
         k: usize,
     ) -> Result<()> {
         check::matmul(x.len, w.len, y.len, m, n, k)?;
-        self.timed("matmul", || self.kernels.matmul(x, w, y, m, n, k))
+        self.timed("matmul", || self.kernels().matmul(x, w, y, m, n, k))
     }
 
     fn linear(
@@ -5066,11 +5122,11 @@ impl Backend for CudaBackend {
             2..=16 => format!("linear {} m<=16 [{}x{}]", w.format.name(), w.rows, w.k),
             _ => format!("linear {} m>16", w.format.name()),
         };
-        self.timed(&op, || self.kernels.linear(x, w, y, m))
+        self.timed(&op, || self.kernels().linear(x, w, y, m))
     }
 
     fn linear_act(&self, w: &WeightView<'_, CudaBuffer>, m: usize) -> ActQuant {
-        self.kernels.linear_act(w, m)
+        self.kernels().linear_act(w, m)
     }
 
     fn embed(
@@ -5080,7 +5136,7 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<()> {
         check::embed(ids, table, table.buf.len, out.len)?;
-        self.staged("embed", || self.kernels.embed(ids, table, out))
+        self.staged("embed", || self.kernels().embed(ids, table, out))
     }
 
     fn embed_ahead(&self, ids: &[u32], table: &WeightView<'_, CudaBuffer>) -> Result<()> {
@@ -5097,7 +5153,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::embed_from(ids.len, offset, count, table, table.buf.len, out.len)?;
         self.timed("embed_from", || {
-            self.kernels.embed_from(ids, offset, count, table, out)
+            self.kernels().embed_from(ids, offset, count, table, out)
         })
     }
 
@@ -5196,7 +5252,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rms_norm(x.len, weight.len, y.len, rows, dim)?;
         self.timed("rms_norm", || {
-            self.kernels.rms_norm(x, weight, y, rows, dim, eps, kind)
+            self.kernels().rms_norm(x, weight, y, rows, dim, eps, kind)
         })
     }
 
@@ -5212,7 +5268,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::rms_norm(x.len, weight.len, gate.len, rows, dim)?;
         self.timed("rms_norm_gated", || {
-            self.kernels
+            self.kernels()
                 .rms_norm_gated(x, weight, gate, rows, dim, eps, kind)
         })
     }
@@ -5231,29 +5287,29 @@ impl Backend for CudaBackend {
         check::rms_norm(acc.len, weight.len, y.len, rows, dim)?;
         check::elementwise("add_rms_norm", &[x.len], rows * dim)?;
         self.timed("add_rms_norm", || {
-            self.kernels
+            self.kernels()
                 .add_rms_norm(acc, x, weight, y, rows, dim, eps, kind)
         })
     }
 
     fn rope(&self, x: &mut CudaBuffer, s: RopeShape) -> Result<()> {
         check::rope(x.len, &s)?;
-        self.staged("rope", || self.kernels.rope(x, s))
+        self.staged("rope", || self.kernels().rope(x, s))
     }
 
     fn silu_mul(&self, gate: &mut CudaBuffer, up: &CudaBuffer, len: usize) -> Result<()> {
         check::elementwise("silu_mul", &[gate.len, up.len], len)?;
-        self.timed("silu_mul", || self.kernels.silu_mul(gate, up, len))
+        self.timed("silu_mul", || self.kernels().silu_mul(gate, up, len))
     }
 
     fn sigmoid_mul(&self, x: &mut CudaBuffer, gate: &CudaBuffer, len: usize) -> Result<()> {
         check::elementwise("sigmoid_mul", &[x.len, gate.len], len)?;
-        self.timed("sigmoid_mul", || self.kernels.sigmoid_mul(x, gate, len))
+        self.timed("sigmoid_mul", || self.kernels().sigmoid_mul(x, gate, len))
     }
 
     fn add(&self, acc: &mut CudaBuffer, x: &CudaBuffer, len: usize) -> Result<()> {
         check::elementwise("add", &[acc.len, x.len], len)?;
-        self.timed("add", || self.kernels.add(acc, x, len))
+        self.timed("add", || self.kernels().add(acc, x, len))
     }
 
     fn copy(
@@ -5266,7 +5322,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::copy(src.len, src_offset, dst.len, dst_offset, len)?;
         self.staged("copy", || {
-            self.kernels.copy(src, src_offset, dst, dst_offset, len)
+            self.kernels().copy(src, src_offset, dst, dst_offset, len)
         })
     }
 
@@ -5347,30 +5403,30 @@ impl Backend for CudaBackend {
             (2..=16, f) => format!("attention verify kv {f}"),
             (_, f) => format!("attention prefill kv {f}"),
         };
-        if graph_mode() == GraphMode::Replay && !self.kernels.attention_replays(s) {
+        if graph_mode() == GraphMode::Replay && !self.kernels().attention_replays(s) {
             // Tuned kernels that take the position by value would replay the recorded one.
             return Err(Error::Backend(format!(
                 "attention over {} tokens in a replayed graph step",
                 s.tokens
             )));
         }
-        self.staged(&op, || self.kernels.attention(q, k, v, out, s))
+        self.staged(&op, || self.kernels().attention(q, k, v, out, s))
     }
 
     fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
-        self.kernels.attention_precision(s)
+        self.kernels().attention_precision(s)
     }
 
     fn attention_sparse_precision(&self, s: &AttnShape) -> AttnPrecision {
-        self.kernels.attention_sparse_precision(s)
+        self.kernels().attention_sparse_precision(s)
     }
 
     fn attention_replays(&self, s: AttnShape) -> bool {
-        self.kernels.attention_replays(s)
+        self.kernels().attention_replays(s)
     }
 
     fn attention_windows_precision(&self, s: AttnShape) -> AttnPrecision {
-        self.kernels.attention_windows_precision(s)
+        self.kernels().attention_windows_precision(s)
     }
 
     fn kv_store(
@@ -5383,7 +5439,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::kv_store(k.len, v.len, k_cache.len, v_cache.len, &s)?;
         self.staged("kv_store", || {
-            self.kernels.kv_store(k, v, k_cache, v_cache, s)
+            self.kernels().kv_store(k, v, k_cache, v_cache, s)
         })
     }
 
@@ -5397,12 +5453,12 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::kv_load(k_cache.len, v_cache.len, k.len, v.len, &s)?;
         self.staged("kv_load", || {
-            self.kernels.kv_load(k_cache, v_cache, k, v, s)
+            self.kernels().kv_load(k_cache, v_cache, k, v, s)
         })
     }
 
     fn attention_cached_direct(&self, shape: AttnShape) -> bool {
-        kv_direct() && self.kernels.attention_cached_direct(shape)
+        kv_direct() && self.kernels().attention_cached_direct(shape)
     }
 
     fn attention_cached(
@@ -5418,7 +5474,7 @@ impl Backend for CudaBackend {
         if kv_direct() {
             check::attention(q.len, k_cache.len, v_cache.len, out.len, &shape)?;
             let op = format!("attention_cached {:?} t={}", shape.kv, shape.tokens);
-            match self.timed(&op, || self.kernels.attention_cached(q, k_cache, v_cache, out, shape)) {
+            match self.timed(&op, || self.kernels().attention_cached(q, k_cache, v_cache, out, shape)) {
                 Err(Error::Unsupported(_)) => {}
                 r => return r,
             }
@@ -5442,7 +5498,7 @@ impl Backend for CudaBackend {
         fmt: StateFormat,
     ) -> Result<()> {
         check::state_pack(src.len, dst.len, n, fmt)?;
-        self.timed("state_pack", || self.kernels.state_pack(src, dst, n, fmt))
+        self.timed("state_pack", || self.kernels().state_pack(src, dst, n, fmt))
     }
 
     fn state_unpack(
@@ -5454,7 +5510,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::state_unpack(src.len, dst.len, n, fmt)?;
         self.timed("state_unpack", || {
-            self.kernels.state_unpack(src, dst, n, fmt)
+            self.kernels().state_unpack(src, dst, n, fmt)
         })
     }
 
@@ -5468,7 +5524,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::conv1d(x.len, weight.len, state.len, out.len, &s)?;
         self.staged("conv1d_silu", || {
-            self.kernels.conv1d_silu(x, weight, None, state, out, s)
+            self.kernels().conv1d_silu(x, weight, None, state, out, s)
         })
     }
 
@@ -5483,7 +5539,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::conv1d(x.len, weight.len, state_in.len, out.len, &s)?;
         self.staged("conv1d_silu", || {
-            self.kernels
+            self.kernels()
                 .conv1d_silu(x, weight, Some(state_in), state_out, out, s)
         })
     }
@@ -5514,7 +5570,7 @@ impl Backend for CudaBackend {
         };
         // Staged: graph steps stage the state (see `portable::gated_delta_net`).
         self.staged(op, || {
-            self.kernels
+            self.kernels()
                 .gated_delta_net(qkv, ab, a_log, dt_bias, None, state, out, s)
         })
     }
@@ -5545,7 +5601,7 @@ impl Backend for CudaBackend {
             &gdn,
         )?;
         self.staged("conv1d_silu + gated_delta_net", || {
-            self.kernels.conv1d_silu_gated_delta_net(
+            self.kernels().conv1d_silu_gated_delta_net(
                 x,
                 conv_weight,
                 conv_state,
@@ -5580,7 +5636,7 @@ impl Backend for CudaBackend {
                 &gdn,
             )?;
         }
-        self.timed("gdn_replay", || self.kernels.gdn_replay(layers, conv, gdn))
+        self.timed("gdn_replay", || self.kernels().gdn_replay(layers, conv, gdn))
     }
 
     fn gated_delta_net_from(
@@ -5595,7 +5651,7 @@ impl Backend for CudaBackend {
         s: GdnShape,
     ) -> Result<()> {
         self.staged("gated_delta_net verify", || {
-            self.kernels
+            self.kernels()
                 .gated_delta_net(qkv, ab, a_log, dt_bias, Some(state_in), state_out, out, s)
         })
     }
@@ -5612,7 +5668,7 @@ impl Backend for CudaBackend {
         s: GdnShape,
     ) -> Result<()> {
         self.staged("gated_delta_net verify", || {
-            self.kernels
+            self.kernels()
                 .gated_delta_net_out(qkv, ab, a_log, dt_bias, state_in, out, s)
         })
     }
@@ -5627,7 +5683,7 @@ impl Backend for CudaBackend {
         windows: usize,
     ) -> Result<()> {
         self.staged("conv1d_silu_windows", || {
-            self.kernels
+            self.kernels()
                 .conv1d_silu_windows(x, weight, state_in, out, s, windows)
         })
     }
@@ -5644,7 +5700,7 @@ impl Backend for CudaBackend {
         windows: usize,
     ) -> Result<()> {
         self.staged("gated_delta_net_windows", || {
-            self.kernels
+            self.kernels()
                 .gated_delta_net_windows(qkv, ab, a_log, dt_bias, state_in, out, s, windows)
         })
     }
@@ -5666,7 +5722,7 @@ impl Backend for CudaBackend {
             ));
         }
         self.timed("attention_windows", || {
-            self.kernels.attention_windows(q, k, v, out, s, window)
+            self.kernels().attention_windows(q, k, v, out, s, window)
         })
     }
 
@@ -5680,12 +5736,12 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_full(q.len, k.len, v.len, out.len, &s)?;
         self.timed("attention_full", || {
-            self.kernels.attention_full(q, k, v, out, s)
+            self.kernels().attention_full(q, k, v, out, s)
         })
     }
 
     fn attention_full_precision(&self, s: FullAttnShape) -> AttnPrecision {
-        self.kernels.attention_full_precision(s)
+        self.kernels().attention_full_precision(s)
     }
 
     fn attention_pool(
@@ -5699,7 +5755,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_pool(q.len, k.len, v.len, out.len, &s, seqs)?;
         self.timed("attention_pool", || {
-            self.kernels.attention_pool(q, k, v, out, s, seqs)
+            self.kernels().attention_pool(q, k, v, out, s, seqs)
         })
     }
 
@@ -5712,16 +5768,16 @@ impl Backend for CudaBackend {
         seqs: usize,
     ) -> Result<()> {
         check::probe_pool(u.len, x.len, out.len, &s, seqs)?;
-        self.timed("probe_pool", || self.kernels.probe_pool(u, x, out, s, seqs))
+        self.timed("probe_pool", || self.kernels().probe_pool(u, x, out, s, seqs))
     }
 
     fn lookup_u8(&self, src: &CudaBuffer, lut: &CudaBuffer, dst: &mut CudaBuffer, len: usize) -> Result<()> {
         check::lookup_u8(src.len, lut.len, dst.len, len)?;
-        self.timed("lookup_u8", || self.kernels.lookup_u8(src, lut, dst, len))
+        self.timed("lookup_u8", || self.kernels().lookup_u8(src, lut, dst, len))
     }
 
     fn vit_scratch(&self, shape: VitShape) -> Vec<usize> {
-        self.kernels
+        self.kernels()
             .vit_scratch(shape)
             .unwrap_or_else(|| velox_core::backend::vit_scratch_composed(shape))
     }
@@ -5734,9 +5790,9 @@ impl Backend for CudaBackend {
         scratch: &mut [CudaBuffer],
     ) -> Result<()> {
         check::vit_layers(x.len, shape)?;
-        if self.kernels.vit_scratch(shape).is_some() {
+        if self.kernels().vit_scratch(shape).is_some() {
             return self.timed("vit_layers", || {
-                self.kernels.vit_layers(x, layers, shape, scratch)
+                self.kernels().vit_layers(x, layers, shape, scratch)
             });
         }
         velox_core::backend::vit_layers_composed(self, x, layers, shape, scratch)
@@ -5751,9 +5807,9 @@ impl Backend for CudaBackend {
         scratch: &mut [CudaBuffer],
     ) -> Result<()> {
         check::vit_layers_rope(x.len, shape, &rope.shape, rope.positions.len())?;
-        if self.kernels.vit_scratch(shape).is_some() {
+        if self.kernels().vit_scratch(shape).is_some() {
             return self.timed("vit_layers_rope", || {
-                self.kernels.vit_layers_rope(x, layers, shape, rope.table, rope.shape, scratch)
+                self.kernels().vit_layers_rope(x, layers, shape, rope.table, rope.shape, scratch)
             });
         }
         velox_core::backend::vit_layers_rope_composed(self, x, layers, shape, rope, scratch)
@@ -5770,7 +5826,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::attention_full_seqs(q.len, k.len, v.len, out.len, &s, seqs)?;
         self.timed("attention_full", || {
-            self.kernels.attention_full_seqs(q, k, v, out, s, seqs)
+            self.kernels().attention_full_seqs(q, k, v, out, s, seqs)
         })
     }
 
@@ -5786,7 +5842,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::layer_norm(x.len, weight.len, bias.len, y.len, rows, dim)?;
         self.timed("layer_norm", || {
-            self.kernels.layer_norm(x, weight, bias, y, rows, dim, eps)
+            self.kernels().layer_norm(x, weight, bias, y, rows, dim, eps)
         })
     }
 
@@ -5798,7 +5854,7 @@ impl Backend for CudaBackend {
         dim: usize,
     ) -> Result<()> {
         check::add_bias(x.len, bias.len, rows, dim)?;
-        self.timed("add_bias", || self.kernels.add_bias(x, bias, rows, dim))
+        self.timed("add_bias", || self.kernels().add_bias(x, bias, rows, dim))
     }
 
     fn snake_beta(
@@ -5811,25 +5867,25 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::snake_beta(x.len, alpha.len, inv_beta.len, rows, dim)?;
         self.timed("snake_beta", || {
-            self.kernels.snake_beta(x, alpha, inv_beta, rows, dim)
+            self.kernels().snake_beta(x, alpha, inv_beta, rows, dim)
         })
     }
 
     fn gelu(&self, x: &mut CudaBuffer, len: usize, kind: GeluKind) -> Result<()> {
         check::elementwise("gelu", &[x.len], len)?;
-        self.timed("gelu", || self.kernels.gelu(x, len, kind))
+        self.timed("gelu", || self.kernels().gelu(x, len, kind))
     }
 
     fn rope_positions(&self, x: &mut CudaBuffer, positions: &[u32], s: RopePosShape) -> Result<()> {
         check::rope_positions(x.len, positions, &s)?;
         self.staged("rope_positions", || {
-            self.kernels.rope_positions(x, positions, s)
+            self.kernels().rope_positions(x, positions, s)
         })
     }
 
     fn rope_table(&self, positions: &[u32], s: RopePosShape) -> Result<CudaBuffer> {
         check::rope_positions(s.tokens * s.heads * s.head_dim, positions, &s)?;
-        self.staged("rope_table", || self.kernels.rope_table(positions, s))
+        self.staged("rope_table", || self.kernels().rope_table(positions, s))
     }
 
     fn add_bias_rope(
@@ -5849,7 +5905,7 @@ impl Backend for CudaBackend {
         }
         check::add_bias_rope(x.len, bias.map(|b| b.len), table.len, &s)?;
         self.timed("add_bias_rope", || {
-            self.kernels.add_bias_rope(x, bias, table, s)
+            self.kernels().add_bias_rope(x, bias, table, s)
         })
     }
 
@@ -5863,7 +5919,7 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         check::add_bias(x.len, bias.len, rows, dim)?;
         self.timed("add_bias_gelu", || {
-            self.kernels.add_bias_gelu(x, bias, rows, dim, kind)
+            self.kernels().add_bias_gelu(x, bias, rows, dim, kind)
         })
     }
 
@@ -5883,7 +5939,7 @@ impl Backend for CudaBackend {
         check::add_bias(x.len, bias.len, rows, dim)?;
         check::layer_norm(acc.len, weight.len, norm_bias.len, y.len, rows, dim)?;
         self.timed("add_bias_add_layer_norm", || {
-            self.kernels
+            self.kernels()
                 .add_bias_add_layer_norm(acc, x, bias, weight, norm_bias, y, rows, dim, eps)
         })
     }
