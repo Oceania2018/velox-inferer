@@ -12,8 +12,6 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
-#include <mutex>
-#include <unordered_map>
 
 #include "velox_common.cuh"
 
@@ -441,23 +439,10 @@ VELOX_API int velox_5060_linear_a4(const float* x, int m, const uint8_t* w, long
     uint8_t* scales = buf + code_bytes;
     const long long groups = static_cast<long long>(m_pad) * (k / 16);
     quant_nvfp4_kernel<<<velox_grid_1d(groups, 256), 256>>>(x, m, m_pad, static_cast<int>(k), input_divisor, codes, scales);
-    // The weight divisor is the FP32 word after the scale plane; weights are immutable, so it is
-    // read from the device once per parent and cached (a read per call would synchronize).
+    // The weight divisor is the FP32 word after the scale plane.
     float weight_divisor;
-    {
-        static std::mutex mu;
-        static std::unordered_map<const uint8_t*, float> cache;
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(w);
-        if (it == cache.end()) {
-            const long long scale_plane = (parent_rows * k / 2 + 255) / 256 * 256;
-            if (const cudaError_t e = cudaMemcpy(&weight_divisor, w + scale_plane + parent_rows * k / 16, 4,
-                                                 cudaMemcpyDeviceToHost))
-                return static_cast<int>(e);
-            it = cache.emplace(w, weight_divisor).first;
-        }
-        weight_divisor = it->second;
-    }
+    const long long scale_plane = (parent_rows * k / 2 + 255) / 256 * 256;
+    if (const int e = velox_cuda_weight_word(w + scale_plane + parent_rows * k / 16, &weight_divisor)) return e;
     GemmArgs p{codes, scales, nullptr, w, parent_rows, row_begin, rows, m, static_cast<int>(k),
                static_cast<int>(k / 2), 1.0f / (input_divisor * weight_divisor), 0, y};
     if (const int e = velox_launch_status()) return e;
