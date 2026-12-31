@@ -67,6 +67,7 @@ mod ffi {
         pub fn velox_vmm_map(va: *mut c_void, bytes: usize, handle: u64) -> i32;
         pub fn velox_vmm_unmap(va: *mut c_void, bytes: usize) -> i32;
         pub fn velox_cuda_free(ptr: *mut c_void) -> i32;
+        pub fn velox_cuda_shared_kernels(on: i32);
         pub fn velox_cuda_malloc_pooled(ptr: *mut *mut c_void, bytes: usize, from_pool: *mut i32) -> i32;
         pub fn velox_cuda_free_pooled(ptr: *mut c_void) -> i32;
         pub fn velox_cuda_pool_release() -> i32;
@@ -3205,6 +3206,8 @@ impl Backend for CudaBackend {
         impl Drop for Scope<'_> {
             fn drop(&mut self) {
                 SHARED_KERNELS.set(self.0);
+                // SAFETY: plain value argument.
+                unsafe { ffi::velox_cuda_shared_kernels(i32::from(self.0)) };
                 if self.0 {
                     return;
                 }
@@ -3215,6 +3218,8 @@ impl Backend for CudaBackend {
             }
         }
         let _scope = Scope(SHARED_KERNELS.replace(true), self);
+        // SAFETY: plain value argument.
+        unsafe { ffi::velox_cuda_shared_kernels(1) };
         run()
     }
 
@@ -3243,8 +3248,9 @@ impl Backend for CudaBackend {
         let Some(graphs) = &self.graphs else {
             return f();
         };
-        if graph_mode() != GraphMode::None {
-            // Nested steps run inside the enclosing recording.
+        if graph_mode() != GraphMode::None || SHARED_KERNELS.get() {
+            // Nested steps run inside the enclosing recording. A step on the shared kernels must
+            // not replay one recorded on the card's own.
             return f();
         }
         let defer = GRAPH_DEFER.with(std::cell::Cell::get);

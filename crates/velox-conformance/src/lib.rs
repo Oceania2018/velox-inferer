@@ -5147,6 +5147,12 @@ pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
                 s.attention(AttnShape { tokens, heads, kv_heads, head_dim, pos0, kv })?;
             }
         }
+        // The few rows a prompt just over a chunk ends on.
+        for (tokens, pos0) in [(1, 1024), (7, 1024), (16, 1500)] {
+            for kv in [KvFormat::Bf16, KvFormat::Fp8, KvFormat::Nvfp4] {
+                s.attention(AttnShape { tokens, heads: 16, kv_heads: 2, head_dim: 256, pos0, kv })?;
+            }
+        }
         qwen4_ops::cases(&mut s)?;
         s.hc_premix_case(400)?;
         let bits = bits_of(&s.results.iter().flat_map(|r| [r.bits as u32, (r.bits >> 32) as u32]).map(f32::from_bits).collect::<Vec<_>>());
