@@ -67,6 +67,7 @@ mod ffi {
         pub fn velox_vmm_map(va: *mut c_void, bytes: usize, handle: u64) -> i32;
         pub fn velox_vmm_unmap(va: *mut c_void, bytes: usize) -> i32;
         pub fn velox_cuda_free(ptr: *mut c_void) -> i32;
+        pub fn velox_cuda_forget_words(ptr: *const c_void, bytes: usize);
         pub fn velox_cuda_malloc_pooled(ptr: *mut *mut c_void, bytes: usize, from_pool: *mut i32) -> i32;
         pub fn velox_cuda_free_pooled(ptr: *mut c_void) -> i32;
         pub fn velox_cuda_pool_release() -> i32;
@@ -540,6 +541,8 @@ impl Drop for CudaBuffer {
             return;
         }
         if !self.ptr.is_null() {
+            // SAFETY: only the address range is used.
+            unsafe { ffi::velox_cuda_forget_words(self.ptr.cast(), self.len * 4) };
             // SAFETY: ptr came from cudaMalloc (or cudaHostAlloc) and is freed exactly once.
             // Errors at teardown (e.g. after a sticky kernel fault) cannot be reported from Drop.
             unsafe {

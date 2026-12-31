@@ -58,6 +58,13 @@ static inline unsigned velox_grid_1d(long long n, int block) {
 // A bump allocation of `bytes` from the scratch arena velox_cuda_scratch_reserve set aside at
 // startup, or null (no arena, or exhausted). Defined in shim.cu.
 VELOX_API void* velox_cuda_scratch_take(size_t bytes);
+
+// The FP32 word at `word` (the tensor divisor of an NVFP4 matrix, after its scale plane) of a
+// weight buffer, read from the device the first time only: a read per call would synchronize.
+// Forgotten when the buffer it lies in is freed (velox_cuda_forget_words), since another matrix may
+// come to the same address. Kernels must not cache weight contents by address themselves. Returns 0
+// or a cudaError_t. Defined in shim.cu.
+VELOX_API int velox_cuda_weight_word(const void* word, float* out);
 // The calling thread's scratch bank (velox_cuda_set_scratch_bank), 0 by default. Defined in shim.cu.
 VELOX_API int velox_cuda_scratch_bank();
 

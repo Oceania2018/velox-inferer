@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -229,6 +230,29 @@ VELOX_API int velox_cuda_malloc_zeroed(void** ptr, size_t bytes) {
     }
     if (e != cudaSuccess) return static_cast<int>(e);
     return static_cast<int>(cudaMemset(*ptr, 0, bytes));
+}
+
+static std::mutex g_words_mu;
+static std::map<uintptr_t, float> g_words;
+
+VELOX_API int velox_cuda_weight_word(const void* word, float* out) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(word);
+    std::lock_guard<std::mutex> lock(g_words_mu);
+    auto it = g_words.find(key);
+    if (it == g_words.end()) {
+        float v = 0.0f;
+        if (const cudaError_t e = cudaMemcpy(&v, word, 4, cudaMemcpyDefault)) return static_cast<int>(e);
+        it = g_words.emplace(key, v).first;
+    }
+    *out = it->second;
+    return 0;
+}
+
+// Before the buffer [ptr, ptr + bytes) is freed: see velox_cuda_weight_word.
+VELOX_API void velox_cuda_forget_words(const void* ptr, size_t bytes) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lock(g_words_mu);
+    g_words.erase(g_words.lower_bound(at), g_words.lower_bound(at + bytes));
 }
 
 VELOX_API int velox_cuda_free(void* ptr) { return static_cast<int>(cudaFree(ptr)); }

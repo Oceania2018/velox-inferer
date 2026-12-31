@@ -420,6 +420,33 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// NVFP4 matrices with different tensor divisors one after another, each freed before the next
+    /// is allocated (which a pooling allocator then puts at the same address): a kernel must not
+    /// remember a divisor by address longer than its matrix lives.
+    fn linear_reused_address(&mut self, n: usize, k: usize, m: usize, policy: ActPolicy) -> Result<()> {
+        let fmt = WeightFormat::Nvfp4;
+        let mut bytes = random_weight(&mut self.rng, fmt, n, k);
+        let x = self.rng.vec(m * k, 1.0);
+        let end = bytes.len() - 4;
+        for divisor in [96.0f32, 40.0, 250.0] {
+            bytes[end..].copy_from_slice(&divisor.to_le_bytes());
+            let wd = self.b.upload_bytes(&bytes)?;
+            let view = WeightView::full(&wd, fmt, n, k).with_act(policy);
+            let mut xq = x.clone();
+            quantize_activations(&mut xq, k, self.b.linear_act(&view, m));
+            let wc = CpuBackend.upload_bytes(&bytes)?;
+            let mut want = vec![0.0; m * n];
+            CpuBackend.linear(&xq, &WeightView::full(&wc, fmt, n, k), &mut want, m)?;
+            let xd = self.b.upload(&x)?;
+            let mut yd = self.b.alloc(m * n)?;
+            self.b.linear(&xd, &view, &mut yd, m)?;
+            let got = fetch(self.b, &yd, m * n)?;
+            let name = format!("linear nvfp4 [{n},{k}] m={m}, divisor {divisor}, address used before");
+            self.record(name, Some(Op::Linear), &got, &want, 2e-4);
+        }
+        Ok(())
+    }
+
     /// `linears` against the oracle: one input, destinations of `ld = parts' rows + 2` columns
     /// (the last two must stay zero), each part a view `(format, parent rows, begin, rows)` of
     /// its own random parent under `policy`, rounded as `linear_act` reports for it. With
@@ -5188,6 +5215,18 @@ pub fn run_qwen4_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.hc_premix_bf16r_case(1600, false)?;
     s.hc_premix_bf16r_case(1600, true)?;
     s.hc_premix_bf16r_case(100, false)?;
+    s.results.extend(run_reused_addresses(b)?);
+    Ok(s.results)
+}
+
+/// [`Suite::linear_reused_address`] at the widths the kernel families serve.
+fn run_reused_addresses<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+    let mut s = Suite { b, rng: Rng::new(41), results: Vec::new(), fp8_as_int8: false };
+    let a4 = ActPolicy::AllowA4 { divisor: 32.0 };
+    for m in [1, 5, 24, 64, 300, 1030] {
+        s.linear_reused_address(512, 2048, m, ActPolicy::A16Only)?;
+        s.linear_reused_address(512, 2048, m, a4)?;
+    }
     Ok(s.results)
 }
 
@@ -5227,6 +5266,7 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     // On their own seed, so the other cases keep their data.
     s.results.extend(run_image_ops(b)?);
     s.results.extend(run_q6_k_heads(b)?);
+    s.results.extend(run_reused_addresses(b)?);
     s.linear(WeightFormat::F32, 8, 40, 0, 8, 3)?;
     s.linear(WeightFormat::Bf16, 33, 130, 5, 20, 2)?;
     s.linear(WeightFormat::Fp8RowBf16, 96, 300, 10, 40, 1)?;
