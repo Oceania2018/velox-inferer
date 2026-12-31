@@ -18,6 +18,7 @@
 use velox_core::backend::{
     DilatedConvShape, HcCombineIn, HcCombineShape, HcPreShape, NormRopePart, NormRopeShape,
     KvGatherShape, PleEmbedShape, QsaPoolShape, QsaSelectShape, StoreRowsShape,
+    SHARED_KERNEL_ROWS,
 };
 
 use super::weights::{HcWeights, PleWeights, QsaWeights};
@@ -1598,7 +1599,9 @@ impl<B: Backend> Qwen35Text<B> {
         while let Some(&head) = rest.first() {
             let len = windows[head].len();
             // Each window takes `len` rows, and two more for its n-gram context in the PLE lookup.
-            let k = (ws.max_tokens / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
+            // At most SHARED_KERNEL_ROWS rows a pass: the engine may run it on the shared kernels.
+            let rows = ws.max_tokens.min(SHARED_KERNEL_ROWS.max(len + 2));
+            let k = (rows / (len + 2)).min(score_pass_windows()).clamp(1, rest.len());
             let (group, tail) = rest.split_at(k);
             self.score_pass_qwen4(b, s, ws, windows, media, group, len, targets, limit, &mut out)?;
             rest = tail;
