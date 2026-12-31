@@ -2466,12 +2466,14 @@ impl<B: Backend> Core<B> {
     }
 
     /// Outlines a [`Sam3Call`]'s aimed object and answers it.
-    fn run_sam3(&self, c: Sam3Call, room: bool) {
+    fn run_sam3(&self, c: Sam3Call) {
         let r = match &self.sam3 {
             None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
             Some(s) => {
                 let mut m = s.model.lock().expect("sam3 lock");
-                if m.is_parked() && room {
+                // Also when running requests left no room for it: 0.27 GB is little, and a run
+                // from system RAM takes seconds on this thread.
+                if m.is_parked() {
                     back("sam3.1", Instant::now(), m.unpark(&self.b));
                 }
                 *s.last_use.lock().expect("sam3 lock") = Instant::now();
@@ -3437,8 +3439,8 @@ impl<B: Backend> Core<B> {
                     }
                     for c in sam3_calls.drain(..) {
                         let need = self.sam3.as_ref().map_or(0, |s| s.model.lock().expect("sam3 lock").parked_bytes());
-                        let room = self.room_for(&mut st, &active, need);
-                        self.run_sam3(c, room.is_some());
+                        let _room = self.room_for(&mut st, &active, need);
+                        self.run_sam3(c);
                     }
                     break;
                 }
