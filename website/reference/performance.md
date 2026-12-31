@@ -1,12 +1,11 @@
 # Performance
 
-All numbers on this page were measured on an RTX 5090 32 GB with the `rtx-5090-32g` branch, on an
-otherwise idle machine. Other cards are not listed because they have not been measured with these
-versions.
+How fast velox answers on real cards, timed on single machines. The detailed tables are for the
+RTX 5090 32 GB; [By card](#by-card) compares it with smaller cards.
 
 ## Qwen4-35B-A3B
 
-Version 0.3.5, 30 December 2026. DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
+RTX 5090 32 GB, version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
 experts on the GPU. One run, timed at the client.
 
 **Time to first token** for a prompt that is not cached (median):
@@ -37,9 +36,44 @@ short tool call:
 "Total speed" adds up the output of all requests. Side models take GPU memory and make the chat
 model slower.
 
+## By card
+
+Qwen4-35B-A3B, version 0.3.6, 31 December 2026. One request at a time, on servers that also had
+side models loaded, so these are not the best a card can do. Compare them with each other, not with
+the tables above.
+
+| Card | First token, 6K-token prompt | Writing speed |
+|---|---:|---:|
+| RTX 5090 32 GB | 0.17 s | 510 tok/s |
+| RTX 5090 Laptop 24 GB | 0.68 s | 190 tok/s |
+| RTX 5060 Ti 16 GB | 0.92 s | 107 tok/s |
+
+Writing speed is the average over eight general prompts with up to 384 tokens of output each. The
+24 GB and 16 GB cards keep part of the model in system RAM. The RTX 4090 and RTX PRO 6000 have not
+been measured with this version.
+
+## System One
+
+Time to answer one true/false question judged by the chat model, for text that is not cached. Same
+servers and version as [By card](#by-card); median of 11 requests, network time subtracted.
+
+| Text length | RTX 5090 32 GB | RTX 5090 Laptop 24 GB | RTX 5060 Ti 16 GB |
+|---:|---:|---:|---:|
+| 500 tokens | 79 ms | 203 ms | 350 ms |
+| 1K tokens | 114 ms | 295 ms | 498 ms |
+| 2K tokens | 227 ms | 525 ms | 1,049 ms |
+| 4K tokens | 510 ms | 1,161 ms | 2,297 ms |
+
+**Same answers on every card tested.** A set of 98 answers came out identical, with no difference in
+any probability, on the three cards above. System One uses kernels that all builds share to get
+this, which is slower than chat on the same prompt.
+
+The same answer is not always the right one: how a question is worded matters. See
+[System One](../api/systemone).
+
 ## Qwen3.8-27B
 
-October 2026, with DFlash2. Not measured again since. Prompts of 1K tokens, 128 tokens of output,
+RTX 5090 32 GB, October 2026, with DFlash2. Not measured again since. Prompts of 1K tokens, 128 tokens of output,
 nothing cached:
 
 | Requests at once | Time per request | Total speed |

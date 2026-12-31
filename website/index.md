@@ -1,10 +1,10 @@
 ---
 layout: home
 title: velox-inferer
-titleTemplate: Fast LLM inference on one GPU
+titleTemplate: Fast model inference on one GPU
 hero:
   name: velox-inferer
-  text: Fast LLM inference on one GPU
+  text: Fast model inference on one GPU
   tagline: Serve Qwen chat, vision, speech and embedding models from a single process, behind an OpenAI-compatible API.
   image:
     src: /logo.svg
@@ -39,3 +39,16 @@ features:
     details: Add embeddings, OCR, speech recognition, speech synthesis or segmentation on the same port.
     link: /guide/side-models
 ---
+
+## Speed at a glance
+
+Qwen4-35B-A3B on one RTX 5090 32 GB:
+
+| Test | Result |
+|---|---:|
+| First token for a new 6K-token prompt | 194 ms |
+| Output speed, one request | 442 tok/s |
+| Output speed, four requests together | 824 tok/s |
+| Agent step with a screenshot, 92% of the prompt reused | 206 ms |
+
+How these were measured, and other cards: [Performance](/reference/performance).

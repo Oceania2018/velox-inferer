@@ -11,6 +11,8 @@ kernels tuned for it. Build the branch that matches your card.
 | GeForce RTX 5060 Ti | 16 GB | `rtx-5060-ti` | `rtx-5060-ti-16g` |
 | GeForce RTX 4090 | 24 GB | `rtx-4090` | `rtx-4090` |
 
+[Performance](../reference/performance#by-card) compares the speed of these cards.
+
 If you already have a `velox` binary, it can tell you which branch fits:
 
 ```bash
@@ -32,5 +34,6 @@ the RTX 5090 build does not run on an RTX 4090.
 
 - **System One** questions judged by the chat model use kernels that every build shares, so the
   same weights and settings are designed to give the same probabilities on every card.
+  [Checked](../reference/performance#system-one) on an RTX 5090, 5090 Laptop and 5060 Ti.
 - **Chat** uses each card's own kernels. Rounding differs, so two different cards can word an
   answer differently even at temperature 0.
