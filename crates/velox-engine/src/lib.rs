@@ -641,6 +641,12 @@ pub struct SideModels<B: Backend> {
     pub sam3: Option<Sam3<B>>,
 }
 
+/// SAM 3.1 and when it last ran (see [`side_park_idle`]).
+struct Segmenter<B: Backend> {
+    model: Mutex<Sam3<B>>,
+    last_use: Mutex<Instant>,
+}
+
 /// An image and a point for the worker to outline with [`Sam3`].
 struct Sam3Call {
     rgb: Vec<u8>,
@@ -692,7 +698,7 @@ struct Core<B: Backend> {
     matcher: Option<Matcher<B>>,
     rerank: Option<Reranker<B>>,
     text_rerank: Option<Reranker<B>>,
-    sam3: Option<Sam3<B>>,
+    sam3: Option<Segmenter<B>>,
     fe: Frontend,
     cfg: EngineConfig,
     special: SpecialTokens,
@@ -1982,7 +1988,7 @@ where
             matcher,
             rerank,
             text_rerank,
-            sam3,
+            sam3: sam3.map(|m| Segmenter { model: Mutex::new(m), last_use: Mutex::new(Instant::now()) }),
             fe,
             cfg,
             special,
@@ -2463,7 +2469,16 @@ impl<B: Backend> Core<B> {
     fn run_sam3(&self, c: Sam3Call) {
         let r = match &self.sam3 {
             None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
-            Some(m) => m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point),
+            Some(s) => {
+                let mut m = s.model.lock().expect("sam3 lock");
+                // Also when running requests left no room for it: 0.27 GB is little, and a run
+                // from system RAM takes seconds on this thread.
+                if m.is_parked() {
+                    back("sam3.1", Instant::now(), m.unpark(&self.b));
+                }
+                *s.last_use.lock().expect("sam3 lock") = Instant::now();
+                m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point)
+            }
         };
         let _ = c.reply.send(r);
     }
@@ -2530,6 +2545,15 @@ impl<B: Backend> Core<B> {
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
                 (false, true) => parked(&c.id, m.park(&self.b)),
+                (false, false) => at(due),
+            }
+        }
+        if let Some(s) = &self.sam3 {
+            let due = *s.last_use.lock().expect("sam3 lock") + idle;
+            let mut m = s.model.lock().expect("sam3 lock");
+            match (m.is_parked(), now >= due) {
+                (true, _) => {}
+                (false, true) => parked("sam3.1", m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -3414,6 +3438,8 @@ impl<B: Backend> Core<B> {
                         }
                     }
                     for c in sam3_calls.drain(..) {
+                        let need = self.sam3.as_ref().map_or(0, |s| s.model.lock().expect("sam3 lock").parked_bytes());
+                        let _room = self.room_for(&mut st, &active, need);
                         self.run_sam3(c);
                     }
                     break;
