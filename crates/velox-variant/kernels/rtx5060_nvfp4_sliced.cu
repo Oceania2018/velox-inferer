@@ -14,8 +14,6 @@
 
 #include <stdlib.h>
 
-#include <mutex>
-#include <unordered_map>
 
 #include "velox_common.cuh"
 
@@ -324,21 +322,9 @@ __global__ void to_bf16(const float* __restrict__ x, long long n, __nv_bfloat16*
 
 VeloxScratch g_x;
 
-// The tensor divisor is the FP32 word after the scale plane; read once per parent (a read per
-// call would synchronize).
+// The tensor divisor is the FP32 word after the scale plane.
 int divisor_of(const uint8_t* w, long long parent_rows, long long k, float& divisor) {
-    static std::mutex mu;
-    static std::unordered_map<const uint8_t*, float> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(w);
-    if (it == cache.end()) {
-        float d = 0.0f;
-        const long long off = (parent_rows * k / 2 + 255) / 256 * 256 + parent_rows * k / 16;
-        if (const cudaError_t e = cudaMemcpy(&d, w + off, 4, cudaMemcpyDeviceToHost)) return static_cast<int>(e);
-        it = cache.emplace(w, d).first;
-    }
-    divisor = it->second;
-    return 0;
+    return velox_cuda_weight_word(w + (parent_rows * k / 2 + 255) / 256 * 256 + parent_rows * k / 16, &divisor);
 }
 
 template <int T, int KS>
