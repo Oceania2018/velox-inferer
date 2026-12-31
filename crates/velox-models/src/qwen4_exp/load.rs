@@ -692,6 +692,7 @@ impl<B: Backend> Loader<'_, B> {
         };
         Ok(ExpertRecords {
             records,
+            held: e,
             record_bytes,
             gate: m(gate.2, 0, w, h),
             up: m(up.2, offsets[1], w, h),
