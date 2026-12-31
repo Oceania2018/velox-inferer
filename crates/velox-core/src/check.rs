@@ -1407,6 +1407,8 @@ pub fn expert_bank<B>(
         }
     }
     if bank.experts == 0
+        || bank.held == 0
+        || bank.held > bank.experts
         || !bank.record_bytes.is_multiple_of(16)
         || !bank.slot_bytes.is_multiple_of(16)
         || bank.slot_bytes < bank.record_bytes
@@ -1420,7 +1422,7 @@ pub fn expert_bank<B>(
     need(
         "expert records",
         records,
-        product(&[bank.experts, bank.record_bytes])? / 4,
+        product(&[bank.held, bank.record_bytes])? / 4,
     )?;
     need(
         "expert slots",

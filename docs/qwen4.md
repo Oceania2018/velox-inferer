@@ -71,6 +71,13 @@ it is in pinned system RAM:
   `auto` gives it the system RAM that the model files on the command line (side models are parked in
   RAM while idle), `--host-context-mib` and 6 GiB leave free at start, at least 2048.
   Below 1024 it is raised to 1024 (a 4096-token chunk reads up to 65,536 pages).
+  Larger is faster, so give it the RAM the machine can spare; the whole table is fastest, as no round
+  then waits for the disk. RTX 5090 32 GB, chat model only, 4 requests at a time, warm cache: 643 tok/s
+  with 2048, 670 with 4096, 662 with 8192 (it had filled 58% of it), 749 with the whole table. With every
+  side model loaded, 2048 and 8192 measured the same.
+- `--expert-ram auto|half|all`: with `half` the second half of every layer's experts stays on the device
+  for good and has no copy in system RAM (9.06 GB less). `auto` does that when the expert slots hold at
+  least 90% of the experts. The other half can still leave the device for side models and wide steps.
 - `--ple-profile <file>`: the resident pages, most recently used first. Written every 5 minutes;
   at start the cache is filled from it (2 GiB in 3.6 s on the laptop's NVMe). Without one the
   cache fills as requests run. Keep it on a writable volume.
@@ -131,6 +138,13 @@ What moved it:
   velox reads now, use `--draft-tau 0.6`: RTX 5090 32 GB, one request at a time, CUA replay 499 tok/s (472 at
   0.3, 480 at 0.75) and general prompts 371 (324, 329). DFlash2 at 0.3 on the same requests: 417 and 371.
 
+- **Batched rounds with DFlash2.** The windows of a round share one length: 3, 5 or 7 drafts, the one
+  with the most tokens expected per unit of time. A lane's own drafts past the point where the chance
+  of being kept falls under 10% are not verified: they route to no expert.
+  `VELOX_BATCH_COST=row,live,keep` sets what a row costs relative to a round's fixed part, what one
+  through the experts adds, and that chance (default `0.015625,0.015625,0.1`; `0,0,0` verifies
+  every draft). The next round's drafts are queued before the host commits this one.
+
 With DSpine2, `VELOX_WARM_LONG` records every verify window length (1 to 8 rows: copies from the
 context stop at 7 drafts too), the drafter's step and two lanes verifying together, at the warm-up
 depths. Other KV buckets, lanes and pairs of lanes then take those graphs over
@@ -165,3 +179,10 @@ Each restores the earlier path:
   projection launches, shared down and routing.
 
 These are RTX 5090 variant switches.
+
+- `VELOX_MOE_BESIDE=0`: the shared expert before the routed ones instead of beside them.
+- `VELOX_HC_ACT=f16|fp8` (`rtx-5090-32g`): rounded activations for the hyper-connections of a verify
+  window. Off by default (`exact`): it changes answers and its effect on accuracy is not measured.
+
+`velox bench-verify --dump <file> --live-before N` puts a pass of which N rows of each window are read
+before every round. The file must be the same for every N: what a pass skips must not reach the next.

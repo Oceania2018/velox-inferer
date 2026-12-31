@@ -122,6 +122,17 @@ images) once; see below. Response: `{"model", "answers": {name: {"type", ...}}, 
 `rank`; `layers`: decoder layers the answers were read after, see Early exit). Errors are `{"error": "<message>"}`. An empty body answers 400, which is how the daemon's
 probe tells a build with the endpoint from one without (404).
 
+## Repeatable answers
+
+The same request gets the same probabilities whatever the server did before. An answer is read off one next-token
+distribution, and the state behind it depends on the width of the pass that computed it (other kernels round
+differently). So a question never resumes from state another request left: its prompt is fed from the start, and
+only the questions of one request share state. `VELOX_SCORE_REUSE=1` brings the old reuse back, for comparing.
+`scripts/check_systemone.py` checks a running server.
+
+The same question in another request (with other companion questions) is another computation, and so is another
+hardware branch: both can answer differently.
+
 ## each_image prompt layout (extension)
 
 `"each_image": true` asks a choice, noul or score question of every image on its own, one prompt

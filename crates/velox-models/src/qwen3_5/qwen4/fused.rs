@@ -28,6 +28,16 @@ fn fused_check() -> bool {
     *V.get_or_init(|| std::env::var_os("VELOX_Q4_FUSED_CHECK").is_some())
 }
 
+/// The `Backend::top_k_queue` slot of a verify's candidates (the drafter's take slot 1).
+const VERIFY_TOP_K: usize = 0;
+
+/// The rows of a pass as the windows' own.
+#[allow(clippy::type_complexity)]
+fn split_rows(all: Vec<Vec<(u32, f32)>>, windows: &[&[u32]]) -> Vec<Vec<Vec<(u32, f32)>>> {
+    let mut all = all.into_iter();
+    windows.iter().map(|w| all.by_ref().take(w.len()).collect()).collect()
+}
+
 /// One window's rows staged at row 0 for the per-session ops ([`VERIFY_MAX`] rows each).
 pub(in crate::qwen3_5) struct FusedBufs<B: Backend> {
     attn: AttnRows<B>,
@@ -79,6 +89,7 @@ impl<B: Backend> Qwen35Text<B> {
         if sessions.len() == 2 && windows.len() == 2 && ws.capture.is_empty() && sessions[0].id > sessions[1].id {
             sessions.swap(0, 1);
             let swapped = [windows[1], windows[0]];
+            ws.live.reverse();
             let r = self.verify_fused_ordered(b, sessions, ws, &swapped, k, limit);
             sessions.swap(0, 1);
             return r.map(|mut out| {
@@ -87,6 +98,60 @@ impl<B: Backend> Qwen35Text<B> {
             });
         }
         self.verify_fused_ordered(b, sessions, ws, windows, k, limit)
+    }
+
+    /// The first half of a [`Self::verify_batch`] whose windows all fit one fused Qwen4 pass: the
+    /// pass and the selection of its candidates are queued, not waited for, so the caller can
+    /// queue work on its features (from row 0 of `ws.features`) before
+    /// [`Self::verify_batch_wait`]. `false` (nothing done) for any other batch.
+    pub fn verify_batch_queue(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+    ) -> Result<bool> {
+        let rows = windows.iter().map(|w| w.len()).sum::<usize>();
+        if self.cfg.qwen4.is_none()
+            || windows.len() < 2
+            || rows > self.fuse_rows
+            || ws.capture.is_empty()
+            || !fused_on()
+            || fused_check()
+        {
+            return Ok(false);
+        }
+        self.expert_tick(b, ws, rows)?;
+        self.fused_pass(b, sessions, ws, windows)?;
+        let vocab = self.cfg.vocab;
+        ws.queued = b.top_k_queue(&ws.logits_rows, rows, vocab, limit.min(vocab), k, VERIFY_TOP_K)?;
+        Ok(true)
+    }
+
+    /// What [`Self::verify_batch`] returns, for the windows of the last
+    /// [`Self::verify_batch_queue`] (same `k` and `limit`).
+    #[allow(clippy::type_complexity)]
+    pub fn verify_batch_wait(
+        &self,
+        b: &B,
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+        k: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
+        let rows = windows.iter().map(|w| w.len()).sum::<usize>();
+        let (vocab, limit) = (self.cfg.vocab, limit.min(self.cfg.vocab));
+        let queued = match std::mem::take(&mut ws.queued) {
+            true => b.top_k_wait(rows, limit, k, VERIFY_TOP_K)?,
+            false => None,
+        };
+        let all = match queued {
+            Some(all) => all,
+            None => b.top_k(&ws.logits_rows, rows, vocab, limit, k)?,
+        };
+        Ok(split_rows(all, windows))
     }
 
     #[allow(clippy::type_complexity)]
@@ -99,7 +164,40 @@ impl<B: Backend> Qwen35Text<B> {
         k: usize,
         limit: usize,
     ) -> Result<Vec<Vec<Vec<(u32, f32)>>>> {
-        let c = &self.cfg;
+        self.fused_pass(b, sessions, ws, windows)?;
+        let vocab = self.cfg.vocab;
+        let rows = windows.iter().map(|w| w.len()).sum();
+        let all = b.top_k(&ws.logits_rows, rows, vocab, limit.min(vocab), k)?;
+        let out = split_rows(all, windows);
+        if fused_check() {
+            self.fused_compare(b, sessions, ws, windows, k, limit, &out)?;
+        }
+        Ok(out)
+    }
+
+    /// Queues the windows' forward pass through the head: logits in `ws.logits_rows`, features
+    /// from row 0 of `ws.features`. The read rows of [`Workspace::set_live`] hold for this pass
+    /// alone: left set, a later pass would route rows its caller reads through no expert.
+    fn fused_pass(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+    ) -> Result<()> {
+        let r = self.fused_pass_live(b, sessions, ws, windows);
+        ws.live.clear();
+        r
+    }
+
+    /// [`Self::fused_pass`] with the read rows in `ws.live`.
+    fn fused_pass_live(
+        &self,
+        b: &B,
+        sessions: &mut [&mut Session<B>],
+        ws: &mut Workspace<B>,
+        windows: &[&[u32]],
+    ) -> Result<()> {
         if sessions.len() != windows.len() || windows.is_empty() {
             return Err(Error::Shape(format!(
                 "fused verify: {} windows for {} sessions",
@@ -135,16 +233,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
             None => pass(sessions, ws)?,
         }
-        let mut all = b.top_k(&ws.logits_rows, t, c.vocab, limit.min(c.vocab), k)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for &(_, m) in rows.iter().rev() {
-            out.push(all.split_off(all.len() - m));
-        }
-        out.reverse();
-        if fused_check() {
-            self.fused_compare(b, sessions, ws, windows, k, limit, &out)?;
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// The recorded step's key, when the pass can replay one: two to four sessions (their ids
@@ -250,7 +339,21 @@ impl<B: Backend> Qwen35Text<B> {
             sp.batch_row0 = None;
             q4_spec.as_mut().expect("verify_prep_qwen4 allocates it").ids = ids[r0..r0 + m].to_vec();
         }
+        // The windows' rows nobody reads route to no expert (see `Workspace::set_live`).
+        if let Some(mb) = ws.moe.as_mut() {
+            let live = |i: usize, m: usize| ws.live.get(i).map_or(m, |&n| n.min(m));
+            let flags: Vec<f32> = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &(_, m))| (0..m).map(move |j| if j < live(i, m) { 1.0 } else { 0.0 }))
+                .collect();
+            b.write_at(&mut mb.live, 0, &flags)?;
+            mb.masked = true;
+        }
         let r = self.fused_layers(b, sessions, ws, ids, rows);
+        if let Some(mb) = ws.moe.as_mut() {
+            mb.masked = false;
+        }
         for s in sessions.iter_mut() {
             if let Some(sp) = s.spec.as_mut() {
                 sp.recording = false;
@@ -466,14 +569,17 @@ impl<B: Backend> Qwen35Text<B> {
                     let qw = self.qsa_project(b, ws, &l.mixer, t, Rope::Axes(&axes))?;
                     // Recorded, the windows' chains of ops run at once when each has its rows of
                     // every buffer to itself.
-                    let sparse = |s: &Session<B>, m: usize| (s.pos + m) / q.qsa.ratio > q.qsa.budget / q.qsa.ratio;
                     let apart = ws.q4.as_ref().is_some_and(|q4| q4.graph_step)
                         && alias(b, &ws.qn, 0, 1, 1).is_some()
-                        && sessions.iter().zip(rows).all(|(s, &(_, m))| sparse(s, m) && !s.kv_streamed());
+                        && sessions.iter().all(|s| !s.kv_streamed());
                     let mut window = |i: usize| -> Result<()> {
                         let (s, (r0, m)) = (&mut *sessions[i], rows[i]);
                         let pos0 = s.pos;
                         let mut sel0 = 0;
+                        // Dense attention keeps partial sums in the kernels' own scratch.
+                        if apart {
+                            b.scratch_lane(i);
+                        }
                         if r0 == 0 {
                             self.qsa_attend(b, s, ws, qw, ai, n_attn, (m, pos0), None)?;
                         } else {
@@ -487,7 +593,9 @@ impl<B: Backend> Qwen35Text<B> {
                         Ok(())
                     };
                     if apart {
-                        b.graph_branches(rows.len(), &mut window)?;
+                        let r = b.graph_branches(rows.len(), &mut window);
+                        b.scratch_lane(0);
+                        r?;
                     } else {
                         (0..rows.len()).try_for_each(&mut window)?;
                     }

@@ -1140,9 +1140,17 @@ __global__ void __launch_bounds__(kGqaWarps* VELOX_WARP)
                                const float* __restrict__ v_blk, float* __restrict__ part_acc,
                                float* __restrict__ part_ml, int tokens, int heads, int kv_heads, int head_dim,
                                long long pos0, long long start0, int window, int ring, float scale, int splits,
-                               int split_keys, int causal,
+                               int split_keys, int causal, int row_groups,
                                const long long* __restrict__ params) {
+    // Several sequences' blocks in one grid: z = sequence * row_groups + row group.
+    const int seq = blockIdx.z / row_groups;
+    q += static_cast<size_t>(seq) * tokens * heads * head_dim;
+    k_blk += static_cast<size_t>(seq) * tokens * kv_heads * head_dim;
+    v_blk += static_cast<size_t>(seq) * tokens * kv_heads * head_dim;
+    part_acc += static_cast<size_t>(seq) * tokens * heads * splits * head_dim;
+    part_ml += static_cast<size_t>(seq) * tokens * heads * splits * 2;
     if (params != nullptr) {
+        params += 4 * seq;
         // Staged by a graph step: the block's position, context start (window-clamped here) and
         // context rings, so one recording serves any sequence.
         pos0 = params[0];
@@ -1156,7 +1164,7 @@ __global__ void __launch_bounds__(kGqaWarps* VELOX_WARP)
     extern __shared__ float gqa_smem[];
     float* ks = gqa_smem;                     // [kGqaTile][KS]
     float* vs = gqa_smem + kGqaTile * KS;     // [kGqaTile][PER * VELOX_WARP]
-    const int kvh = blockIdx.x, sp = blockIdx.y, rg = blockIdx.z;
+    const int kvh = blockIdx.x, sp = blockIdx.y, rg = blockIdx.z - seq * row_groups;
     const int group = heads / kv_heads, rows = tokens * group;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int n_ctx = static_cast<int>(pos0 - start0);
@@ -1274,7 +1282,7 @@ template <int PER>
 int attention_block_gqa(const float* q, const float* k_ctx, const float* v_ctx, const float* k_blk,
                         const float* v_blk, float* out, int tokens, int heads, int kv_heads, int head_dim,
                         long long pos0, long long ctx_lo, int window, int ring, int causal,
-                        const long long* params) {
+                        const long long* params, int sequences = 1) {
     constexpr int TK = kGqaTile;
     long long start0 = pos0 + 1 - window;  // token 0 sees the most context
     if (start0 < ctx_lo) start0 = ctx_lo;
@@ -1282,12 +1290,12 @@ int attention_block_gqa(const float* q, const float* k_ctx, const float* v_ctx, 
     // Sized for a full window in every mode, so eager and recorded steps reduce in the same order.
     const int kv = window - 1 + tokens;
     const int rgs = (tokens * (heads / kv_heads) + kGqaRows - 1) / kGqaRows;
-    // About two blocks per SM, at least two tiles of keys per split.
+    // About two blocks per SM and sequence, at least two tiles of keys per split.
     const int want = (340 + kv_heads * rgs - 1) / (kv_heads * rgs);
     int split_keys = (kv + want - 1) / want;
     split_keys = (split_keys < 2 * TK ? 2 * TK : split_keys + TK - 1) / TK * TK;
     const int splits = (kv + split_keys - 1) / split_keys;
-    const size_t parts = static_cast<size_t>(tokens) * heads * splits;
+    const size_t parts = static_cast<size_t>(tokens) * sequences * heads * splits;
     float* scratch = split_scratch(parts * (head_dim + 2));
     if (scratch == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     float* part_acc = scratch;
@@ -1303,10 +1311,10 @@ int attention_block_gqa(const float* q, const float* k_ctx, const float* v_ctx, 
             opted = true;
         }
     }
-    attention_block_gqa_kernel<PER><<<dim3(kv_heads, splits, rgs), kGqaWarps * VELOX_WARP, smem>>>(
+    attention_block_gqa_kernel<PER><<<dim3(kv_heads, splits, rgs * sequences), kGqaWarps * VELOX_WARP, smem>>>(
         q, k_ctx, v_ctx, k_blk, v_blk, part_acc, part_ml, tokens, heads, kv_heads, head_dim, pos0, start0, window,
-        ring, scale, splits, split_keys, causal, params);
-    attention_combine_kernel<PER><<<dim3(heads, tokens), VELOX_WARP>>>(part_acc, part_ml, out, heads, head_dim,
+        ring, scale, splits, split_keys, causal, rgs, params);
+    attention_combine_kernel<PER><<<dim3(heads, tokens * sequences), VELOX_WARP>>>(part_acc, part_ml, out, heads, head_dim,
                                                                        splits);
     return velox_launch_status();
 }
@@ -1380,6 +1388,23 @@ VELOX_API int velox_portable_attention_block(const float* q, const float* k_ctx,
                                         ctx_lo, window, ring, causal);
     return attention_block_split<8>(q, k_ctx, v_ctx, k_blk, v_blk, out, tokens, heads, kv_heads, head_dim, pos0,
                                     ctx_lo, window, ring, causal);
+}
+
+// velox_portable_attention_block's GQA path for `sequences` blocks in one launch: q, k_blk, v_blk
+// and out hold their rows one block after another; params: device [pos0, ctx_lo, k_ctx, v_ctx] of each.
+VELOX_API int velox_portable_attention_block_sessions(const float* q, const float* k_blk, const float* v_blk, float* out,
+                                                      int tokens, int heads, int kv_heads, int head_dim, int window,
+                                                      int ring, int causal, int sequences, const long long* params) {
+    if (params == nullptr || sequences < 1 || tokens < 1 || tokens > 16 || tokens * sequences > 65535 ||
+        head_dim > 256 || head_dim % 32 != 0 || heads % kv_heads != 0 || heads / kv_heads < 2)
+        return VELOX_ERR_UNSUPPORTED;
+#define VELOX_BLOCK_SESSIONS(PER)                                                                                  \
+    return attention_block_gqa<PER>(q, nullptr, nullptr, k_blk, v_blk, out, tokens, heads, kv_heads, head_dim, 0, 0, \
+                                    window, ring, causal, params, sequences)
+    if (head_dim <= 64) VELOX_BLOCK_SESSIONS(2);
+    if (head_dim <= 128) VELOX_BLOCK_SESSIONS(4);
+    VELOX_BLOCK_SESSIONS(8);
+#undef VELOX_BLOCK_SESSIONS
 }
 
 namespace {
