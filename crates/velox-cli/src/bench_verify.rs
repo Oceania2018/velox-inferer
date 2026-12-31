@@ -7,9 +7,9 @@
 //! `--dump <file>` writes the batched rounds' top candidates instead of timing (graphs vs
 //! `VELOX_NO_GRAPHS=1`); with `--text <file>` the sequences and their windows are that text, and
 //! `<dump>.truth` receives the candidates after each window of a fresh session fed the same tokens as
-//! one prompt. `--live-before true` puts a queued pass that reads one row of each window
-//! (`Workspace::set_live`) before every dumped round and commits nothing of it: the file must not
-//! change (needs a DFlash drafter, whose features the queued pass captures).
+//! one prompt. `--live-before N` puts a queued pass of which N rows of each window are read
+//! (`Workspace::set_live`) before every dumped round and commits one row of it: the file must be
+//! the same for every N >= 1 (needs a DFlash drafter, whose features the queued pass captures).
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -40,6 +40,7 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
     let keep: usize = a.parse("keep", m / 2)?;
     let kv_format = KvFormat::parse(a.get("kv-format").unwrap_or("nvfp4"))?;
     let prefill: usize = a.parse("prefill", 0)?;
+    let live_before: usize = a.parse("live-before", 0)?;
     let only_batched = a.get("only") == Some("batched");
     if m == 0 || m > VERIFY_MAX || keep == 0 || keep > m || n == 0 {
         return Err(Error::Config(format!(
@@ -66,7 +67,7 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
         model.enable_capture(b, &mut ws, &dm.cfg.target_layers)?;
     }
     crate::generate::enable_experts(b, &mut model, a, 2048)?;
-    let capacity = context + 2 * rounds * m + 64;
+    let capacity = context + 37 * n + 2 * rounds * m + 64;
     let mut sessions = Vec::with_capacity(n);
     for _ in 0..n {
         let mut s = model.session_with(b, capacity, kv_format)?;
@@ -181,6 +182,18 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
             .collect();
         let (mut out, mut truth, mut ends) = (String::new(), String::new(), Vec::new());
         for round in 0..rounds {
+            if live_before > 0 {
+                let wins: Vec<&[u32]> = windows.iter().map(|w| &w[..]).collect();
+                let mut refs: Vec<&mut _> = sessions.iter_mut().collect();
+                ws.set_live(vec![live_before; n]);
+                if !model.verify_batch_queue(b, &mut refs, &mut ws, &wins, 8, limit)? {
+                    return Err(Error::Config("--live-before: this batch has no queued pass".into()));
+                }
+                model.verify_batch_wait(b, &mut ws, &wins, 8, limit)?;
+                for s in refs {
+                    model.commit_batched(b, s, &bw, 1)?;
+                }
+            }
             let mut own = Vec::with_capacity(n);
             for (i, s) in sessions.iter().enumerate() {
                 own.push(of_text(i, s.pos, m)?.unwrap_or_else(|| windows[i].clone()));
@@ -188,16 +201,6 @@ fn bench<B: Backend>(b: &B, a: &Args) -> Result<ExitCode> {
             }
             let wins: Vec<&[u32]> = own.iter().map(|w| &w[..]).collect();
             let mut refs: Vec<&mut _> = sessions.iter_mut().collect();
-            if a.get("live-before") == Some("true") {
-                ws.set_live(vec![1; n]);
-                if !model.verify_batch_queue(b, &mut refs, &mut ws, &wins, 8, limit)? {
-                    return Err(Error::Config("--live-before: this batch has no queued pass".into()));
-                }
-                model.verify_batch_wait(b, &mut ws, &wins, 8, limit)?;
-                for s in refs.iter_mut() {
-                    model.commit_batched(b, s, &bw, 0)?;
-                }
-            }
             let batched = model.verify_batch(b, &mut refs, &mut ws, &mut bw, &wins, 8, limit)?;
             for (i, rows) in batched.iter().enumerate() {
                 for (j, row) in rows.iter().enumerate() {

@@ -206,6 +206,21 @@ fn score_ride() -> bool {
     *ON.get_or_init(|| std::env::var("VELOX_SCORE_RIDE").map_or(true, |v| v != "0"))
 }
 
+/// Whether a scoring prompt may resume from state another request left (`VELOX_SCORE_REUSE=1`).
+/// Off by default: a token's state depends on the width of the pass that computed it (other kernels,
+/// other rounding), and an answer read off one distribution turns on that. Resuming 33 shared tokens
+/// from a 62-token prompt instead of a 208-token one took an option from 0.99 to 0.04 (Qwen4-35B-A3B).
+fn score_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_SCORE_REUSE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether a job's prompt starts from nothing whatever its lane or the store holds: a scoring
+/// prompt, but for one that follows another of its own request and resumes where they part.
+fn starts_fresh(score: Option<&Scoring>, reuse: bool) -> bool {
+    score.is_some_and(|s| !s.follows) && !reuse
+}
+
 /// Decoder layers System One scoring runs (`VELOX_SYSTEMONE_LAYERS`, early exit): the answer is read
 /// off the residual stream after that many layers. Unset, 0 or the model's depth: every layer. Chat
 /// requests always run every layer.
@@ -3795,7 +3810,14 @@ impl<B: Backend> Core<B> {
             lane.scored = scoring;
             // Windows follow a prompt that is complete as a state: it may come whole from one.
             let whole = job.score.as_ref().is_some_and(|s| !s.windows.is_empty());
-            let (start, adopted) = self.reuse(lane, store, share, &p.keys, whole)?;
+            let fresh = starts_fresh(job.score.as_ref(), score_reuse());
+            let (start, adopted) = if fresh {
+                lane.session.stream_resume(&self.b, shared, (0, p.keys.len()))?;
+                lane.session.restore(&self.b, &lane.zero)?;
+                (0, None)
+            } else {
+                self.reuse(lane, store, share, &p.keys, whole)?
+            };
             lane.full_upto = match depth {
                 Some(_) => lane.full_upto.min(start),
                 None => usize::MAX,
@@ -3856,6 +3878,7 @@ impl<B: Backend> Core<B> {
                     && self.cfg.host_checkpoints
                     && depth.is_none()
                     && !s.follows
+                    && !fresh
                 {
                     for &pos in anchors.iter().filter(|&&pos| pos >= STORE_GAIN) {
                         if let Some(heat) = store.offer(&self.b, &lane.session, &p.keys[..pos]) {
@@ -7431,6 +7454,19 @@ mod tests {
     fn prefix_length() {
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4, 5]), 2);
         assert_eq!(common_prefix(&[], &[1]), 0);
+    }
+
+    /// A scoring answer must not depend on which prompt its lane held before.
+    #[test]
+    fn scoring_prompts_start_from_nothing() {
+        let p = Prompt { ids: vec![1, 2], keys: vec![1, 2], positions: None, rope_delta: 0, runs: vec![] };
+        let mut score = score_job(p, vec![], vec![7], vec![]).score.expect("a scoring job");
+        assert!(starts_fresh(Some(&score), false));
+        assert!(!starts_fresh(Some(&score), true));
+        // A later job of the same request resumes after what they share; chat reuses as ever.
+        score.follows = true;
+        assert!(!starts_fresh(Some(&score), false));
+        assert!(!starts_fresh(None, false));
     }
 
     #[test]
