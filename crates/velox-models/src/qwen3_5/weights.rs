@@ -607,10 +607,10 @@ impl<'a, B: Backend> Loader<'a, B> {
         let up = role("up", wi, h)?;
         let down = role("down", h, wi)?;
         // Each matrix starts 256-aligned in its record (kernels read scales and divisors with
-        // wide loads); records are a multiple of 16 bytes.
+        // wide loads), and so does each record in its bank.
         let al = |x: usize| x.div_ceil(256) * 256;
         let offsets = [0, al(gate.1[0].1), al(gate.1[0].1) + al(up.1[0].1)];
-        let record_bytes = (offsets[2] + down.1[0].1).div_ceil(16) * 16;
+        let record_bytes = al(offsets[2] + down.1[0].1);
         let e = m.experts;
         let art = self.art;
         let fill = |bytes: &mut [u8]| -> Result<()> {

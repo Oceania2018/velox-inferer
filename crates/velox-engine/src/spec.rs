@@ -354,6 +354,11 @@ impl<B: Backend> DFlashDrafter<B> {
         &self.state
     }
 
+    /// The context, for [`DFlashModel::materialize_batch`].
+    pub fn context_mut(&mut self) -> &mut DFlashState<B> {
+        &mut self.state
+    }
+
     /// Replaces the context with `ctx` (restored with the target state it belongs to).
     pub fn restore_context(
         &mut self,
@@ -494,24 +499,37 @@ impl<B: Backend> DFlashDrafter<B> {
 /// each set of lanes records a pass per length.
 const BATCH_DRAFTS: [usize; 3] = [3, 5, 7];
 
-/// How many of its `most` drafts every window of a batch round verifies: the count with the most
-/// tokens expected per unit of time. `conf` holds each lane's pick probabilities, `row_cost` what
-/// one more row adds to a round relative to a round's fixed part.
-pub(crate) fn batch_drafts(conf: &[&[f32]], most: usize, row_cost: f32) -> usize {
+/// What a batch round's rows cost, relative to the round's fixed part.
+#[derive(Clone, Copy)]
+pub(crate) struct RowCost {
+    /// Any row of the windows.
+    pub row: f32,
+    /// A row that also goes through the routed experts.
+    pub live: f32,
+    /// A draft goes through them while the chance that it and all before it are kept is at least this.
+    pub keep: f32,
+}
+
+/// The drafts every window of a batch round carries (at most `most`: one length for all), and how
+/// many of them are worth verifying per lane: the length with the most tokens expected per unit
+/// of time. `conf` holds each lane's pick probabilities.
+pub(crate) fn batch_drafts(conf: &[&[f32]], most: usize, cost: RowCost) -> (usize, Vec<usize>) {
+    let live = |c: &[f32], n: usize| confident_len(&c[..n.min(c.len())], cost.keep).min(n);
     let rate = |n: usize| {
-        let tokens: f32 = conf
-            .iter()
-            .map(|c| {
-                let mut p = 1.0f32;
-                1.0 + c.iter().take(n).map(|&x| { p *= x; p }).sum::<f32>()
-            })
-            .sum();
-        tokens / (1.0 + row_cost * (conf.len() * (n + 1)) as f32)
+        let (mut tokens, mut time) = (0.0, 1.0 + cost.row * (conf.len() * (n + 1)) as f32);
+        for c in conf {
+            let l = live(c, n);
+            let mut p = 1.0f32;
+            tokens += 1.0 + c[..l.min(c.len())].iter().map(|&x| { p *= x; p }).sum::<f32>();
+            time += cost.live * (l + 1) as f32;
+        }
+        tokens / time
     };
-    BATCH_DRAFTS
+    let n = BATCH_DRAFTS
         .into_iter()
         .filter(|&n| n < most)
-        .fold(most, |best, n| if rate(n) > rate(best) { n } else { best })
+        .fold(most, |best, n| if rate(n) > rate(best) { n } else { best });
+    (n, conf.iter().map(|c| live(c, n)).collect())
 }
 
 /// Leading entries of `conf` whose product stays at least `tau`; at least one.
@@ -588,11 +606,14 @@ mod tests {
     fn a_batch_verifies_the_drafts_worth_their_rows() {
         let (sure, unsure) = ([0.99f32; 7], [0.4f32; 7]);
         let (sure, unsure): (&[f32], &[f32]) = (&sure, &unsure);
-        assert_eq!(batch_drafts(&[sure; 4], 7, 1.0 / 32.0), 7);
-        assert_eq!(batch_drafts(&[unsure; 4], 7, 1.0 / 32.0), 3);
-        // Free rows: every draft goes. A shorter block is never lengthened.
-        assert_eq!(batch_drafts(&[unsure; 4], 7, 0.0), 7);
-        assert_eq!(batch_drafts(&[unsure; 4], 2, 1.0), 2);
+        let cost = |row, live| super::RowCost { row, live, keep: 0.1 };
+        assert_eq!(batch_drafts(&[sure; 4], 7, cost(0.015, 0.015)), (7, vec![7; 4]));
+        // 0.4 and 0.16 are kept often enough, 0.064 is not.
+        assert_eq!(batch_drafts(&[unsure; 4], 7, cost(0.015, 0.015)), (3, vec![2; 4]));
+        // One length for all, each lane's own part of it verified.
+        assert_eq!(batch_drafts(&[sure, unsure], 7, cost(0.001, 0.001)), (7, vec![7, 2]));
+        // A shorter block is never lengthened.
+        assert_eq!(batch_drafts(&[sure; 4], 2, cost(1.0, 1.0)).0, 2);
     }
 
     #[test]

@@ -229,6 +229,11 @@ pub struct MoeConfig {
     /// Verify-window routing: each row picks k distinct experts from a pool of this many
     /// (0: every row independent).
     pub pool: usize,
+    /// Both activations as NVFP4 (NVFP4 experts), as a model with static divisors runs them.
+    pub a4: bool,
+    /// Time `moe_route_experts_shared` (routing, selection counts and an FP8 [hidden, 512] shared
+    /// expert's down in the op) on logits that select the same experts, instead of `moe_experts`.
+    pub shared: bool,
 }
 
 pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
@@ -244,7 +249,7 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
     };
     let gb = al(c.gate.payload_bytes(c.width, c.hidden));
     let db = c.down.payload_bytes(c.hidden, c.width);
-    let record_bytes = (2 * gb + db).div_ceil(16) * 16;
+    let record_bytes = (2 * gb + db).div_ceil(256) * 256;
     let one = {
         let mut r = vec![0u8; record_bytes];
         let gp = c.gate.payload_bytes(c.width, c.hidden);
@@ -273,6 +278,7 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
         rows,
         k,
     };
+    let act = if c.a4 { ActPolicy::AllowA4 { divisor: 1.0 } } else { ActPolicy::AllowA8 };
     let bank = ExpertBank {
         records: &records,
         held: c.experts,
@@ -285,8 +291,8 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
         gate: m(c.gate, 0, c.width, c.hidden),
         up: m(c.gate, gb, c.width, c.hidden),
         down: m(c.down, 2 * gb, c.hidden, c.width),
-        act: ActPolicy::AllowA8,
-        down_act: ActPolicy::AllowA8,
+        act,
+        down_act: act,
     };
     println!(
         "moe_experts {}/{} {} experts [{}, {}] k={}  {:.2} MB per expert  on {}",
@@ -365,6 +371,55 @@ pub fn run_moe<B: Backend>(b: &B, c: &MoeConfig) -> Result<()> {
             let x = b.upload(&rng.vec(rows * c.hidden, 1.0))?;
             let mut y = b.alloc(rows * c.hidden)?;
             let mut scratch = b.alloc(b.moe_scratch_len(&bank, rows, c.k))?;
+            if c.shared {
+                let row_len = c.experts + 1;
+                let mut logits = Vec::with_capacity(sets);
+                for ids in &idsets {
+                    let mut v = vec![0f32; rows * c.k];
+                    b.download(ids, &mut v)?;
+                    let mut l = rng.vec(rows * row_len, 1.0);
+                    for (i, id) in v.iter().enumerate() {
+                        l[i / c.k * row_len + id.to_bits() as usize] += 100.0;
+                    }
+                    logits.push(b.upload(&l)?);
+                }
+                let fp8 = velox_core::WeightFormat::Fp8RowBf16;
+                let down = b.upload_bytes(&velox_conformance::random_weight(&mut rng, fp8, c.hidden, 512))?;
+                let down = velox_core::WeightView::full(&down, fp8, c.hidden, 512).with_act(ActPolicy::AllowA8);
+                let mid = b.upload(&rng.vec(rows * 512, 1.0))?;
+                let (mut ids, mut wts) = (b.alloc(rows * c.k)?, b.alloc(rows * c.k)?);
+                let mut counts = b.upload(&vec![0f32; c.experts])?;
+                let route = velox_core::MoeRouteShape { rows, row_len, experts: c.experts, k: c.k };
+                let mut run = || -> Result<f64> {
+                    let t0 = Instant::now();
+                    for l in &logits {
+                        let sd = velox_core::backend::MoeSharedDown {
+                            mid: &mid,
+                            down,
+                            gate: l,
+                            shape: velox_core::RowGateShape {
+                                rows,
+                                dim: c.hidden,
+                                gate_offset: c.experts,
+                                gate_stride: row_len,
+                            },
+                        };
+                        b.moe_route_experts_shared(
+                            &x, l, &mut ids, &mut wts, &bank, &sd, &mut y, &mut scratch, route, Some(&mut counts),
+                        )?;
+                    }
+                    b.synchronize()?;
+                    Ok(t0.elapsed().as_secs_f64() / sets as f64 * 1e6)
+                };
+                run()?;
+                let samples = (0..c.iters.div_ceil(sets).max(3)).map(|_| run()).collect::<Result<Vec<_>>>()?;
+                println!(
+                    "  rows={rows:<3} moe_route_experts_shared {:>8.1} us  {:>5.1} unique experts",
+                    median(samples),
+                    uniq
+                );
+                continue;
+            }
             for ids in &idsets {
                 b.moe_experts(&x, ids, &w, &bank, &mut y, &mut scratch, rows, c.k)?;
             }
@@ -1267,6 +1322,33 @@ pub fn run_hc<B: Backend>(b: &B, c: &HcBenchConfig) -> Result<()> {
             lo_seq(&mut r, &mut xn, &mut lo)?;
             b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape)
         })?;
+        if t <= 64 {
+            // The one-call pre-mix as the model runs it (the artifact allows FP8 activations on both
+            // projections; a backend may use them), and how far it is from the exact ops above.
+            let a8 = velox_core::ActPolicy::AllowA8;
+            let (down8, up8) = (down.with_act(a8), up.with_act(a8));
+            let r0 = rng.vec(t * wide, 1.0);
+            let (mut ra, mut rb) = (b.upload(&r0)?, b.upload(&r0)?);
+            let (mut ia, mut ib) = (b.alloc(t * st)?, b.alloc(t * st)?);
+            let mut hb = b.alloc(t * d)?;
+            b.hc_lo(&mut ra, &norm, &down, Some((&inject, &mut ia)), combine, &mut xn, &mut lo, shape)?;
+            b.hc_mix_up(&xn, &lo, &up, &mut gate, &mut h, shape)?;
+            let mut premix = |r: &mut B::Buffer, i: &mut B::Buffer, h: &mut B::Buffer| {
+                let inj = Some((&inject, i));
+                b.hc_premix(r, &norm, &down8, &up8, inj, combine, &mut xn, &mut lo, &mut gate, h, shape)
+            };
+            premix(&mut rb, &mut ib, &mut hb)?;
+            for (name, x, y, n) in [("r", &ra, &rb, t * wide), ("inj", &ia, &ib, t * st), ("h", &h, &hb, t * d)] {
+                let (mut p, mut q) = (vec![0f32; n], vec![0f32; n]);
+                b.download(x, &mut p)?;
+                b.download(y, &mut q)?;
+                let e: f64 = p.iter().zip(&q).map(|(a, c)| f64::from(a - c).powi(2)).sum();
+                let s: f64 = p.iter().map(|a| f64::from(*a).powi(2)).sum();
+                println!("  t={t:>3} hc_premix {name:>3}: relative rms difference {:.2e}", (e / s).sqrt());
+            }
+            let us = graphed(4, &mut || premix(&mut rb, &mut ib, &mut hb))?;
+            println!("  t={t:>3} hc_premix graph {us:.1} us");
+        }
         println!(
             "  t={t:>3}  eager:  unfused {unfused:>6.1} us  fused {fused:>6.1} us  (hc_lo {lo_us:>5.1}, hc_mix_up {mix_us:>5.1})"
         );
