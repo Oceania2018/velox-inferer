@@ -138,6 +138,13 @@ What moved it:
   velox reads now, use `--draft-tau 0.6`: RTX 5090 32 GB, one request at a time, CUA replay 499 tok/s (472 at
   0.3, 480 at 0.75) and general prompts 371 (324, 329). DFlash2 at 0.3 on the same requests: 417 and 371.
 
+- **Batched rounds with DFlash2.** The windows of a round share one length: 3, 5 or 7 drafts, the one
+  with the most tokens expected per unit of time. A lane's own drafts past the point where the chance
+  of being kept falls under 10% are not verified: they route to no expert.
+  `VELOX_BATCH_COST=row,live,keep` sets what a row costs relative to a round's fixed part, what one
+  through the experts adds, and that chance (default `0.015625,0.015625,0.1`; `0,0,0` verifies
+  every draft). The next round's drafts are queued before the host commits this one.
+
 With DSpine2, `VELOX_WARM_LONG` records every verify window length (1 to 8 rows: copies from the
 context stop at 7 drafts too), the drafter's step and two lanes verifying together, at the warm-up
 depths. Other KV buckets, lanes and pairs of lanes then take those graphs over
@@ -172,3 +179,10 @@ Each restores the earlier path:
   projection launches, shared down and routing.
 
 These are RTX 5090 variant switches.
+
+- `VELOX_MOE_BESIDE=0`: the shared expert before the routed ones instead of beside them.
+- `VELOX_HC_ACT=f16|fp8` (`rtx-5090-32g`): rounded activations for the hyper-connections of a verify
+  window. Off by default (`exact`): it changes answers and its effect on accuracy is not measured.
+
+`velox bench-verify --dump <file> --live-before N` puts a pass of which N rows of each window are read
+before every round. The file must be the same for every N: what a pass skips must not reach the next.
