@@ -996,22 +996,10 @@ uint8_t* quantize_a4(const float* x, int m, int mt, long long k, float input_div
     return buf;
 }
 
-// The weight divisor is the FP32 word after the scale plane; weights are immutable, so it is read
-// from the device once per parent and cached (a read per call would synchronize).
+// The weight divisor is the FP32 word after the scale plane.
 int weight_divisor(const uint8_t* w, long long parent_rows, long long k, float& out) {
-    static std::mutex mu;
-    static std::unordered_map<const uint8_t*, float> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(w);
-    if (it == cache.end()) {
-        const long long scale_plane = (parent_rows * k / 2 + 255) / 256 * 256;
-        float d;
-        if (const cudaError_t e = cudaMemcpy(&d, w + scale_plane + parent_rows * k / 16, 4, cudaMemcpyDeviceToHost))
-            return static_cast<int>(e);
-        it = cache.emplace(w, d).first;
-    }
-    out = it->second;
-    return 0;
+    const long long scale_plane = (parent_rows * k / 2 + 255) / 256 * 256;
+    return velox_cuda_weight_word(w + scale_plane + parent_rows * k / 16, &out);
 }
 
 // TMA tensor maps. The encoder is the driver's cuTensorMapEncodeTiled, looked up at run time (no

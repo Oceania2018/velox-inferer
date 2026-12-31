@@ -81,7 +81,9 @@ No branch adds dependencies, so `Cargo.lock` is identical across branches too.
 3. **Fill in the implementation**: override the method in the branch's kernel set, add the op to
    `native_ops`, then:
    - `velox selftest` passes (correctness against the oracle), and so does `velox selftest --suite shared-ops` (the
-     kernels System One scoring runs on: the same bits on every card);
+     kernels System One scoring runs on: the same bits on every card). `scripts/check_shared_ops.sh <velox>`
+     repeats that suite as cards of other sizes would split the work: required too, since one card cannot show
+     what depends on its own size;
    - `velox bench` and the replay gate show no regression against the previous branch head
      ([performance.md](performance.md));
    - `python3 scripts/check_systemone.py` against a server of the branch passes: System One answers do not
