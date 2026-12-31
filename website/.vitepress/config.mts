@@ -13,7 +13,7 @@ export default defineConfig({
   srcExclude: ['README.md'],
   sitemap: { hostname: 'https://oceania2018.github.io/velox-inferer/' },
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo.svg` }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo.svg?v=2` }],
     ['meta', { name: 'theme-color', content: '#0f766e' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:title', content: 'velox-inferer documentation' }],
