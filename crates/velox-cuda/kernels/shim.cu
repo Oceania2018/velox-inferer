@@ -653,7 +653,34 @@ VELOX_API void* velox_cuda_scratch_take(size_t bytes) {
 
 namespace {
 thread_local int g_scratch_bank = 0;
+std::mutex g_handed_mu;
+std::vector<VeloxScratchBuffers> g_handed;  // by token; empty once taken
 }  // namespace
+
+VeloxScratchBuffers& velox_scratch_buffers() {
+    thread_local VeloxScratchBuffers mine;
+    return mine;
+}
+
+// Gives up the calling thread's scratch for another thread to take (velox_cuda_scratch_take_over): the
+// engine warms up on one thread and serves on another, which would grow all of it again, on requests.
+// Waits for the work that uses it. Returns a token.
+VELOX_API int velox_cuda_scratch_hand_over(int* token) {
+    if (cudaError_t e = cudaDeviceSynchronize()) return static_cast<int>(e);
+    std::lock_guard<std::mutex> lock(g_handed_mu);
+    *token = static_cast<int>(g_handed.size());
+    g_handed.push_back(std::move(velox_scratch_buffers()));
+    velox_scratch_buffers().clear();
+    return 0;
+}
+
+// The calling thread takes the scratch behind `token`, where it has none of its own yet.
+VELOX_API void velox_cuda_scratch_take_over(int token) {
+    std::lock_guard<std::mutex> lock(g_handed_mu);
+    if (token < 0 || token >= static_cast<int>(g_handed.size())) return;
+    velox_scratch_buffers().merge(g_handed[token]);
+    g_handed[token].clear();
+}
 
 // The calling thread's VeloxScratch bank (0..15): kernels launched (or recorded) under bank b use
 // buffers of their own, so graphs recorded under different banks may run concurrently.
