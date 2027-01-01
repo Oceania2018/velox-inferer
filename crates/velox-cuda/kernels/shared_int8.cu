@@ -183,10 +183,9 @@ template <int N>
 __device__ __forceinline__ void wait_copies() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 // One FP8 matrix, 64 tokens; the block's output row r is the matrix's row row_at(r) (negative: none).
-template <class RowOf, class TokenOf>
+template <int kAhead, class RowOf, class TokenOf>
 __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long long k0, long long k1, TokenOf token,
                                             float (&acc)[2][2][4]) {
-    constexpr int kAhead = 4;
     __shared__ uint4 Wr[kAhead][kN][4];  // [row][group]: a step's raw codes
     __shared__ uint4 Xs[kAhead][64][4];
     __shared__ uint4 Ws[kN][4];          // [row][quad position]: the step's four groups as int8
@@ -398,7 +397,7 @@ linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat
         const long long r = m0 + i;
         return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * w.k / 4), sx + r * w.k / 256} : Token{nullptr, nullptr};
     };
-    if constexpr (F == kFp8) product_fp8(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, k0, k1, token, acc[0]);
+    if constexpr (F == kFp8) product_fp8<4>(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, k0, k1, token, acc[0]);
     else product_nvfp4<1, 64>(mats, n0, rows, k0, k1, token, acc, true);
     y += static_cast<size_t>(blockIdx.z) * m * rows;
 #pragma unroll
@@ -839,15 +838,24 @@ __global__ void __launch_bounds__(256, 2)
 hc_up_mix_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat up, const float* __restrict__ res,
                  const float* __restrict__ invs, const float* __restrict__ norm, float* __restrict__ h, int dim, int m) {
     constexpr int kDims = kN / kStreams;
-    __shared__ float sums[64][kDims];  // [token][column], over the streams of the even warps
+    __shared__ float sums[64][kDims];                 // [token][column], over the streams of the even warps
+    __shared__ float4 near[64][kStreams][kDims / 4];  // the residual, on its way during the product
     const int t = threadIdx.x, warp = t / VELOX_WARP, d0 = blockIdx.x * kDims, m0 = blockIdx.y * 64;
     auto row_at = [&](int r) { return up.row_begin + static_cast<long long>(r / kDims) * dim + d0 + r % kDims; };
     auto token = [&](int i) {
         const long long r = m0 + i;
         return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * up.k / 4), sx + r * up.k / 256} : Token{nullptr, nullptr};
     };
+    for (int i = t; i < 64 * kStreams * (kDims / 4); i += 256) {
+        const int tk = i / 4 / kStreams, stream = i / 4 % kStreams;
+        if (m0 + tk < m)
+            copy_async<16>(&near[tk][stream][i % 4],
+                           res + (static_cast<size_t>(m0 + tk) * kStreams + stream) * dim + d0 + i % 4 * 4);
+    }
     float acc[2][2][4] = {};
-    product_fp8(up, row_at, 0, up.k, token, acc);
+    product_fp8<2>(up, row_at, 0, up.k, token, acc);
+    wait_copies<0>();
+    __syncthreads();
     const bool second = warp % 2 != 0;
     // Streams in ascending order: warp 2 w has 0 and 1, warp 2 w + 1 takes its sums over for 2 and 3.
 #pragma unroll
@@ -866,7 +874,7 @@ hc_up_mix_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, 
                     const int r = row_of(R, i), stream = r / kDims, d = d0 + r % kDims;
                     const size_t at = static_cast<size_t>(m0 + tk) * kStreams + stream;
                     const float gate = __fmul_rn(acc[R][T][i], post_scale<kFp8>(up, row_at(r) - up.row_begin));
-                    const float x = __fmul_rn(__fmul_rn(res[at * dim + d], invs[at]), norm[stream * dim + d]);
+                    const float x = __fmul_rn(__fmul_rn(reinterpret_cast<const float*>(near[tk][stream])[r % kDims], invs[at]), norm[stream * dim + d]);
                     v = fmaf(x, shared_sigmoid(gate), v);
                 }
                 if (!second) sums[tk][row_of(0, i) % kDims] = v;
