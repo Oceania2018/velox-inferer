@@ -2156,6 +2156,7 @@ VELOX_API int velox_portable_embed_ahead(const uint32_t* ids, int count, const u
         const int cap = count > s.cap ? count : s.cap;
         const long long cap_k = k > s.cap_k ? k : s.cap_k;
         s.cap = 0, s.cap_k = 0;
+        VeloxSlow slow("embedding read-ahead", cap * cap_k);
         if (cudaMalloc(&s.rows, ((cap * cap_k + 255) / 256 * 256) + 2ll * cap) != cudaSuccess ||
             cudaMalloc(&s.ids, 4ll * cap) != cudaSuccess || cudaMalloc(&s.order, 4ll * cap) != cudaSuccess) {
             (void)cudaGetLastError();
