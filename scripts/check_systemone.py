@@ -171,6 +171,8 @@ def main():
               ("reverse order", lambda: [c.ask(x) for x in reversed(CASES)][::-1]),
               ("question alone", lambda: [c.ask(x, alone=True) for x in CASES]),
               ("alone again", lambda: [c.ask(x, alone=True) for x in CASES]),
+              # no flush between the two: the answer beside a companion must not come back for the question alone
+              ("alone after pair", lambda: [(c.ask(x), c.ask(x, alone=True))[1] for x in CASES]),
               ("all at once", lambda: at_once(c))]
     if a.chats:
         passes.append((f"beside {a.chats} chats", lambda: beside_chats(c, a.chats)))
