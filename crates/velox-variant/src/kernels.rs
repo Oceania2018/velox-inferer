@@ -1340,6 +1340,7 @@ extern "C" {
         experts: i32,
     ) -> i64;
     fn velox_5090_moe_prefill_device(p: *const u8) -> i32;
+    fn velox_5090_moe_verify_stages() -> i32;
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
