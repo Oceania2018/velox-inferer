@@ -5214,7 +5214,7 @@ fn round_fp8_groups(codes: &mut [u8]) {
 const SHARED_ATTENTION_TOL: f64 = 2e-2;
 
 /// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
-pub const SHARED_OPS_BITS: u64 = 0;
+pub const SHARED_OPS_BITS: u64 = 0xe5a41a24e82ac24c;
 
 /// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
 /// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
