@@ -44,6 +44,9 @@ Not released yet.
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
 - When a client disconnects, its chat request stops and frees the lane. Before, the server wrote the whole answer
   for nobody, which could hold a lane for many minutes. `velox_requests_cancelled_total` counts these requests.
+- A short chat you send again with `temperature` 0 gets the same answer. Before, the second answer could differ. Chats
+  under 512 tokens take 10 to 25 ms longer to the first token. Longer chats can still differ when sent again, and so
+  can any chat while other requests run.
 
 **Before you update**
 - System One probabilities change once, so check any thresholds you use. In our test of 1,037 yes/no answers, 5% turned;

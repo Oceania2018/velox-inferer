@@ -662,6 +662,18 @@ VeloxScratchBuffers& velox_scratch_buffers() {
     return mine;
 }
 
+namespace {
+thread_local unsigned long long g_scratch_grown = 0, g_scratch_from_driver = 0;
+}  // namespace
+void velox_scratch_grew(bool from_driver) {
+    ++g_scratch_grown;
+    g_scratch_from_driver += from_driver;
+}
+VELOX_API unsigned long long velox_cuda_scratch_growth(unsigned long long* from_driver) {
+    *from_driver = g_scratch_from_driver;
+    return g_scratch_grown;
+}
+
 // Gives up the calling thread's scratch for another thread to take (velox_cuda_scratch_take_over): the
 // engine warms up on one thread and serves on another, which would grow all of it again, on requests.
 // Waits for the work that uses it. Returns a token.
