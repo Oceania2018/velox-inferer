@@ -75,19 +75,34 @@ The RTX PRO 6000 has not been measured with this version.
 
 ## System One
 
-Time to answer one true/false question judged by the chat model, for text that is not cached. Same
-servers and version as [By card](#by-card); median of 11 requests, network time subtracted.
+Time to answer one true/false question judged by the chat model, for text that is not cached. Median of 11
+requests, without network time.
 
-| Text length | RTX 5090 32 GB | RTX 5090 Laptop 24 GB | RTX 4090 24 GB | RTX 5060 Ti 16 GB |
-|---:|---:|---:|---:|---:|
-| 500 tokens | 79 ms | 203 ms | 213 ms | 350 ms |
-| 1K tokens | 114 ms | 295 ms | 238 ms | 498 ms |
-| 2K tokens | 227 ms | 525 ms | 532 ms | 1,049 ms |
-| 4K tokens | 510 ms | 1,161 ms | 968 ms | 2,297 ms |
+**Version 0.3.8**, 1 January 2027, with long texts read in larger steps ([what changed](../changes#_0-3-8)):
 
-**Same answers on every card tested.** A set of 98 answers came out identical, with no difference in
-any probability, on the four cards above. System One uses kernels that all builds share to get
-this, which is slower than chat on the same prompt.
+| Text length | RTX 5090 32 GB | RTX 4090 24 GB |
+|---:|---:|---:|
+| 500 tokens | 68 ms | 213 ms |
+| 1K tokens | 100 ms | 240 ms |
+| 2K tokens | 180 ms | 307 ms |
+| 4K tokens | 341 ms | 534 ms |
+
+The RTX 5090 ran the chat model alone, with all of it on the GPU; its numbers are the average of two runs. The
+RTX 4090 ran its usual settings, with side models and with part of the chat model in system RAM. Six questions
+on the same 4K-token text took 384 ms on the RTX 5090 and 823 ms on the RTX 4090.
+
+**Version 0.3.6**, 31 December 2026, for cards not measured since. Same servers as [By card](#by-card):
+
+| Text length | RTX 5090 Laptop 24 GB | RTX 5060 Ti 16 GB |
+|---:|---:|---:|
+| 500 tokens | 203 ms | 350 ms |
+| 1K tokens | 295 ms | 498 ms |
+| 2K tokens | 525 ms | 1,049 ms |
+| 4K tokens | 1,161 ms | 2,297 ms |
+
+**Same answers on every card tested.** With 0.3.8, 128 answers came out identical on an RTX 5090 and an
+RTX 4090, with no difference in any probability. With 0.3.6, a set of 98 did on all four of these cards. System One
+uses kernels that all builds share to get this, which is slower than chat on the same prompt.
 
 The same answer is not always the right one: how a question is worded matters. See
 [System One](../api/systemone).

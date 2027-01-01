@@ -232,7 +232,7 @@ fn score_shared() -> bool {
 }
 
 /// Tokens of the widest prompt chunk with a workspace of `max` rows. On the shared kernels it does not
-/// depend on the card, whose workspace may hold 2048 or 8192: another split is another computation.
+/// depend on the card, whose workspace may hold 4096 or 8192: another split is another computation.
 fn widest_chunk(max: usize, shared: bool) -> usize {
     if shared {
         max.min(SHARED_KERNEL_ROWS)
@@ -2796,6 +2796,28 @@ impl<B: Backend> Core<B> {
                 &[0],
                 limit,
             )?;
+            // System One's own kernels have scratch of their own: a widest pass where attention holds the most, one
+            // from the start, and a narrow one, whose products are shared out further.
+            if score_shared() {
+                if ws.max_tokens() < SHARED_KERNEL_ROWS {
+                    eprintln!(
+                        "warning: --prefill-chunk {} is below {SHARED_KERNEL_ROWS}: System One answers to longer prompts \
+                         may differ from other servers'",
+                        ws.max_tokens()
+                    );
+                }
+                let (at, wide) = (lane.session.pos, widest_chunk(ws.max_tokens(), true));
+                b.on_shared_kernels(|| -> Result<(), CoreError> {
+                    for (pos, rows) in [(2 * wide, wide), (0, wide), (0, wide / 4)] {
+                        lane.session.pos = pos.min(lane.session.capacity.saturating_sub(wide + SCORE_WINDOW));
+                        let ids = vec![0u32; rows.min(lane.session.capacity - lane.session.pos)];
+                        model.advance(b, &mut lane.session, ws, &ids, None, &[])?;
+                    }
+                    model.score_windows(b, &mut lane.session, ws, sw, &vec![&window[..]; n], &[], &[0], limit)?;
+                    Ok(())
+                })?;
+                lane.session.pos = at;
+            }
             if lane.drafter.is_some() {
                 let window = vec![0u32; VERIFY_MAX.min(lane.session.capacity - lane.session.pos)];
                 model.verify(b, &mut lane.session, ws, &window, CANDIDATES, limit)?;
@@ -7739,7 +7761,7 @@ mod tests {
     #[test]
     fn scoring_chunks_are_the_same_on_every_card() {
         let split = |max: usize, shared: bool| {
-            let (mut left, mut out) = (3000usize, Vec::new());
+            let (mut left, mut out) = (3 * SHARED_KERNEL_ROWS - 1000, Vec::new());
             while left > 0 {
                 let n = prefill_chunk_len(left, widest_chunk(max, shared), true);
                 out.push(n);
@@ -7747,8 +7769,8 @@ mod tests {
             }
             out
         };
-        for max in [SHARED_KERNEL_ROWS, 2048, 4096, 8192] {
-            assert_eq!(split(max, true), split(2048, true), "{max} rows");
+        for max in [SHARED_KERNEL_ROWS, 8192, 8448] {
+            assert_eq!(split(max, true), split(SHARED_KERNEL_ROWS, true), "{max} rows");
         }
         assert_ne!(split(2048, false), split(4096, false));
     }
