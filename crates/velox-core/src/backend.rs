@@ -2319,6 +2319,14 @@ pub trait Backend {
     /// Keeps `bytes` of device memory ready for kernel scratch that grows later, so its growth
     /// allocates nothing. Best effort; backends without growing scratch do nothing.
     fn reserve_scratch(&self, _bytes: usize) {}
+    /// Gives up the kernel scratch the calling thread has grown, for the thread that continues its work
+    /// to take ([`Self::take_over_scratch`]): kernel scratch is kept per thread. Waits for queued work.
+    /// `None` when the backend has no such scratch.
+    fn hand_over_scratch(&self) -> Result<Option<i32>> {
+        Ok(None)
+    }
+    /// Takes the scratch [`Self::hand_over_scratch`] gave up. Call it before the thread's first kernel.
+    fn take_over_scratch(&self, _token: i32) {}
     /// Keeps `bytes` of device memory ready for [`Self::alloc`] buffers that live for part of a
     /// request, so they allocate nothing from the driver. Best effort; the default does nothing.
     fn reserve_buffers(&self, _bytes: usize) {}
