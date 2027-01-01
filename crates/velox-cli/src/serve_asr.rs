@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use velox_core::{Backend, Error, Result};
 use velox_frontend::PlainTokenizer;
+use velox_serve::residency;
 use velox_models::qwen3_asr::mel::{MelFrontend, SAMPLE_RATE};
 use velox_models::qwen3_asr::{
     biased_argmax, is_stop, BatchWorkspace, KvPool, PoolSeq, Qwen3Asr, AUDIO_PAD, IM_END,
@@ -137,17 +138,18 @@ language English<asr_text>",
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (text, mmproj, max_batch, kv_rows, kv_format) =
             (o.text, o.mmproj, o.max_batch, o.kv_rows, o.kv_format);
+        let id = o.model_id.clone();
         let engine = std::thread::Builder::new()
             .name("asr-engine".into())
             .spawn(move || {
                 let r = match sel {
                     Selected::Cpu(b) => engine(
-                        &b, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
+                        &b, &id, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
                         &ready_tx,
                     ),
                     #[cfg(feature = "cuda")]
                     Selected::Cuda(b) => engine(
-                        &b, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
+                        &b, &id, &text, &mmproj, rx, max_batch, kv_rows, kv_format, warm_prompt,
                         &ready_tx,
                     ),
                 };
@@ -178,6 +180,7 @@ language English<asr_text>",
     /// One chat completion request (see [`chat`]).
     fn complete(&self, req: &Value) -> std::result::Result<Value, (u16, String)> {
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _running = residency::running(&self.model_id);
         chat(req, &tx, &self.tok, &self.mel, self.default_max_new, &self.model_id)
     }
 }
@@ -319,15 +322,20 @@ fn anchor(draft: &[u32], ids: &[u32], from: usize) -> Option<usize> {
 /// How long a request waits for the parked weights' device memory ([`velox_core::parked`]).
 const ROOM_WAIT: Duration = Duration::from_millis(500);
 
-fn park<B: Backend>(b: &B, m: &mut Qwen3Asr<B>, why: &str) {
+fn park<B: Backend>(b: &B, m: &mut Qwen3Asr<B>, id: &str, why: &str) {
+    let change = residency::change();
     match m.park(b).and_then(|n| b.forget_graphs().map(|_| n)) {
-        Ok(n) => eprintln!("[side] asr to system RAM {why} ({:.2} GB of device memory free)", n as f64 / 1e9),
+        Ok(n) => {
+            eprintln!("[side] asr to system RAM {why} ({:.2} GB of device memory free)", n as f64 / 1e9);
+            residency::unloaded(id, n, change);
+        }
         Err(e) => eprintln!("[side] asr park failed: {e}"),
     }
 }
 
 fn engine<B: Backend>(
     b: &B,
+    model_id: &str,
     text: &std::path::Path,
     mmproj: &std::path::Path,
     rx: Receiver<Job>,
@@ -338,7 +346,7 @@ fn engine<B: Backend>(
     ready: &Sender<Result<()>>,
 ) -> Result<()> {
     b.bind_thread()?;
-    let t0 = Instant::now();
+    let (t0, change) = (Instant::now(), residency::load(b.device_in_use()));
     let mut m = Qwen3Asr::load(b, text, mmproj)?;
     // VELOX_SIDE_PARK_IDLE_S: resident from the start, so the chat model sizes its memory beside
     // them; idle that long, the weights go to system RAM until the next request.
@@ -353,6 +361,7 @@ fn engine<B: Backend>(
         b.describe(),
         pool.bytes(&m.cfg) as f64 / 1e6
     );
+    residency::loaded(model_id, "speech_to_text", m.bytes, 0, change, b.device_in_use());
     {
         let t = Instant::now();
         let mut ws = m.decoder_workspace()?;
@@ -414,7 +423,7 @@ fn engine<B: Backend>(
                     match rx.recv_timeout(left) {
                         Ok(j) => Some(j),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            park(b, &mut m, &format!("unused for {} s", idle.as_secs()));
+                            park(b, &mut m, model_id, &format!("unused for {} s", idle.as_secs()));
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -440,7 +449,7 @@ fn engine<B: Backend>(
         if !waiting.is_empty() || !active.is_empty() {
             last_use = Instant::now();
             if m.is_parked() && serving {
-                let t = Instant::now();
+                let (t, change) = (Instant::now(), residency::change());
                 // The chat model may be using the room; it gives it back between two steps. When
                 // it cannot, this batch reads the weights from system RAM.
                 let claim = velox_core::parked::claim(m.parked_bytes(b));
@@ -449,11 +458,14 @@ fn engine<B: Backend>(
                     false => Err(Error::Backend("no device memory free yet".into())),
                 };
                 match back.and_then(|n| b.forget_graphs().map(|_| n)) {
-                    Ok(n) => eprintln!(
-                        "[side] asr back in device memory ({:.2} GB) in {:.1} ms",
-                        n as f64 / 1e9,
-                        t.elapsed().as_secs_f64() * 1e3
-                    ),
+                    Ok(n) => {
+                        eprintln!(
+                            "[side] asr back in device memory ({:.2} GB) in {:.1} ms",
+                            n as f64 / 1e9,
+                            t.elapsed().as_secs_f64() * 1e3
+                        );
+                        residency::reloaded(model_id, n, change);
+                    }
                     // Still runs, reading its weights from system RAM.
                     Err(e) => eprintln!("[side] asr stays in system RAM: {e}"),
                 }
