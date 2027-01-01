@@ -37,8 +37,10 @@ wrong ones are dropped.
 | DSpine2 | Qwen4-35B-A3B | `--draft-artifact …_dspine2_b8_nvfp4_v2.vi --draft-tau 0.6` |
 | DSpine | Qwen3.8-27B | `--drafter dspine --dflash-drafts 15 --dflash-short 15 --draft-window 4096`, without `--draft-tau` |
 
-DFlash2 is the safe choice. On an RTX 5090, DSpine2 was faster for single agent requests and equal
-on general prompts. It has not been measured widely on other cards.
+DFlash2 is the safe choice. On an RTX 5090 32 GB, DSpine2 was about 20% faster in a computer-use
+session, but 7% slower on general prompts and 12% slower with four of them at once
+([numbers](../reference/performance#draft-models-compared)). It has not been measured widely on other
+cards.
 
 `--draft-tau` makes the chat model check only the drafts that are likely to be right. It is off by
 default.

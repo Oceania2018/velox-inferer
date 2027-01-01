@@ -1,5 +1,7 @@
 # velox-inferer
 
+[![Documentation](https://img.shields.io/badge/docs-oceania2018.github.io%2Fvelox--inferer-blue)](https://oceania2018.github.io/velox-inferer/)
+
 A vendor-neutral Rust inference framework for consumer GPUs. Ops are defined once by the
 `Backend` contract and verified against a CPU oracle; each GPU vendor plugs in a backend, and each
 supported card gets its own hardware branch for tuned kernels.
