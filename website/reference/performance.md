@@ -36,6 +36,25 @@ short tool call:
 "Total speed" adds up the output of all requests. Side models take GPU memory and make the chat
 model slower.
 
+### Draft models compared
+
+DFlash2, the default, and [DSpine2](../guide/models#draft-models) on the same 20 general prompts, up to
+512 tokens of output each. RTX 5090 32 GB, version 0.3.6, 31 December 2026, with side models loaded, so
+the speeds are lower than in the tables above.
+
+| Writing speed, one request at a time | DFlash2 | DSpine2 | DSpine2 against DFlash2 |
+|---|---:|---:|---:|
+| Chinese prose | 241 tok/s | 237 tok/s | −2% |
+| English essays | 324 tok/s | 287 tok/s | −11% |
+| Code | 522 tok/s | 469 tok/s | −10% |
+| Maths | 688 tok/s | 632 tok/s | −8% |
+| Text to JSON and tables | 670 tok/s | 655 tok/s | −2% |
+| **All 20 prompts** | **410 tok/s** | **383 tok/s** | **−7%** |
+| **4 requests at once, total speed** | **679 tok/s** | **597 tok/s** | **−12%** |
+
+Agent steps are different: on 28 December 2026, with an earlier version, DSpine2 wrote 499 tok/s against
+417 in a recorded computer-use session. That was not measured again here.
+
 ## By card
 
 Qwen4-35B-A3B, version 0.3.6, 31 December 2026. One request at a time, on servers that also had

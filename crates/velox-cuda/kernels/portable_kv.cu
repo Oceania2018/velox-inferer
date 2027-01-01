@@ -483,17 +483,7 @@ int kvq_sm_count() {
         return !(v != nullptr && v[0] == '0');
     }();
     if (t_shared_kernels && fixed) return kSharedSms;
-    static int sms = 0;
-    if (sms == 0) {
-        // VELOX_SM_COUNT: split as a card with so many SMs would (tests).
-        const char* pretend = std::getenv("VELOX_SM_COUNT");
-        if (pretend != nullptr && std::atoi(pretend) > 0) return sms = std::atoi(pretend);
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0)
-            sms = 128;
-    }
-    return sms;
+    return velox_device_sms();
 }
 
 template <int FMT, int PER, int RW>

@@ -137,6 +137,9 @@ What moved it:
   The DSpine2 numbers above are from the weights of 2026-12-18. For the weights of 2026-12-25, the only ones
   velox reads now, use `--draft-tau 0.6`: RTX 5090 32 GB, one request at a time, CUA replay 499 tok/s (472 at
   0.3, 480 at 0.75) and general prompts 371 (324, 329). DFlash2 at 0.3 on the same requests: 417 and 371.
+  On 20 other general prompts (0.3.6, 2026-12-31) DSpine2 was slower: 383 against 410 tok/s one at a time, 597
+  against 679 in total with 4 at once. It keeps more per round (2.82 against 2.70 tokens) but a round takes longer
+  (7.5 against 6.8 ms). [Data](../bench/2026-12-31-rtx5090-32g-draft-models).
 
 - **Batched rounds with DFlash2.** The windows of a round share one length: 3, 5 or 7 drafts, the one
   with the most tokens expected per unit of time. A lane's own drafts past the point where the chance
