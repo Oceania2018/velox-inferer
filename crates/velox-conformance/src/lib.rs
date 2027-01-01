@@ -457,7 +457,7 @@ impl<B: Backend> Suite<'_, B> {
         };
         let all = run(0, s.tokens)?;
         let name = format!("attention_selected {} t={} h={}/{} d={d} pos0={} sel={sel_len}", s.kv, s.tokens, s.heads, s.kv_heads, s.pos0);
-        self.record(name.clone(), Some(Op::AttentionSparse), &all, &want, 2e-4);
+        self.record(name.clone(), Some(Op::AttentionSparse), &all, &want, SHARED_ATTENTION_TOL);
         let mut moved = 0usize;
         for (from, n) in [(0, s.tokens / 2), (s.tokens / 2, s.tokens - s.tokens / 2), (3, 50), (s.tokens - 1, 1)] {
             moved += run(from, n)?.iter().zip(&all[from * row..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
@@ -2370,6 +2370,7 @@ impl<B: Backend> Suite<'_, B> {
             "attention kv {} t={} h={}/{} d={} pos0={}{tag}",
             s.kv, s.tokens, s.heads, s.kv_heads, s.head_dim, s.pos0
         );
+        let tol = if self.fp8_as_int8 { SHARED_ATTENTION_TOL } else { tol };
         self.record(name, Some(Op::Attention), &got, &want, tol);
         Ok(())
     }
@@ -2408,6 +2409,7 @@ impl<B: Backend> Suite<'_, B> {
             "attention t={} h={}/{} d={} pos0={}{tag}",
             s.tokens, s.heads, s.kv_heads, s.head_dim, s.pos0
         );
+        let tol = if self.fp8_as_int8 { SHARED_ATTENTION_TOL } else { tol };
         self.record(name, Some(Op::Attention), &got, &want, tol);
         Ok(())
     }
@@ -5206,6 +5208,10 @@ fn round_fp8_groups(codes: &mut [u8]) {
         }
     }
 }
+
+/// The shared kernels attend with int8 queries, keys and values, a scale per 128 values (a row of the values): the
+/// rounding is not emulated.
+const SHARED_ATTENTION_TOL: f64 = 1e-2;
 
 /// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
 pub const SHARED_OPS_BITS: u64 = 0xc56301f9f7846ff3;

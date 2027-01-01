@@ -614,141 +614,262 @@ void launch_jobs(const uint32_t* xq, const float* sx, const Experts& d, const in
 
 // ---- attention --------------------------------------------------------------------------------
 //
-// Prefill over f32 caches. A block owns kAr (token x head) rows of one KV head and walks the keys in tiles of
-// kAk: the scores as a register-blocked product (4 rows x 4 keys x 128 dimensions a thread, D / 128 parts added
-// in order), an online softmax per tile, then the values (4 rows x 8 dimensions a thread).
-constexpr int kAr = 32, kAk = 16;
+// Prefill over int8 caches. Queries and keys are int8 with a scale per 128 values, values int8 with a scale per row
+// of the cache, softmax weights (times their value's scale) integers up to kTop in two signed bytes. A block owns kAr
+// (token x head) rows of one KV head and walks the keys in tiles of kAk: scores, an online softmax per tile, then the
+// values. A warp owns 16 rows throughout, with 16 keys of the scores and D / 4 dimensions of the values.
+constexpr int kAr = 64, kAk = 64, kAg = 4;  // kAg: groups of 16 rows, of 16 keys
+constexpr int kAttnThreads = kAg * kAg * VELOX_WARP;
 constexpr int kSeenKeys = 8192;  // most cache rows of velox_shared_attention_selected
+constexpr float kTop = 32512.0f;  // 127 * 256
 
-// Shared memory of a block: past the 48 KiB a kernel may declare statically.
+// A cache as the attention reads it, by KV head, `room` (a multiple of kAk) rows each, zeros past the last.
+struct AttnCache {
+    uint32_t *k, *v;  // k: [kv_heads][room][D / 4] words of a row; v: [kv_heads][room / 4][D] words of four rows
+    float *sk, *sv;   // [kv_heads][room][D / 128], [kv_heads][room]
+    int room;
+};
+
 template <int D>
 struct AttnTile {
-    // What a warp reads at once is contiguous (no bank conflicts): queries and keys by column first.
-    float4 Q[D / 4][4][kAr / 4], K[D / 4][kAk], V[kAk][D / 4];  // Q: row 4 quad + i at [column][i][quad]
-    float4 S[D / 128][kAr / 4][kAk], P[kAk][kAr / 4];           // scores by part, weights
-    float C[kAr], L[kAr];
+    uint32_t K[kAk][D / 4], V[kAk / 4][D];
+    uint32_t Q[kAr][D / 4];
+    uint32_t P[2][kAr][kAk / 4];  // weights: high and low bytes, words of four keys
+    float SK[kAk][D / 128], SV[kAk], SQ[kAr][D / 128];
+    float M[kAr][kAg], L[kAr][kAg], W[kAr][kAg];  // by group of keys: largest score, sum, largest scaled weight
+    float keep[kAr], unit[kAr], sum[kAr];
 };
 extern __shared__ float4 attn_smem[];
+
+__device__ __forceinline__ uint32_t pack_s8(const float (&x)[4], float inv) {
+    uint32_t w = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w |= (static_cast<uint32_t>(static_cast<int>(rintf(__fmul_rn(x[i], inv)))) & 0xffu) << (8 * i);
+    return w;
+}
+
+// A warp per four cache rows of a KV head: lane owns D / 32 values of each.
+template <int D>
+__global__ void attn_cache_kernel(const float* __restrict__ k, const float* __restrict__ v, int keys, int kv_heads, AttnCache c) {
+    constexpr int H = D / 128, PER = D / VELOX_WARP;
+    const int lane = threadIdx.x % VELOX_WARP, quads = c.room / 4;
+    for (int u = blockIdx.x * (blockDim.x / VELOX_WARP) + threadIdx.x / VELOX_WARP; u < quads * kv_heads;
+         u += gridDim.x * (blockDim.x / VELOX_WARP)) {
+        const int kvh = u / quads, j0 = u % quads * 4;
+        uint32_t vw[PER] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = j0 + i;
+            const size_t from = (static_cast<size_t>(j) * kv_heads + kvh) * D, to = static_cast<size_t>(kvh) * c.room + j;
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+                float x[4] = {}, top = 0.0f;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    if (j < keys) x[d] = k[from + h * 128 + lane * 4 + d];
+                    top = fmaxf(top, fabsf(x[d]));
+                }
+                top = velox_warp_max(top);
+                c.k[to * (D / 4) + h * 32 + lane] = pack_s8(x, top > 0.0f ? 127.0f / top : 0.0f);
+                if (lane == 0) c.sk[to * H + h] = top / 127.0f;
+            }
+            float x[PER] = {}, top = 0.0f;
+#pragma unroll
+            for (int d = 0; d < PER; ++d) {
+                if (j < keys) x[d] = v[from + lane * PER + d];
+                top = fmaxf(top, fabsf(x[d]));
+            }
+            top = velox_warp_max(top);
+            const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+#pragma unroll
+            for (int d = 0; d < PER; ++d)
+                vw[d] |= (static_cast<uint32_t>(static_cast<int>(rintf(__fmul_rn(x[d], inv)))) & 0xffu) << (8 * i);
+            if (lane == 0) c.sv[to] = top / 127.0f;
+        }
+        uint32_t* o = c.v + (static_cast<size_t>(kvh) * quads + j0 / 4) * D + lane * PER;
+#pragma unroll
+        for (int d = 0; d < PER; ++d) o[d] = vw[d];
+    }
+}
+
+__device__ __forceinline__ float quad_max(float x) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+    return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+}
+__device__ __forceinline__ float quad_sum(float x) {
+    x = __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 1));
+    return __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 2));
+}
 
 // SEL: a token attends only to the keys its bits in `seen` [tokens][words] name. The tiles stay the cache's own, and
 // one without a key for a row leaves that row as it was: what a row gets depends on no other row.
 template <int D, bool SEL>
-__global__ void __launch_bounds__(D)
-attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                 float* __restrict__ out, int tokens, int heads, int kv_heads, int pos0, float scale, int sms,
-                 const uint32_t* __restrict__ seen, int words) {
-    constexpr int H = D / 128, D4 = D / 4, RW = 8 / H;  // parts; float4s of a row; rows of a warp
-    AttnTile<D>& smem = *reinterpret_cast<AttnTile<D>*>(attn_smem);
-    auto& Q = smem.Q;
-    auto& K = smem.K;
-    auto& V = smem.V;
-    auto& S = smem.S;
-    auto& P = smem.P;
-    auto& C = smem.C;
-    auto& L = smem.L;
+__global__ void __launch_bounds__(kAttnThreads)
+attention_kernel(const float* __restrict__ q, AttnCache c, float* __restrict__ out, int tokens, int heads, int kv_heads,
+                 int pos0, float scale, int sms, const uint32_t* __restrict__ seen, int words) {
+    constexpr int H = D / 128, NV = D / 4 / 8;  // parts of a row; output columns of a warp, by eight
+    AttnTile<D>& s = *reinterpret_cast<AttnTile<D>*>(attn_smem);
     const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP;
+    const int rg = warp / kAg, kg = warp % kAg, quad = lane % 4;
+    const int mine[2] = {rg * 16 + lane / 4, rg * 16 + lane / 4 + 8};  // this thread's rows
     // Later rows see more keys. The longest blocks start first, and every other round of one block an SM runs
     // backwards, so that each SM gets long and short ones. Only an order: no result depends on `sms`.
     const int n = gridDim.x, round = blockIdx.x / sms, back = min(sms * (round + 1), n) - 1 - blockIdx.x % sms;
     const int at_block = n - 1 - (round % 2 ? back : blockIdx.x);
     const int kvh = at_block % kv_heads, group = heads / kv_heads, r0 = at_block / kv_heads * kAr, rows = tokens * group;
     auto at = [&](int i) { return (static_cast<size_t>((r0 + i) / group) * heads + kvh * group + (r0 + i) % group) * D; };
-    for (int i = t; i < kAr * D4; i += D) {
-        const int r = i / D4;
-        float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (r0 + r < rows) x = reinterpret_cast<const float4*>(q + at(r))[i % D4];
-        Q[i % D4][r % 4][r / 4] =
-            make_float4(__fmul_rn(x.x, scale), __fmul_rn(x.y, scale), __fmul_rn(x.z, scale), __fmul_rn(x.w, scale));
-    }
-    const int keys = pos0 + min(rows - 1, r0 + kAr - 1) / group + 1;  // visible to the block's last row
-    const int quad = t % 8, part = warp;                                // of the scores
-    const int col = t / 8 * 2;                                        // of the values: float4s col, col + 1
-    float m[RW], l[RW], acc[4][8] = {};
+    for (int r = warp; r < kAr; r += kAg * kAg)
 #pragma unroll
-    for (int i = 0; i < RW; ++i) m[i] = -INFINITY, l[i] = 0.0f;
-    auto tile = [&](int token, int base) { return seen[static_cast<size_t>(token) * words + base / 32] >> (base % 32) & 0xffffu; };
+        for (int h = 0; h < H; ++h) {
+            float x[4] = {}, top = 0.0f;
+            if (r0 + r < rows) {
+                const float4 f = reinterpret_cast<const float4*>(q + at(r))[h * 32 + lane];
+                x[0] = f.x, x[1] = f.y, x[2] = f.z, x[3] = f.w;
+            }
+#pragma unroll
+            for (int d = 0; d < 4; ++d) top = fmaxf(top, fabsf(x[d]));
+            top = velox_warp_max(top);
+            s.Q[r][h * 32 + lane] = pack_s8(x, top > 0.0f ? 127.0f / top : 0.0f);
+            if (lane == 0) s.SQ[r][h] = __fmul_rn(top / 127.0f, scale);
+        }
+    __syncthreads();
+    uint32_t qr[D / 16][2];
+#pragma unroll
+    for (int i = 0; i < D / 16; ++i) qr[i][0] = s.Q[mine[0]][4 * i + quad], qr[i][1] = s.Q[mine[1]][4 * i + quad];
+    float sq[2][H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) sq[0][h] = s.SQ[mine[0]][h], sq[1][h] = s.SQ[mine[1]][h];
+    const int token[2] = {(r0 + mine[0]) / group, (r0 + mine[1]) / group};
+    const int last = min(rows - 1, r0 + kAr - 1) / group;
+    const int keys = pos0 + last + 1;  // visible to the block's last row
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {}, acc[NV][4] = {};
+    auto tile = [&](int tok, int key) { return seen[static_cast<size_t>(tok) * words + key / 32]; };
     for (int base = 0; base < keys; base += kAk) {
         if (SEL) {
             uint32_t any = 0;
-            for (int token = r0 / group; token <= min(rows - 1, r0 + kAr - 1) / group; ++token) any |= tile(token, base);
+            for (int tok = r0 / group; tok <= last; ++tok) {
+                any |= tile(tok, base);
+                if (base / 32 + 1 < words) any |= tile(tok, base + 32);
+            }
             if (any == 0) continue;
         }
         __syncthreads();
-        for (int i = t; i < kAk * D4; i += D) {
-            const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            auto row = [&](int j) { return (static_cast<size_t>(base + j) * kv_heads + kvh) * D; };
-            const int kj = i % kAk, vj = i / D4;
-            if (base + kj < keys) copy_async<16>(&K[i / kAk][kj], k + row(kj) + 4 * (i / kAk));
-            else K[i / kAk][kj] = none;
-            if (base + vj < keys) copy_async<16>(&V[vj][i % D4], v + row(vj) + 4 * (i % D4));
-            else V[vj][i % D4] = none;
+        {
+            const size_t row = static_cast<size_t>(kvh) * c.room + base;
+            const uint32_t *kf = c.k + row * (D / 4), *vf = c.v + row / 4 * D;
+            for (int i = t; i < kAk * D / 16; i += kAttnThreads) {
+                copy_async<16>(&s.K[0][0] + 4 * i, kf + 4 * i);
+                copy_async<16>(&s.V[0][0] + 4 * i, vf + 4 * i);
+            }
+            if (t < kAk * H) copy_async<4>(&s.SK[0][0] + t, c.sk + row * H + t);
+            if (t < kAk) copy_async<4>(s.SV + t, c.sv + row + t);
         }
         commit_copies();
         wait_copies<0>();
         __syncthreads();
-        // Each value loaded serves four products: shared memory, not arithmetic, bounds this.
-        if (t < 32 * H) {
-            float s[4][4] = {};
-#pragma unroll 4
-            for (int c = 0; c < 32; ++c) {
-                float4 qc[4], kc[4];
+        float x[2][4];  // scores, then weights: [row][key], keys col[0 .. 3]
+        const int k0 = kg * 16;
+        const int col[4] = {k0 + 2 * quad, k0 + 2 * quad + 1, k0 + 8 + 2 * quad, k0 + 9 + 2 * quad};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) qc[i] = Q[part * 32 + c][i][quad], kc[i] = K[part * 32 + c][4 * (lane / 8) + i];
+        for (int b = 0; b < 2; ++b) {
+            const uint32_t* kw = s.K[k0 + 8 * b + lane / 4] + quad;
+            float y[4] = {};
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+            for (int h = 0; h < H; ++h) {
+                int e[4] = {kBias, kBias, kBias, kBias};
 #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        s[j][i] = fmaf(qc[i].w, kc[j].w, fmaf(qc[i].z, kc[j].z, fmaf(qc[i].y, kc[j].y, fmaf(qc[i].x, kc[j].x, s[j][i]))));
+                for (int i = 0; i < 8; ++i) mma_s8(e, qr[8 * h + i][0], qr[8 * h + i][1], kw[4 * (8 * h + i)]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    y[i] = fmaf(__fmul_rn(sq[i / 2][h], s.SK[col[2 * b + i % 2]][h]), __fsub_rn(__int_as_float(e[i]), kBiasF), y[i]);
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) S[part][quad][4 * (lane / 8) + j] = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+            for (int i = 0; i < 4; ++i) x[i / 2][2 * b + i % 2] = y[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t bits = ~0u;
+            if (SEL) bits = r0 + mine[i] < rows && (base + k0) / 32 < words ? tile(token[i], base + k0) : 0u;
+            float top = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool sees = base + col[j] <= pos0 + token[i] && (!SEL || (bits >> (col[j] % 32) & 1u) != 0);
+                if (!sees) x[i][j] = -INFINITY;
+                top = fmaxf(top, x[i][j]);
+            }
+            top = quad_max(top);
+            if (quad == 0) s.M[mine[i]][kg] = top;
         }
         __syncthreads();
+        float keep[2];
 #pragma unroll
-        for (int i = 0; i < RW; ++i) {
-            const int r = warp * RW + i;
-            float x = -INFINITY;
-            bool sees = lane < kAk && base + lane <= pos0 + (r0 + r) / group;
-            if (SEL) sees = sees && r0 + r < rows && (tile((r0 + r) / group, base) >> lane & 1u) != 0;
-            if (sees) {
-                x = reinterpret_cast<const float*>(&S[0][r / 4][lane])[r % 4];
-#pragma unroll
-                for (int h = 1; h < H; ++h) x = __fadd_rn(x, reinterpret_cast<const float*>(&S[h][r / 4][lane])[r % 4]);
-            }
-            const float top = fmaxf(m[i], velox_warp_max(x));
-            const bool none = SEL && top == -INFINITY;  // no key up to here
-            const float keep = none ? 1.0f : expf(__fsub_rn(m[i], top));
-            const float p = none ? 0.0f : expf(__fsub_rn(x, top));
-            l[i] = fmaf(l[i], keep, velox_warp_sum(p));
+        for (int i = 0; i < 2; ++i) {
+            const float* g = s.M[mine[i]];
+            const float top = fmaxf(m[i], fmaxf(fmaxf(g[0], g[1]), fmaxf(g[2], g[3])));
+            const bool none = top == -INFINITY;  // no key up to here
+            keep[i] = none ? 1.0f : expf(__fsub_rn(m[i], top));
             m[i] = top;
-            if (lane < kAk) reinterpret_cast<float*>(P[lane])[r] = p;
-            if (lane == 0) C[r] = keep, L[r] = l[i];
+            float sum = 0.0f, most = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float p = none ? 0.0f : expf(__fsub_rn(x[i][j], top));
+                sum = __fadd_rn(sum, p);
+                x[i][j] = __fmul_rn(p, s.SV[col[j]]);
+                most = fmaxf(most, x[i][j]);
+            }
+            sum = quad_sum(sum), most = quad_max(most);
+            if (quad == 0) s.L[mine[i]][kg] = sum, s.W[mine[i]][kg] = most;
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float c = C[4 * quad + i];
+        for (int i = 0; i < 2; ++i) {
+            const int r = mine[i];
+            const float *a = s.L[r], *g = s.W[r];
+            l[i] = fmaf(l[i], keep[i], __fadd_rn(__fadd_rn(__fadd_rn(a[0], a[1]), a[2]), a[3]));
+            const float most = fmaxf(fmaxf(g[0], g[1]), fmaxf(g[2], g[3]));
+            const float inv = most > 0.0f ? kTop / most : 0.0f;
+            if (kg == 0 && quad == 0) s.keep[r] = keep[i], s.unit[r] = most / kTop;
 #pragma unroll
-            for (int d = 0; d < 8; ++d) acc[i][d] = __fmul_rn(acc[i][d], c);
+            for (int j = 0; j < 4; ++j) {
+                const int w = static_cast<int>(rintf(__fmul_rn(x[i][j], inv)));
+                const int key = col[j];
+                reinterpret_cast<uint8_t*>(s.P[0][r])[key] = static_cast<uint8_t>((w + 128) >> 8);
+                reinterpret_cast<uint8_t*>(s.P[1][r])[key] = static_cast<uint8_t>(w);
+            }
         }
-#pragma unroll 4
-        for (int j = 0; j < kAk; ++j) {
-            const float4 p4 = P[j][quad], a = V[j][col], b = V[j][col + 1];
-            const float p[4] = {p4.x, p4.y, p4.z, p4.w}, x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        __syncthreads();
+        uint32_t p[2][kAk / 16][2];
+#pragma unroll
+        for (int i = 0; i < kAk / 16; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) p[h][i][0] = s.P[h][mine[0]][4 * i + quad], p[h][i][1] = s.P[h][mine[1]][4 * i + quad];
+        const float kp[2] = {s.keep[mine[0]], s.keep[mine[1]]}, un[2] = {s.unit[mine[0]], s.unit[mine[1]]};
+#pragma unroll
+        for (int b = 0; b < NV; ++b) {
+            int hi[4] = {}, lo[4] = {};
+#pragma unroll
+            for (int i = 0; i < kAk / 16; ++i) {
+                const uint32_t w = s.V[4 * i + quad][kg * (D / 4) + 8 * b + lane / 4];
+                mma_s8(hi, p[0][i][0], p[0][i][1], w);
+                mma_s8(lo, p[1][i][0], p[1][i][1], w);
+            }
 #pragma unroll
             for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int d = 0; d < 8; ++d) acc[i][d] = fmaf(p[i], x[d], acc[i][d]);
+                acc[b][i] = fmaf(acc[b][i], kp[i / 2], __fmul_rn(static_cast<float>(hi[i] * 256 + lo[i]), un[i / 2]));
         }
     }
     __syncthreads();
+    if (kg == 0 && quad == 0) s.sum[mine[0]] = l[0], s.sum[mine[1]] = l[1];
+    __syncthreads();
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r = 4 * quad + i;
-        if (r0 + r >= rows) continue;
-        float* o = out + at(r) + 4 * col;
+    for (int i = 0; i < 2; ++i) {
+        if (r0 + mine[i] >= rows) continue;
+        float* o = out + at(mine[i]) + kg * (D / 4) + 2 * quad;
+        const float sum = s.sum[mine[i]];
 #pragma unroll
-        for (int d = 0; d < 8; ++d) o[d] = SEL && L[r] == 0.0f ? 0.0f : acc[i][d] / L[r];
+        for (int b = 0; b < NV; ++b)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) o[8 * b + j] = sum == 0.0f ? 0.0f : acc[b][2 * i + j] / sum;
     }
 }
 
@@ -766,15 +887,26 @@ __global__ void seen_kernel(const float* __restrict__ sel, int sel_len, int word
     for (int i = threadIdx.x; i < words; i += blockDim.x) seen[static_cast<size_t>(blockIdx.x) * words + i] = bits[i];
 }
 
-template <int D, bool SEL = false>
-int launch_attention(const float* q, const float* k, const float* v, float* out, int tokens, int heads, int kv_heads,
-                     int pos0, float scale, const uint32_t* seen = nullptr, int words = 0) {
+// f32 values of scratch the int8 form of a cache takes.
+size_t attn_cache_floats(int keys, int kv_heads, int D) {
+    const size_t rows = static_cast<size_t>((keys + kAk - 1) / kAk * kAk) * kv_heads;
+    return rows * (D / 4 * 2 + D / 128 + 1);
+}
+
+template <int D, bool SEL>
+int launch_attention(const float* q, const float* k, const float* v, float* room, float* out, int tokens, int heads,
+                     int kv_heads, int pos0, float scale, const uint32_t* seen, int words) {
     constexpr int bytes = sizeof(AttnTile<D>);
     static const cudaError_t set = cudaFuncSetAttribute(attention_kernel<D, SEL>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (set != cudaSuccess) return static_cast<int>(set);
+    AttnCache c;
+    c.room = (pos0 + tokens + kAk - 1) / kAk * kAk;
+    const size_t rows = static_cast<size_t>(c.room) * kv_heads;
+    c.k = reinterpret_cast<uint32_t*>(room), c.v = c.k + rows * (D / 4);
+    c.sk = reinterpret_cast<float*>(c.v + rows * (D / 4)), c.sv = c.sk + rows * (D / 128);
+    attn_cache_kernel<D><<<velox_grid_1d(static_cast<long long>(rows / 4) * VELOX_WARP, 256), 256>>>(k, v, pos0 + tokens, kv_heads, c);
     const int grid = kv_heads * ((tokens * (heads / kv_heads) + kAr - 1) / kAr);
-    attention_kernel<D, SEL><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale, velox_device_sms(),
-                                                 seen, words);
+    attention_kernel<D, SEL><<<grid, kAttnThreads, bytes>>>(q, c, out, tokens, heads, kv_heads, pos0, scale, velox_device_sms(), seen, words);
     return velox_launch_status();
 }
 
@@ -784,25 +916,44 @@ VELOX_API int velox_portable_kv_load(const unsigned char* k_cache, const unsigne
                                      int tokens, int kv_heads, int head_dim, long long pos0, int format, float norm,
                                      const long long* params);
 
+namespace {
+
+// `sel` null: tokens see every key up to their own.
+int shared_attention(const float* q, const uint8_t* k, const uint8_t* v, const float* sel, int sel_len, float* out, int tokens,
+                     int heads, int kv_heads, int head_dim, int pos0, float scale, int format, float norm) {
+    const int keys = pos0 + tokens, words = sel != nullptr ? (keys + 31) / 32 : 0;
+    if (heads % kv_heads != 0 || (head_dim != 128 && head_dim != 256) || !aligned(q, 16) || !aligned(k, 16) || !aligned(v, 16))
+        return VELOX_ERR_UNSUPPORTED;
+    const size_t n = format != 0 ? static_cast<size_t>(keys) * kv_heads * head_dim : 0;
+    const size_t cache = attn_cache_floats(keys, kv_heads, head_dim);
+    static VeloxScratch scratch;
+    float* s = static_cast<float*>(scratch.get((cache + 2 * n + static_cast<size_t>(tokens) * words) * sizeof(float)));
+    if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
+    const float *kf = reinterpret_cast<const float*>(k), *vf = reinterpret_cast<const float*>(v);
+    if (format != 0) {
+        float* d = s + cache;
+        const int e = velox_portable_kv_load(k, v, d, d + n, keys, kv_heads, head_dim, 0, format, norm, nullptr);
+        if (e != 0) return e;
+        kf = d, vf = d + n;
+    }
+    if (sel == nullptr) {
+        if (head_dim == 128) return launch_attention<128, false>(q, kf, vf, s, out, tokens, heads, kv_heads, pos0, scale, nullptr, 0);
+        return launch_attention<256, false>(q, kf, vf, s, out, tokens, heads, kv_heads, pos0, scale, nullptr, 0);
+    }
+    uint32_t* seen = reinterpret_cast<uint32_t*>(s + cache + 2 * n);
+    seen_kernel<<<tokens, 256>>>(sel, sel_len, words, seen);
+    if (head_dim == 128) return launch_attention<128, true>(q, kf, vf, s, out, tokens, heads, kv_heads, pos0, scale, seen, words);
+    return launch_attention<256, true>(q, kf, vf, s, out, tokens, heads, kv_heads, pos0, scale, seen, words);
+}
+
+}  // namespace
+
 // Backend::attention; head_dim 128 or 256. A quantized cache (format != 0: a KV format code) is decoded once,
 // not once per query row.
 VELOX_API int velox_shared_attention(const float* q, const uint8_t* k, const uint8_t* v, float* out, int tokens,
                                      int heads, int kv_heads, int head_dim, int pos0, float scale, int format,
                                      float norm) {
-    if (heads % kv_heads != 0 || !aligned(q, 16) || !aligned(k, 16) || !aligned(v, 16)) return VELOX_ERR_UNSUPPORTED;
-    const float *kf = reinterpret_cast<const float*>(k), *vf = reinterpret_cast<const float*>(v);
-    if (format != 0) {
-        const size_t n = static_cast<size_t>(pos0 + tokens) * kv_heads * head_dim;
-        static VeloxScratch scratch;
-        float* s = static_cast<float*>(scratch.get(2 * n * sizeof(float)));
-        if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
-        const int e = velox_portable_kv_load(k, v, s, s + n, pos0 + tokens, kv_heads, head_dim, 0, format, norm, nullptr);
-        if (e != 0) return e;
-        kf = s, vf = s + n;
-    }
-    if (head_dim == 128) return launch_attention<128>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale);
-    if (head_dim == 256) return launch_attention<256>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale);
-    return VELOX_ERR_UNSUPPORTED;
+    return shared_attention(q, k, v, nullptr, 0, out, tokens, heads, kv_heads, head_dim, pos0, scale, format, norm);
 }
 
 // Backend::attention_selected over at most kSeenKeys cache rows: velox_shared_attention for tokens that see only the
@@ -810,24 +961,8 @@ VELOX_API int velox_shared_attention(const float* q, const uint8_t* k, const uin
 VELOX_API int velox_shared_attention_selected(const float* q, const uint8_t* k, const uint8_t* v, const float* sel,
                                               int sel_len, float* out, int tokens, int heads, int kv_heads, int head_dim,
                                               int pos0, float scale, int format, float norm) {
-    const int keys = pos0 + tokens, words = (keys + 31) / 32;
-    if (heads % kv_heads != 0 || keys > kSeenKeys || !aligned(q, 16) || !aligned(k, 16) || !aligned(v, 16))
-        return VELOX_ERR_UNSUPPORTED;
-    const size_t n = format != 0 ? static_cast<size_t>(keys) * kv_heads * head_dim : 0;
-    static VeloxScratch scratch;
-    float* s = static_cast<float*>(scratch.get((2 * n + static_cast<size_t>(tokens) * words) * sizeof(float)));
-    if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
-    const float *kf = reinterpret_cast<const float*>(k), *vf = reinterpret_cast<const float*>(v);
-    if (format != 0) {
-        const int e = velox_portable_kv_load(k, v, s, s + n, keys, kv_heads, head_dim, 0, format, norm, nullptr);
-        if (e != 0) return e;
-        kf = s, vf = s + n;
-    }
-    uint32_t* seen = reinterpret_cast<uint32_t*>(s + 2 * n);
-    seen_kernel<<<tokens, 256>>>(sel, sel_len, words, seen);
-    if (head_dim == 128) return launch_attention<128, true>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale, seen, words);
-    if (head_dim == 256) return launch_attention<256, true>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale, seen, words);
-    return VELOX_ERR_UNSUPPORTED;
+    if (pos0 + tokens > kSeenKeys) return VELOX_ERR_UNSUPPORTED;
+    return shared_attention(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, pos0, scale, format, norm);
 }
 
 // y[m, rows] = x[m, k] . W[row_begin + r, :]^T, `fp8`: FP8-row weights, else NVFP4. k a multiple of 256;
