@@ -2749,6 +2749,9 @@ impl<B: Backend> Core<B> {
                 }
                 _ => model.advance(b, &mut lane.session, ws, &ids, None, &[])?,
             }
+            // The read-ahead buffer at its largest: grown by a request, its allocation waits for the
+            // Windows driver under WSL (up to 33 s).
+            model.embed_hint(b, &vec![0u32; ws.max_tokens()])?;
             model.candidates(b, ws, CANDIDATES, limit)?;
             // The widest scoring pass (System One rank questions).
             let window = [0u32; SCORE_WINDOW];
@@ -6416,10 +6419,10 @@ impl<B: Backend> Core<B> {
     }
 }
 
-/// The answers of recent scoring queries, so an exact repeat (the same prompt, images, candidates
-/// and branches) is answered without the GPU or decoding its images: the scores are
-/// deterministic, and ninfer answers repeats from the prompt ends it keeps. Least recently used
-/// out first.
+/// The answers of recent scoring queries, so an exact repeat of a request (the same questions in the
+/// same order: prompts, images, candidates and branches) is answered without the GPU or decoding its
+/// images: the scores are deterministic, and ninfer answers repeats from the prompt ends it keeps.
+/// Least recently used out first.
 #[derive(Default)]
 struct ScoreCache {
     entries: Mutex<VecDeque<Cached>>,
@@ -6479,6 +6482,26 @@ impl ScoreCache {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         k.hash(&mut h);
         (h.finish(), k)
+    }
+
+    /// The key of each question of one request: its own ([`Self::key_at`]), its position and, with
+    /// companions, a hash of them all. They run as windows over what their prompts share, so the same
+    /// question beside others, or alone, is another computation with other scores.
+    fn request_keys(drafts: &[Draft], layers: usize) -> Vec<(u64, Vec<u32>)> {
+        use std::hash::{Hash, Hasher};
+        let mut keys: Vec<_> = drafts.iter().map(|d| Self::key_at(d, layers)).collect();
+        if keys.len() > 1 {
+            let mut all = std::collections::hash_map::DefaultHasher::new();
+            keys.hash(&mut all);
+            let all = all.finish();
+            for (i, (hash, key)) in keys.iter_mut().enumerate() {
+                key.extend([i as u32, all as u32, (all >> 32) as u32]);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut h);
+                *hash = h.finish();
+            }
+        }
+        keys
     }
 
     fn put(&self, key: (u64, Vec<u32>), scores: Vec<f32>, prompt_tokens: u64) {
@@ -7239,10 +7262,7 @@ where
         {
             d.ids = ids;
         }
-        let keys: Vec<_> = drafts
-            .iter()
-            .map(|d| ScoreCache::key_at(d, layers))
-            .collect();
+        let keys = ScoreCache::request_keys(&drafts, layers);
         let mut out: Vec<Option<ScoreOutcome>> = keys
             .iter()
             .map(|k| {
@@ -7691,6 +7711,32 @@ mod tests {
         );
         assert!(c.get(&ScoreCache::key(&a)).is_some());
         assert_eq!(c.get(&ScoreCache::key(&draft(vec![100], "", vec![]))), None);
+    }
+
+    /// Beside other questions a question is another computation: only the whole request repeats.
+    #[test]
+    fn score_cache_tells_companions_apart() {
+        let keys = |ids: &[u32]| {
+            let drafts: Vec<Draft> = ids
+                .iter()
+                .map(|&i| Draft {
+                    ids: vec![1, 2, i],
+                    urls: vec![],
+                    candidates: vec![7, 8],
+                    branches: vec![],
+                })
+                .collect();
+            ScoreCache::request_keys(&drafts, 48)
+        };
+        let c = ScoreCache::default();
+        for (i, k) in keys(&[3, 4]).into_iter().enumerate() {
+            c.put(k, vec![-(i as f32)], 3);
+        }
+        let hits = |ids: &[u32]| keys(ids).iter().filter_map(|k| c.get(k)).count();
+        assert_eq!(hits(&[3, 4]), 2);
+        for other in [&[3][..], &[4], &[4, 3], &[3, 5], &[3, 4, 5]] {
+            assert_eq!(hits(other), 0, "{other:?}");
+        }
     }
 
     #[test]

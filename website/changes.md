@@ -39,6 +39,10 @@ Not released yet.
   System One requests take longer when chat runs beside them.
 - Tool calls: an integer the model writes as `[8]` arrives as `8` when your schema asks for an
   integer, and a call that misses only its closing tag is no longer returned as text.
+- System One: a question you ask again with other questions beside it, or alone, is computed again. Before,
+  it could return the answer from the earlier request.
+- Long prompts on Windows (WSL): a prompt of more than one chunk no longer waits up to half a minute for
+  its first token now and then.
 
 **Changed**
 - System One is faster again: 108 instead of 124 ms for one question with 1,000 prompt tokens. Answers do
