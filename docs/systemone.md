@@ -136,7 +136,7 @@ does not run on them: its prompts, images and windows run on the kernels every b
 `VELOX_SCORE_KERNELS=tuned` puts scoring back on the card's own: faster, no longer the same across cards.
 `scripts/systemone_reference.json` holds the answers every card must give; the check compares them bit for bit.
 Nodes must agree on what changes the arithmetic: the weights, `--kv-format`, and a `--prefill-chunk` of at least
-1,024 (the shared chunk; every default is larger).
+4,096 (the shared chunk, and the default of a mixture-of-experts model). A server with less says so at start.
 
 Equal answers are not better ones. When a question leaves the model undecided, any change moves it: with exact
 arithmetic, one more space at the end of the instructions took an answer from 0.67 to 0.95. Word a question so that

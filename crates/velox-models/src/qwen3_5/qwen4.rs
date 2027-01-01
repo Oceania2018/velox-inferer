@@ -1410,10 +1410,32 @@ impl<B: Backend> Qwen35Text<B> {
             pooled_stride,
             bf16: true,
         };
-        if sel.dense() {
-            let (kc, vc) = &mut s.kv[ai];
-            self.attend_cached(b, ws, kc, vc, kv_format, t, shape)?;
+        // Dense attention costs a row what it sees, a selection always the whole budget. On the shared kernels every
+        // row goes by its own position, so that an answer does not depend on how wide the prompt's passes were; a
+        // tuned pass goes as its last row does.
+        let dense = if b.runs_shared_kernels() && !q4.graph_step {
+            q.qsa.budget.saturating_sub(pos0).min(t)
+        } else if sel.dense() {
+            t
         } else {
+            0
+        };
+        if dense > 0 {
+            let (kc, vc) = &mut s.kv[ai];
+            self.attend_cached(b, ws, kc, vc, kv_format, dense, AttnShape { tokens: dense, ..shape })?;
+        }
+        if dense < t {
+            let q4 = ws.q4.as_mut().expect("Qwen4 workspace");
+            let (t, pos0) = (t - dense, pos0 + dense);
+            let (shape, sel) = (AttnShape { tokens: t, pos0, ..shape }, QsaSelectShape { tokens: t, pos0, ..sel });
+            // The rows past the dense ones, as buffers of their own.
+            let (qd, iqd) = (c.heads * c.head_dim, q.qsa.heads * q.qsa.dim);
+            // SAFETY: dropped at the end of this call, and the buffers they look into are not used beside them.
+            let tail = |buf: &B::Buffer, w: usize| {
+                unsafe { b.alias(buf, dense * w, t * w) }
+                    .ok_or_else(|| Error::Unsupported("Qwen4: shared kernels without buffer views".into()))
+            };
+            let mut views = if dense > 0 { Some((tail(&ws.qn, qd)?, tail(&ws.attn, qd)?, tail(&q4.iqn, iqd)?)) } else { None };
             let scratch = if q4.graph_step {
                 q4.vscratch.as_mut().expect("verify_qwen4 allocates it")
             } else {
@@ -1428,8 +1450,17 @@ impl<B: Backend> Qwen35Text<B> {
                 q4.scratch.as_mut().expect("allocated above")
             };
             let pooled = q4_index(&s.kv, n_attn, ai);
-            b.qsa_select(&q4.iqn, pooled, &mut q4.sel, scratch, sel)?;
-            q4_attend_selected(b, s, &ws.qn, &mut ws.attn, q4, ai, sel.sel_len(), shape)?;
+            let (qn, attn, iqn) = match &mut views {
+                Some((qn, attn, iqn)) => (&*qn, attn, &*iqn),
+                None => (&ws.qn, &mut ws.attn, &q4.iqn),
+            };
+            b.qsa_select(iqn, pooled, &mut q4.sel, scratch, sel)?;
+            if b.runs_shared_kernels() && !q4.graph_step && !s.kv_streamed() {
+                let (kc, vc) = &s.kv[ai];
+                b.attention_selected(qn, kc, vc, &q4.sel, sel.sel_len(), attn, shape)?;
+            } else {
+                q4_attend_selected(b, s, qn, attn, q4, ai, sel.sel_len(), shape)?;
+            }
         }
         Ok(())
     }

@@ -187,7 +187,8 @@ VELOX_API const uint8_t* velox_moe_stage_layer(const uint8_t* records, const flo
         const int nb = static_cast<int>(N.tag % 2);
         // A long chunk: all of the next layer's, also from the last layer to the first, since the prompt likely goes
         // on. A shorter one: what that layer selected last time, unless a much longer chunk did that.
-        const bool all = rows >= kAllRows, guess = !all && N.tag > L.tag && N.rows > 0 && N.rows <= 2 * rows;
+        // System One's prompts are mostly short: for them copying all of a layer's would only cost the bus.
+        const bool all = rows >= kAllRows && !velox_on_shared_kernels(), guess = !all && N.tag > L.tag && N.rows > 0 && N.rows <= 2 * rows;
         if (nb != b && !s.pending[nb] && (all || guess)) {
             // After what is queued so far (the previous layer read buffer nb), beside this layer's kernels.
             cudaEventRecord(s.go, cudaStreamPerThread);
