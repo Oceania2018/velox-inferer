@@ -1790,8 +1790,9 @@ impl<'a, Buf> WeightView<'a, Buf> {
     }
 }
 
-/// Rows of the widest step [`Backend::on_shared_kernels`] serves (its MoE scratch is sized for them).
-pub const SHARED_KERNEL_ROWS: usize = 1024;
+/// Rows of the widest step [`Backend::on_shared_kernels`] serves (its MoE scratch is sized for them). Part of what
+/// every card must agree on: a prompt cut elsewhere rounds apart. The default workspace of a MoE model.
+pub const SHARED_KERNEL_ROWS: usize = 4096;
 
 pub trait Backend {
     type Buffer;
@@ -2303,6 +2304,10 @@ pub trait Backend {
     /// [`SHARED_KERNEL_ROWS`] rows per MoE op. Backends with one set of kernels just run it.
     fn on_shared_kernels<T>(&self, run: impl FnOnce() -> T) -> T {
         run()
+    }
+    /// Whether this thread is inside [`Self::on_shared_kernels`] of a backend that has such kernels.
+    fn runs_shared_kernels(&self) -> bool {
+        false
     }
     /// Drops every recorded graph of this backend instance, so the next run of each step records
     /// again: for buffers a recorded step reads that have moved (a parked model back in device
@@ -4393,6 +4398,21 @@ pub trait Backend {
         out: &mut Self::Buffer,
         shape: AttnShape,
     ) -> Result<()>;
+    /// [`Self::attention_sparse`] for a prompt's consecutive rows, whose selections name rows of the whole cache. The
+    /// shared kernels may sum the keys in another order than there, chosen by a row's position alone.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_selected(
+        &self,
+        q: &Self::Buffer,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        sel: &Self::Buffer,
+        sel_len: usize,
+        out: &mut Self::Buffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        self.attention_sparse(q, k, v, sel, sel_len, out, shape)
+    }
     /// Copies the rows a QSA selection names into a compact K/V pair and rewrites the selection to
     /// index it; see [`KvGatherShape`]. `k_far` / `v_far` hold rows `0 .. split` (usually
     /// [`Self::alloc_host`] memory the device reads directly), `k` / `v` the rest at their cache
