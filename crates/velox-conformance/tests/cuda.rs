@@ -18,7 +18,7 @@ fn variant_kernels_match_reference() {
         let profile = dev.profile();
         let kernels = velox_variant::cuda_kernels(&dev).unwrap();
         let backend = CudaBackend::new(dev, profile, &velox_variant::INFO, kernels).unwrap();
-        let failed: Vec<_> = run(&backend)
+        let failed: Vec<_> = run(&backend, velox_variant::INFO.id != "generic")
             .unwrap()
             .into_iter()
             .filter(|r| !r.passed())
