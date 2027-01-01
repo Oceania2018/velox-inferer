@@ -653,6 +653,41 @@ __global__ void conv1d_silu_kernel(const float* __restrict__ x, const float* __r
     out[i] = acc / (1.0f + expf(-acc));
 }
 
+// conv1d_silu_kernel for width 4, channels a multiple of 4 and rows on 16 bytes: a thread takes 4 channels of 8
+// tokens in a row, so an input is read once or twice instead of four times. The same sums in the same order.
+__global__ void conv1d_silu_wide_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                        const float* __restrict__ state, float* __restrict__ out, int tokens,
+                                        int channels) {
+    constexpr int W = 4, N = 8;
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int groups = channels / 4, t0 = static_cast<int>(i / groups) * N, c = static_cast<int>(i % groups) * 4;
+    if (t0 >= tokens) return;
+    float4 in[N + W - 1], wt[W];
+#pragma unroll
+    for (int j = 0; j < W; ++j) wt[j] = *reinterpret_cast<const float4*>(w + static_cast<size_t>(j) * channels + c);
+#pragma unroll
+    for (int j = 0; j < N + W - 1; ++j) {
+        const int s = t0 - (W - 1) + j;
+        in[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (s < tokens)
+            in[j] = *reinterpret_cast<const float4*>(s >= 0 ? x + static_cast<size_t>(s) * channels + c
+                                                            : state + static_cast<size_t>(s + W - 1) * channels + c);
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        if (t0 + n >= tokens) return;
+        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < W; ++j) {
+            const float4 v = in[n + j];
+            a[0] += wt[j].x * v.x, a[1] += wt[j].y * v.y, a[2] += wt[j].z * v.z, a[3] += wt[j].w * v.w;
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) a[e] = a[e] / (1.0f + expf(-a[e]));
+        *reinterpret_cast<float4*>(out + static_cast<size_t>(t0 + n) * channels + c) = make_float4(a[0], a[1], a[2], a[3]);
+    }
+}
+
 // Few tokens (decode, verify): one thread per channel runs the window over its inputs and advances
 // the state itself (each thread reads its channel's state before writing it, so state may alias
 // state_in). A null state keeps none.
@@ -2207,9 +2242,13 @@ VELOX_API int velox_portable_conv1d_silu(const float* x, const float* w, const f
                                                                   pp);
         return velox_launch_status();
     }
-    conv1d_silu_kernel<<<velox_grid_1d(static_cast<long long>(tokens) * channels, 256), 256>>>(x, w, state_in, out,
-                                                                                                tokens, channels, width,
-                                                                                                pp);
+    auto on16 = [](const float* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    if (pp == nullptr && width == 4 && channels % 4 == 0 && on16(x) && on16(w) && on16(state_in) && on16(out))
+        conv1d_silu_wide_kernel<<<velox_grid_1d((tokens + 7) / 8 * static_cast<long long>(channels / 4), 256), 256>>>(
+            x, w, state_in, out, tokens, channels);
+    else
+        conv1d_silu_kernel<<<velox_grid_1d(static_cast<long long>(tokens) * channels, 256), 256>>>(
+            x, w, state_in, out, tokens, channels, width, pp);
     conv1d_state_kernel<<<(channels + 255) / 256, 256>>>(x, state_in, state, tokens, channels, width, pp);
     return velox_launch_status();
 }
@@ -2235,7 +2274,10 @@ VELOX_API int velox_portable_gated_delta_net(const float* qkv, const float* ab, 
         if (prep == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
         // State rows per thread: 4 (64 per block) unless the heads are narrower. Qwen3.8 (48 heads,
         // 128 x 128), 1024 tokens with the prepare pass: 1381 us at 1, 996 at 2, 805 at 4.
-        const int r = v_dim >= 4 * kGdnVt ? 4 : v_dim >= 2 * kGdnVt ? 2 : 1;
+        // 2 where the blocks still find an SM each: 1021 tokens of 32 heads, 285 -> 200 us on 170 SMs. A row's
+        // arithmetic is the same either way.
+        const int wide = v_dim >= 4 * kGdnVt && v_heads * ((v_dim + 2 * kGdnVt - 1) / (2 * kGdnVt)) > velox_device_sms();
+        const int r = wide ? 4 : v_dim >= 2 * kGdnVt ? 2 : 1;
         const dim3 pgrid(v_heads, chunks), grid(v_heads, (v_dim + kGdnVt * r - 1) / (kGdnVt * r)), block(kGdnThreads);
 #define VELOX_GDN_CHUNK_R(DK, R) \
     gated_delta_net_chunk_kernel<DK, R><<<grid, block>>>(qkv, prep, state, out, tokens, k_heads, v_heads, v_dim)
