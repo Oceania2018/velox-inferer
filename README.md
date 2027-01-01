@@ -96,7 +96,7 @@ and have not been measured with 0.3.5.
 ### Qwen4-35B-A3B (0.3.5, 2026-12-30)
 
 NVFP4 weights with DFlash2 (7 drafts, `--draft-tau 0.3`), 4 lanes, NVFP4 KV, 4096-token prefill
-chunks (the default for this model on cards of 32 GB and more).
+chunks (the default for this model).
 
 One run on an otherwise idle machine, timed at the client, with the chat model alone and every
 expert on the device. Side models take some of that room, so expect less with them loaded. TTFT

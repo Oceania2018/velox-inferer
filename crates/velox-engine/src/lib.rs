@@ -50,9 +50,10 @@ use velox_models::qwen3_5::{
     DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS, RESIZE_PATCHES,
 };
+use velox_serve::residency::{self, Change};
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup, CANCEL_POLL,
     RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -636,18 +637,26 @@ pub fn side_park_idle() -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
-/// Logs a side model's return to device memory; whether it came. One that did not still runs,
+/// Logs and reports a side model's return to device memory; whether it came. One that did not still runs,
 /// reading its weights from system RAM.
-pub(crate) fn back(id: &str, since: Instant, r: Result<u64, CoreError>) -> bool {
+pub(crate) fn back(id: &str, (since, change): (Instant, Change), r: Result<u64, CoreError>) -> bool {
     match &r {
-        Ok(n) => eprintln!(
-            "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
-            *n as f64 / 1e9,
-            since.elapsed().as_secs_f64() * 1e3
-        ),
+        Ok(n) => {
+            eprintln!(
+                "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
+                *n as f64 / 1e9,
+                since.elapsed().as_secs_f64() * 1e3
+            );
+            residency::reloaded(id, *n, change);
+        }
         Err(e) => eprintln!("[side] {id} stays in system RAM: {e}"),
     }
     r.is_ok()
+}
+
+/// When a side model's move begins (see [`back`]).
+pub(crate) fn moving() -> (Instant, Change) {
+    (Instant::now(), residency::change())
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -991,6 +1000,8 @@ struct Job {
     /// Send the output tokens as each round commits them (`Reply::Tokens`), not only at the end.
     stream: bool,
     reply: mpsc::Sender<Reply>,
+    /// Alive while the calling thread waits for the answer; `None`: always run to the end.
+    caller: Option<std::sync::Weak<()>>,
     queued: Instant,
     /// A scoring request: nothing is generated (see [`Scoring`]).
     score: Option<Scoring>,
@@ -1000,6 +1011,13 @@ struct Job {
     param_order: Option<std::sync::Arc<ParamOrder>>,
     /// The request's `slot_token`: while it holds a lane, the request runs there first.
     slot: Option<String>,
+}
+
+impl Job {
+    /// The caller stopped waiting (its client disconnected): nobody reads the answer.
+    fn abandoned(&self) -> bool {
+        self.caller.as_ref().is_some_and(|c| c.strong_count() == 0)
+    }
 }
 
 /// The answer channel of a reserve call.
@@ -2426,7 +2444,10 @@ impl<B: Backend> Core<B> {
         let g = &self.gauges;
         let stopped = || queue.stop.load(Ordering::SeqCst);
         while !stopped() {
-            if let Some(used) = self.b.device_in_use() {
+            let began = Instant::now();
+            let used = self.b.device_in_use();
+            residency::sampled(began, residency::Memory::now(used));
+            if let Some(used) = used {
                 g.device_used.store(used as u64, Ordering::Relaxed);
             }
             // Fixed for the device: measured until it is known.
@@ -2435,9 +2456,10 @@ impl<B: Backend> Core<B> {
                     g.device_total.store(total as u64, Ordering::Relaxed);
                 }
             }
-            // Short naps, so a dropped engine joins this thread promptly.
+            // Short naps, so a dropped engine joins this thread promptly and a model's move is
+            // followed by a sample soon.
             let next = Instant::now() + GAUGES_EVERY;
-            while !stopped() && Instant::now() < next {
+            while !stopped() && Instant::now() < next && !residency::awaits_sample() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -2499,11 +2521,12 @@ impl<B: Backend> Core<B> {
         let r = match &self.sam3 {
             None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
             Some(s) => {
+                let _running = residency::running("sam3.1");
                 let mut m = s.model.lock().expect("sam3 lock");
                 // Also when running requests left no room for it: 0.27 GB is little, and a run
                 // from system RAM takes seconds on this thread.
                 if m.is_parked() {
-                    back("sam3.1", Instant::now(), m.unpark(&self.b));
+                    back("sam3.1", moving(), m.unpark(&self.b));
                 }
                 *s.last_use.lock().expect("sam3 lock") = Instant::now();
                 m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point)
@@ -2517,10 +2540,11 @@ impl<B: Backend> Core<B> {
         let r = match &self.clip {
             None => Err(CoreError::Unsupported("no image-text model loaded".into())),
             Some(clip) => {
+                let _running = residency::running("fgclip2");
                 *clip.last_use.lock().expect("clip lock") = Instant::now();
                 let mut model = clip.model.write().expect("clip lock");
                 if model.is_parked() && room {
-                    back("fgclip2", Instant::now(), model.unpark(&self.b));
+                    back("fgclip2", moving(), model.unpark(&self.b));
                 }
                 c.ids
                     .iter()
@@ -2542,12 +2566,15 @@ impl<B: Backend> Core<B> {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut at = |due: Instant| next = Some(next.map_or(due, |n| n.min(due)));
-        let parked = |id: &str, r: Result<u64, CoreError>| match r {
-            Ok(n) => eprintln!(
-                "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
-                idle.as_secs(),
-                n as f64 / 1e9
-            ),
+        let parked = |id: &str, change: Change, r: Result<u64, CoreError>| match r {
+            Ok(n) => {
+                eprintln!(
+                    "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                    idle.as_secs(),
+                    n as f64 / 1e9
+                );
+                residency::unloaded(id, n, change);
+            }
             Err(e) => eprintln!("[side] {id}: park failed: {e}"),
         };
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
@@ -2555,7 +2582,7 @@ impl<B: Backend> Core<B> {
             let mut m = r.model.lock().expect("reranker lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&r.id, m.park(&self.b)),
+                (false, true) => parked(&r.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2564,7 +2591,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.write().expect("clip lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("fgclip2", m.park(&self.b)),
+                (false, true) => parked("fgclip2", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2573,7 +2600,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.lock().expect("matcher lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&c.id, m.park(&self.b)),
+                (false, true) => parked(&c.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2582,7 +2609,7 @@ impl<B: Backend> Core<B> {
             let mut m = s.model.lock().expect("sam3 lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("sam3.1", m.park(&self.b)),
+                (false, true) => parked("sam3.1", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2686,9 +2713,10 @@ impl<B: Backend> Core<B> {
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
+                let _running = residency::running(&rr.id);
                 let mut m = rr.model.lock().expect("reranker lock");
                 if m.is_parked() && room {
-                    back(&rr.id, Instant::now(), m.unpark(&self.b));
+                    back(&rr.id, moving(), m.unpark(&self.b));
                 }
                 *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
@@ -3539,6 +3567,10 @@ impl<B: Backend> Core<B> {
             for c in calls.drain(..) {
                 self.slot_call(&mut slots, &st, &active, c, &mut outbox);
             }
+            if let Err(e) = self.drop_abandoned(&mut st, &mut waiting, &mut active) {
+                // The device is failing; the next round reports it to the requests still here.
+                eprintln!("[cancelled] waiting for the device failed: {e}");
+            }
             // Admission. Requests carrying a token that holds a lane go first, each straight to
             // its lane once that is free. The others take free lanes no token holds, in arrival
             // order: an outsider that cannot be admitted (attention memory) stops the outsiders
@@ -3665,6 +3697,44 @@ impl<B: Backend> Core<B> {
                 self.complete(&st, a);
             }
         }
+    }
+
+    /// Drops the requests whose caller is gone, between two rounds: waiting ones are never
+    /// admitted, running ones free their lane for the next request.
+    fn drop_abandoned(
+        &self,
+        st: &mut Lanes<B>,
+        waiting: &mut VecDeque<Job>,
+        active: &mut Vec<Active<B>>,
+    ) -> Result<(), CoreError> {
+        waiting.retain(|j| !j.abandoned());
+        if !active.iter().any(|a| a.job.abandoned()) {
+            return Ok(());
+        }
+        // Its queued drafts belong to lanes that may no longer decode.
+        st.ahead = None;
+        // A prompt chunk may still be running: its image rows are freed and its checkpoints
+        // reused below.
+        let synced = self.b.synchronize();
+        let (gone, rest): (Vec<Active<B>>, Vec<Active<B>>) =
+            active.drain(..).partition(|a| a.job.abandoned());
+        *active = rest;
+        for a in gone {
+            // Decoding: the lane's keys are exactly what its state holds, as after a request that
+            // ended by itself. Mid-prompt: they still end where the prompt resumed, behind the
+            // state, so the next request restores a checkpoint (see `reuse`).
+            eprintln!(
+                "[cancelled] lane {} freed after {} output tokens{}",
+                a.lane,
+                a.out.len(),
+                if a.pre.is_some() { ", mid-prompt" } else { "" }
+            );
+            if let Some(pre) = a.pre {
+                st.spare.extend(pre.snaps);
+            }
+        }
+        trim_spare(&mut st.spare, DEVICE_SPARE);
+        synced
     }
 
     /// Handles a reserved-slot call (see `slots`).
@@ -6560,6 +6630,7 @@ fn score_job(
         max_tokens: 1,
         stream: false,
         reply: mpsc::channel().0,
+        caller: None,
         queued: Instant::now(),
         score: Some(Scoring {
             candidates,
@@ -7119,6 +7190,16 @@ where
         self.rerank_on(true, groups)
     }
 
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        let g = &self.core.gauges;
+        let (used, total) = (g.device_used.load(Ordering::Relaxed), g.device_total.load(Ordering::Relaxed));
+        (total > 0).then_some((used, total))
+    }
+
+    fn side_idle(&self) -> Option<Duration> {
+        side_park_idle()
+    }
+
     fn load(&self) -> Option<EngineLoad> {
         let g = &self.core.slots;
         Some(EngineLoad {
@@ -7128,7 +7209,12 @@ where
         })
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(
+        &self,
+        req: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
         let core_ = &self.core;
         let (p, images, sampler, max_tokens, tools, forced, preamble) = core_.prepare(req)?;
         let prompt_tokens = p.ids.len() as u64;
@@ -7139,6 +7225,8 @@ where
             && !core_.thinking(req)
             && req.get("stream").and_then(Value::as_bool) == Some(true);
         let (tx, rx) = mpsc::channel();
+        // Dropped on every return below: the worker then drops the request too.
+        let caller = Arc::new(());
         {
             let mut q = self
                 .queue
@@ -7152,6 +7240,7 @@ where
                 max_tokens,
                 stream,
                 reply: tx,
+                caller: Some(Arc::downgrade(&caller)),
                 queued: Instant::now(),
                 score: None,
                 preamble,
@@ -7179,8 +7268,21 @@ where
         let mut tokens = Vec::new();
         // Content already emitted: always a prefix of what `parse_output` returns at the end.
         let mut streamed = String::new();
+        let mut polled = Instant::now();
         let done = loop {
-            match rx.recv().map_err(|_| stopped())? {
+            // By the clock, not only when no reply comes: a streamed answer's keep coming.
+            if polled.elapsed() >= CANCEL_POLL {
+                if cancelled() {
+                    return Err(ApiError::cancelled());
+                }
+                polled = Instant::now();
+            }
+            let reply = match rx.recv_timeout(CANCEL_POLL) {
+                Ok(r) => r,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+            };
+            match reply {
                 Reply::Tokens(t) => {
                     tokens.extend(t);
                     let text = core_.fe.decode(&tokens).map_err(core)?;

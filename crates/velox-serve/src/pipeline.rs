@@ -365,11 +365,13 @@ pub fn classify(engine: &dyn ChatEngine, description: &str) -> Class {
             Some("retrieve") => Class::Retrieve,
             Some("exclude") => {
                 let mut text = String::new();
-                engine.generate(&exclude_request(description), &mut |d| {
+                let mut emit = |d| {
                     if let Delta::Content(c) = d {
                         text.push_str(&c);
                     }
-                })?;
+                };
+                // Short, and its result is cached for later requests: always finished.
+                engine.generate(&exclude_request(description), &mut emit, &|| false)?;
                 match parse_exclude(&text) {
                     Some((base, excluded)) => Class::Exclude { base, excluded },
                     None => Class::Reason,
