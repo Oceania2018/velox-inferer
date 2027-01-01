@@ -1330,8 +1330,8 @@ impl<B: Backend> Suite<'_, B> {
     }
 
     /// `linear` of the first `m` rows of an input against the first `m` rows of `linear` of `m2`
-    /// rows on the same backend, bit for bit (each output row depends on its input row only; a
-    /// backend whose kernels at the two widths sum alike must agree exactly).
+    /// rows on the same backend (each output row depends on its input row only): bit for bit when
+    /// `alike`, for kernels that sum alike at the two widths, else within [`ROWS_TOL`].
     #[allow(clippy::too_many_arguments)]
     fn linear_rows_bits(
         &mut self,
@@ -1341,6 +1341,7 @@ impl<B: Backend> Suite<'_, B> {
         rows: usize,
         m: usize,
         m2: usize,
+        alike: bool,
     ) -> Result<()> {
         let wd = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
         let x = self.rng.vec(m2 * k, 1.0);
@@ -1356,7 +1357,7 @@ impl<B: Backend> Suite<'_, B> {
             "linear {} [{rows},{k}] m={m} == rows of m={m2} (bit mismatches {mismatches})",
             fmt.name()
         );
-        self.record(name, None, &got, &want, 0.0);
+        self.record(name, None, &got, &want, if alike { 0.0 } else { ROWS_TOL });
         Ok(())
     }
 
@@ -5251,7 +5252,14 @@ pub fn run_q6_k_heads<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     Ok(s.results)
 }
 
-pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
+/// Largest difference [`run`] accepts between the same rows at two widths, for kernels that sum them in
+/// another order.
+const ROWS_TOL: f64 = 1e-4;
+
+/// Every op case. `rows_alike`: whether the backend's FP8 linears must give a row the same bits at every
+/// narrow width. Each hardware variant's do; the portable kernels sum up to 8 rows and more than 8 in
+/// another order, so the generic build passes false.
+pub fn run<B: Backend>(b: &B, rows_alike: bool) -> Result<Vec<CaseResult>> {
     let mut s = Suite {
         b,
         rng: Rng::new(7),
@@ -6654,8 +6662,8 @@ pub fn run<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 1024, 96, 32, 5, true)?;
     s.linear_swiglu_fused_bits(WeightFormat::Fp8RowBf16, 256, 16, 0, 2, false)?;
     s.linear_swiglu(WeightFormat::Fp8RowBf16, 2048, 512, 0, 8, false, false)?;
-    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 8192, 2048, 8192, 8, 9)?;
-    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 6656, 1024, 6600, 3, 9)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 8192, 2048, 8192, 8, 9, rows_alike)?;
+    s.linear_rows_bits(WeightFormat::Fp8RowBf16, 6656, 1024, 6600, 3, 9, rows_alike)?;
     // Grouped FP8 projections of one input at verify widths (one stream launch for a linears
     // call; after the cases above so they keep their random inputs): Qwen4's attention q / gate /
     // k / v / index key / index query and its GDN qkv / z with the bf16 a|b beside them, a K 4096
