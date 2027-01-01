@@ -85,20 +85,27 @@ __device__ __forceinline__ void copy_async(void* dst, const void* src) {
 // 16 FP8 values as bytes q[j] (values 4 j .. 4 j + 3) and their scale.
 __device__ __forceinline__ float fp8_to_int8(const uint4& v, uint32_t (&q)[4]) {
     const uint32_t u[4] = {v.x, v.y, v.z, v.w};
-    uint32_t top = 0;
+    float x[4][4], top = 0.0f;  // the values times 2^-120: their bits moved into a float's place
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < 4; ++j) {
+        x[j][0] = __uint_as_float((u[j] << 24 & 0x80000000u) | (u[j] << 20 & 0x07f00000u));
+        x[j][1] = __uint_as_float((u[j] << 16 & 0x80000000u) | (u[j] << 12 & 0x07f00000u));
+        x[j][2] = __uint_as_float((u[j] << 8 & 0x80000000u) | (u[j] << 4 & 0x07f00000u));
+        x[j][3] = __uint_as_float((u[j] & 0x80000000u) | (u[j] >> 4 & 0x07f00000u));
 #pragma unroll
-        for (int i = 0; i < 4; ++i) top = max(top, (u[j] >> (8 * i)) & 0x7fu);
+        for (int i = 0; i < 4; ++i) top = fmaxf(top, fabsf(x[j][i]));
+    }
     // The group's largest value lies in [2^p, 2^(p + 1)), p = e - 7 for its exponent field e (subnormals as
     // e = 1); the unit is 2^(p - 6), so it becomes 64 .. 120.
-    const int p = max(static_cast<int>(top >> 3), 1) - 7;
-    const float inv = __uint_as_float(static_cast<uint32_t>(6 - p + 127) << 23);
+    const int p = max(static_cast<int>(__float_as_uint(top) >> 23), 1) - 7;
+    // To the nearest integer, ties to even, in the low bits of a float whose last place is 2^-10: one exact step, and
+    // the factor stays in range.
+    const float to_units = __uint_as_float(static_cast<uint32_t>(120 + 6 - p - 10 + 127) << 23);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint32_t b[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) b[i] = __float_as_uint(e4m3((u[j] >> (8 * i)) & 0xffu) * inv + kBiasF);  // exact product: a power of two
+        for (int i = 0; i < 4; ++i) b[i] = __float_as_uint(fmaf(x[j][i], to_units, 0x1.8p13f));
         q[j] = __byte_perm(__byte_perm(b[0], b[1], 0x0040), __byte_perm(b[2], b[3], 0x0040), 0x5410);
     }
     return __uint_as_float(static_cast<uint32_t>(p - 6 + 127) << 23);
