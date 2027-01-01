@@ -2064,9 +2064,11 @@ where
         }
         let worker = {
             let (core, queue) = (Arc::clone(&core), Arc::clone(&queue));
+            // What warm-up grew on this thread serves the worker's requests.
+            let scratch = core.b.hand_over_scratch()?;
             std::thread::Builder::new()
                 .name("velox-engine".into())
-                .spawn(move || core.run(state, &queue))
+                .spawn(move || core.run(state, &queue, scratch))
                 .map_err(|e| CoreError::Backend(format!("engine worker: {e}")))?
         };
         let sampler = {
@@ -3372,10 +3374,13 @@ impl<B: Backend> Core<B> {
     /// rounds over every decoding request, batched into one verify pass. It also owns the
     /// reserved-slot table: holds are settled (granted, timed out, expired) every iteration, and
     /// an idle worker wakes for the next expiry.
-    fn run(&self, mut st: Lanes<B>, queue: &JobQueue) {
+    fn run(&self, mut st: Lanes<B>, queue: &JobQueue, scratch: Option<i32>) {
         if let Err(e) = self.b.bind_thread() {
             eprintln!("engine worker: {e}");
             return;
+        }
+        if let Some(token) = scratch {
+            self.b.take_over_scratch(token);
         }
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
