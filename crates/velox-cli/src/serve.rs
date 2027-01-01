@@ -11,7 +11,7 @@ use velox_models::qwen3_5::{
     DFlashModel, Qwen35Text, Qwen35Vision, TextConfig, TextWeights, DENSE_ARCHITECTURE,
     MOE_ARCHITECTURE, QWEN4_MOE_ARCHITECTURE,
 };
-use velox_serve::{ChatEngine, Config, Server, UnimplementedEngine};
+use velox_serve::{residency, ChatEngine, Config, Server, UnimplementedEngine};
 use velox_weights::Artifact;
 
 use crate::args::Args;
@@ -82,7 +82,7 @@ where
     // A DSpine2 --draft-artifact drafts in place of DFlash2 and MTP.
     let dspine2 = draft.dspine2();
     let use_dflash = dflash_drafts > 0 && dspine2.is_none() && draft.available(art)?;
-    let t0 = Instant::now();
+    let (t0, change) = (Instant::now(), residency::load(b.device_in_use()));
     // With DFlash2 the MTP predictor is never used: skip its weights.
     // Matrices kept in system RAM (ninfer NINFER_HOST_MAPPED_WEIGHTS): the token embedding is
     // only gathered a few rows per step. `--host-weights none` keeps everything on the device.
@@ -103,6 +103,7 @@ where
         b.describe(),
         in_use(&b)
     );
+    residency::loaded(&model_id(art, a), "chat", w.bytes, w.host_bytes, change, b.device_in_use());
     let engine_cfg = EngineConfig {
         capacity: a.parse("max-context", 32768)?,
         // MoE models with experts in system RAM read each one once per chunk. Qwen3.6-35B-A3B CUA
@@ -113,10 +114,10 @@ where
         // desktop a cold 24K prompt takes 11 to 15% less than at 2048, for about 0.9 GB.
         chunk: a.parse(
             "prefill-chunk",
-            default_chunk(
-                matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)),
-                b.mem_info().map(|(_, total)| total),
-            ),
+            default_chunk(matches!(
+                cfg.ffn,
+                velox_models::qwen3_5::FfnConfig::Moe(_)
+            )),
         )?,
         default_max_tokens: a.parse("default-max-tokens", 4096)?,
         enable_thinking: a.get("enable-thinking").is_some_and(|v| v == "true"),
@@ -273,7 +274,7 @@ where
     let vision = if (vision_art.is_some() || art.components().contains_key("vision"))
         && a.get("vision").is_none_or(|v| v != "false")
     {
-        let t1 = Instant::now();
+        let (t1, change) = (Instant::now(), residency::load(b.device_in_use()));
         let v = Qwen35Vision::load(&b, vision_art.as_ref().unwrap_or(art), cfg.hidden)?;
         eprintln!(
             "vision tower loaded ({:.2} GB) in {:.1}s{}{}",
@@ -282,12 +283,13 @@ where
             if vision_art.is_some() { " from --vision-artifact" } else { "" },
             in_use(&b)
         );
+        residency::loaded("vision tower", "chat_vision", v.bytes, 0, change, b.device_in_use());
         Some(v)
     } else {
         None
     };
     let dflash = if use_dflash {
-        let t2 = Instant::now();
+        let (t2, change) = (Instant::now(), residency::load(b.device_in_use()));
         let d: Option<DFlashModel<_>> = draft.load(&b, art, cfg.hidden)?;
         if let Some(d) = &d {
             if dflash_drafts + 1 > d.cfg.max_block {
@@ -306,6 +308,7 @@ where
                 t2.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded(draft.kind.component(), "chat_drafter", d.bytes, 0, change, b.device_in_use());
         }
         d
     } else {
@@ -342,7 +345,7 @@ where
     // "none" or empty: no image-text model (compose passes the flag unconditionally).
     let clip = match a.get("clip-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
-            let t3 = Instant::now();
+            let (t3, change) = (Instant::now(), residency::load(b.device_in_use()));
             let ca = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
             let model = velox_models::fgclip2::FgClip2::load(&b, &ca)?;
             let tokenizer = velox_frontend::clip::ClipTokenizer::from_artifact(&ca)?;
@@ -352,6 +355,7 @@ where
                 t3.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded("fgclip2", "image_ranking", model.bytes, 0, change, b.device_in_use());
             Some(velox_engine::Clip::new(model, tokenizer))
         }
         None => None,
@@ -366,7 +370,7 @@ where
     // rank and each_image noul questions. "none" or empty: no reranker.
     let rerank = match a.get("rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
-            let t5 = Instant::now();
+            let (t5, change) = (Instant::now(), residency::load(b.device_in_use()));
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
             let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
             let tokenizer = velox_frontend::rerank::RerankTokenizer::from_artifact(&ra)?;
@@ -378,6 +382,7 @@ where
                 t5.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded(&id, "reranker", model.bytes, model.host_bytes, change, b.device_in_use());
             Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
@@ -386,7 +391,7 @@ where
     // One's text score questions that ask for "rerank". "none" or empty: none.
     let text_rerank = match a.get("text-rerank-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
-            let t6 = Instant::now();
+            let (t6, change) = (Instant::now(), residency::load(b.device_in_use()));
             let ra = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
             let model = velox_models::qwen3_vl_rerank::Qwen3VlRerank::load(&b, &ra)?;
             if model.vision.is_some() {
@@ -401,6 +406,7 @@ where
                 t6.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded(&id, "text_reranker", model.bytes, model.host_bytes, change, b.device_in_use());
             Some(velox_engine::Reranker::new(model, tokenizer, id))
         }
         None => None,
@@ -409,7 +415,7 @@ where
     // not loaded.
     let matcher = match a.get("flexglue-artifact").filter(|p| !is_none_path(p)) {
         Some(p) => {
-            let t = Instant::now();
+            let (t, change) = (Instant::now(), residency::load(b.device_in_use()));
             let fa = Artifact::open(p).map_err(|e| Error::Config(format!("{p}: {e}")))?;
             let model = velox_models::flexglue::FlexGlue::load(&b, &fa)?;
             eprintln!(
@@ -418,6 +424,7 @@ where
                 t.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded("flexglue", "image_matching", model.bytes, 0, change, b.device_in_use());
             Some(velox_engine::Matcher::new(model, "flexglue".into()))
         }
         None => None,
@@ -425,7 +432,7 @@ where
     // SAM 3.1's point path (velox import-sam3) on POST /segment_measure.
     let sam3 = match sam3_path {
         Some(p) => {
-            let t7 = Instant::now();
+            let (t7, change) = (Instant::now(), residency::load(b.device_in_use()));
             let sa = Artifact::open(&p)
                 .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
             let m = velox_models::sam3::Sam3::load(&b, &sa)?;
@@ -438,6 +445,7 @@ where
                 t7.elapsed().as_secs_f64(),
                 in_use(&b)
             );
+            residency::loaded("sam3.1", "segmentation", m.bytes, 0, change, b.device_in_use());
             Some(m)
         }
         None => None,
@@ -451,7 +459,7 @@ where
 /// WeMM-Embedding from `path`, with `--{prefix}model-id` and `--{prefix}max-image-tokens`. Its audio tower is left
 /// out unless `--{prefix}audio true`: audio embeddings match poorly.
 pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -> Result<velox_engine::Multimodal<B>> {
-    let t = Instant::now();
+    let (t, change) = (Instant::now(), residency::load(b.device_in_use()));
     let art = Artifact::open(path).map_err(|e| Error::Config(format!("{path}: {e}")))?;
     let audio = a.get(&format!("{prefix}audio")) == Some("true");
     let model = velox_models::wemm::Wemm::load(b, &art, audio)?;
@@ -472,8 +480,14 @@ pub(crate) fn load_wemm<B: Backend>(b: &B, path: &str, a: &Args, prefix: &str) -
         t.elapsed().as_secs_f64(),
         in_use(b)
     );
+    residency::loaded(&id, "embedding", model.bytes, model.host_bytes, change, b.device_in_use());
     let cap = a.parse(&format!("{prefix}max-image-tokens"), 1024usize)?;
     Ok(velox_engine::Multimodal::new(model, tokenizer, id, cap)?)
+}
+
+/// The chat model's name: `--model-id`, else the artifact's.
+fn model_id(art: &Artifact, a: &Args) -> String {
+    a.get("model-id").map(String::from).or_else(|| art.name().map(String::from)).unwrap_or_else(|| "velox".into())
 }
 
 /// "none", empty, or a path whose file name is "none" (compose passes `/models/${VAR}`).
@@ -500,11 +514,7 @@ pub fn run(a: &Args) -> Result<ExitCode> {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
-    let model_id = a
-        .get("model-id")
-        .map(String::from)
-        .or_else(|| art.name().map(String::from))
-        .unwrap_or_else(|| "velox".into());
+    let model_id = model_id(&art, a);
     let host = a.get("host").unwrap_or("0.0.0.0");
     let port: u16 = a.parse("port", 8010)?;
     let profile = crate::select::profile(a)?.map_or("unknown", |p| p.id);
@@ -623,38 +633,20 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The last component of `path` (the whole path when it has none).
-/// `--prefill-chunk` when it is not given: a MoE model takes 4096 on cards of 32 GB and up (`total`
-/// device bytes, which such a card reports a little below 32 GiB) and 2048 on smaller ones, whose
-/// memory the larger scratch would take from the experts.
-fn default_chunk(moe: bool, total: Option<usize>) -> usize {
-    match moe {
-        true if total.is_some_and(|t| t >= crate::generate::CARD_32G) => 4096,
-        true => 2048,
-        false => 512,
+/// `--prefill-chunk` when it is not given. The same on every card: System One's answers depend on
+/// how a prompt is split.
+fn default_chunk(moe: bool) -> usize {
+    if moe {
+        4096
+    } else {
+        512
     }
 }
 
+/// The last component of `path` (the whole path when it has none).
 pub(crate) fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::default_chunk;
-
-    #[test]
-    fn default_chunk_follows_the_card() {
-        let mib = |m: usize| Some(m << 20);
-        // As the RTX 5090 desktop (32 GB), an RTX PRO 6000, a 24 GB and a 16 GB card report.
-        assert_eq!(default_chunk(true, mib(32_606)), 4096);
-        assert_eq!(default_chunk(true, mib(97_887)), 4096);
-        assert_eq!(default_chunk(true, mib(24_463)), 2048);
-        assert_eq!(default_chunk(true, mib(16_311)), 2048);
-        assert_eq!(default_chunk(true, None), 2048);
-        assert_eq!(default_chunk(false, mib(32_606)), 512);
-    }
 }

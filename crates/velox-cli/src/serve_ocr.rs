@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use velox_core::{Backend, Error, Result};
 use velox_models::openocr::image::Rgb;
 use velox_models::openocr::pipeline::{cap_pixels, Line, OpenOcr};
+use velox_serve::residency;
 use velox_serve::systemone::{multipart_boundary, multipart_files};
 
 use crate::select::Selected;
@@ -46,13 +47,14 @@ impl OcrService {
     pub(crate) fn start(sel: Selected, dir: PathBuf, model_id: String) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let id = model_id.clone();
         let engine = std::thread::Builder::new()
             .name("ocr-engine".into())
             .spawn(move || {
                 let r = match sel {
-                    Selected::Cpu(b) => engine(&b, &dir, rx, &ready_tx),
+                    Selected::Cpu(b) => engine(&b, &id, &dir, rx, &ready_tx),
                     #[cfg(feature = "cuda")]
-                    Selected::Cuda(b) => engine(&b, &dir, rx, &ready_tx),
+                    Selected::Cuda(b) => engine(&b, &id, &dir, rx, &ready_tx),
                 };
                 if let Err(e) = r {
                     eprintln!("[ocr] engine stopped: {e}");
@@ -81,6 +83,7 @@ impl OcrService {
         let started = Instant::now();
         let (width, height) = (image.width, image.height);
         let stopped = || (500, "OCR failed: the engine stopped".to_string());
+        let _running = residency::running(&self.model_id);
         let (reply, result) = mpsc::channel();
         let sent = self.tx.lock().map_err(|_| stopped())?.send(Job { image, turn, reply });
         sent.map_err(|_| stopped())?;
@@ -191,8 +194,20 @@ fn reading_order<T>(items: &mut [T], corner: impl Fn(&T) -> [f32; 2]) {
     }
 }
 
-fn engine<B: Backend>(b: &B, dir: &std::path::Path, rx: Receiver<Job>, ready: &Sender<Result<()>>) -> Result<()> {
+fn engine<B: Backend>(
+    b: &B,
+    model_id: &str,
+    dir: &std::path::Path,
+    rx: Receiver<Job>,
+    ready: &Sender<Result<()>>,
+) -> Result<()> {
+    let before = b.device_in_use();
+    let change = residency::load(before);
     let model = OpenOcr::load(b, dir)?;
+    let after = b.device_in_use();
+    // Its weights are not counted as they load: what the card's use grew by.
+    let bytes = after.unwrap_or(0).saturating_sub(before.unwrap_or(0)) as u64;
+    residency::loaded(model_id, "ocr", bytes, 0, change, after);
     // A blank page compiles and sizes the detector's path before the first request.
     let blank = Rgb { width: 1600, height: 1200, data: vec![255; 1600 * 1200 * 3] };
     model.read(b, &blank, true)?;
