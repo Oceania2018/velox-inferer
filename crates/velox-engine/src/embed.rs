@@ -511,7 +511,7 @@ where
         "WeMMEmbedding"
     }
 
-    fn generate(&self, _request: &Value, _emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _request: &Value, _emit: &mut dyn FnMut(Delta), _cancelled: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("this server only embeds (POST /v1/embeddings)"))
     }
 

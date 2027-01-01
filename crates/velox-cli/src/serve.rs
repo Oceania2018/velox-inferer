@@ -114,10 +114,10 @@ where
         // desktop a cold 24K prompt takes 11 to 15% less than at 2048, for about 0.9 GB.
         chunk: a.parse(
             "prefill-chunk",
-            default_chunk(
-                matches!(cfg.ffn, velox_models::qwen3_5::FfnConfig::Moe(_)),
-                b.mem_info().map(|(_, total)| total),
-            ),
+            default_chunk(matches!(
+                cfg.ffn,
+                velox_models::qwen3_5::FfnConfig::Moe(_)
+            )),
         )?,
         default_max_tokens: a.parse("default-max-tokens", 4096)?,
         enable_thinking: a.get("enable-thinking").is_some_and(|v| v == "true"),
@@ -633,38 +633,20 @@ pub fn run(a: &Args) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The last component of `path` (the whole path when it has none).
-/// `--prefill-chunk` when it is not given: a MoE model takes 4096 on cards of 32 GB and up (`total`
-/// device bytes, which such a card reports a little below 32 GiB) and 2048 on smaller ones, whose
-/// memory the larger scratch would take from the experts.
-fn default_chunk(moe: bool, total: Option<usize>) -> usize {
-    match moe {
-        true if total.is_some_and(|t| t >= crate::generate::CARD_32G) => 4096,
-        true => 2048,
-        false => 512,
+/// `--prefill-chunk` when it is not given. The same on every card: System One's answers depend on
+/// how a prompt is split.
+fn default_chunk(moe: bool) -> usize {
+    if moe {
+        4096
+    } else {
+        512
     }
 }
 
+/// The last component of `path` (the whole path when it has none).
 pub(crate) fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::default_chunk;
-
-    #[test]
-    fn default_chunk_follows_the_card() {
-        let mib = |m: usize| Some(m << 20);
-        // As the RTX 5090 desktop (32 GB), an RTX PRO 6000, a 24 GB and a 16 GB card report.
-        assert_eq!(default_chunk(true, mib(32_606)), 4096);
-        assert_eq!(default_chunk(true, mib(97_887)), 4096);
-        assert_eq!(default_chunk(true, mib(24_463)), 2048);
-        assert_eq!(default_chunk(true, mib(16_311)), 2048);
-        assert_eq!(default_chunk(true, None), 2048);
-        assert_eq!(default_chunk(false, mib(32_606)), 512);
-    }
 }

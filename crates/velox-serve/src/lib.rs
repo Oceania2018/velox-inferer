@@ -62,6 +62,21 @@ impl ApiError {
         }
     }
 
+    /// The caller went away before the answer was complete ([`ChatEngine::generate`]'s
+    /// `cancelled`). Nobody is left to read it; 499 is nginx's status for this.
+    pub fn cancelled() -> Self {
+        Self {
+            status: 499,
+            kind: "invalid_request_error",
+            code: "client_closed_request",
+            message: "the client disconnected".into(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.code == "client_closed_request"
+    }
+
     fn body(&self) -> Value {
         json!({"error": {"message": self.message, "type": self.kind, "code": self.code, "param": Value::Null}})
     }
@@ -232,12 +247,22 @@ pub struct ScoreQuery<'a> {
     pub attachments: &'a [&'a [u8]],
 }
 
+/// How often a running generation asks whether its client is still there.
+pub const CANCEL_POLL: Duration = Duration::from_millis(250);
+
 pub trait ChatEngine: Send + Sync {
     /// The architecture of the loaded model, e.g. "Qwen3_5ForCausalLM".
     fn architecture(&self) -> &str;
     /// Runs one chat request (already validated to have `messages`), emitting deltas as they
-    /// are produced.
-    fn generate(&self, request: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError>;
+    /// are produced. An engine that generates for long calls `cancelled` every
+    /// [`CANCEL_POLL`] or so; once it says true it stops, frees the lane and returns
+    /// [`ApiError::cancelled`].
+    fn generate(
+        &self,
+        request: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError>;
     /// Housekeeping after a response has been delivered, while no request may be waiting (e.g.
     /// preparing memory the next one would otherwise allocate). Returns promptly once one is.
     fn idle(&self) {}
@@ -613,7 +638,12 @@ impl ChatEngine for UnimplementedEngine {
         &self.architecture
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(
+        &self,
+        _: &Value,
+        _: &mut dyn FnMut(Delta),
+        _: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented(format!(
             "velox-inferer has no execution path for {} yet (docs/architecture.md, next steps)",
             self.architecture
@@ -759,6 +789,8 @@ pub struct Server {
     lanes: Lanes,
     requests: AtomicU64,
     errors: AtomicU64,
+    /// Chat requests whose client left before the answer was complete.
+    cancelled: AtomicU64,
     prompt_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     latency: Mutex<Latency>,
@@ -899,6 +931,29 @@ fn stream_body(w: &mut TcpStream, st: ByteStream) -> std::io::Result<()> {
     w.flush()
 }
 
+/// Whether the client closed its connection, without waiting (beyond the shortest read timeout).
+/// The request has been read, so anything else the client sends is dropped. A client that only
+/// closes its sending side counts as gone too, as in most HTTP servers. One that vanishes without
+/// closing (power loss) is not noticed. Changes the socket's read timeout.
+fn client_gone(s: &TcpStream) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    // Not `set_nonblocking`: that would apply to the clone the response is written to as well.
+    if s.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
+        return false;
+    }
+    let mut s = s;
+    let mut rest = [0u8; 1024];
+    // Bounded, so a client that keeps sending cannot hold the thread here.
+    for _ in 0..16 {
+        match s.read(&mut rest) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => return !matches!(e.kind(), WouldBlock | TimedOut | Interrupted),
+        }
+    }
+    false
+}
+
 fn respond_json(w: &mut TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
     respond(w, status, "application/json", v.to_string().as_bytes())
 }
@@ -933,6 +988,7 @@ impl Server {
             lanes,
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             cached_tokens: AtomicU64::new(0),
             latency: Mutex::default(),
@@ -1286,6 +1342,9 @@ impl Server {
              velox_requests_total {}\n\
              # TYPE velox_request_errors_total counter\n\
              velox_request_errors_total {}\n\
+             # HELP velox_requests_cancelled_total Chat requests stopped because the client disconnected\n\
+             # TYPE velox_requests_cancelled_total counter\n\
+             velox_requests_cancelled_total {}\n\
              # HELP velox_prompt_tokens_total Prompt tokens of completed generations\n\
              # TYPE velox_prompt_tokens_total counter\n\
              velox_prompt_tokens_total {}\n\
@@ -1297,6 +1356,7 @@ impl Server {
             self.cfg.max_concurrency.max(1),
             self.requests.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
+            self.cancelled.load(Ordering::Relaxed),
             self.prompt_tokens.load(Ordering::Relaxed),
             self.cached_tokens.load(Ordering::Relaxed),
             labels.join(",")
@@ -1346,9 +1406,8 @@ impl Server {
     }
 
     /// `POST /v1/slots/reserve`. Blocks this connection's thread until the hold is granted, times
-    /// out (504) or is refused (409). A client that disconnects meanwhile is not noticed (as with
-    /// generation, which a disconnect does not cancel either): the hold is still taken and lapses
-    /// at its expiry, or on release.
+    /// out (504) or is refused (409). A client that disconnects meanwhile is not noticed: the hold
+    /// is still taken and lapses at its expiry, or on release.
     fn slot_reserve(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
         let bad =
             |w: &mut TcpStream, m: &str| respond_json(w, 400, &slot_error("invalid_request", m));
@@ -3287,7 +3346,9 @@ impl Server {
         let mut headers_sent = false;
         let mut io_err = None;
         let mut first_delta = None;
-        let result = self.engine.generate(&req, &mut |d| {
+        let conn = w.try_clone()?;
+        let cancelled = || client_gone(&conn);
+        let mut emit = |d| {
             first_delta.get_or_insert_with(Instant::now);
             if !stream {
                 match d {
@@ -3317,7 +3378,20 @@ impl Server {
             if let Err(e) = res {
                 io_err = Some(e);
             }
-        });
+        };
+        // The client may have left while the request waited for its lane.
+        let result = if cancelled() {
+            Err(ApiError::cancelled())
+        } else {
+            self.engine.generate(&req, &mut emit, &cancelled)
+        };
+        if result.as_ref().is_err_and(ApiError::is_cancelled) {
+            self.cancelled.fetch_add(1, Ordering::Relaxed);
+            let elapsed = t_req.elapsed();
+            self.latency.lock().unwrap().duration.observe(elapsed.as_secs_f64());
+            eprintln!("[cancelled] the client disconnected after {:.1} ms", elapsed.as_secs_f64() * 1e3);
+            return Ok(());
+        }
         // Counted before the stream-error check: a client that hung up still cost the prefill.
         if let Ok(o) = &result {
             self.prompt_tokens

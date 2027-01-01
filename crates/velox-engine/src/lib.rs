@@ -53,7 +53,7 @@ use velox_models::qwen3_5::{
 use velox_serve::residency::{self, Change};
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup, CANCEL_POLL,
     RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -232,7 +232,7 @@ fn score_shared() -> bool {
 }
 
 /// Tokens of the widest prompt chunk with a workspace of `max` rows. On the shared kernels it does not
-/// depend on the card, whose workspace may hold 2048 or 8192: another split is another computation.
+/// depend on the card, whose workspace may hold 4096 or 8192: another split is another computation.
 fn widest_chunk(max: usize, shared: bool) -> usize {
     if shared {
         max.min(SHARED_KERNEL_ROWS)
@@ -1023,6 +1023,8 @@ struct Job {
     /// Send the output tokens as each round commits them (`Reply::Tokens`), not only at the end.
     stream: bool,
     reply: mpsc::Sender<Reply>,
+    /// Alive while the calling thread waits for the answer; `None`: always run to the end.
+    caller: Option<std::sync::Weak<()>>,
     queued: Instant,
     /// A scoring request: nothing is generated (see [`Scoring`]).
     score: Option<Scoring>,
@@ -1032,6 +1034,13 @@ struct Job {
     param_order: Option<std::sync::Arc<ParamOrder>>,
     /// The request's `slot_token`: while it holds a lane, the request runs there first.
     slot: Option<String>,
+}
+
+impl Job {
+    /// The caller stopped waiting (its client disconnected): nobody reads the answer.
+    fn abandoned(&self) -> bool {
+        self.caller.as_ref().is_some_and(|c| c.strong_count() == 0)
+    }
 }
 
 /// The answer channel of a reserve call.
@@ -2810,6 +2819,28 @@ impl<B: Backend> Core<B> {
                 &[0],
                 limit,
             )?;
+            // System One's own kernels have scratch of their own: a widest pass where attention holds the most, one
+            // from the start, and a narrow one, whose products are shared out further.
+            if score_shared() {
+                if ws.max_tokens() < SHARED_KERNEL_ROWS {
+                    eprintln!(
+                        "warning: --prefill-chunk {} is below {SHARED_KERNEL_ROWS}: System One answers to longer prompts \
+                         may differ from other servers'",
+                        ws.max_tokens()
+                    );
+                }
+                let (at, wide) = (lane.session.pos, widest_chunk(ws.max_tokens(), true));
+                b.on_shared_kernels(|| -> Result<(), CoreError> {
+                    for (pos, rows) in [(2 * wide, wide), (0, wide), (0, wide / 4)] {
+                        lane.session.pos = pos.min(lane.session.capacity.saturating_sub(wide + SCORE_WINDOW));
+                        let ids = vec![0u32; rows.min(lane.session.capacity - lane.session.pos)];
+                        model.advance(b, &mut lane.session, ws, &ids, None, &[])?;
+                    }
+                    model.score_windows(b, &mut lane.session, ws, sw, &vec![&window[..]; n], &[], &[0], limit)?;
+                    Ok(())
+                })?;
+                lane.session.pos = at;
+            }
             if lane.drafter.is_some() {
                 let window = vec![0u32; VERIFY_MAX.min(lane.session.capacity - lane.session.pos)];
                 model.verify(b, &mut lane.session, ws, &window, CANDIDATES, limit)?;
@@ -3581,6 +3612,10 @@ impl<B: Backend> Core<B> {
             for c in calls.drain(..) {
                 self.slot_call(&mut slots, &st, &active, c, &mut outbox);
             }
+            if let Err(e) = self.drop_abandoned(&mut st, &mut waiting, &mut active) {
+                // The device is failing; the next round reports it to the requests still here.
+                eprintln!("[cancelled] waiting for the device failed: {e}");
+            }
             // Admission. Requests carrying a token that holds a lane go first, each straight to
             // its lane once that is free. The others take free lanes no token holds, in arrival
             // order: an outsider that cannot be admitted (attention memory) stops the outsiders
@@ -3707,6 +3742,44 @@ impl<B: Backend> Core<B> {
                 self.complete(&st, a);
             }
         }
+    }
+
+    /// Drops the requests whose caller is gone, between two rounds: waiting ones are never
+    /// admitted, running ones free their lane for the next request.
+    fn drop_abandoned(
+        &self,
+        st: &mut Lanes<B>,
+        waiting: &mut VecDeque<Job>,
+        active: &mut Vec<Active<B>>,
+    ) -> Result<(), CoreError> {
+        waiting.retain(|j| !j.abandoned());
+        if !active.iter().any(|a| a.job.abandoned()) {
+            return Ok(());
+        }
+        // Its queued drafts belong to lanes that may no longer decode.
+        st.ahead = None;
+        // A prompt chunk may still be running: its image rows are freed and its checkpoints
+        // reused below.
+        let synced = self.b.synchronize();
+        let (gone, rest): (Vec<Active<B>>, Vec<Active<B>>) =
+            active.drain(..).partition(|a| a.job.abandoned());
+        *active = rest;
+        for a in gone {
+            // Decoding: the lane's keys are exactly what its state holds, as after a request that
+            // ended by itself. Mid-prompt: they still end where the prompt resumed, behind the
+            // state, so the next request restores a checkpoint (see `reuse`).
+            eprintln!(
+                "[cancelled] lane {} freed after {} output tokens{}",
+                a.lane,
+                a.out.len(),
+                if a.pre.is_some() { ", mid-prompt" } else { "" }
+            );
+            if let Some(pre) = a.pre {
+                st.spare.extend(pre.snaps);
+            }
+        }
+        trim_spare(&mut st.spare, DEVICE_SPARE);
+        synced
     }
 
     /// Handles a reserved-slot call (see `slots`).
@@ -6608,6 +6681,7 @@ fn score_job(
         max_tokens: 1,
         stream: false,
         reply: mpsc::channel().0,
+        caller: None,
         queued: Instant::now(),
         score: Some(Scoring {
             candidates,
@@ -7193,7 +7267,12 @@ where
         })
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(
+        &self,
+        req: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
         let core_ = &self.core;
         let (p, images, sampler, max_tokens, tools, forced, preamble) = core_.prepare(req)?;
         let prompt_tokens = p.ids.len() as u64;
@@ -7204,6 +7283,8 @@ where
             && !core_.thinking(req)
             && req.get("stream").and_then(Value::as_bool) == Some(true);
         let (tx, rx) = mpsc::channel();
+        // Dropped on every return below: the worker then drops the request too.
+        let caller = Arc::new(());
         {
             let mut q = self
                 .queue
@@ -7217,6 +7298,7 @@ where
                 max_tokens,
                 stream,
                 reply: tx,
+                caller: Some(Arc::downgrade(&caller)),
                 queued: Instant::now(),
                 score: None,
                 preamble,
@@ -7244,8 +7326,21 @@ where
         let mut tokens = Vec::new();
         // Content already emitted: always a prefix of what `parse_output` returns at the end.
         let mut streamed = String::new();
+        let mut polled = Instant::now();
         let done = loop {
-            match rx.recv().map_err(|_| stopped())? {
+            // By the clock, not only when no reply comes: a streamed answer's keep coming.
+            if polled.elapsed() >= CANCEL_POLL {
+                if cancelled() {
+                    return Err(ApiError::cancelled());
+                }
+                polled = Instant::now();
+            }
+            let reply = match rx.recv_timeout(CANCEL_POLL) {
+                Ok(r) => r,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+            };
+            match reply {
                 Reply::Tokens(t) => {
                     tokens.extend(t);
                     let text = core_.fe.decode(&tokens).map_err(core)?;
@@ -7720,7 +7815,7 @@ mod tests {
     #[test]
     fn scoring_chunks_are_the_same_on_every_card() {
         let split = |max: usize, shared: bool| {
-            let (mut left, mut out) = (3000usize, Vec::new());
+            let (mut left, mut out) = (3 * SHARED_KERNEL_ROWS - 1000, Vec::new());
             while left > 0 {
                 let n = prefill_chunk_len(left, widest_chunk(max, shared), true);
                 out.push(n);
@@ -7728,8 +7823,8 @@ mod tests {
             }
             out
         };
-        for max in [SHARED_KERNEL_ROWS, 2048, 4096, 8192] {
-            assert_eq!(split(max, true), split(2048, true), "{max} rows");
+        for max in [SHARED_KERNEL_ROWS, 8192, 8448] {
+            assert_eq!(split(max, true), split(SHARED_KERNEL_ROWS, true), "{max} rows");
         }
         assert_ne!(split(2048, false), split(4096, false));
     }

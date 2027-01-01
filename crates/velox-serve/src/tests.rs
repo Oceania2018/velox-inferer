@@ -8,7 +8,7 @@ impl ChatEngine for Scripted {
         "Scripted"
     }
 
-    fn generate(&self, _: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, emit: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         emit(Delta::Content("hi".into()));
         emit(Delta::ToolCall(
             json!({"index": 0, "id": "c1", "type": "function", "function": {"name": "click", "arguments": "{}"}}),
@@ -35,7 +35,7 @@ impl ChatEngine for Thinking {
         "Thinking"
     }
 
-    fn generate(&self, _: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, emit: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         emit(Delta::Reasoning("The menu is open.".into()));
         emit(Delta::Content("hi".into()));
         emit(Delta::ToolCall(
@@ -132,7 +132,7 @@ impl ChatEngine for Lost {
         "Lost"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError {
             status: 500,
             kind: "server_error",
@@ -216,7 +216,7 @@ impl ChatEngine for Scoring {
         "Scoring"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("scoring only"))
     }
 
@@ -420,7 +420,7 @@ impl ChatEngine for Slotted {
         "Slotted"
     }
 
-    fn generate(&self, req: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, req: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         let held = req.get("slot_token").and_then(Value::as_str) == Some("a");
         Ok(Outcome {
             finish_reason: "stop".into(),
@@ -606,7 +606,7 @@ impl ChatEngine for Embedding {
         "Embedding"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("scoring only"))
     }
 
@@ -765,7 +765,7 @@ impl ChatEngine for Reranking {
     }
 
     /// Stage 0's exclusion parts: "X without Y" shows X, "no Y" anything.
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         let user = req["messages"][1]["content"].as_str().unwrap_or_default();
         let desc = user.split("description \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default();
         RERANK_SEEN.lock().unwrap().push(format!("generate {desc}"));
@@ -1060,8 +1060,8 @@ impl ChatEngine for NoReranker {
         "NoReranker"
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
-        self.0.generate(req, emit)
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta), cancelled: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
+        self.0.generate(req, emit, cancelled)
     }
 
     fn scores(&self) -> bool {
@@ -1241,7 +1241,7 @@ impl ChatEngine for TextReranking {
         "TextReranking"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("the text route generates nothing"))
     }
 
@@ -1564,8 +1564,8 @@ impl ChatEngine for OnlyMultimodal {
         "OnlyMultimodal"
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
-        Scoring.generate(req, emit)
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta), cancelled: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
+        Scoring.generate(req, emit, cancelled)
     }
 
     fn scores(&self) -> bool {
@@ -1660,8 +1660,8 @@ impl ChatEngine for ClipAndMultimodal {
         "ClipAndMultimodal"
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
-        self.0.generate(req, emit)
+    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta), cancelled: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
+        self.0.generate(req, emit, cancelled)
     }
 
     fn scores(&self) -> bool {
@@ -1838,7 +1838,7 @@ impl ChatEngine for Matching {
         "Matching"
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta), _: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("matching only"))
     }
 
@@ -1878,6 +1878,92 @@ fn image_match_checks_the_request_and_answers_per_pair() {
     assert_eq!(http(port, "GET", "/v1/image-match", "").0, 405);
     // No model: no route.
     assert_eq!(http(start(Box::new(Embedding)), "POST", "/v1/image-match", "{}").0, 404);
+}
+
+/// Generates until its client leaves, or for `0`: then it answers "done".
+struct Long(Duration);
+
+impl ChatEngine for Long {
+    fn architecture(&self) -> &str {
+        "Long"
+    }
+
+    fn generate(
+        &self,
+        req: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
+        let t = Instant::now();
+        while t.elapsed() < self.0 {
+            if cancelled() {
+                return Err(ApiError::cancelled());
+            }
+            if req["stream"] == true {
+                emit(Delta::Content("x".into()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Scripted.generate(req, emit, cancelled)
+    }
+}
+
+/// Sends a chat request and returns the open connection, its answer unread.
+fn open_chat(port: u16, body: &str) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    s
+}
+
+/// The value of an unlabelled metric.
+fn metric(port: u16, name: &str) -> u64 {
+    let (_, text) = http(port, "GET", "/metrics", "");
+    let line = text.lines().find_map(|l| l.strip_prefix(&format!("{name} ")));
+    line.unwrap().parse().unwrap()
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(t.elapsed() < Duration::from_secs(5), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const ASK: &str = r#"{"model":"m","messages":[{"role":"user","content":"x"}]}"#;
+const ASK_STREAM: &str = r#"{"model":"m","messages":[{"role":"user","content":"x"}],"stream":true}"#;
+
+/// More clients than lanes leave: the running requests stop and the queued ones never start,
+/// so a new one is answered at once.
+#[test]
+fn a_disconnect_cancels_running_and_queued_requests() {
+    let port = start(Box::new(Long(Duration::from_secs(60))));
+    let mut clients: Vec<_> = [ASK, ASK_STREAM, ASK, ASK, ASK].iter().map(|b| open_chat(port, b)).collect();
+    wait_for("three lanes busy, two waiting", || metric(port, "velox_queue_depth") == 2);
+    assert_eq!(metric(port, "velox_requests_cancelled_total"), 0);
+    clients.clear();
+    wait_for("all five cancelled", || metric(port, "velox_requests_cancelled_total") == 5);
+    assert_eq!(metric(port, "velox_queue_depth"), 0);
+    assert_eq!(metric(port, "velox_request_errors_total"), 0);
+}
+
+/// A client that waits gets its whole answer, also when it sent bytes past its request.
+#[test]
+fn a_waiting_client_is_not_cancelled() {
+    let port = start(Box::new(Long(Duration::from_millis(300))));
+    for body in [ASK, ASK_STREAM] {
+        let mut s = open_chat(port, body);
+        s.write_all(b"\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("click"), "{out}");
+    }
+    assert_eq!(metric(port, "velox_requests_cancelled_total"), 0);
 }
 
 #[test]

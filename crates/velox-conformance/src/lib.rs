@@ -420,6 +420,75 @@ impl<B: Backend> Suite<'_, B> {
         Ok(())
     }
 
+    /// A prompt's rows over their selections, against the oracle, and with the same bits however the prompt is cut.
+    fn attention_selected(&mut self, s: AttnShape, sel_len: usize) -> Result<()> {
+        let (d, row) = (s.head_dim, s.heads * s.head_dim);
+        let rows = s.kv_len() * s.kv_heads;
+        let q = self.rng.vec(s.tokens * row, 2.0);
+        let (kb, vb) = (encode_cache(s.kv, &self.rng.vec(rows * d, 2.0), d, false), encode_cache(s.kv, &self.rng.vec(rows * d, 1.0), d, true));
+        let mut sel = Vec::with_capacity(s.tokens * sel_len);
+        for t in 0..s.tokens {
+            // The best blocks of four, best first, then the open one, as a selection comes; some rows skip whole tiles.
+            let visible = s.pos0 + t + 1;
+            let mut row: Vec<i32> = Vec::new();
+            let skip = 2 + self.rng.next_u64() % 9;
+            for blk in (0..visible / 4).rev() {
+                if row.len() + 8 <= sel_len && !self.rng.next_u64().is_multiple_of(skip) && !(40..60).contains(&blk) {
+                    row.extend((0..4).map(|i| (4 * blk + i) as i32));
+                }
+            }
+            row.extend((visible / 4 * 4..visible).map(|p| p as i32));
+            if row.is_empty() {
+                row.push(visible as i32 - 1); // a selection never is
+            }
+            row.resize(sel_len, -1);
+            sel.extend(row.into_iter().map(|p| f32::from_bits(p as u32)));
+        }
+        let (kr, vr) = (decode_cache(s.kv, &kb, rows, d, false), decode_cache(s.kv, &vb, rows, d, true));
+        let mut want = vec![0.0; q.len()];
+        CpuBackend.attention_sparse(&q, &kr, &vr, &sel, sel_len, &mut want, AttnShape { kv: KvFormat::F32, ..s })?;
+        let (kd, vd) = (self.b.upload_bytes(&kb)?, self.b.upload_bytes(&vb)?);
+        let run = |from: usize, n: usize| -> Result<Vec<f32>> {
+            let qd = self.b.upload(&q[from * row..(from + n) * row])?;
+            let sd = self.b.upload(&sel[from * sel_len..(from + n) * sel_len])?;
+            let mut od = self.b.alloc(n * row)?;
+            self.b.attention_selected(&qd, &kd, &vd, &sd, sel_len, &mut od, AttnShape { tokens: n, pos0: s.pos0 + from, ..s })?;
+            fetch(self.b, &od, n * row)
+        };
+        let all = run(0, s.tokens)?;
+        let name = format!("attention_selected {} t={} h={}/{} d={d} pos0={} sel={sel_len}", s.kv, s.tokens, s.heads, s.kv_heads, s.pos0);
+        self.record(name.clone(), Some(Op::AttentionSparse), &all, &want, 2e-4);
+        let mut moved = 0usize;
+        for (from, n) in [(0, s.tokens / 2), (s.tokens / 2, s.tokens - s.tokens / 2), (3, 50), (s.tokens - 1, 1)] {
+            moved += run(from, n)?.iter().zip(&all[from * row..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        }
+        self.record(format!("{name}: the same bits in any pass"), Some(Op::AttentionSparse), &[moved as f32], &[0.0], 0.0);
+        Ok(())
+    }
+
+    /// Rows of a product keep their bits whatever number of rows they run among (from the 17 wide kernels start at).
+    fn linear_any_width(&mut self, fmt: WeightFormat, n: usize, k: usize, rows: usize) -> Result<()> {
+        const ALL: usize = 2200;
+        let w = self.b.upload_bytes(&random_weight(&mut self.rng, fmt, n, k))?;
+        let view = WeightView::full(&w, fmt, n, k).rows(n - rows, rows).with_act(ActPolicy::AllowA8);
+        let x = self.rng.vec(ALL * k, 1.0);
+        let run = |from: usize, m: usize| -> Result<Vec<f32>> {
+            let xd = self.b.upload(&x[from * k..(from + m) * k])?;
+            let mut yd = self.b.alloc(m * rows)?;
+            self.b.linear(&xd, &view, &mut yd, m)?;
+            fetch(self.b, &yd, m * rows)
+        };
+        let all = run(0, ALL)?;
+        let mut moved = 0usize;
+        for (from, m) in [(0, 1024), (1024, 1024), (5, 600), (900, 130), (77, 64), (2183, 17)] {
+            let part = run(from, m)?;
+            moved += part.iter().zip(&all[from * rows..]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        }
+        let name = format!("linear {} [{n},{k}] rows {rows}: the same bits at any width", fmt.name());
+        self.record(name, Some(Op::Linear), &[moved as f32], &[0.0], 0.0);
+        Ok(())
+    }
+
     /// NVFP4 matrices with different tensor divisors one after another, each freed before the next
     /// is allocated (which a pooling allocator then puts at the same address): a kernel must not
     /// remember a divisor by address longer than its matrix lives.
@@ -5139,7 +5208,7 @@ fn round_fp8_groups(codes: &mut [u8]) {
 }
 
 /// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
-pub const SHARED_OPS_BITS: u64 = 0x6eb7e21e454efeb9;
+pub const SHARED_OPS_BITS: u64 = 0xc56301f9f7846ff3;
 
 /// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
 /// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
@@ -5192,6 +5261,24 @@ pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
             bits,
         });
         s.results.extend(staged);
+        // A prompt may run in passes of any width, beside any other rows. Not in the bits above either.
+        for (fmt, n, k, rows) in [
+            (WeightFormat::Fp8RowBf16, 2048, 2048, 2048),
+            (WeightFormat::Fp8RowBf16, 512, 2048, 500),
+            (WeightFormat::Fp8RowBf16, 300, 8192, 201),
+            (nv, 512, 2048, 512),
+            (nv, 2048, 2560, 2048),
+        ] {
+            s.linear_any_width(fmt, n, k, rows)?;
+        }
+        for (tokens, heads, kv_heads, head_dim, pos0, kv) in [
+            (300, 16, 2, 256, 700, KvFormat::Nvfp4),
+            (200, 16, 2, 256, 6050, KvFormat::Nvfp4), // across the last row the shared kernel takes
+            (130, 16, 4, 256, 0, KvFormat::F32),
+            (77, 6, 2, 128, 340, KvFormat::Fp8),
+        ] {
+            s.attention_selected(AttnShape { tokens, heads, kv_heads, head_dim, pos0, kv }, 512)?;
+        }
         Ok(s.results)
     })
 }

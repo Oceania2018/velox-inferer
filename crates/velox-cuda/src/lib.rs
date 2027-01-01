@@ -3211,6 +3211,10 @@ impl Backend for CudaBackend {
         run()
     }
 
+    fn runs_shared_kernels(&self) -> bool {
+        SHARED_KERNELS.get()
+    }
+
     fn release_unused_memory(&self) -> Result<()> {
         // SAFETY: no arguments; waits for this thread's work and trims the pool.
         status(unsafe { ffi::velox_cuda_pool_release() }, "pool release")
@@ -4708,6 +4712,41 @@ impl Backend for CudaBackend {
             self.kernels()
                 .attention_sparse(q, k, v, sel, sel_len, out, shape)
         })
+    }
+
+    fn attention_selected(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        sel: &CudaBuffer,
+        sel_len: usize,
+        out: &mut CudaBuffer,
+        shape: AttnShape,
+    ) -> Result<()> {
+        if !SHARED_KERNELS.get() {
+            return self.attention_sparse(q, k, v, sel, sel_len, out, shape);
+        }
+        check::attention_sparse(q.len, k.len, v.len, sel.len, sel_len, out.len, &shape)?;
+        let far = |q: &CudaBuffer, sel: &CudaBuffer, out: &mut CudaBuffer, s: AttnShape| {
+            self.timed("attention_selected far", || portable::attention_sparse_in(q, k, v, sel, sel_len, out, s, false))
+        };
+        let fast = shared::selected_rows(&shape);
+        if fast == 0 {
+            return far(q, sel, out, shape);
+        }
+        let near = AttnShape { tokens: fast, ..shape };
+        self.timed("attention_selected", || shared::attention_selected(q, k, v, sel, sel_len, out, near))?;
+        if fast == shape.tokens {
+            return Ok(());
+        }
+        let (row, left) = (shape.heads * shape.head_dim, shape.tokens - fast);
+        // SAFETY: dropped before the buffers they look into, which nothing else uses meanwhile.
+        let rest = unsafe { (self.alias(q, fast * row, left * row), self.alias(out, fast * row, left * row), self.alias(sel, fast * sel_len, left * sel_len)) };
+        let (Some(q), Some(mut out), Some(sel)) = rest else {
+            return Err(Error::Shape("attention_selected: rows past their buffers".into()));
+        };
+        far(&q, &sel, &mut out, AttnShape { tokens: left, pos0: shape.pos0 + fast, ..shape })
     }
 
     type Buffer = CudaBuffer;

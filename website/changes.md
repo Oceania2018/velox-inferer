@@ -34,8 +34,25 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 
 Not released yet.
 
+**Changed**
+- `--prefill-chunk` is now 4096 by default for mixture-of-experts models on every card. Before,
+  cards under 32 GB used 2048. If you pass the option yourself, nothing changes.
+- System One reads long texts faster. One question on a 4K-token text takes 534 instead of 888 ms on an RTX 4090, and
+  341 instead of 442 ms on an RTX 5090. Texts of 1K tokens and less take about as long as before.
+
 **Fixed**
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
+- When a client disconnects, its chat request stops and frees the lane. Before, the server wrote the whole answer
+  for nobody, which could hold a lane for many minutes. `velox_requests_cancelled_total` counts these requests.
+
+**Before you update**
+- System One probabilities change once, so check any thresholds you use. In our test of 1,037 yes/no answers, 5% turned;
+  the share of right ones stayed the same within the margin of error.
+- Update all your servers together: with this change they agree with each other, but not with servers without it.
+  Builds made from a branch before the change also call themselves 0.3.8. Compare the commit in `/version`, and build
+  again if it is older.
+- Keep `--prefill-chunk` at 4096 or more. With less, System One answers to longer texts can differ from your other servers;
+  the server says so when it starts.
 
 [All changes since 0.3.7](https://github.com/Oceania2018/velox-inferer/compare/a1d4994...main)
 
