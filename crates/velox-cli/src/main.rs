@@ -562,7 +562,7 @@ fn selftest(a: &Args) -> Result<ExitCode> {
         Selected::Cpu(b) if shared => velox_conformance::run_shared_ops(b)?,
         Selected::Cpu(b) if image => velox_conformance::run_image_ops(b)?,
         Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
-        Selected::Cpu(b) => velox_conformance::run(b)?,
+        Selected::Cpu(b) => velox_conformance::run(b, true)?,
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) if shared => velox_conformance::run_shared_ops(b)?,
         #[cfg(feature = "cuda")]
@@ -570,7 +570,7 @@ fn selftest(a: &Args) -> Result<ExitCode> {
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
         #[cfg(feature = "cuda")]
-        Selected::Cuda(b) => velox_conformance::run(b)?,
+        Selected::Cuda(b) => velox_conformance::run(b, velox_variant::INFO.id != "generic")?,
     };
     let mut failed = 0;
     for r in &results {
