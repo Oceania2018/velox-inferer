@@ -114,6 +114,7 @@ mod ffi {
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
         pub fn velox_cuda_scratch_hand_over(token: *mut i32) -> i32;
         pub fn velox_cuda_scratch_take_over(token: i32);
+        pub fn velox_cuda_scratch_growth(from_driver: *mut u64) -> u64;
         pub fn velox_cuda_pool_ahead(bytes: usize) -> i32;
         pub fn velox_cuda_ring_ahead() -> i32;
     }
@@ -4774,6 +4775,13 @@ impl Backend for CudaBackend {
     fn take_over_scratch(&self, token: i32) {
         // SAFETY: plain value argument; an unknown token does nothing.
         unsafe { ffi::velox_cuda_scratch_take_over(token) }
+    }
+
+    fn scratch_growth(&self) -> (u64, u64) {
+        let mut from_driver = 0;
+        // SAFETY: reads two counters of the calling thread; `from_driver` outlives the call.
+        let grown = unsafe { ffi::velox_cuda_scratch_growth(&mut from_driver) };
+        (grown, from_driver)
     }
 
     fn reserve_buffers(&self, bytes: usize) {

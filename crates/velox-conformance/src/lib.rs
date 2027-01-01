@@ -5196,6 +5196,46 @@ pub fn run_shared_ops<B: Backend>(b: &B) -> Result<Vec<CaseResult>> {
     })
 }
 
+/// A thread that takes over another's kernel scratch ([`Backend::hand_over_scratch`]) grows none for the same
+/// work: the engine warms up on one thread and serves on another, and growing can take seconds once the
+/// device is nearly full. A third thread that takes nothing shows that the work needs scratch at all.
+pub fn run_scratch_hand_over<B: Backend + Sync>(b: &B) -> Result<Vec<CaseResult>> {
+    // How often the thread's scratch grew for the work, and the token when it gives its scratch up.
+    let work = |take: Option<i32>, give: bool| -> Result<(u64, Option<i32>)> {
+        std::thread::scope(|threads| {
+            let worker = threads.spawn(|| {
+                b.bind_thread()?;
+                if let Some(token) = take {
+                    b.take_over_scratch(token);
+                }
+                b.on_shared_kernels(|| {
+                    let mut s = Suite { b, rng: Rng::new(38), results: Vec::new(), fp8_as_int8: true };
+                    let (nv, a8) = (WeightFormat::Nvfp4, ActPolicy::AllowA8);
+                    s.linear_act(WeightFormat::Fp8RowBf16, 2048, 2048, 0, 2048, 512, a8)?;
+                    s.moe_experts(nv, nv, 24, 512, 2048, 300, 8, a8, a8)
+                })?;
+                let (grown, _) = b.scratch_growth();
+                Ok((grown, if give { b.hand_over_scratch()? } else { None }))
+            });
+            worker.join().map_err(|_| velox_core::Error::Backend("scratch case: a thread panicked".into()))?
+        })
+    };
+    let (first, token) = work(None, true)?;
+    if token.is_none() {
+        return Ok(Vec::new());
+    }
+    let (taken, _) = work(token, false)?;
+    let (without, _) = work(None, false)?;
+    let ok = first > 0 && without > 0 && taken == 0;
+    Ok(vec![CaseResult {
+        name: format!("scratch handed to another thread: it grows {taken} times ({without} without)"),
+        op: None,
+        max_err: if ok { 0.0 } else { f64::INFINITY },
+        tol: 0.0,
+        bits: 0,
+    }])
+}
+
 /// Only the Qwen4-35B-A3B op cases (`velox selftest --suite qwen4-ops`): QSA caches as strided
 /// bf16 rows, PLE, and their graph replay. Small enough for a nearly full GPU.
 /// Image preprocessing alone (`velox selftest --suite image`): little device memory, a second.

@@ -558,7 +558,8 @@ fn selftest(a: &Args) -> Result<ExitCode> {
             )))
         }
     };
-    let results = match &sel {
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut results = match &sel {
         Selected::Cpu(b) if shared => velox_conformance::run_shared_ops(b)?,
         Selected::Cpu(b) if image => velox_conformance::run_image_ops(b)?,
         Selected::Cpu(b) if qwen4_ops => velox_conformance::run_qwen4_ops(b)?,
@@ -572,6 +573,12 @@ fn selftest(a: &Args) -> Result<ExitCode> {
         #[cfg(feature = "cuda")]
         Selected::Cuda(b) => velox_conformance::run(b, velox_variant::INFO.id != "generic")?,
     };
+    #[cfg(feature = "cuda")]
+    if let Selected::Cuda(b) = &sel {
+        if !qwen4_ops && !image {
+            results.extend(velox_conformance::run_scratch_hand_over(b)?);
+        }
+    }
     let mut failed = 0;
     for r in &results {
         let mark = if r.passed() { "ok  " } else { "FAIL" };

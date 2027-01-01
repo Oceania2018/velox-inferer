@@ -554,8 +554,10 @@ impl<B: Backend> Qwen35Text<B> {
         let (hd, wide) = (c.hidden, c.wide());
         let mut cuts: Vec<usize> = snaps
             .iter()
-            .filter(|cp| cp.pos > pos0 && cp.pos <= pos0 + t)
-            .map(|cp| cp.pos - pos0)
+            .map(|cp| cp.pos)
+            .chain(s.cuts.iter().copied())
+            .filter(|&p| p > pos0 && p <= pos0 + t)
+            .map(|p| p - pos0)
             .chain(std::iter::once(t))
             .collect();
         cuts.sort_unstable();
@@ -2638,6 +2640,7 @@ impl<B: Backend> Qwen35Text<B> {
             pos: 0,
             capacity,
             rope_delta: 0,
+            cuts: Vec::new(),
             kv_format,
             // The attention layer's K/V, then its index cache ([`q4_index`], `n_attn` = 1: the
             // pair's second cache would be a second attention layer's and stays unused).
