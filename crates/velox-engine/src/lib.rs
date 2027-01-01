@@ -2749,6 +2749,9 @@ impl<B: Backend> Core<B> {
                 }
                 _ => model.advance(b, &mut lane.session, ws, &ids, None, &[])?,
             }
+            // The read-ahead buffer at its largest: grown by a request, its allocation waits for the
+            // Windows driver under WSL (up to 33 s).
+            model.embed_hint(b, &vec![0u32; ws.max_tokens()])?;
             model.candidates(b, ws, CANDIDATES, limit)?;
             // The widest scoring pass (System One rank questions).
             let window = [0u32; SCORE_WINDOW];
