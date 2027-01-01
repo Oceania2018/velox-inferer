@@ -40,6 +40,10 @@ Not released yet.
 - Tool calls: an integer the model writes as `[8]` arrives as `8` when your schema asks for an
   integer, and a call that misses only its closing tag is no longer returned as text.
 
+**Changed**
+- System One is faster again: 108 instead of 124 ms for one question with 1,000 prompt tokens. Answers do
+  not change.
+
 [All changes since 0.3.6](https://github.com/Oceania2018/velox-inferer/compare/v0.3.6...main)
 
 ## 0.3.6
