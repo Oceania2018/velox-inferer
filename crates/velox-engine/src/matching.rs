@@ -46,10 +46,11 @@ impl<B: Backend> Matcher<B> {
     }
 
     pub(crate) fn run(&self, b: &B, c: MatchCall, shared: &[B::Chunk], room: bool) {
+        let _running = velox_serve::residency::running(&self.id);
         let mut m = self.model.lock().expect("matcher lock");
         *self.last_use.lock().expect("matcher lock") = Instant::now();
         if m.is_parked() && room {
-            back(&self.id, Instant::now(), m.unpark(b));
+            back(&self.id, crate::moving(), m.unpark(b));
         }
         let ready = m.reserve(b, shared);
         match c {
