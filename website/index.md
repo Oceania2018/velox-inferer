@@ -52,3 +52,20 @@ Qwen4-35B-A3B on one RTX 5090 32 GB:
 | Agent step with a screenshot, 92% of the prompt reused | 206 ms |
 
 How these were measured, and other cards: [Performance](/reference/performance).
+
+## Accuracy at a glance
+
+The same model and card, on public tests:
+
+| Test | What it measures | velox | Unquantized model |
+|---|---|---:|---:|
+| GPQA Diamond | Graduate-level science questions | 86.4% | 86.5% |
+| MMMU-Pro, 200 questions | Questions about images | 75.5% | 73.7% |
+| IFBench, strict | Following precise instructions | 46.3% | 51.9%* |
+| LiveCodeBench v6, newest 175 | Writing code for contest problems | 66.3% | – |
+| ScreenSpot-v2 | Computer use: clicking the right spot | 95.8% | – |
+| ScreenSpot-Pro | Computer use: small targets in professional apps | 50.0% | – |
+
+The unquantized scores are [NVIDIA's](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local). Differences of a few
+points are within the margin of error. \* NVIDIA does not say whether its IFBench score is strict or loose; the
+loose velox score is 56.3%. Margins, settings and limits: [Accuracy](/reference/accuracy).
