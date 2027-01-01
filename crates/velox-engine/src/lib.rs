@@ -549,6 +549,11 @@ const MIN_REUSE: usize = 64;
 /// lane (prefilling it again costs about as much as the copies).
 const MIN_CAPTURE: usize = 1024;
 
+/// A chat resumes from saved state only where that covers at least this many tokens. Resuming feeds fewer
+/// rows at once, which rounds differently, so a short chat asked again would get another answer; feeding
+/// this many tokens again takes a few milliseconds.
+const MIN_RESUME: usize = 512;
+
 /// Tokens a context-store entry must cover beyond the lane's own best restore point to be used
 /// instead (its state and KV come over PCIe).
 const STORE_GAIN: usize = 128;
@@ -4021,7 +4026,8 @@ impl<B: Backend> Core<B> {
                 lane.session.restore(&self.b, &lane.zero)?;
                 (0, None)
             } else {
-                self.reuse(lane, store, share, &p.keys, whole)?
+                let least = if scoring { 0 } else { MIN_RESUME };
+                self.reuse(lane, store, share, &p.keys, whole, least)?
             };
             lane.full_upto = match depth {
                 Some(_) => lane.full_upto.min(start),
@@ -5720,8 +5726,8 @@ impl<B: Backend> Core<B> {
     }
 
     /// Restores the best reusable state for `keys`: the lane's own state or checkpoints, or a
-    /// context-store entry when that covers more. Returns how many tokens are already in the
-    /// state and the store entry restored, if any.
+    /// context-store entry when that covers more; nothing that covers fewer than `least` tokens.
+    /// Returns how many tokens are already in the state and the store entry restored, if any.
     fn reuse(
         &self,
         lane: &mut Lane<B>,
@@ -5729,6 +5735,7 @@ impl<B: Backend> Core<B> {
         share: &KvShare<B>,
         keys: &[u32],
         whole: bool,
+        least: usize,
     ) -> Result<(usize, Option<u64>), CoreError> {
         // At least the last prompt token must be fed to produce logits, unless `whole`: scoring
         // windows follow the prompt (the first starts with its held-back last token), so all of
@@ -5736,11 +5743,11 @@ impl<B: Backend> Core<B> {
         let limit = keys.len() - usize::from(!whole);
         let shared = common_prefix(&lane.keys, keys);
         let target = shared.min(limit);
-        let live = lane.session.pos == lane.keys.len() && lane.keys.len() <= target;
+        let live = lane.session.pos == lane.keys.len() && (least..=target).contains(&lane.keys.len());
         let best = lane
             .checkpoints
             .iter()
-            .filter(|c| c.pos <= target)
+            .filter(|c| (least..=target).contains(&c.pos))
             .max_by_key(|c| c.pos);
         let own = if live {
             lane.keys.len()
@@ -5748,7 +5755,7 @@ impl<B: Backend> Core<B> {
             best.map_or(0, |c| c.pos)
         };
         let reach = limit.min(lane.session.capacity);
-        let stored = store.best_pos(keys, reach);
+        let stored = Some(store.best_pos(keys, reach)).filter(|&pos| pos >= least).unwrap_or(0);
         let resident = own.max(stored);
         // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
         // rest goes back to the pool, before anything resumes or restores there. A prompt that
@@ -5771,7 +5778,7 @@ impl<B: Backend> Core<B> {
             }
         }
         if let Some(e) = store.best(keys, reach) {
-            if e.pos() >= own + STORE_GAIN {
+            if e.pos() >= least.max(own + STORE_GAIN) {
                 lane.session.restore(&self.b, &e.state)?;
                 // Paged caches: chunks of this prefix other lanes hold are mapped instead of
                 // copied (load_kv skips them).
