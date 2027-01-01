@@ -73,34 +73,18 @@ __device__ __forceinline__ float post_scale(const Mat& w, long long r) {
     return 1.0f / *reinterpret_cast<const float*>(w.base + align256(w.n * w.k / 2) + w.n * w.k / 16);
 }
 
-// The raw codes of 16 values, fetched one step ahead of their use.
-struct Raw {
-    uint4 w;
-    uint32_t scale;
-};
-template <int F>
-__device__ __forceinline__ Raw fetch(const Mat& w, long long r, long long col) {
-    const long long row = w.row_begin + r;
-    Raw v = {};
-    if (F == kFp8) {
-        v.w = *reinterpret_cast<const uint4*>(w.base + row * w.k + col);
-    } else {
-        const uint32_t* p = reinterpret_cast<const uint32_t*>(w.base + (row * w.k + col) / 2);
-        v.w.x = p[0], v.w.y = p[1];
-        v.scale = w.base[align256(w.n * w.k / 2) + nv_scale_offset(row, col / 16, w.k)];
-    }
-    return v;
+// Copies N (4 or 16) bytes of device memory to shared memory without holding registers, done once the thread
+// has waited for the group it commits next. cp.async must not read mapped system RAM.
+template <int N>
+__device__ __forceinline__ void copy_async(void* dst, const void* src) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    if (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+    else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
 }
 
-// 16 values as bytes q[j] (values 4 j .. 4 j + 3) and their scale.
-template <int F>
-__device__ __forceinline__ float to_int8(const Raw& v, uint32_t (&q)[4]) {
-    if (F != kFp8) {
-        q[0] = nv_bytes(v.w.x), q[1] = nv_bytes(v.w.x >> 16);
-        q[2] = nv_bytes(v.w.y), q[3] = nv_bytes(v.w.y >> 16);
-        return 0.5f * e4m3(v.scale);
-    }
-    const uint32_t u[4] = {v.w.x, v.w.y, v.w.z, v.w.w};
+// 16 FP8 values as bytes q[j] (values 4 j .. 4 j + 3) and their scale.
+__device__ __forceinline__ float fp8_to_int8(const uint4& v, uint32_t (&q)[4]) {
+    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
     uint32_t top = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -174,98 +158,220 @@ struct Token {
     const float* sx;
 };
 
-// acc[a][n][t] += ... for MATS matrices over columns [k0, k1) (multiples of 256), a block of 4 P threads
-// taking kN output rows n0 .. (those below `rows`) and P tokens (P = 16 or 64; token(i).xq null: none).
-// Warp w owns rows 32 (w % 2) .. + 32 and tokens 16 (w / 2) .. + 16; thread i of it ends with the results of
-// rows 16 R + i / 4 + 8 h and tokens 8 T + 2 (i % 4) + c of its share in acc[a][R][T][2 h + c].
-template <int F, int MATS, int P, class TokenOf>
-__device__ __forceinline__ void product(const Mat (&w)[MATS], int n0, long long rows, long long k0, long long k1,
-                                        TokenOf token, float (&acc)[MATS][2][2][4]) {
-    __shared__ uint4 Ws[MATS][kN][4];    // [row][quad position]: the step's four groups
-    __shared__ float4 Ss[MATS][kN];      // [row]: their scales
-    __shared__ uint4 Xs[P][4];
+// Both products below: acc[..][n][t] += ... over columns [k0, k1) (multiples of 256), a block of 4 P threads taking kN
+// output rows n0 .. (those below `rows`) and P tokens (token(i).xq null: none). Warp w owns rows 32 (w % 2) .. + 32
+// and tokens 16 (w / 2) .. + 16; thread i of it ends with the results of rows 16 R + i / 4 + 8 h and tokens
+// 8 T + 2 (i % 4) + c of its share in acc[..][R][T][2 h + c].
+//
+// Weights go from device memory straight to shared memory, ahead of their use: a block holds many registers, so few
+// blocks fit an SM, and they must not wait for memory.
+
+// The scale of a token's 256 values from column k on; 0 without the token.
+__device__ __forceinline__ float token_scale(const Token& x, long long k) { return x.xq != nullptr ? x.sx[k / 256] : 0.0f; }
+
+// part += scale * (integer product of 16 rows, 8 tokens, 16 columns).
+__device__ __forceinline__ void add_group(float (&part)[4], uint32_t lo, uint32_t hi, uint32_t x, float slo, float shi) {
+    int c[4] = {kBias, kBias, kBias, kBias};
+    mma_s8(c, lo, hi, x);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) part[i] = fmaf(__int_as_float(c[i]) - kBiasF, i < 2 ? slo : shi, part[i]);
+}
+
+__device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;\n" ::); }
+// Waits for all of this thread's copies but the last N groups.
+template <int N>
+__device__ __forceinline__ void wait_copies() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+// One FP8 matrix, 64 tokens.
+template <class TokenOf>
+__device__ __forceinline__ void product_fp8(const Mat& w, int n0, long long rows, long long k0, long long k1, TokenOf token,
+                                            float (&acc)[2][2][4]) {
+    constexpr int kAhead = 4;
+    __shared__ uint4 Wr[kAhead][kN][4];  // [row][group]: a step's raw codes
+    __shared__ uint4 Xs[kAhead][64][4];
+    __shared__ uint4 Ws[kN][4];          // [row][quad position]: the step's four groups as int8
+    __shared__ float4 Ss[kN];            // [row]: their scales
     const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP, quad = lane / 4, pos = lane % 4;
     const int r0 = warp % 2 * 32, t0 = warp / 2 * 16;
-    constexpr int kPieces = P == 64 ? 1 : 4;  // 64 rows x 4 groups over 4 P threads
+    const int row = t / 4, g = t % 4;  // the group this thread copies and converts; likewise its token's
+    const bool here = n0 + row < rows;
     const Token mine = token(t / 4);
     Token col[2][2];  // the tokens of this thread's results
 #pragma unroll
     for (int T = 0; T < 2; ++T)
 #pragma unroll
         for (int c = 0; c < 2; ++c) col[T][c] = token(t0 + 8 * T + 2 * pos + c);
-    Raw next[MATS][kPieces];
-    uint4 xnext = {};
-    auto load = [&](long long k) {
-#pragma unroll
-        for (int a = 0; a < MATS; ++a)
-#pragma unroll
-            for (int p = 0; p < kPieces; ++p) {
-                const int piece = t + p * 4 * P, r = piece / 4;
-                next[a][p] = n0 + r < rows ? fetch<F>(w[a], n0 + r, k + piece % 4 * 16) : Raw{};
-            }
-        xnext = mine.xq != nullptr ? mine.xq[k / 16 + t % 4] : make_uint4(0u, 0u, 0u, 0u);
+    const int steps = static_cast<int>((k1 - k0) / kK);
+    auto load = [&](int step) {
+        const long long k = k0 + static_cast<long long>(step) * kK;
+        if (step < steps) {
+            if (here) copy_async<16>(&Wr[step % kAhead][row][g], w.base + (w.row_begin + n0 + row) * w.k + k + 16 * g);
+            if (mine.xq != nullptr) copy_async<16>(&Xs[step % kAhead][row][g], mine.xq + k / 16 + g);
+            else Xs[step % kAhead][row][g] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        commit_copies();
     };
-    load(k0);
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i) load(i);
+    float part[2][2][4] = {};
+    for (int step = 0; step < steps; ++step) {
+        const int at = step % kAhead;
+        const long long k = k0 + static_cast<long long>(step) * kK;
+        wait_copies<kAhead - 1>();
+        uint32_t q[4] = {};
+        float s = 0.0f;
+        if (here) s = fp8_to_int8(Wr[at][row][g], q);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) reinterpret_cast<uint32_t*>(&Ws[row][j])[g] = q[j];
+        reinterpret_cast<float*>(&Ss[row])[g] = s;
+        __syncthreads();
+        uint32_t b[2][4];
+#pragma unroll
+        for (int T = 0; T < 2; ++T) {
+            const uint4 v = Xs[at][t0 + 8 * T + quad][pos];
+            b[T][0] = v.x, b[T][1] = v.y, b[T][2] = v.z, b[T][3] = v.w;
+        }
+#pragma unroll
+        for (int R = 0; R < 2; ++R) {
+            const int r = r0 + 16 * R + quad;
+            const uint4 lo = Ws[r][pos], hi = Ws[r + 8][pos];
+            const float4 sl = Ss[r], sh = Ss[r + 8];
+            const uint32_t a0[4] = {lo.x, lo.y, lo.z, lo.w}, a1[4] = {hi.x, hi.y, hi.z, hi.w};
+            const float s0[4] = {sl.x, sl.y, sl.z, sl.w}, s1[4] = {sh.x, sh.y, sh.z, sh.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int T = 0; T < 2; ++T) add_group(part[R][T], a0[i], a1[i], b[T][i], s0[i], s1[i]);
+        }
+        if ((k + kK) % 256 == 0) {
+#pragma unroll
+            for (int T = 0; T < 2; ++T)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float x = token_scale(col[T][i % 2], k);
+#pragma unroll
+                    for (int R = 0; R < 2; ++R) acc[R][T][i] = fmaf(part[R][T][i], x, acc[R][T][i]), part[R][T][i] = 0.0f;
+                }
+        }
+        __syncthreads();
+        load(step + kAhead);
+    }
+}
+
+// MATS NVFP4 matrices; P = 16, 32 or 64. Tokens are packed from 0. Weights are copied 128 columns at a time: a
+// step's 32 bytes of a row per read would leave most of the memory bandwidth unused. `async` false for weights in
+// system RAM, which cp.async reads slowly.
+template <int MATS, int P, class TokenOf>
+__device__ __forceinline__ void product_nvfp4(const Mat (&w)[MATS], int n0, long long rows, long long k0, long long k1,
+                                              TokenOf token, float (&acc)[MATS][2][2][4], bool async) {
+    constexpr int kCols = 128, kRing = 2, kSteps = kCols / kK, kChunks = kCols / 32;  // 16-byte pieces of a row
+    __shared__ uint4 Ws[MATS][kN][4];    // [row][quad position]: the step's four groups as int8
+    __shared__ float4 Ss[MATS][kN];      // [row]: their scales
+    __shared__ uint4 Wr[kRing][MATS][kN][kChunks];
+    __shared__ uint32_t Sr[kRing][MATS][kN][kSteps];  // [row][step]: its four scale bytes
+    __shared__ uint4 Xs[P][4];
+    const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP, quad = lane / 4, pos = lane % 4;
+    const int r0 = warp % 2 * 32, t0 = warp / 2 * 16;
+    const Token mine = token(t / 4);
+    Token col[2][2];  // the tokens of this thread's results
+#pragma unroll
+    for (int T = 0; T < 2; ++T)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) col[T][c] = token(t0 + 8 * T + 2 * pos + c);
+    const bool live[2] = {token(t0).xq != nullptr, token(t0 + 8).xq != nullptr};  // whether tile T has tokens
+    auto load = [&](int run) {
+        const int at = run % kRing;
+        const long long k = k0 + static_cast<long long>(run) * kCols;
+        if (k < k1) {
+#pragma unroll
+            for (int a = 0; a < MATS; ++a) {
+                const uint8_t* codes = w[a].base + ((w[a].row_begin + n0) * w[a].k + k) / 2;
+                const uint8_t* scales = w[a].base + align256(w[a].n * w[a].k / 2);
+#pragma unroll 1
+                for (int i = t; i < kN * kChunks; i += 4 * P) {
+                    const int r = i / kChunks, c = i % kChunks;
+                    if (n0 + r >= rows) break;
+                    const uint8_t* src = codes + r * w[a].k / 2 + 16 * c;
+                    if (async) copy_async<16>(&Wr[at][a][r][c], src);
+                    else Wr[at][a][r][c] = *reinterpret_cast<const uint4*>(src);
+                }
+#pragma unroll 1
+                for (int i = t; i < kN * kSteps; i += 4 * P) {
+                    const int r = i / kSteps, c = i % kSteps;
+                    if (n0 + r >= rows) break;
+                    const uint8_t* src = scales + nv_scale_offset(w[a].row_begin + n0 + r, k / 16 + 4 * c, w[a].k);
+                    if (async) copy_async<4>(&Sr[at][a][r][c], src);
+                    else Sr[at][a][r][c] = *reinterpret_cast<const uint32_t*>(src);
+                }
+            }
+        }
+        commit_copies();
+    };
+    uint4 xnext = {};
+    auto load_x = [&](long long k) { xnext = mine.xq != nullptr ? mine.xq[k / 16 + t % 4] : make_uint4(0u, 0u, 0u, 0u); };
+#pragma unroll
+    for (int i = 0; i < kRing; ++i) load(i);
+    load_x(k0);
     float part[MATS][2][2][4] = {};
+#pragma unroll 1
     for (long long k = k0; k < k1; k += kK) {
+        const int step = static_cast<int>((k - k0) / kK), run = step / kSteps, at = run % kRing, in = step % kSteps;
+        if (in == 0) {
+            wait_copies<kRing - 1>();
+            __syncthreads();
+        }
 #pragma unroll
         for (int a = 0; a < MATS; ++a)
 #pragma unroll
-            for (int p = 0; p < kPieces; ++p) {
+            for (int p = 0; p < 64 / P; ++p) {  // 64 rows x 4 groups over 4 P threads
                 const int piece = t + p * 4 * P, r = piece / 4, g = piece % 4;
-                uint32_t q[4];
-                const float s = to_int8<F>(next[a][p], q);
+                uint32_t q[4] = {};
+                float s = 0.0f;
+                if (n0 + r < rows) {
+                    const uint2 u = reinterpret_cast<const uint2*>(Wr[at][a][r])[4 * in + g];
+                    q[0] = nv_bytes(u.x), q[1] = nv_bytes(u.x >> 16), q[2] = nv_bytes(u.y), q[3] = nv_bytes(u.y >> 16);
+                    s = 0.5f * e4m3((Sr[at][a][r][in] >> (8 * g)) & 0xffu);
+                }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) reinterpret_cast<uint32_t*>(&Ws[a][r][j])[g] = q[j];
                 reinterpret_cast<float*>(&Ss[a][r])[g] = s;
             }
         Xs[t / 4][t % 4] = xnext;
         __syncthreads();
-        if (k + kK < k1) load(k + kK);
-        uint32_t b[2][4];
+        if (k + kK < k1) load_x(k + kK);
 #pragma unroll
         for (int T = 0; T < 2; ++T) {
+            if (!live[T]) continue;
             const uint4 v = Xs[t0 + 8 * T + quad][pos];
-            b[T][0] = v.x, b[T][1] = v.y, b[T][2] = v.z, b[T][3] = v.w;
+            const uint32_t b[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int a = 0; a < MATS; ++a)
+#pragma unroll
+                for (int R = 0; R < 2; ++R) {
+                    const int r = r0 + 16 * R + quad;
+                    const uint4 lo = Ws[a][r][pos], hi = Ws[a][r + 8][pos];
+                    const float4 sl = Ss[a][r], sh = Ss[a][r + 8];
+                    const uint32_t a0[4] = {lo.x, lo.y, lo.z, lo.w}, a1[4] = {hi.x, hi.y, hi.z, hi.w};
+                    const float s0[4] = {sl.x, sl.y, sl.z, sl.w}, s1[4] = {sh.x, sh.y, sh.z, sh.w};
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) add_group(part[a][R][T], a0[g], a1[g], b[g], s0[g], s1[g]);
+                }
         }
-#pragma unroll
-        for (int a = 0; a < MATS; ++a)
-#pragma unroll
-            for (int R = 0; R < 2; ++R) {
-                const int r = r0 + 16 * R + quad;
-                const uint4 lo = Ws[a][r][pos], hi = Ws[a][r + 8][pos];
-                const float4 sl = Ss[a][r], sh = Ss[a][r + 8];
-                const uint32_t a0[4] = {lo.x, lo.y, lo.z, lo.w}, a1[4] = {hi.x, hi.y, hi.z, hi.w};
-                const float s0[4] = {sl.x, sl.y, sl.z, sl.w}, s1[4] = {sh.x, sh.y, sh.z, sh.w};
-#pragma unroll
-                for (int g = 0; g < 4; ++g)
-#pragma unroll
-                    for (int T = 0; T < 2; ++T) {
-                        int c[4] = {kBias, kBias, kBias, kBias};
-                        mma_s8(c, a0[g], a1[g], b[T][g]);
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            part[a][R][T][i] = fmaf(__int_as_float(c[i]) - kBiasF, i < 2 ? s0[g] : s1[g], part[a][R][T][i]);
-                    }
-            }
         if ((k + kK) % 256 == 0) {
 #pragma unroll
             for (int T = 0; T < 2; ++T)
 #pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const float s = col[T][c].xq != nullptr ? col[T][c].sx[k / 256] : 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    const float x = token_scale(col[T][i % 2], k);
 #pragma unroll
                     for (int a = 0; a < MATS; ++a)
 #pragma unroll
                         for (int R = 0; R < 2; ++R)
-#pragma unroll
-                            for (int h = 0; h < 2; ++h) {
-                                acc[a][R][T][2 * h + c] = fmaf(part[a][R][T][2 * h + c], s, acc[a][R][T][2 * h + c]);
-                                part[a][R][T][2 * h + c] = 0.0f;
-                            }
+                            acc[a][R][T][i] = fmaf(part[a][R][T][i], x, acc[a][R][T][i]), part[a][R][T][i] = 0.0f;
                 }
         }
         __syncthreads();
+        if (in == kSteps - 1) load(run + kRing);
     }
 }
 
@@ -279,18 +385,21 @@ __device__ __forceinline__ int token_of(int T, int i) {
 
 // ---- linear -----------------------------------------------------------------------------------
 
+// Two blocks an SM: at most 128 registers a thread. With one, each barrier idles the SM.
 template <int F>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat w, int rows, int m, long long k_split,
               float* __restrict__ y) {
     const int n0 = blockIdx.x * kN, m0 = blockIdx.y * 64;
     const long long k0 = blockIdx.z * k_split, k1 = min(k0 + k_split, w.k);
     const Mat mats[1] = {w};
     float acc[1][2][2][4] = {};
-    product<F, 1, 64>(mats, n0, rows, k0, k1, [&](int i) {
+    auto token = [&](int i) {
         const long long r = m0 + i;
         return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * w.k / 4), sx + r * w.k / 256} : Token{nullptr, nullptr};
-    }, acc);
+    };
+    if constexpr (F == kFp8) product_fp8(w, n0, rows, k0, k1, token, acc[0]);
+    else product_nvfp4<1, 64>(mats, n0, rows, k0, k1, token, acc, true);
     y += static_cast<size_t>(blockIdx.z) * m * rows;
 #pragma unroll
     for (int R = 0; R < 2; ++R)
@@ -332,11 +441,13 @@ struct Experts {
     bool local;  // `records` is the staging buffer: device memory
 };
 
-// Pairs of a job. A wide one decodes its weights once for 64 pairs: used while more than 32 of the expert's
-// pairs are left, and always for an expert in system RAM (read over PCIe once per job).
-constexpr int kNear = 16, kFar = 64;
-__host__ __device__ __forceinline__ bool wide_job(bool here, int left) { return !here || left > 32; }
-__host__ __device__ __forceinline__ int job_room(int experts, int pairs) { return experts + pairs / kNear + 1; }
+// Pairs of a job: the smallest size that takes what is left of the expert's pairs, so that a job reads and decodes
+// the weights once for as many pairs as it can. Always the widest for an expert in system RAM (read over PCIe).
+constexpr int kNear = 16, kMid = 32, kFar = 64;
+__host__ __device__ __forceinline__ int job_pairs(bool here, int left) {
+    return !here || left > kMid ? kFar : left > kNear ? kMid : kNear;
+}
+__host__ __device__ __forceinline__ int job_room(int experts, int pairs) { return experts + pairs / kFar + 1; }
 
 __global__ void count_kernel(const float* __restrict__ ids, int pairs, int experts, int* __restrict__ counts) {
     for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < pairs; p += gridDim.x * blockDim.x) {
@@ -345,25 +456,27 @@ __global__ void count_kernel(const float* __restrict__ ids, int pairs, int exper
     }
 }
 
-// Single thread: offsets (the sums of the counts below), cursors reset, and the jobs (expert, first pair):
-// narrow ones from the front, wide ones from the back, -1 between.
+// Single thread: offsets (the sums of the counts below), cursors reset, and the jobs (expert, first pair), -1 past
+// the last.
 __global__ void plan_kernel(const int* __restrict__ counts, const float* __restrict__ map, int* __restrict__ offsets,
                             int* __restrict__ cursor, int2* __restrict__ jobs, int experts, int room, bool local) {
+    // The counts come over in parallel, then one thread walks them in shared memory.
+    extern __shared__ int2 smem[];  // [experts]: count, whether the expert has a slot
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        smem[e] = make_int2(counts[e], local || static_cast<int>(__float_as_uint(map[e])) >= 0);
+        cursor[e] = 0;
+    }
+    for (int i = threadIdx.x; i < room; i += blockDim.x) jobs[i].x = -1;
+    __syncthreads();
     if (threadIdx.x != 0) return;
-    int acc = 0, near = 0, far = room;
+    int acc = 0, n = 0;
     for (int e = 0; e < experts; ++e) {
         offsets[e] = acc;
-        cursor[e] = 0;
-        acc += counts[e];
-        const bool here = local || static_cast<int>(__float_as_uint(map[e])) >= 0;
-        for (int p0 = 0; p0 < counts[e];) {
-            const bool wide = wide_job(here, counts[e] - p0);
-            jobs[wide ? --far : near++] = make_int2(e, p0);
-            p0 += wide ? kFar : kNear;
-        }
+        const int2 c = smem[e];
+        acc += c.x;
+        for (int p0 = 0; p0 < c.x; p0 += job_pairs(c.y, c.x - p0)) jobs[n++] = make_int2(e, p0);
     }
     offsets[experts] = acc;
-    for (int i = near; i < far; ++i) jobs[i].x = -1;
 }
 
 __global__ void fill_kernel(const float* __restrict__ ids, int pairs, int experts, const int* __restrict__ offsets,
@@ -387,7 +500,7 @@ job_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Expert
     if (e < 0) return;
     const int slot = static_cast<int>(__float_as_uint(d.map[e]));
     const int left = offsets[e + 1] - offsets[e] - job.y;
-    if (wide_job(d.local || slot >= 0, left) != (P == kFar)) return;  // the other launch's
+    if (job_pairs(d.local || slot >= 0, left) != P) return;  // another launch's
     const uint8_t* rec = slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
                                    : d.records + static_cast<long long>(e) * d.record_bytes;
     Mat w[MATS];
@@ -396,11 +509,11 @@ job_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Expert
     const int* mine = list + offsets[e] + job.y;
     const int count = min(left, P), n0 = blockIdx.x % tiles * kN;
     float acc[MATS][2][2][4] = {};
-    product<kNvfp4, MATS, P>(w, n0, rows, 0, cols, [&](int i) {
+    product_nvfp4<MATS, P>(w, n0, rows, 0, cols, [&](int i) {
         if (i >= count) return Token{nullptr, nullptr};
         const long long r = MATS == 2 ? mine[i] / k : mine[i];
         return Token{reinterpret_cast<const uint4*>(xq + r * cols / 4), sx + r * cols / 256};
-    }, acc);
+    }, acc, d.local || slot >= 0);
     float post[MATS];
 #pragma unroll
     for (int a = 0; a < MATS; ++a) post[a] = post_scale<kNvfp4>(w[a], 0);
@@ -435,13 +548,14 @@ void launch_jobs(const uint32_t* xq, const float* sx, const Experts& d, const in
                  const int2* jobs, int room, int k, float* out) {
     const int blocks = ((MATS == 2 ? d.width : d.hidden) + kN - 1) / kN * room;
     job_kernel<MATS, kNear><<<blocks, 4 * kNear>>>(xq, sx, d, offsets, list, jobs, k, out);
+    job_kernel<MATS, kMid><<<blocks, 4 * kMid>>>(xq, sx, d, offsets, list, jobs, k, out);
     job_kernel<MATS, kFar><<<blocks, 4 * kFar>>>(xq, sx, d, offsets, list, jobs, k, out);
 }
 
 // ---- attention --------------------------------------------------------------------------------
 //
 // Prefill over f32 caches. A block owns kAr (token x head) rows of one KV head and walks the keys in tiles of
-// kAk: the scores as a register-blocked product (4 rows x 1 key x 128 dimensions a thread, D / 128 parts added
+// kAk: the scores as a register-blocked product (4 rows x 4 keys x 128 dimensions a thread, D / 128 parts added
 // in order), an online softmax per tile, then the values (4 rows x 8 dimensions a thread).
 constexpr int kAr = 32, kAk = 16;
 
@@ -458,7 +572,7 @@ extern __shared__ float4 attn_smem[];
 template <int D>
 __global__ void __launch_bounds__(D)
 attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                 float* __restrict__ out, int tokens, int heads, int kv_heads, int pos0, float scale) {
+                 float* __restrict__ out, int tokens, int heads, int kv_heads, int pos0, float scale, int sms) {
     constexpr int H = D / 128, D4 = D / 4, RW = 8 / H;  // parts; float4s of a row; rows of a warp
     AttnTile<D>& smem = *reinterpret_cast<AttnTile<D>*>(attn_smem);
     auto& Q = smem.Q;
@@ -469,16 +583,21 @@ attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const
     auto& C = smem.C;
     auto& L = smem.L;
     const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP;
-    const int kvh = blockIdx.x, group = heads / kv_heads, r0 = blockIdx.y * kAr, rows = tokens * group;
+    // Later rows see more keys. The longest blocks start first, and every other round of one block an SM runs
+    // backwards, so that each SM gets long and short ones. Only an order: no result depends on `sms`.
+    const int n = gridDim.x, round = blockIdx.x / sms, back = min(sms * (round + 1), n) - 1 - blockIdx.x % sms;
+    const int at_block = n - 1 - (round % 2 ? back : blockIdx.x);
+    const int kvh = at_block % kv_heads, group = heads / kv_heads, r0 = at_block / kv_heads * kAr, rows = tokens * group;
     auto at = [&](int i) { return (static_cast<size_t>((r0 + i) / group) * heads + kvh * group + (r0 + i) % group) * D; };
     for (int i = t; i < kAr * D4; i += D) {
         const int r = i / D4;
         float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (r0 + r < rows) x = reinterpret_cast<const float4*>(q + at(r))[i % D4];
-        Q[i % D4][r % 4][r / 4] = make_float4(__fmul_rn(x.x, scale), __fmul_rn(x.y, scale), __fmul_rn(x.z, scale), __fmul_rn(x.w, scale));
+        Q[i % D4][r % 4][r / 4] =
+            make_float4(__fmul_rn(x.x, scale), __fmul_rn(x.y, scale), __fmul_rn(x.z, scale), __fmul_rn(x.w, scale));
     }
     const int keys = pos0 + min(rows - 1, r0 + kAr - 1) / group + 1;  // visible to the block's last row
-    const int quad = t % 8, key = t / 8 % kAk, part = t / 128;        // of the scores
+    const int quad = t % 8, part = warp;                                // of the scores
     const int col = t / 8 * 2;                                        // of the values: float4s col, col + 1
     float m[RW], l[RW], acc[4][8] = {};
 #pragma unroll
@@ -489,21 +608,31 @@ attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const
             const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             auto row = [&](int j) { return (static_cast<size_t>(base + j) * kv_heads + kvh) * D; };
             const int kj = i % kAk, vj = i / D4;
-            K[i / kAk][kj] = base + kj < keys ? reinterpret_cast<const float4*>(k + row(kj))[i / kAk] : none;
-            V[vj][i % D4] = base + vj < keys ? reinterpret_cast<const float4*>(v + row(vj))[i % D4] : none;
+            if (base + kj < keys) copy_async<16>(&K[i / kAk][kj], k + row(kj) + 4 * (i / kAk));
+            else K[i / kAk][kj] = none;
+            if (base + vj < keys) copy_async<16>(&V[vj][i % D4], v + row(vj) + 4 * (i % D4));
+            else V[vj][i % D4] = none;
         }
+        commit_copies();
+        wait_copies<0>();
         __syncthreads();
-        float s[4] = {};
+        // Each value loaded serves four products: shared memory, not arithmetic, bounds this.
+        if (t < 32 * H) {
+            float s[4][4] = {};
 #pragma unroll 4
-        for (int c = 0; c < 32; ++c) {
-            const float4 kc = K[part * 32 + c][key];
+            for (int c = 0; c < 32; ++c) {
+                float4 qc[4], kc[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float4 qc = Q[part * 32 + c][i][quad];
-                s[i] = fmaf(qc.w, kc.w, fmaf(qc.z, kc.z, fmaf(qc.y, kc.y, fmaf(qc.x, kc.x, s[i]))));
+                for (int i = 0; i < 4; ++i) qc[i] = Q[part * 32 + c][i][quad], kc[i] = K[part * 32 + c][4 * (lane / 8) + i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        s[j][i] = fmaf(qc[i].w, kc[j].w, fmaf(qc[i].z, kc[j].z, fmaf(qc[i].y, kc[j].y, fmaf(qc[i].x, kc[j].x, s[j][i]))));
             }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) S[part][quad][4 * (lane / 8) + j] = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
         }
-        S[part][quad][key] = make_float4(s[0], s[1], s[2], s[3]);
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < RW; ++i) {
@@ -555,8 +684,13 @@ int launch_attention(const float* q, const float* k, const float* v, float* out,
     constexpr int bytes = sizeof(AttnTile<D>);
     static const cudaError_t set = cudaFuncSetAttribute(attention_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (set != cudaSuccess) return static_cast<int>(set);
-    const dim3 grid(kv_heads, (tokens * (heads / kv_heads) + kAr - 1) / kAr);
-    attention_kernel<D><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale);
+    const int grid = kv_heads * ((tokens * (heads / kv_heads) + kAr - 1) / kAr);
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0 ? n : 1;
+    }();
+    attention_kernel<D><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale, sms);
     return velox_launch_status();
 }
 
@@ -769,8 +903,8 @@ VELOX_API int velox_shared_moe_experts(const float* x, const float* ids, const f
                                        long long slot_bytes, int experts, long long gate_off, long long up_off,
                                        long long down_off, int width, int hidden, int rows, int k, float* y,
                                        float* scratch) {
-    if (width % 256 != 0 || hidden % 256 != 0 || !aligned(x, 16) || !aligned(records, 4) || !aligned(slots, 4) ||
-        record_bytes % 4 != 0 || slot_bytes % 4 != 0 || (gate_off | up_off | down_off) % 4 != 0)
+    if (width % 256 != 0 || hidden % 256 != 0 || !aligned(x, 16) || !aligned(records, 16) || !aligned(slots, 16) ||
+        record_bytes % 16 != 0 || slot_bytes % 16 != 0 || (gate_off | up_off | down_off) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
     const int pairs = rows * k, room = job_room(experts, pairs);
     // 16-byte aligned from here; the slack is in velox_shared_moe_scratch.
@@ -790,7 +924,7 @@ VELOX_API int velox_shared_moe_experts(const float* x, const float* ids, const f
     count_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, counts);
     const uint8_t* staged = velox_host_mapped(records) ? velox_moe_stage_layer(records, map, counts, experts, record_bytes, rows) : nullptr;
     if (staged != nullptr) records = staged;
-    plan_kernel<<<1, 32>>>(counts, map, offsets, cursor, jobs, experts, room, staged != nullptr);
+    plan_kernel<<<1, 256, sizeof(int2) * experts>>>(counts, map, offsets, cursor, jobs, experts, room, staged != nullptr);
     fill_kernel<<<velox_grid_1d(pairs, 256), 256>>>(ids, pairs, experts, offsets, cursor, list);
     const Experts d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, staged != nullptr};
     quantize(x, rows, hidden, xq, sx);
