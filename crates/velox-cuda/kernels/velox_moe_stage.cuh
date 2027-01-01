@@ -4,6 +4,8 @@
 
 #include "velox_common.cuh"
 
+// Whether this thread runs on the shared kernels (velox_cuda_shared_kernels, portable_kv.cu).
+bool velox_on_shared_kernels();
 // Whether `p` is pinned system memory mapped at its own address.
 bool velox_host_mapped(const void* p);
 
