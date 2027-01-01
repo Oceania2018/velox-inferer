@@ -34,6 +34,10 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 
 Not released yet.
 
+**Changed**
+- `--prefill-chunk` is now 4096 by default for mixture-of-experts models on every card. Before,
+  cards under 32 GB used 2048. If you pass the option yourself, nothing changes.
+
 **Fixed**
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
 - When a client disconnects, its chat request stops and frees the lane. Before, the server wrote the whole answer
