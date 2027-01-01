@@ -105,6 +105,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn take_over_scratch(&self, token: i32) {
         self.inner.take_over_scratch(token)
     }
+    fn scratch_growth(&self) -> (u64, u64) {
+        self.inner.scratch_growth()
+    }
     fn reserve_buffers(&self, bytes: usize) {
         self.inner.reserve_buffers(bytes)
     }
