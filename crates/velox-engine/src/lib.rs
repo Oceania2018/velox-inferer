@@ -521,12 +521,38 @@ fn lookup_draft(
     (!out.is_empty()).then_some(out)
 }
 
+/// Where a prompt is cut, in order, and whether the state there is saved. `positions` are its
+/// checkpoint positions: the deepest is always saved (the lane's head), `anchors` (what other
+/// conversations share) and `tail` (the prompt's end) unless the store has them (`held`), the rest
+/// only with `every`. A cut changes the rounding of the rows after it, so the cuts must not depend
+/// on `held`: a chat asked again would otherwise get another answer than the first time.
+fn prompt_cuts(
+    positions: &[usize],
+    anchors: &[usize],
+    tail: Option<usize>,
+    every: bool,
+    held: impl Fn(usize) -> bool,
+) -> Vec<(usize, bool)> {
+    let deepest = positions.last();
+    positions
+        .iter()
+        .filter(|&pos| every || Some(pos) == deepest || anchors.contains(pos))
+        .map(|pos| (*pos, every || Some(pos) == deepest || !held(*pos)))
+        .chain(tail.map(|pos| (pos, !held(pos))))
+        .collect()
+}
+
 /// Below this much shared prefix a request counts as unrelated to a lane.
 const MIN_REUSE: usize = 64;
 
 /// A lane's chain head shorter than this is not worth storing when another request takes the
 /// lane (prefilling it again costs about as much as the copies).
 const MIN_CAPTURE: usize = 1024;
+
+/// A chat resumes from saved state only where that covers at least this many tokens. Resuming feeds fewer
+/// rows at once, which rounds differently, so a short chat asked again would get another answer. Costs such
+/// a chat 10 to 25 ms to its first token on an RTX 5090.
+const MIN_RESUME: usize = 512;
 
 /// Tokens a context-store entry must cover beyond the lane's own best restore point to be used
 /// instead (its state and KV come over PCIe).
@@ -776,6 +802,8 @@ struct Gauges {
     host_entries: AtomicU64,
     host_pool: AtomicU64,
     host_pinned_outside: AtomicU64,
+    /// Driver allocations for kernel scratch on the engine's thread ([`Backend::scratch_growth`]).
+    scratch_allocations: AtomicU64,
     /// Whether there is a disk tier (the disk figures stay unrendered without one).
     disk: AtomicBool,
     disk_used: AtomicU64,
@@ -3824,6 +3852,7 @@ impl<B: Backend> Core<B> {
         waiting: usize,
         last: &mut Option<Vec<SlotHold>>,
     ) {
+        self.gauges.scratch_allocations.store(self.b.scratch_growth().1, Ordering::Relaxed);
         let g = &self.slots;
         let holds: Vec<SlotHold> = slots
             .view(Instant::now())
@@ -3997,7 +4026,8 @@ impl<B: Backend> Core<B> {
                 lane.session.restore(&self.b, &lane.zero)?;
                 (0, None)
             } else {
-                self.reuse(lane, store, share, &p.keys, whole)?
+                let least = if scoring { 0 } else { MIN_RESUME };
+                self.reuse(lane, store, share, &p.keys, whole, least)?
             };
             lane.full_upto = match depth {
                 Some(_) => lane.full_upto.min(start),
@@ -5696,8 +5726,8 @@ impl<B: Backend> Core<B> {
     }
 
     /// Restores the best reusable state for `keys`: the lane's own state or checkpoints, or a
-    /// context-store entry when that covers more. Returns how many tokens are already in the
-    /// state and the store entry restored, if any.
+    /// context-store entry when that covers more; nothing that covers fewer than `least` tokens.
+    /// Returns how many tokens are already in the state and the store entry restored, if any.
     fn reuse(
         &self,
         lane: &mut Lane<B>,
@@ -5705,6 +5735,7 @@ impl<B: Backend> Core<B> {
         share: &KvShare<B>,
         keys: &[u32],
         whole: bool,
+        least: usize,
     ) -> Result<(usize, Option<u64>), CoreError> {
         // At least the last prompt token must be fed to produce logits, unless `whole`: scoring
         // windows follow the prompt (the first starts with its held-back last token), so all of
@@ -5712,11 +5743,11 @@ impl<B: Backend> Core<B> {
         let limit = keys.len() - usize::from(!whole);
         let shared = common_prefix(&lane.keys, keys);
         let target = shared.min(limit);
-        let live = lane.session.pos == lane.keys.len() && lane.keys.len() <= target;
+        let live = lane.session.pos == lane.keys.len() && (least..=target).contains(&lane.keys.len());
         let best = lane
             .checkpoints
             .iter()
-            .filter(|c| c.pos <= target)
+            .filter(|c| (least..=target).contains(&c.pos))
             .max_by_key(|c| c.pos);
         let own = if live {
             lane.keys.len()
@@ -5724,7 +5755,7 @@ impl<B: Backend> Core<B> {
             best.map_or(0, |c| c.pos)
         };
         let reach = limit.min(lane.session.capacity);
-        let stored = store.best_pos(keys, reach);
+        let stored = Some(store.best_pos(keys, reach)).filter(|&pos| pos >= least).unwrap_or(0);
         let resident = own.max(stored);
         // Streamed caches: K/V rows past the shared prefix come back from host memory, and the
         // rest goes back to the pool, before anything resumes or restores there. A prompt that
@@ -5747,7 +5778,7 @@ impl<B: Backend> Core<B> {
             }
         }
         if let Some(e) = store.best(keys, reach) {
-            if e.pos() >= own + STORE_GAIN {
+            if e.pos() >= least.max(own + STORE_GAIN) {
                 lane.session.restore(&self.b, &e.state)?;
                 // Paged caches: chunks of this prefix other lanes hold are mapped instead of
                 // copied (load_kv skips them).
@@ -5996,29 +6027,34 @@ impl<B: Backend> Core<B> {
             positions.sort_unstable();
             positions.dedup();
         }
-        let deepest = positions.last().copied();
+        // Where the prompt is cut depends on the prompt alone: what the store holds already only
+        // decides which cuts are also saved (see `prompt_cuts`).
         // The end of the prompt (less the token fed for logits): an exact retry or replay of this
         // request resumes there (see `place_checkpoints`). Not for scoring: exact repeats are
         // answered from the engine's results, and a prompt end per question would crowd chat
         // out of the context store. Not past the media tail either: the next agent step replaces
         // that screenshot, so only a retry would resume there (ninfer skips its end-of-input too).
-        let tail = p.ids.len() - 1;
-        if self.cfg.host_checkpoints
-            && !scoring
-            && store.enabled()
-            && tail > start
-            && Some(tail) > deepest
-            && self.media_tail(&p.ids).is_none()
-            && !store.holds(&p.keys[..tail])
-        {
-            positions.push(tail);
+        let deepest = positions.last().copied();
+        let tail = Some(p.ids.len() - 1).filter(|&tail| {
+            self.cfg.host_checkpoints
+                && !scoring
+                && store.enabled()
+                && tail > start
+                && Some(tail) > deepest
+                && self.media_tail(&p.ids).is_none()
+        });
+        let shared: &[usize] = if store.enabled() { &anchors } else { &[] };
+        let cuts = prompt_cuts(&positions, shared, tail, !self.cfg.host_checkpoints, |pos| {
+            store.holds(&p.keys[..pos])
+        });
+        // A scoring prompt starts from an empty state and saves the same points every time: its
+        // answers keep the bits of `scripts/systemone_reference.json`.
+        lane.session.cuts.clear();
+        if !scoring {
+            lane.session.cuts.extend(cuts.iter().map(|&(pos, _)| pos));
         }
         let mut snaps = Vec::new();
-        for pos in positions {
-            let anchor = anchors.contains(&pos) && store.enabled() && !store.holds(&p.keys[..pos]);
-            if Some(pos) != deepest && pos != tail && !(anchor || !self.cfg.host_checkpoints) {
-                continue;
-            }
+        for pos in cuts.into_iter().filter(|&(_, save)| save).map(|(pos, _)| pos) {
             // Storage. Only the deepest snapshot can become the lane's head (kept on the device);
             // the others go to the context store, so they are written straight to pinned storage
             // the store takes over (one copy over PCIe instead of a device copy then a download).
@@ -6904,6 +6940,13 @@ where
              in RAM)",
             &g.host_pinned_outside,
         );
+        put(
+            "velox_kernel_scratch_allocations_total",
+            "counter",
+            "Times a request waited for the driver to allocate kernel scratch (start-up allocates it \
+             all: 0 is expected)",
+            &g.scratch_allocations,
+        );
         if !g.disk.load(Ordering::Relaxed) {
             return;
         }
@@ -7508,6 +7551,24 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_prompt_is_cut_alike_whatever_the_store_holds() {
+        let (positions, anchors, tail) = ([13, 60, 80, 120], [13, 60], Some(139));
+        let cuts = |held: &[usize], every| -> (Vec<usize>, Vec<usize>) {
+            let all = prompt_cuts(&positions, &anchors, tail, every, |p| held.contains(&p));
+            let saved = all.iter().filter(|c| c.1).map(|c| c.0).collect();
+            (all.iter().map(|c| c.0).collect(), saved)
+        };
+        let want = vec![13, 60, 120, 139];
+        // The first time everything is saved, the second time only the lane's head.
+        assert_eq!(cuts(&[], false), (want.clone(), want.clone()));
+        assert_eq!(cuts(&[13, 60, 139], false), (want.clone(), vec![120]));
+        assert_eq!(cuts(&[13, 120], false), (want, vec![60, 120, 139]));
+        // Without host checkpoints every position is saved on the device.
+        let every = vec![13, 60, 80, 120, 139];
+        assert_eq!(cuts(&[], true), (every.clone(), every));
+    }
 
     /// The closing `>` of a forced parameter name, in [`param_walk`]'s orders.
     const CLOSE: u32 = 99;
