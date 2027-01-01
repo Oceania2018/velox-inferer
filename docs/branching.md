@@ -91,7 +91,11 @@ No branch adds dependencies, so `Cargo.lock` is identical across branches too.
      `scripts/systemone_reference.json`, the same on every card. Required on **every hardware branch**, on its
      own card, before every release and after any change to the shared kernels (`crates/velox-cuda/kernels`), a
      kernel, the prefix cache, the expert cache or batching. It needs the card and the model, so CI cannot
-     run it.
+     run it;
+   - `python3 scripts/check_chat.py` against a freshly started server of the branch that serves nothing else
+     passes: a short chat asked again gets the same answer, forced tool calls are valid, and no request waited for
+     the driver to allocate kernel scratch. Required where and when `check_systemone.py` is. Long prompts asked
+     again may still get another answer: they resume from saved state.
 
 A trait method without a default would break every branch at once; only do that for a deliberate
 contract change, and then update every branch in the same release.
