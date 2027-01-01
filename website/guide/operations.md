@@ -41,6 +41,7 @@ check. Allow several minutes for the first start.
 | `velox_request_duration_seconds` | Histogram, whole requests |
 | `velox_request_queue_seconds` | Histogram, time spent waiting |
 | `velox_requests_total`, `velox_request_errors_total` | Requests and failures |
+| `velox_kernel_scratch_allocations_total` | Times a request waited for GPU working memory. Expect 0 |
 | `velox_requests_cancelled_total` | Chat requests stopped because the client disconnected |
 | `velox_prompt_tokens_total`, `velox_prompt_tokens_cached_total` | Prompt tokens, and how many were reused |
 | `velox_device_memory_used_bytes`, `velox_device_memory_total_bytes` | GPU memory |
