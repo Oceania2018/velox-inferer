@@ -3612,6 +3612,7 @@ extern "C" {
         format: i32,
         norm: f32,
         params: *const i64,
+        split: i32,
     ) -> i32;
 }
 
@@ -4535,6 +4536,21 @@ pub fn attention_sparse(
     out: &mut CudaBuffer,
     s: AttnShape,
 ) -> Result<()> {
+    attention_sparse_in(q, k, v, sel, sel_len, out, s, true)
+}
+
+/// [`attention_sparse`]; without `split`, the same bits for a row however many run with it.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_sparse_in(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    sel: &CudaBuffer,
+    sel_len: usize,
+    out: &mut CudaBuffer,
+    s: AttnShape,
+    split: bool,
+) -> Result<()> {
     check::attention_sparse(q.len(), k.len(), v.len(), sel.len(), sel_len, out.len(), &s)?;
     to_i32("kv_len", s.kv_len())?;
     // Graph steps stage the caches: the selection carries every position, so a recording serves
@@ -4560,6 +4576,7 @@ pub fn attention_sparse(
                 kv_format_code(s.kv),
                 hadamard_norm(s.head_dim),
                 params,
+                i32::from(split),
             )
         },
         "portable attention_sparse",

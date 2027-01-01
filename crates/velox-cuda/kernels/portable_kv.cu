@@ -625,6 +625,7 @@ int kvq_dispatch(const float* q, const unsigned char* k, const unsigned char* v,
 
 // Whether this thread's steps run on the kernels every build shares (`Backend::on_shared_kernels`).
 VELOX_API void velox_cuda_shared_kernels(int on) { t_shared_kernels = on != 0; }
+bool velox_on_shared_kernels() { return t_shared_kernels; }
 
 // Rotated formats need head_dim a power of two in 32..256 (validated by velox_core::check).
 // params: null, or device [pos0, k_cache, v_cache] staged by a graph step.
@@ -1140,11 +1141,12 @@ __global__ void kvq_sparse_merge_kernel(const float* __restrict__ part, float* _
 template <int FMT, int PER>
 int kvq_sparse_split(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
                      float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm,
-                     const long long* pp) {
-    // Enough CTAs to fill the device, each with at least 64 selected keys.
+                     const long long* pp, bool split) {
+    // Enough CTAs to fill the device, each with at least 64 selected keys. Merging them rounds apart from one sum: with
+    // `split` off a row does not depend on how many run with it.
     const int ctas = tokens * kv_heads;
     int splits = (512 + ctas - 1) / ctas;
-    splits = max(1, min(splits, sel_len / 64));
+    splits = split ? max(1, min(splits, sel_len / 64)) : 1;
     float* part = nullptr;
     if (splits > 1) {
         static VeloxScratch scratch;
@@ -1191,15 +1193,15 @@ int kvq_sparse_split(const float* q, const unsigned char* k, const unsigned char
 template <int FMT>
 int kvq_sparse(const float* q, const unsigned char* k, const unsigned char* v, const float* sel, int sel_len,
                float* out, int tokens, int heads, int kv_heads, int head_dim, float scale, float norm,
-               const long long* pp) {
+               const long long* pp, bool split) {
     if (heads / kv_heads <= 32 && tokens <= 65535) {
         if (head_dim <= 32)
-            return kvq_sparse_split<FMT, 1>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+            return kvq_sparse_split<FMT, 1>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp, split);
         if (head_dim <= 64)
-            return kvq_sparse_split<FMT, 2>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+            return kvq_sparse_split<FMT, 2>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp, split);
         if (head_dim <= 128)
-            return kvq_sparse_split<FMT, 4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
-        return kvq_sparse_split<FMT, 8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp);
+            return kvq_sparse_split<FMT, 4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp, split);
+        return kvq_sparse_split<FMT, 8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, pp, split);
     }
     const dim3 grid(heads, tokens);
     if (head_dim <= 32)
@@ -1217,17 +1219,17 @@ int kvq_sparse(const float* q, const unsigned char* k, const unsigned char* v, c
 VELOX_API int velox_portable_attention_sparse(const float* q, const unsigned char* k, const unsigned char* v,
                                               const float* sel, int sel_len, float* out, int tokens, int heads,
                                               int kv_heads, int head_dim, float scale, int format, float norm,
-                                              const long long* params) {
+                                              const long long* params, int split) {
     if (tokens > 65535 || head_dim > 256) return VELOX_ERR_UNSUPPORTED;
     switch (format) {
         case VELOX_KV_F32:
-            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
+            return kvq_sparse<VELOX_KV_F32>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params, split != 0);
         case VELOX_KV_BF16:
-            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
+            return kvq_sparse<VELOX_KV_BF16>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params, split != 0);
         case VELOX_KV_FP8:
-            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
+            return kvq_sparse<VELOX_KV_FP8>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params, split != 0);
         case VELOX_KV_NVFP4:
-            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params);
+            return kvq_sparse<VELOX_KV_NVFP4>(q, k, v, sel, sel_len, out, tokens, heads, kv_heads, head_dim, scale, norm, params, split != 0);
         default: return VELOX_ERR_UNSUPPORTED;
     }
 }

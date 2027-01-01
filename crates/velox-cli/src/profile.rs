@@ -1506,6 +1506,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_lendable_slots(&self, bank: &ExpertBank<'_, B::Buffer>) -> Result<usize> {
         self.inner.moe_lendable_slots(bank)
     }
+    fn runs_shared_kernels(&self) -> bool {
+        self.inner.runs_shared_kernels()
+    }
     fn moe_uses_lent_slots(&self) -> bool {
         self.inner.moe_uses_lent_slots()
     }
@@ -1759,6 +1762,21 @@ impl<B: Backend> Backend for Profiled<B> {
     ) -> Result<()> {
         self.time("attention_sparse", || {
             self.inner.attention_sparse(q, k, v, sel, sel_len, out, s)
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attention_selected(
+        &self,
+        q: &B::Buffer,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        sel: &B::Buffer,
+        sel_len: usize,
+        out: &mut B::Buffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        self.time("attention_selected", || {
+            self.inner.attention_selected(q, k, v, sel, sel_len, out, s)
         })
     }
 }

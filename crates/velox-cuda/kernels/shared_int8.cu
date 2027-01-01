@@ -189,10 +189,16 @@ __device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_
 template <int N>
 __device__ __forceinline__ void wait_copies() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
+// The default of both products' `each`: a group of 256 columns goes straight into acc. Otherwise each(k, part), part
+// [..][n][t] as acc, is given every group's sum before the token's scale, and acc stays as it was.
+struct Accumulate {};
+template <class T> constexpr bool kAccumulates = false;
+template <> constexpr bool kAccumulates<Accumulate> = true;
+
 // One FP8 matrix, 64 tokens; the block's output row r is the matrix's row row_at(r) (negative: none).
-template <int kAhead, class RowOf, class TokenOf>
+template <int kAhead, class RowOf, class TokenOf, class Each = Accumulate>
 __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long long k0, long long k1, TokenOf token,
-                                            float (&acc)[2][2][4]) {
+                                            float (&acc)[2][2][4], Each each = {}) {
     __shared__ uint4 Wr[kAhead][kN][4];  // [row][group]: a step's raw codes
     __shared__ uint4 Xs[kAhead][64][4];
     __shared__ uint4 Ws[kN][4];          // [row][quad position]: the step's four groups as int8
@@ -250,11 +256,12 @@ __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long lon
                 for (int T = 0; T < 2; ++T) add_group(part[R][T], a0[i], a1[i], b[T][i], s0[i], s1[i]);
         }
         if ((k + kK) % 256 == 0) {
+            if constexpr (!kAccumulates<Each>) each(k, part);
 #pragma unroll
             for (int T = 0; T < 2; ++T)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float x = token_scale(col[T][i % 2], k);
+                    const float x = kAccumulates<Each> ? token_scale(col[T][i % 2], k) : 0.0f;
 #pragma unroll
                     for (int R = 0; R < 2; ++R) acc[R][T][i] = fmaf(part[R][T][i], x, acc[R][T][i]), part[R][T][i] = 0.0f;
                 }
@@ -274,9 +281,9 @@ __device__ __forceinline__ uint4 load16(const uint8_t* p) {
 // MATS NVFP4 matrices; P = 16, 32 or 64. Tokens are packed from 0. Weights are copied 128 columns at a time: a
 // step's 32 bytes of a row per read would leave most of the memory bandwidth unused. `async` false for weights in
 // system RAM, which cp.async reads slowly, and for ones it cannot read: not on 16 bytes.
-template <int MATS, int P, class TokenOf>
+template <int MATS, int P, class TokenOf, class Each = Accumulate>
 __device__ __forceinline__ void product_nvfp4(const Mat (&w)[MATS], int n0, long long rows, long long k0, long long k1,
-                                              TokenOf token, float (&acc)[MATS][2][2][4], bool async) {
+                                              TokenOf token, float (&acc)[MATS][2][2][4], bool async, Each each = {}) {
     constexpr int kCols = 128, kRing = 2, kSteps = kCols / kK, kChunks = kCols / 32;  // 16-byte pieces of a row
     __shared__ uint4 Ws[MATS][kN][4];    // [row][quad position]: the step's four groups as int8
     __shared__ float4 Ss[MATS][kN];      // [row]: their scales
@@ -371,11 +378,12 @@ __device__ __forceinline__ void product_nvfp4(const Mat (&w)[MATS], int n0, long
                 }
         }
         if ((k + kK) % 256 == 0) {
+            if constexpr (!kAccumulates<Each>) each(k, part[0]);
 #pragma unroll
             for (int T = 0; T < 2; ++T)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float x = token_scale(col[T][i % 2], k);
+                    const float x = kAccumulates<Each> ? token_scale(col[T][i % 2], k) : 0.0f;
 #pragma unroll
                     for (int a = 0; a < MATS; ++a)
 #pragma unroll
@@ -401,19 +409,16 @@ __device__ __forceinline__ int token_of(int T, int i) {
 // Two blocks an SM: at most 128 registers a thread. With one, each barrier idles the SM.
 template <int F>
 __global__ void __launch_bounds__(256, 2)
-linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat w, int rows, int m, long long k_split,
-              float* __restrict__ y) {
+linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat w, int rows, int m, float* __restrict__ y) {
     const int n0 = blockIdx.x * kN, m0 = blockIdx.y * 64;
-    const long long k0 = blockIdx.z * k_split, k1 = min(k0 + k_split, w.k);
     const Mat mats[1] = {w};
     float acc[1][2][2][4] = {};
     auto token = [&](int i) {
         const long long r = m0 + i;
         return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * w.k / 4), sx + r * w.k / 256} : Token{nullptr, nullptr};
     };
-    if constexpr (F == kFp8) product_fp8<4>(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, k0, k1, token, acc[0]);
-    else product_nvfp4<1, 64>(mats, n0, rows, k0, k1, token, acc, true);
-    y += static_cast<size_t>(blockIdx.z) * m * rows;
+    if constexpr (F == kFp8) product_fp8<4>(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, 0, w.k, token, acc[0]);
+    else product_nvfp4<1, 64>(mats, n0, rows, 0, w.k, token, acc, true);
 #pragma unroll
     for (int R = 0; R < 2; ++R)
 #pragma unroll
@@ -431,12 +436,51 @@ linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat
         }
 }
 
-__global__ void sum_splits_kernel(const float* __restrict__ part, int splits, long long n, float* __restrict__ y) {
+// A narrow product has too few blocks to fill a GPU, so its columns are shared among more of them. That must not move a
+// bit: `part` [k / 256][m][rows] takes every group's sum, and sum_groups_kernel adds them up as linear_kernel does.
+template <int F>
+__global__ void __launch_bounds__(256, 2)
+linear_groups_kernel(const uint32_t* __restrict__ xq, Mat w, int rows, int m, long long k_split, float* __restrict__ out) {
+    const int n0 = blockIdx.x * kN, m0 = blockIdx.y * 64;
+    const long long k0 = blockIdx.z * k_split, k1 = min(k0 + k_split, w.k);
+    const Mat mats[1] = {w};
+    float acc[1][2][2][4] = {};
+    auto token = [&](int i) {
+        const long long r = m0 + i;
+        return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * w.k / 4), nullptr} : Token{nullptr, nullptr};
+    };
+    auto each = [&](long long k, const float (&part)[2][2][4]) {
+        float* y = out + static_cast<size_t>(k / 256) * m * rows;
+#pragma unroll
+        for (int R = 0; R < 2; ++R)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = n0 + row_of(R, 2 * h);
+                if (r >= rows) continue;
+#pragma unroll
+                for (int T = 0; T < 2; ++T)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int tk = m0 + token_of(T, c);
+                        if (tk < m) y[static_cast<size_t>(tk) * rows + r] = part[R][T][2 * h + c];
+                    }
+            }
+    };
+    if constexpr (F == kFp8) product_fp8<4>(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, k0, k1, token, acc[0], each);
+    else product_nvfp4<1, 64>(mats, n0, rows, k0, k1, token, acc, true, each);
+}
+
+template <int F>
+__global__ void sum_groups_kernel(const float* __restrict__ part, const float* __restrict__ sx, Mat w, int rows, int m,
+                                  float* __restrict__ y) {
+    const long long n = static_cast<long long>(m) * rows;
+    const int groups = static_cast<int>(w.k / 256);
     for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const long long tk = i / rows, r = i % rows;
         float s = 0.0f;
-        for (int z = 0; z < splits; ++z) s += part[z * n + i];
-        y[i] = s;
+        for (int g = 0; g < groups; ++g) s = fmaf(part[g * n + i], sx[tk * groups + g], s);
+        y[i] = s * post_scale<F>(w, r);
     }
 }
 
@@ -574,6 +618,7 @@ void launch_jobs(const uint32_t* xq, const float* sx, const Experts& d, const in
 // kAk: the scores as a register-blocked product (4 rows x 4 keys x 128 dimensions a thread, D / 128 parts added
 // in order), an online softmax per tile, then the values (4 rows x 8 dimensions a thread).
 constexpr int kAr = 32, kAk = 16;
+constexpr int kSeenKeys = 8192;  // most cache rows of velox_shared_attention_selected
 
 // Shared memory of a block: past the 48 KiB a kernel may declare statically.
 template <int D>
@@ -585,10 +630,13 @@ struct AttnTile {
 };
 extern __shared__ float4 attn_smem[];
 
-template <int D>
+// SEL: a token attends only to the keys its bits in `seen` [tokens][words] name. The tiles stay the cache's own, and
+// one without a key for a row leaves that row as it was: what a row gets depends on no other row.
+template <int D, bool SEL>
 __global__ void __launch_bounds__(D)
 attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                 float* __restrict__ out, int tokens, int heads, int kv_heads, int pos0, float scale, int sms) {
+                 float* __restrict__ out, int tokens, int heads, int kv_heads, int pos0, float scale, int sms,
+                 const uint32_t* __restrict__ seen, int words) {
     constexpr int H = D / 128, D4 = D / 4, RW = 8 / H;  // parts; float4s of a row; rows of a warp
     AttnTile<D>& smem = *reinterpret_cast<AttnTile<D>*>(attn_smem);
     auto& Q = smem.Q;
@@ -618,7 +666,13 @@ attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const
     float m[RW], l[RW], acc[4][8] = {};
 #pragma unroll
     for (int i = 0; i < RW; ++i) m[i] = -INFINITY, l[i] = 0.0f;
+    auto tile = [&](int token, int base) { return seen[static_cast<size_t>(token) * words + base / 32] >> (base % 32) & 0xffffu; };
     for (int base = 0; base < keys; base += kAk) {
+        if (SEL) {
+            uint32_t any = 0;
+            for (int token = r0 / group; token <= min(rows - 1, r0 + kAr - 1) / group; ++token) any |= tile(token, base);
+            if (any == 0) continue;
+        }
         __syncthreads();
         for (int i = t; i < kAk * D4; i += D) {
             const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -654,13 +708,17 @@ attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const
         for (int i = 0; i < RW; ++i) {
             const int r = warp * RW + i;
             float x = -INFINITY;
-            if (lane < kAk && base + lane <= pos0 + (r0 + r) / group) {
+            bool sees = lane < kAk && base + lane <= pos0 + (r0 + r) / group;
+            if (SEL) sees = sees && r0 + r < rows && (tile((r0 + r) / group, base) >> lane & 1u) != 0;
+            if (sees) {
                 x = reinterpret_cast<const float*>(&S[0][r / 4][lane])[r % 4];
 #pragma unroll
                 for (int h = 1; h < H; ++h) x = __fadd_rn(x, reinterpret_cast<const float*>(&S[h][r / 4][lane])[r % 4]);
             }
-            const float top = fmaxf(m[i], velox_warp_max(x)), keep = expf(__fsub_rn(m[i], top));
-            const float p = expf(__fsub_rn(x, top));
+            const float top = fmaxf(m[i], velox_warp_max(x));
+            const bool none = SEL && top == -INFINITY;  // no key up to here
+            const float keep = none ? 1.0f : expf(__fsub_rn(m[i], top));
+            const float p = none ? 0.0f : expf(__fsub_rn(x, top));
             l[i] = fmaf(l[i], keep, velox_warp_sum(p));
             m[i] = top;
             if (lane < kAk) reinterpret_cast<float*>(P[lane])[r] = p;
@@ -690,19 +748,33 @@ attention_kernel(const float* __restrict__ q, const float* __restrict__ k, const
         if (r0 + r >= rows) continue;
         float* o = out + at(r) + 4 * col;
 #pragma unroll
-        for (int d = 0; d < 8; ++d) o[d] = acc[i][d] / L[r];
+        for (int d = 0; d < 8; ++d) o[d] = SEL && L[r] == 0.0f ? 0.0f : acc[i][d] / L[r];
     }
 }
 
-template <int D>
+// The keys each token selected (`sel` [tokens][sel_len], negative: none) as bits.
+__global__ void seen_kernel(const float* __restrict__ sel, int sel_len, int words, uint32_t* __restrict__ seen) {
+    __shared__ uint32_t bits[kSeenKeys / 32];
+    for (int i = threadIdx.x; i < words; i += blockDim.x) bits[i] = 0;
+    __syncthreads();
+    const float* mine = sel + static_cast<size_t>(blockIdx.x) * sel_len;
+    for (int i = threadIdx.x; i < sel_len; i += blockDim.x) {
+        const int j = static_cast<int>(__float_as_uint(mine[i]));
+        if (j >= 0 && j < words * 32) atomicOr(&bits[j / 32], 1u << (j % 32));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < words; i += blockDim.x) seen[static_cast<size_t>(blockIdx.x) * words + i] = bits[i];
+}
+
+template <int D, bool SEL = false>
 int launch_attention(const float* q, const float* k, const float* v, float* out, int tokens, int heads, int kv_heads,
-                     int pos0, float scale) {
+                     int pos0, float scale, const uint32_t* seen = nullptr, int words = 0) {
     constexpr int bytes = sizeof(AttnTile<D>);
-    static const cudaError_t set = cudaFuncSetAttribute(attention_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    static const cudaError_t set = cudaFuncSetAttribute(attention_kernel<D, SEL>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (set != cudaSuccess) return static_cast<int>(set);
     const int grid = kv_heads * ((tokens * (heads / kv_heads) + kAr - 1) / kAr);
-    attention_kernel<D><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale,
-                                             velox_device_sms());
+    attention_kernel<D, SEL><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale, velox_device_sms(),
+                                                 seen, words);
     return velox_launch_status();
 }
 
@@ -733,36 +805,72 @@ VELOX_API int velox_shared_attention(const float* q, const uint8_t* k, const uin
     return VELOX_ERR_UNSUPPORTED;
 }
 
+// Backend::attention_selected over at most kSeenKeys cache rows: velox_shared_attention for tokens that see only the
+// keys `sel` lists.
+VELOX_API int velox_shared_attention_selected(const float* q, const uint8_t* k, const uint8_t* v, const float* sel,
+                                              int sel_len, float* out, int tokens, int heads, int kv_heads, int head_dim,
+                                              int pos0, float scale, int format, float norm) {
+    const int keys = pos0 + tokens, words = (keys + 31) / 32;
+    if (heads % kv_heads != 0 || keys > kSeenKeys || !aligned(q, 16) || !aligned(k, 16) || !aligned(v, 16))
+        return VELOX_ERR_UNSUPPORTED;
+    const size_t n = format != 0 ? static_cast<size_t>(keys) * kv_heads * head_dim : 0;
+    static VeloxScratch scratch;
+    float* s = static_cast<float*>(scratch.get((2 * n + static_cast<size_t>(tokens) * words) * sizeof(float)));
+    if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
+    const float *kf = reinterpret_cast<const float*>(k), *vf = reinterpret_cast<const float*>(v);
+    if (format != 0) {
+        const int e = velox_portable_kv_load(k, v, s, s + n, keys, kv_heads, head_dim, 0, format, norm, nullptr);
+        if (e != 0) return e;
+        kf = s, vf = s + n;
+    }
+    uint32_t* seen = reinterpret_cast<uint32_t*>(s + 2 * n);
+    seen_kernel<<<tokens, 256>>>(sel, sel_len, words, seen);
+    if (head_dim == 128) return launch_attention<128, true>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale, seen, words);
+    if (head_dim == 256) return launch_attention<256, true>(q, kf, vf, out, tokens, heads, kv_heads, pos0, scale, seen, words);
+    return VELOX_ERR_UNSUPPORTED;
+}
 
 // y[m, rows] = x[m, k] . W[row_begin + r, :]^T, `fp8`: FP8-row weights, else NVFP4. k a multiple of 256;
 // VELOX_ERR_UNSUPPORTED (nothing written) for operands it does not take.
 namespace {
+
+// Tiles that fill a GPU, and the most f32 values of group sums worth it (32 MiB). Speed only: neither moves a bit.
+constexpr int kTiles = 512;
+constexpr size_t kPartFloats = size_t{8} << 20;
 
 // velox_shared_linear, of `x` or of its quantized rows (pre_xq, pre_sx).
 int shared_linear(const float* x, const uint32_t* pre_xq, const float* pre_sx, const uint8_t* w, int fp8, long long n, long long k,
                                   long long row_begin, int rows, int m, float* y) {
     const long long nt = (rows + kN - 1) / kN, mt = (m + 63) / 64;
     if (k % 256 != 0 || (pre_xq == nullptr && !aligned(x, 16)) || !aligned(w, 16) || nt > 65535 || mt > 65535) return VELOX_ERR_UNSUPPORTED;
-    // Too few tiles to fill a GPU: slices of K, summed in order. A rule of the shape alone, never of the card.
+    // Too few tiles to fill a GPU: the columns are shared out too (linear_groups_kernel), where its sums take little room.
+    const size_t part_floats = static_cast<size_t>(k / 256) * m * rows;
     int splits = 1;
-    while (nt * mt * splits < 512 && k / (splits * 2) >= 512 && k / 256 % (splits * 2) == 0) splits *= 2;
+    if (part_floats <= kPartFloats)
+        while (nt * mt * splits < kTiles && k / (splits * 2) >= 512 && k / 256 % (splits * 2) == 0) splits *= 2;
     const size_t xq_bytes = static_cast<size_t>(m) * k, sx_floats = static_cast<size_t>(m) * k / 256;
     static VeloxScratch scratch;
-    uint8_t* s = static_cast<uint8_t*>(
-        scratch.get(xq_bytes + sizeof(float) * (sx_floats + (splits > 1 ? static_cast<size_t>(splits) * m * rows : 0))));
+    uint8_t* s = static_cast<uint8_t*>(scratch.get(xq_bytes + sizeof(float) * (sx_floats + (splits > 1 ? part_floats : 0))));
     if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     uint32_t* xq = reinterpret_cast<uint32_t*>(s);
     float* sx = reinterpret_cast<float*>(s + xq_bytes);
-    float* out = splits > 1 ? sx + sx_floats : y;
+    float* part = sx + sx_floats;
     if (pre_xq != nullptr) xq = const_cast<uint32_t*>(pre_xq), sx = const_cast<float*>(pre_sx);
     else quantize(x, m, k, xq, sx);
     const Mat d{w, n, k, row_begin};
     const dim3 grid(static_cast<unsigned>(nt), static_cast<unsigned>(mt), splits);
-    if (fp8) linear_kernel<kFp8><<<grid, 256>>>(xq, sx, d, rows, m, k / splits, out);
-    else linear_kernel<kNvfp4><<<grid, 256>>>(xq, sx, d, rows, m, k / splits, out);
-    if (splits > 1) {
-        const long long total = static_cast<long long>(m) * rows;
-        sum_splits_kernel<<<velox_grid_1d(total, 256), 256>>>(out, splits, total, y);
+    if (splits == 1) {
+        if (fp8) linear_kernel<kFp8><<<grid, 256>>>(xq, sx, d, rows, m, y);
+        else linear_kernel<kNvfp4><<<grid, 256>>>(xq, sx, d, rows, m, y);
+    } else {
+        const dim3 all = velox_grid_1d(static_cast<long long>(m) * rows, 256);
+        if (fp8) {
+            linear_groups_kernel<kFp8><<<grid, 256>>>(xq, d, rows, m, k / splits, part);
+            sum_groups_kernel<kFp8><<<all, 256>>>(part, sx, d, rows, m, y);
+        } else {
+            linear_groups_kernel<kNvfp4><<<grid, 256>>>(xq, d, rows, m, k / splits, part);
+            sum_groups_kernel<kNvfp4><<<all, 256>>>(part, sx, d, rows, m, y);
+        }
     }
     return velox_launch_status();
 }
