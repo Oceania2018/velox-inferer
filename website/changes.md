@@ -37,6 +37,8 @@ Not released yet.
 - A steady stream of System One requests no longer keeps a chat request waiting. Before, chat could
   wait until the stream stopped. While both are busy, each now gets at least half of the time, so
   System One requests take longer when chat runs beside them.
+- Tool calls: an integer the model writes as `[8]` arrives as `8` when your schema asks for an
+  integer, and a call that misses only its closing tag is no longer returned as text.
 
 [All changes since 0.3.6](https://github.com/Oceania2018/velox-inferer/compare/v0.3.6...main)
 
