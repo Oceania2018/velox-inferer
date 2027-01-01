@@ -109,6 +109,8 @@ struct VeloxScratchBuffer {
 using VeloxScratchBuffers = std::unordered_map<unsigned long long, VeloxScratchBuffer>;
 // Defined in shim.cu, where velox_cuda_scratch_hand_over moves them to another thread.
 VeloxScratchBuffers& velox_scratch_buffers();
+// Counts a growth of the calling thread's scratch (velox_cuda_scratch_growth).
+void velox_scratch_grew(bool from_driver);
 
 // Grow-only device scratch for one kernel family, one buffer per calling thread: each engine
 // thread queues on its own (per-thread default) stream, so two engines in one process (`serve
@@ -128,7 +130,9 @@ struct VeloxScratch {
             if (n < (1u << 20)) n = 1u << 20;
             void* p = velox_cuda_scratch_take(n);
             VeloxSlow slow("kernel scratch", p ? 0 : n);
-            if (p == nullptr && cudaMalloc(&p, n) != cudaSuccess) return nullptr;
+            const bool from_driver = p == nullptr;
+            if (from_driver && cudaMalloc(&p, n) != cudaSuccess) return nullptr;
+            velox_scratch_grew(from_driver);
             m.ptr = p;
             m.cap = n;
         }
