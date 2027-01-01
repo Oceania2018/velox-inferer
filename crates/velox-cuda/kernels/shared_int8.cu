@@ -182,9 +182,9 @@ __device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_
 template <int N>
 __device__ __forceinline__ void wait_copies() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
-// One FP8 matrix, 64 tokens.
-template <class TokenOf>
-__device__ __forceinline__ void product_fp8(const Mat& w, int n0, long long rows, long long k0, long long k1, TokenOf token,
+// One FP8 matrix, 64 tokens; the block's output row r is the matrix's row row_at(r) (negative: none).
+template <class RowOf, class TokenOf>
+__device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long long k0, long long k1, TokenOf token,
                                             float (&acc)[2][2][4]) {
     constexpr int kAhead = 4;
     __shared__ uint4 Wr[kAhead][kN][4];  // [row][group]: a step's raw codes
@@ -194,7 +194,7 @@ __device__ __forceinline__ void product_fp8(const Mat& w, int n0, long long rows
     const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP, quad = lane / 4, pos = lane % 4;
     const int r0 = warp % 2 * 32, t0 = warp / 2 * 16;
     const int row = t / 4, g = t % 4;  // the group this thread copies and converts; likewise its token's
-    const bool here = n0 + row < rows;
+    const long long from = row_at(row);
     const Token mine = token(t / 4);
     Token col[2][2];  // the tokens of this thread's results
 #pragma unroll
@@ -205,7 +205,7 @@ __device__ __forceinline__ void product_fp8(const Mat& w, int n0, long long rows
     auto load = [&](int step) {
         const long long k = k0 + static_cast<long long>(step) * kK;
         if (step < steps) {
-            if (here) copy_async<16>(&Wr[step % kAhead][row][g], w.base + (w.row_begin + n0 + row) * w.k + k + 16 * g);
+            if (from >= 0) copy_async<16>(&Wr[step % kAhead][row][g], w.base + from * w.k + k + 16 * g);
             if (mine.xq != nullptr) copy_async<16>(&Xs[step % kAhead][row][g], mine.xq + k / 16 + g);
             else Xs[step % kAhead][row][g] = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -220,7 +220,7 @@ __device__ __forceinline__ void product_fp8(const Mat& w, int n0, long long rows
         wait_copies<kAhead - 1>();
         uint32_t q[4] = {};
         float s = 0.0f;
-        if (here) s = fp8_to_int8(Wr[at][row][g], q);
+        if (from >= 0) s = fp8_to_int8(Wr[at][row][g], q);
 #pragma unroll
         for (int j = 0; j < 4; ++j) reinterpret_cast<uint32_t*>(&Ws[row][j])[g] = q[j];
         reinterpret_cast<float*>(&Ss[row])[g] = s;
@@ -398,7 +398,7 @@ linear_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat
         const long long r = m0 + i;
         return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * w.k / 4), sx + r * w.k / 256} : Token{nullptr, nullptr};
     };
-    if constexpr (F == kFp8) product_fp8(w, n0, rows, k0, k1, token, acc[0]);
+    if constexpr (F == kFp8) product_fp8(w, [&](int r) { return n0 + r < rows ? w.row_begin + n0 + r : -1LL; }, k0, k1, token, acc[0]);
     else product_nvfp4<1, 64>(mats, n0, rows, k0, k1, token, acc, true);
     y += static_cast<size_t>(blockIdx.z) * m * rows;
 #pragma unroll
@@ -685,12 +685,8 @@ int launch_attention(const float* q, const float* k, const float* v, float* out,
     static const cudaError_t set = cudaFuncSetAttribute(attention_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (set != cudaSuccess) return static_cast<int>(set);
     const int grid = kv_heads * ((tokens * (heads / kv_heads) + kAr - 1) / kAr);
-    static const int sms = [] {
-        int dev = 0, n = 0;
-        cudaGetDevice(&dev);
-        return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0 ? n : 1;
-    }();
-    attention_kernel<D><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale, sms);
+    attention_kernel<D><<<grid, D, bytes>>>(q, k, v, out, tokens, heads, kv_heads, pos0, scale,
+                                             velox_device_sms());
     return velox_launch_status();
 }
 
@@ -758,8 +754,9 @@ int shared_linear(const float* x, const uint32_t* pre_xq, const float* pre_sx, c
 // ---- hyper-connections ------------------------------------------------------------------------
 //
 // One pass over the residual for what hc_lo does with it: the write-back of the previous block
-// (res += y * 2 sigmoid(inject)), the per-stream norm into xn, xn quantized for the down projection, and its
-// products with the rows of a bf16 inject projection. A block is a (row, stream), a warp 256 of its columns.
+// (res += y * 2 sigmoid(inject)), the per-stream norm (its factor into inv), the normalized residual quantized for the
+// down projection, and its products with the rows of a bf16 inject projection. A block is a (row, stream), a warp 256
+// of its columns.
 struct HcIn {
     const float *y, *inj;  // the write-back's inputs, y null: none
     int ld, col;
@@ -770,7 +767,7 @@ __device__ __forceinline__ float shared_sigmoid(float x) { return 1.0f / (1.0f +
 template <int WARPS>
 __global__ void __launch_bounds__(WARPS * VELOX_WARP)
 hc_pre_kernel(float* __restrict__ res, const float* __restrict__ norm, HcIn in, const uint16_t* __restrict__ iw, int irows,
-              float eps, int streams, float* __restrict__ xn, uint32_t* __restrict__ xq, float* __restrict__ sx,
+              float eps, int streams, float* __restrict__ invs, uint32_t* __restrict__ xq, float* __restrict__ sx,
               float* __restrict__ part) {
     constexpr int dim = WARPS * 256;
     __shared__ float sums[VELOX_WARP];
@@ -799,12 +796,12 @@ hc_pre_kernel(float* __restrict__ res, const float* __restrict__ norm, HcIn in, 
     for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
     ss = velox_block_sum(ss, sums);
     const float inv = rsqrtf(ss / static_cast<float>(dim) + eps);
+    if (threadIdx.x == 0) invs[blockIdx.x] = inv;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const float4 w = reinterpret_cast<const float4*>(norm + stream * dim + c0)[h];
         v[4 * h] = __fmul_rn(__fmul_rn(v[4 * h], inv), w.x), v[4 * h + 1] = __fmul_rn(__fmul_rn(v[4 * h + 1], inv), w.y);
         v[4 * h + 2] = __fmul_rn(__fmul_rn(v[4 * h + 2], inv), w.z), v[4 * h + 3] = __fmul_rn(__fmul_rn(v[4 * h + 3], inv), w.w);
-        reinterpret_cast<float4*>(xn + at)[h] = make_float4(v[4 * h], v[4 * h + 1], v[4 * h + 2], v[4 * h + 3]);
     }
     for (int r = 0; r < irows; ++r) {
         const uint16_t* w = iw + (static_cast<size_t>(r) * streams + stream) * dim + c0;
@@ -834,21 +831,47 @@ __global__ void hc_silu_kernel(float* __restrict__ x, int n) {
         x[i] = __fmul_rn(x[i], shared_sigmoid(x[i]));
 }
 
-// out[r][d] = mean over streams of xn * sigmoid(gate), four columns a thread.
-__global__ void hc_mix4_kernel(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out,
-                               int rows, int streams, int dim) {
-    const float scale = 1.0f / static_cast<float>(streams);
-    const int d4 = dim / 4;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * d4; i += gridDim.x * blockDim.x) {
-        const size_t r = i / d4, d = i % d4;
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int s = 0; s < streams; ++s) {
-            const size_t j = (r * streams + s) * d4 + d;
-            const float4 x = reinterpret_cast<const float4*>(xn)[j], g = reinterpret_cast<const float4*>(gate)[j];
-            a.x = fmaf(x.x, shared_sigmoid(g.x), a.x), a.y = fmaf(x.y, shared_sigmoid(g.y), a.y);
-            a.z = fmaf(x.z, shared_sigmoid(g.z), a.z), a.w = fmaf(x.w, shared_sigmoid(g.w), a.w);
-        }
-        reinterpret_cast<float4*>(out)[i] = make_float4(__fmul_rn(a.x, scale), __fmul_rn(a.y, scale), __fmul_rn(a.z, scale), __fmul_rn(a.w, scale));
+// h[t][d] = mean over the 4 streams s of xn[t][s][d] * sigmoid(gate[t][s][d]), gate = lo . up^T: the product and the
+// mix in one pass. gate never goes to memory, and xn comes from the residual again, which costs one read instead of a
+// write and a read. A block takes 64 tokens and 16 columns d, its 64 output rows being those columns of every stream.
+constexpr int kStreams = 4;
+__global__ void __launch_bounds__(256, 2)
+hc_up_mix_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Mat up, const float* __restrict__ res,
+                 const float* __restrict__ invs, const float* __restrict__ norm, float* __restrict__ h, int dim, int m) {
+    constexpr int kDims = kN / kStreams;
+    __shared__ float sums[64][kDims];  // [token][column], over the streams of the even warps
+    const int t = threadIdx.x, warp = t / VELOX_WARP, d0 = blockIdx.x * kDims, m0 = blockIdx.y * 64;
+    auto row_at = [&](int r) { return up.row_begin + static_cast<long long>(r / kDims) * dim + d0 + r % kDims; };
+    auto token = [&](int i) {
+        const long long r = m0 + i;
+        return r < m ? Token{reinterpret_cast<const uint4*>(xq + r * up.k / 4), sx + r * up.k / 256} : Token{nullptr, nullptr};
+    };
+    float acc[2][2][4] = {};
+    product_fp8(up, row_at, 0, up.k, token, acc);
+    const bool second = warp % 2 != 0;
+    // Streams in ascending order: warp 2 w has 0 and 1, warp 2 w + 1 takes its sums over for 2 and 3.
+#pragma unroll
+    for (int turn = 0; turn < 2; ++turn) {
+        if (turn == 1) __syncthreads();
+        if (second != (turn == 1)) continue;
+#pragma unroll
+        for (int T = 0; T < 2; ++T)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int tk = token_of(T, i);
+                if (m0 + tk >= m) continue;
+                float v = second ? sums[tk][row_of(0, i) % kDims] : 0.0f;
+#pragma unroll
+                for (int R = 0; R < 2; ++R) {
+                    const int r = row_of(R, i), stream = r / kDims, d = d0 + r % kDims;
+                    const size_t at = static_cast<size_t>(m0 + tk) * kStreams + stream;
+                    const float gate = __fmul_rn(acc[R][T][i], post_scale<kFp8>(up, row_at(r) - up.row_begin));
+                    const float x = __fmul_rn(__fmul_rn(res[at * dim + d], invs[at]), norm[stream * dim + d]);
+                    v = fmaf(x, shared_sigmoid(gate), v);
+                }
+                if (!second) sums[tk][row_of(0, i) % kDims] = v;
+                else h[static_cast<size_t>(m0 + tk) * dim + d0 + row_of(0, i) % kDims] = __fmul_rn(v, 1.0f / kStreams);
+            }
     }
 }
 
@@ -859,33 +882,35 @@ VELOX_API int velox_shared_linear(const float* x, const uint8_t* w, int fp8, lon
     return shared_linear(x, nullptr, nullptr, w, fp8, n, k, row_begin, rows, m, y);
 }
 
-// Backend::hc_premix for FP8 projections and a bf16 inject (iw null: none; inj then unused); dim 2048 or 1024,
-// streams a power of two.
+// Backend::hc_premix for FP8 projections and a bf16 inject (iw null: none; inj then unused); dim 2048 or 1024, 4
+// streams.
 VELOX_API int velox_shared_hc_premix(float* r, const float* norm, const uint8_t* down, long long dn, long long dbegin,
                                      int rank, const uint8_t* up, long long un, long long ubegin, const uint8_t* iw,
                                      int irows, float* inj, const float* y, const float* yinj, int ld, int col,
-                                     float* xn, float* lo, float* gate, float* h, int rows, int streams, int dim,
-                                     float eps) {
-    if ((dim != 2048 && dim != 1024) || (streams & (streams - 1)) != 0 || !aligned(r, 16) || !aligned(norm, 16) ||
-        !aligned(iw, 16) || !aligned(y, 16) || !aligned(xn, 16) || !aligned(gate, 16) || !aligned(h, 16))
+                                     float* lo, float* h, int rows, int streams, int dim, float eps) {
+    if ((dim != 2048 && dim != 1024) || streams != kStreams || rank % 256 != 0 || !aligned(r, 16) || !aligned(norm, 16) ||
+        !aligned(iw, 16) || !aligned(y, 16) || !aligned(lo, 16) || !aligned(up, 16))
         return VELOX_ERR_UNSUPPORTED;
-    const size_t wide = static_cast<size_t>(rows) * streams * dim;
+    const size_t wide = static_cast<size_t>(rows) * streams * dim, heads = static_cast<size_t>(rows) * streams;
+    const size_t lo_bytes = static_cast<size_t>(rows) * rank;
     static VeloxScratch scratch;
-    uint8_t* s = static_cast<uint8_t*>(scratch.get(wide + sizeof(float) * (wide / 256 + static_cast<size_t>(rows) * streams * irows)));
+    uint8_t* s = static_cast<uint8_t*>(
+        scratch.get(wide + lo_bytes + sizeof(float) * (wide / 256 + lo_bytes / 256 + heads + heads * irows)));
     if (s == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
-    uint32_t* xq = reinterpret_cast<uint32_t*>(s);
-    float *sx = reinterpret_cast<float*>(s + wide), *part = sx + wide / 256;
+    uint32_t *xq = reinterpret_cast<uint32_t*>(s), *lq = reinterpret_cast<uint32_t*>(s + wide);
+    float *sx = reinterpret_cast<float*>(s + wide + lo_bytes), *ls = sx + wide / 256, *invs = ls + lo_bytes / 256;
+    float* part = invs + heads;
     const HcIn in{y, yinj, ld, col};
     const uint16_t* w = reinterpret_cast<const uint16_t*>(iw);
-    if (dim == 2048) hc_pre_kernel<8><<<rows * streams, 256>>>(r, norm, in, w, irows, eps, streams, xn, xq, sx, part);
-    else hc_pre_kernel<4><<<rows * streams, 128>>>(r, norm, in, w, irows, eps, streams, xn, xq, sx, part);
+    if (dim == 2048) hc_pre_kernel<8><<<rows * streams, 256>>>(r, norm, in, w, irows, eps, streams, invs, xq, sx, part);
+    else hc_pre_kernel<4><<<rows * streams, 128>>>(r, norm, in, w, irows, eps, streams, invs, xq, sx, part);
     if (irows > 0) hc_inject_kernel<<<velox_grid_1d(static_cast<long long>(rows) * irows, 256), 256>>>(part, streams, irows, rows, inj);
-    int e = shared_linear(nullptr, xq, sx, down, 1, dn, static_cast<long long>(streams) * dim, dbegin, rank, rows, lo);
+    const int e = shared_linear(nullptr, xq, sx, down, 1, dn, static_cast<long long>(streams) * dim, dbegin, rank, rows, lo);
     if (e != 0) return e;
     hc_silu_kernel<<<velox_grid_1d(static_cast<long long>(rows) * rank, 256), 256>>>(lo, rows * rank);
-    e = shared_linear(lo, nullptr, nullptr, up, 1, un, rank, ubegin, streams * dim, rows, gate);
-    if (e != 0) return e;
-    hc_mix4_kernel<<<velox_grid_1d(static_cast<long long>(rows) * dim / 4, 256), 256>>>(xn, gate, h, rows, streams, dim);
+    quantize(lo, rows, rank, lq, ls);
+    const dim3 grid(dim / (kN / kStreams), (rows + 63) / 64);
+    hc_up_mix_kernel<<<grid, 256>>>(lq, ls, Mat{up, un, rank, ubegin}, r, invs, norm, h, dim, rows);
     return velox_launch_status();
 }
 

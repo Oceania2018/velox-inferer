@@ -52,9 +52,7 @@ extern "C" {
         yinj: *const f32,
         ld: i32,
         col: i32,
-        xn: *mut f32,
         lo: *mut f32,
-        gate: *mut f32,
         h: *mut f32,
         rows: i32,
         streams: i32,
@@ -202,7 +200,7 @@ impl CudaKernels for SharedKernels {
         let fused = fp8(down)
             && fp8(up)
             && matches!(shape.dim, 1024 | 2048)
-            && shape.streams.is_power_of_two()
+            && shape.streams == 4
             && inject.as_ref().map_or(true, |(w, _)| w.format == WeightFormat::Bf16 && w.k == shape.wide());
         if !fused {
             self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
@@ -239,9 +237,7 @@ impl CudaKernels for SharedKernels {
                 yinj,
                 ld,
                 col,
-                xn.as_mut_ptr(),
                 lo.as_mut_ptr(),
-                gate.as_mut_ptr(),
                 h.as_mut_ptr(),
                 to_i32("rows", shape.rows)?,
                 to_i32("streams", shape.streams)?,
