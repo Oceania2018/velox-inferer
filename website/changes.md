@@ -36,6 +36,8 @@ Not released yet.
 
 **Fixed**
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
+- When a client disconnects, its chat request stops and frees the lane. Before, the server wrote the whole answer
+  for nobody, which could hold a lane for many minutes. `velox_requests_cancelled_total` counts these requests.
 
 [All changes since 0.3.7](https://github.com/Oceania2018/velox-inferer/compare/a1d4994...main)
 

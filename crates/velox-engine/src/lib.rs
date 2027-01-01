@@ -53,7 +53,7 @@ use velox_models::qwen3_5::{
 use velox_serve::residency::{self, Change};
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
-    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
+    systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup, CANCEL_POLL,
     RerankInput, RerankOutcome, ScoreOutcome, ScoreQuery, SlotError, SlotGrant, SlotHold, SlotStatus,
 };
 
@@ -1000,6 +1000,8 @@ struct Job {
     /// Send the output tokens as each round commits them (`Reply::Tokens`), not only at the end.
     stream: bool,
     reply: mpsc::Sender<Reply>,
+    /// Alive while the calling thread waits for the answer; `None`: always run to the end.
+    caller: Option<std::sync::Weak<()>>,
     queued: Instant,
     /// A scoring request: nothing is generated (see [`Scoring`]).
     score: Option<Scoring>,
@@ -1009,6 +1011,13 @@ struct Job {
     param_order: Option<std::sync::Arc<ParamOrder>>,
     /// The request's `slot_token`: while it holds a lane, the request runs there first.
     slot: Option<String>,
+}
+
+impl Job {
+    /// The caller stopped waiting (its client disconnected): nobody reads the answer.
+    fn abandoned(&self) -> bool {
+        self.caller.as_ref().is_some_and(|c| c.strong_count() == 0)
+    }
 }
 
 /// The answer channel of a reserve call.
@@ -3558,6 +3567,10 @@ impl<B: Backend> Core<B> {
             for c in calls.drain(..) {
                 self.slot_call(&mut slots, &st, &active, c, &mut outbox);
             }
+            if let Err(e) = self.drop_abandoned(&mut st, &mut waiting, &mut active) {
+                // The device is failing; the next round reports it to the requests still here.
+                eprintln!("[cancelled] waiting for the device failed: {e}");
+            }
             // Admission. Requests carrying a token that holds a lane go first, each straight to
             // its lane once that is free. The others take free lanes no token holds, in arrival
             // order: an outsider that cannot be admitted (attention memory) stops the outsiders
@@ -3684,6 +3697,44 @@ impl<B: Backend> Core<B> {
                 self.complete(&st, a);
             }
         }
+    }
+
+    /// Drops the requests whose caller is gone, between two rounds: waiting ones are never
+    /// admitted, running ones free their lane for the next request.
+    fn drop_abandoned(
+        &self,
+        st: &mut Lanes<B>,
+        waiting: &mut VecDeque<Job>,
+        active: &mut Vec<Active<B>>,
+    ) -> Result<(), CoreError> {
+        waiting.retain(|j| !j.abandoned());
+        if !active.iter().any(|a| a.job.abandoned()) {
+            return Ok(());
+        }
+        // Its queued drafts belong to lanes that may no longer decode.
+        st.ahead = None;
+        // A prompt chunk may still be running: its image rows are freed and its checkpoints
+        // reused below.
+        let synced = self.b.synchronize();
+        let (gone, rest): (Vec<Active<B>>, Vec<Active<B>>) =
+            active.drain(..).partition(|a| a.job.abandoned());
+        *active = rest;
+        for a in gone {
+            // Decoding: the lane's keys are exactly what its state holds, as after a request that
+            // ended by itself. Mid-prompt: they still end where the prompt resumed, behind the
+            // state, so the next request restores a checkpoint (see `reuse`).
+            eprintln!(
+                "[cancelled] lane {} freed after {} output tokens{}",
+                a.lane,
+                a.out.len(),
+                if a.pre.is_some() { ", mid-prompt" } else { "" }
+            );
+            if let Some(pre) = a.pre {
+                st.spare.extend(pre.snaps);
+            }
+        }
+        trim_spare(&mut st.spare, DEVICE_SPARE);
+        synced
     }
 
     /// Handles a reserved-slot call (see `slots`).
@@ -6579,6 +6630,7 @@ fn score_job(
         max_tokens: 1,
         stream: false,
         reply: mpsc::channel().0,
+        caller: None,
         queued: Instant::now(),
         score: Some(Scoring {
             candidates,
@@ -7157,7 +7209,12 @@ where
         })
     }
 
-    fn generate(&self, req: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(
+        &self,
+        req: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
         let core_ = &self.core;
         let (p, images, sampler, max_tokens, tools, forced, preamble) = core_.prepare(req)?;
         let prompt_tokens = p.ids.len() as u64;
@@ -7168,6 +7225,8 @@ where
             && !core_.thinking(req)
             && req.get("stream").and_then(Value::as_bool) == Some(true);
         let (tx, rx) = mpsc::channel();
+        // Dropped on every return below: the worker then drops the request too.
+        let caller = Arc::new(());
         {
             let mut q = self
                 .queue
@@ -7181,6 +7240,7 @@ where
                 max_tokens,
                 stream,
                 reply: tx,
+                caller: Some(Arc::downgrade(&caller)),
                 queued: Instant::now(),
                 score: None,
                 preamble,
@@ -7208,8 +7268,21 @@ where
         let mut tokens = Vec::new();
         // Content already emitted: always a prefix of what `parse_output` returns at the end.
         let mut streamed = String::new();
+        let mut polled = Instant::now();
         let done = loop {
-            match rx.recv().map_err(|_| stopped())? {
+            // By the clock, not only when no reply comes: a streamed answer's keep coming.
+            if polled.elapsed() >= CANCEL_POLL {
+                if cancelled() {
+                    return Err(ApiError::cancelled());
+                }
+                polled = Instant::now();
+            }
+            let reply = match rx.recv_timeout(CANCEL_POLL) {
+                Ok(r) => r,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+            };
+            match reply {
                 Reply::Tokens(t) => {
                     tokens.extend(t);
                     let text = core_.fe.decode(&tokens).map_err(core)?;
