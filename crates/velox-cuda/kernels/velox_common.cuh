@@ -100,6 +100,16 @@ struct VeloxSlow {
     }
 };
 
+// The calling thread's scratch buffers, by scratch object (every kernel family's static VeloxScratch has
+// its own) and bank (below 16).
+struct VeloxScratchBuffer {
+    void* ptr = nullptr;
+    size_t cap = 0;
+};
+using VeloxScratchBuffers = std::unordered_map<unsigned long long, VeloxScratchBuffer>;
+// Defined in shim.cu, where velox_cuda_scratch_hand_over moves them to another thread.
+VeloxScratchBuffers& velox_scratch_buffers();
+
 // Grow-only device scratch for one kernel family, one buffer per calling thread: each engine
 // thread queues on its own (per-thread default) stream, so two engines in one process (`serve
 // --asr-gguf`: the chat model and Qwen3-ASR) running the same kernel family at once must not share
@@ -111,15 +121,8 @@ struct VeloxSlow {
 // took up to 11 s under WSL, mid-request.
 struct VeloxScratch {
     void* get(size_t bytes) {
-        struct Mine {
-            void* ptr = nullptr;
-            size_t cap = 0;
-        };
-        // Keyed by the scratch object (every kernel family's static VeloxScratch has its own) and
-        // the bank (below 16).
-        thread_local std::unordered_map<unsigned long long, Mine> mine;
-        Mine& m = mine[reinterpret_cast<unsigned long long>(this) * 16ull +
-                       static_cast<unsigned long long>(velox_cuda_scratch_bank() & 15)];
+        VeloxScratchBuffer& m = velox_scratch_buffers()[reinterpret_cast<unsigned long long>(this) * 16ull +
+                                                        static_cast<unsigned long long>(velox_cuda_scratch_bank() & 15)];
         if (bytes > m.cap) {
             size_t n = m.cap * 2 > bytes ? m.cap * 2 : bytes;
             if (n < (1u << 20)) n = 1u << 20;

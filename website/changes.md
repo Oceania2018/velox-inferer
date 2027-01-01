@@ -11,7 +11,8 @@ version 0.3.6, built from commit `69fd5f1`.
 
 | Version | Date | On GitHub |
 |---|---|---|
-| [0.3.7](#_0-3-7) | In progress | No tag |
+| [0.3.8](#_0-3-8) | In progress | No tag |
+| [0.3.7](#_0-3-7) | 2027-01-01 | No tag |
 | [0.3.6](#_0-3-6) | 2026-12-31 | [Release](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.6) |
 | [0.3.5](#_0-3-5) | 2026-12-30 | No tag |
 | [0.3.4](#_0-3-4) | 2026-12-30 | [Tag](https://github.com/Oceania2018/velox-inferer/tree/v0.3.4) |
@@ -29,9 +30,16 @@ and 0.2.1 have one for the RTX 5090 only. Use such a tag in place of the branch 
 
 Speeds are from an RTX 5090 32 GB unless another card is named.
 
-## 0.3.7
+## 0.3.8
 
 Not released yet.
+
+**Fixed**
+- On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
+
+[All changes since 0.3.7](https://github.com/Oceania2018/velox-inferer/compare/a1d4994...main)
+
+## 0.3.7
 
 **Fixed**
 - A steady stream of System One requests no longer keeps a chat request waiting. Before, chat could
@@ -48,7 +56,7 @@ Not released yet.
 - System One is faster again: 108 instead of 124 ms for one question with 1,000 prompt tokens. Answers do
   not change.
 
-[All changes since 0.3.6](https://github.com/Oceania2018/velox-inferer/compare/v0.3.6...main)
+[All changes since 0.3.6](https://github.com/Oceania2018/velox-inferer/compare/v0.3.6...a1d4994)
 
 ## 0.3.6
 
