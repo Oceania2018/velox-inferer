@@ -66,6 +66,7 @@ export default defineConfig({
           { text: 'Command line', link: '/reference/cli' },
           { text: 'Environment variables', link: '/reference/environment' },
           { text: 'Performance', link: '/reference/performance' },
+          { text: 'Accuracy', link: '/reference/accuracy' },
           { text: 'Changes', link: '/changes' },
         ],
       },
