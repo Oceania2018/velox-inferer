@@ -52,6 +52,21 @@ static inline unsigned velox_grid_1d(long long n, int block) {
     return static_cast<unsigned>(g < 65535LL * 32 ? g : 65535LL * 32);
 }
 
+// SMs of the current device, to size a launch for it. Results must not depend on it. VELOX_SM_COUNT: split as a card
+// with so many would (tests).
+static inline int velox_device_sms() {
+    static const int n = [] {
+        const char* pretend = std::getenv("VELOX_SM_COUNT");
+        if (pretend != nullptr && std::atoi(pretend) > 0) return std::atoi(pretend);
+        int dev = 0, sms = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0
+                   ? sms
+                   : 128;
+    }();
+    return n;
+}
+
 #include <mutex>
 #include <unordered_map>
 
