@@ -1471,14 +1471,6 @@ extern "C" {
         experts: i32,
     ) -> i64;
     fn velox_5090_moe_prefill_device(p: *const u8) -> i32;
-    fn velox_5090_moe_stage_reserve(
-        records: *const u8,
-        record_bytes: i64,
-        experts: i32,
-        slots: *mut u8,
-    ) -> i32;
-    fn velox_5090_moe_stage_lend(lend: i32) -> i32;
-    fn velox_5090_moe_stage_whole(whole: i32);
     #[allow(clippy::too_many_arguments)]
     fn velox_5090_moe_prefill(
         x: *const f32,
@@ -1514,7 +1506,7 @@ const MOE_PREFILL_MAX_K: usize = 64;
 /// gate/up and down inputs both allow A4, matrices 16-byte aligned in their records, and the
 /// records in device memory, or in system RAM served by the staging tier (the kernels read every
 /// expert with TMA, which streams mapped system RAM slowly, so experts without a slot are first
-/// copied to device buffers; rtx5090_moe_prefill.cu, "Staging tier"). The rounding
+/// copied to device buffers; velox_moe_stage.cuh). The rounding
 /// (ActQuant::Nvfp4, each input with its own divisor) depends on the bank only, never on the
 /// placement of experts at run time.
 
@@ -1542,19 +1534,11 @@ fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f
         && bank.experts <= 1024
         && bank.slot_count <= i32::MAX as usize
         && {
-            let records: *const u8 = bank.records.as_ptr().cast();
-            // SAFETY: pointer attribute queries; the records are not dereferenced here. The
-            // reservation (system RAM records only, once per process, idempotent) happens the
-            // first time workspaces are sized, so the budget counts the staging buffers.
-            unsafe {
-                velox_5090_moe_stage_reserve(
-                    records,
-                    bank.record_bytes as i64,
-                    bank.experts as i32,
-                    std::ptr::null_mut(),
-                );
-                velox_5090_moe_prefill_device(records) != 0
-            }
+            // Once per process, when workspaces are first sized, so the budget counts buffers of
+            // its own.
+            velox_cuda::reserve_moe_stage(bank);
+            // SAFETY: a pointer attribute query; the records are not dereferenced.
+            unsafe { velox_5090_moe_prefill_device(bank.records.as_ptr().cast()) != 0 }
         };
     covered.then_some((divisor, down))
 }
@@ -2160,41 +2144,8 @@ impl CudaKernels for Rtx5090Kernels {
         or_fallback(r, || portable::matmul(x, w, y, m, n, k))
     }
 
-    /// The prefill staging tier's two buffers of one record per expert, placed in the first slots
-    /// (rtx5090_moe_prefill.cu, "Staging tier"). `VELOX_MOE_LEND=0`: buffers of its own.
-    fn moe_lendable_slots(&self, bank: &ExpertBank<'_, CudaBuffer>) -> Result<usize> {
-        let n = 2 * bank.experts;
-        if std::env::var("VELOX_MOE_LEND").is_ok_and(|v| v == "0")
-            || bank.slot_bytes != bank.record_bytes
-            || bank.slot_count <= n
-        {
-            return Ok(0);
-        }
-        // SAFETY: the pool holds slot_count > n slots of record_bytes; the caller keeps experts
-        // out of the first n while they are lent.
-        let placed = unsafe {
-            velox_5090_moe_stage_reserve(
-                bank.records.as_ptr().cast(),
-                bank.record_bytes as i64,
-                bank.experts as i32,
-                bank.slots.as_ptr().cast_mut().cast(),
-            )
-        };
-        Ok(if placed == 2 { n } else { 0 })
-    }
-
-    fn moe_bank_whole(&self, whole: bool) -> Result<bool> {
-        // SAFETY: no pointers; sets a flag the next prefill reads.
-        unsafe { velox_5090_moe_stage_whole(i32::from(whole)) };
-        Ok(true)
-    }
-
-    fn moe_lend_slots(&self, lend: bool) -> Result<()> {
-        // SAFETY: no pointers; stream-ordered.
-        status(
-            unsafe { velox_5090_moe_stage_lend(i32::from(lend)) },
-            "rtx5090 moe staging lend",
-        )
+    fn moe_stages(&self) -> bool {
+        true
     }
 
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
