@@ -55,6 +55,10 @@ pub struct Session<B: Backend> {
     /// Rotary position minus cache position for tokens after the prompt. MRoPE compresses each
     /// image run, so this is negative once a prompt contains an image.
     pub rope_delta: i64,
+    /// Cache positions where a prompt's recurrent segments end even when no checkpoint is taken
+    /// there. A segment boundary changes the rounding of the rows after it, so a prompt must be cut
+    /// at the same places whether or not its checkpoints are already stored.
+    pub cuts: Vec<usize>,
     /// Storage format of the attention KV caches.
     pub kv_format: KvFormat,
     kv: Vec<(B::Buffer, B::Buffer)>,
@@ -1644,6 +1648,7 @@ impl<B: Backend> Qwen35Text<B> {
             pos: 0,
             capacity,
             rope_delta: 0,
+            cuts: Vec::new(),
             kv_format,
             kv,
             kv_row,
@@ -2111,8 +2116,10 @@ impl<B: Backend> Qwen35Text<B> {
         // GDN segments end at each snapshot inside this chunk, then at its end.
         let mut cuts: Vec<usize> = snaps
             .iter()
-            .filter(|cp| cp.pos > pos0 && cp.pos <= pos0 + t)
-            .map(|cp| cp.pos - pos0)
+            .map(|cp| cp.pos)
+            .chain(s.cuts.iter().copied())
+            .filter(|&p| p > pos0 && p <= pos0 + t)
+            .map(|p| p - pos0)
             .chain(std::iter::once(t))
             .collect();
         cuts.sort_unstable();
@@ -4080,8 +4087,10 @@ impl<B: Backend> Qwen35Text<B> {
                 let mut v: Vec<usize> = p
                     .snaps
                     .iter()
-                    .filter(|cp| cp.pos > pos0 && cp.pos <= pos0 + p.t)
-                    .map(|cp| cp.pos - pos0)
+                    .map(|cp| cp.pos)
+                    .chain(p.s.cuts.iter().copied())
+                    .filter(|&c| c > pos0 && c <= pos0 + p.t)
+                    .map(|c| c - pos0)
                     .chain(std::iter::once(p.t))
                     .collect();
                 v.sort_unstable();
