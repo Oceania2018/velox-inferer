@@ -12,7 +12,7 @@ use serde_json::Value;
 use velox_core::{Backend, Error, KvFormat, Result};
 use velox_frontend::PlainTokenizer;
 use velox_models::qwen3_tts::{Precision, Qwen3Tts, Sampling, TtsState, Voice};
-use velox_serve::{ApiError, ByteStream};
+use velox_serve::{residency, ApiError, ByteStream};
 
 use crate::args::Args;
 use crate::select::Selected;
@@ -93,13 +93,14 @@ impl TtsService {
         let (tx, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready>>();
         let (dir, precision, kv) = (o.dir, o.precision, o.kv);
+        let id = o.model_id.clone();
         let engine = std::thread::Builder::new()
             .name("tts-engine".into())
             .spawn(move || {
                 let r = match sel {
-                    Selected::Cpu(b) => engine(&b, &dir, precision, kv, &warm, rx, &ready_tx),
+                    Selected::Cpu(b) => engine(&b, &id, &dir, precision, kv, &warm, rx, &ready_tx),
                     #[cfg(feature = "cuda")]
-                    Selected::Cuda(b) => engine(&b, &dir, precision, kv, &warm, rx, &ready_tx),
+                    Selected::Cuda(b) => engine(&b, &id, &dir, precision, kv, &warm, rx, &ready_tx),
                 };
                 if let Err(e) = r {
                     eprintln!("tts engine stopped: {e}");
@@ -257,8 +258,10 @@ fn pcm16(samples: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine<B: Backend>(
     b: &B,
+    model_id: &str,
     dir: &std::path::Path,
     precision: Precision,
     kv: KvFormat,
@@ -266,7 +269,7 @@ fn engine<B: Backend>(
     rx: Receiver<Job>,
     ready: &Sender<Result<Ready>>,
 ) -> Result<()> {
-    let t = Instant::now();
+    let (t, change) = (Instant::now(), residency::load(b.device_in_use()));
     let mut m = Qwen3Tts::load(b, dir, precision)?;
     m.kv = kv;
     let mut st = TtsState::default();
@@ -302,12 +305,14 @@ fn engine<B: Backend>(
         t.elapsed().as_secs_f64(),
         s.frames
     );
+    residency::loaded(model_id, "text_to_speech", m.lm_bytes + m.codec_bytes, 0, change, b.device_in_use());
     let _ = ready.send(Ok(Ready {
         speakers,
         languages,
         sample_rate: m.cfg.codec.sample_rate,
     }));
     for job in rx {
+        let _running = residency::running(model_id);
         let t = Instant::now();
         let rate = m.cfg.codec.sample_rate;
         let mut first: Option<f64> = None;

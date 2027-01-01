@@ -55,6 +55,21 @@ scrape_configs:
 
 A `velox_queue_depth` that stays above zero means requests arrive faster than they finish.
 
+## Loaded models
+
+`GET /v1/models/status` shows each model in the process and where its weights are:
+
+| Field | Meaning |
+|---|---|
+| `state`, `since_ms` | `device` (on the GPU) or `system_ram` (unloaded), and since when |
+| `device_bytes`, `host_bytes` | Weights on the GPU, and those only in system RAM |
+| `running`, `last_used_ms` | Requests at work, and when the last one was. For the chat model, see `lanes` |
+| `events` | `loaded`, `unloaded` and `reloaded`, with memory in use `before` and `after` |
+
+Events are kept for 24 hours, in memory only. `before` and `after` cover the whole GPU and the whole
+machine. `after` is `null` until it is measured, usually within a second. GPU memory may not drop after
+an unload, because the chat model borrows what a side model frees.
+
 ## Version
 
 ```bash

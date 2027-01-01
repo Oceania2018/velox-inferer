@@ -99,6 +99,12 @@ impl<B: Backend> Backend for Profiled<B> {
     fn reserve_scratch(&self, bytes: usize) {
         self.inner.reserve_scratch(bytes)
     }
+    fn hand_over_scratch(&self) -> Result<Option<i32>> {
+        self.inner.hand_over_scratch()
+    }
+    fn take_over_scratch(&self, token: i32) {
+        self.inner.take_over_scratch(token)
+    }
     fn reserve_buffers(&self, bytes: usize) {
         self.inner.reserve_buffers(bytes)
     }

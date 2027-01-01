@@ -112,6 +112,8 @@ mod ffi {
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
+        pub fn velox_cuda_scratch_hand_over(token: *mut i32) -> i32;
+        pub fn velox_cuda_scratch_take_over(token: i32);
         pub fn velox_cuda_pool_ahead(bytes: usize) -> i32;
         pub fn velox_cuda_ring_ahead() -> i32;
     }
@@ -4760,6 +4762,18 @@ impl Backend for CudaBackend {
         if code != 0 {
             eprintln!("cuda: {} MiB of kernel scratch not reserved (code {code})", bytes >> 20);
         }
+    }
+
+    fn hand_over_scratch(&self) -> Result<Option<i32>> {
+        let mut token = -1;
+        // SAFETY: `token` outlives the call.
+        status(unsafe { ffi::velox_cuda_scratch_hand_over(&mut token) }, "kernel scratch hand-over")?;
+        Ok(Some(token))
+    }
+
+    fn take_over_scratch(&self, token: i32) {
+        // SAFETY: plain value argument; an unknown token does nothing.
+        unsafe { ffi::velox_cuda_scratch_take_over(token) }
     }
 
     fn reserve_buffers(&self, bytes: usize) {

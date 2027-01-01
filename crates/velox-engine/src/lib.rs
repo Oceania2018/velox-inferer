@@ -50,6 +50,7 @@ use velox_models::qwen3_5::{
     DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS, RESIZE_PATCHES,
 };
+use velox_serve::residency::{self, Change};
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup, CANCEL_POLL,
@@ -636,18 +637,26 @@ pub fn side_park_idle() -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
-/// Logs a side model's return to device memory; whether it came. One that did not still runs,
+/// Logs and reports a side model's return to device memory; whether it came. One that did not still runs,
 /// reading its weights from system RAM.
-pub(crate) fn back(id: &str, since: Instant, r: Result<u64, CoreError>) -> bool {
+pub(crate) fn back(id: &str, (since, change): (Instant, Change), r: Result<u64, CoreError>) -> bool {
     match &r {
-        Ok(n) => eprintln!(
-            "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
-            *n as f64 / 1e9,
-            since.elapsed().as_secs_f64() * 1e3
-        ),
+        Ok(n) => {
+            eprintln!(
+                "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
+                *n as f64 / 1e9,
+                since.elapsed().as_secs_f64() * 1e3
+            );
+            residency::reloaded(id, *n, change);
+        }
         Err(e) => eprintln!("[side] {id} stays in system RAM: {e}"),
     }
     r.is_ok()
+}
+
+/// When a side model's move begins (see [`back`]).
+pub(crate) fn moving() -> (Instant, Change) {
+    (Instant::now(), residency::change())
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -2073,9 +2082,11 @@ where
         }
         let worker = {
             let (core, queue) = (Arc::clone(&core), Arc::clone(&queue));
+            // What warm-up grew on this thread serves the worker's requests.
+            let scratch = core.b.hand_over_scratch()?;
             std::thread::Builder::new()
                 .name("velox-engine".into())
-                .spawn(move || core.run(state, &queue))
+                .spawn(move || core.run(state, &queue, scratch))
                 .map_err(|e| CoreError::Backend(format!("engine worker: {e}")))?
         };
         let sampler = {
@@ -2433,7 +2444,10 @@ impl<B: Backend> Core<B> {
         let g = &self.gauges;
         let stopped = || queue.stop.load(Ordering::SeqCst);
         while !stopped() {
-            if let Some(used) = self.b.device_in_use() {
+            let began = Instant::now();
+            let used = self.b.device_in_use();
+            residency::sampled(began, residency::Memory::now(used));
+            if let Some(used) = used {
                 g.device_used.store(used as u64, Ordering::Relaxed);
             }
             // Fixed for the device: measured until it is known.
@@ -2442,9 +2456,10 @@ impl<B: Backend> Core<B> {
                     g.device_total.store(total as u64, Ordering::Relaxed);
                 }
             }
-            // Short naps, so a dropped engine joins this thread promptly.
+            // Short naps, so a dropped engine joins this thread promptly and a model's move is
+            // followed by a sample soon.
             let next = Instant::now() + GAUGES_EVERY;
-            while !stopped() && Instant::now() < next {
+            while !stopped() && Instant::now() < next && !residency::awaits_sample() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -2506,11 +2521,12 @@ impl<B: Backend> Core<B> {
         let r = match &self.sam3 {
             None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
             Some(s) => {
+                let _running = residency::running("sam3.1");
                 let mut m = s.model.lock().expect("sam3 lock");
                 // Also when running requests left no room for it: 0.27 GB is little, and a run
                 // from system RAM takes seconds on this thread.
                 if m.is_parked() {
-                    back("sam3.1", Instant::now(), m.unpark(&self.b));
+                    back("sam3.1", moving(), m.unpark(&self.b));
                 }
                 *s.last_use.lock().expect("sam3 lock") = Instant::now();
                 m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point)
@@ -2524,10 +2540,11 @@ impl<B: Backend> Core<B> {
         let r = match &self.clip {
             None => Err(CoreError::Unsupported("no image-text model loaded".into())),
             Some(clip) => {
+                let _running = residency::running("fgclip2");
                 *clip.last_use.lock().expect("clip lock") = Instant::now();
                 let mut model = clip.model.write().expect("clip lock");
                 if model.is_parked() && room {
-                    back("fgclip2", Instant::now(), model.unpark(&self.b));
+                    back("fgclip2", moving(), model.unpark(&self.b));
                 }
                 c.ids
                     .iter()
@@ -2549,12 +2566,15 @@ impl<B: Backend> Core<B> {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut at = |due: Instant| next = Some(next.map_or(due, |n| n.min(due)));
-        let parked = |id: &str, r: Result<u64, CoreError>| match r {
-            Ok(n) => eprintln!(
-                "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
-                idle.as_secs(),
-                n as f64 / 1e9
-            ),
+        let parked = |id: &str, change: Change, r: Result<u64, CoreError>| match r {
+            Ok(n) => {
+                eprintln!(
+                    "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                    idle.as_secs(),
+                    n as f64 / 1e9
+                );
+                residency::unloaded(id, n, change);
+            }
             Err(e) => eprintln!("[side] {id}: park failed: {e}"),
         };
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
@@ -2562,7 +2582,7 @@ impl<B: Backend> Core<B> {
             let mut m = r.model.lock().expect("reranker lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&r.id, m.park(&self.b)),
+                (false, true) => parked(&r.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2571,7 +2591,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.write().expect("clip lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("fgclip2", m.park(&self.b)),
+                (false, true) => parked("fgclip2", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2580,7 +2600,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.lock().expect("matcher lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&c.id, m.park(&self.b)),
+                (false, true) => parked(&c.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2589,7 +2609,7 @@ impl<B: Backend> Core<B> {
             let mut m = s.model.lock().expect("sam3 lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("sam3.1", m.park(&self.b)),
+                (false, true) => parked("sam3.1", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2693,9 +2713,10 @@ impl<B: Backend> Core<B> {
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
+                let _running = residency::running(&rr.id);
                 let mut m = rr.model.lock().expect("reranker lock");
                 if m.is_parked() && room {
-                    back(&rr.id, Instant::now(), m.unpark(&self.b));
+                    back(&rr.id, moving(), m.unpark(&self.b));
                 }
                 *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
@@ -2758,6 +2779,9 @@ impl<B: Backend> Core<B> {
                 }
                 _ => model.advance(b, &mut lane.session, ws, &ids, None, &[])?,
             }
+            // The read-ahead buffer at its largest: grown by a request, its allocation waits for the
+            // Windows driver under WSL (up to 33 s).
+            model.embed_hint(b, &vec![0u32; ws.max_tokens()])?;
             model.candidates(b, ws, CANDIDATES, limit)?;
             // The widest scoring pass (System One rank questions).
             let window = [0u32; SCORE_WINDOW];
@@ -3378,10 +3402,13 @@ impl<B: Backend> Core<B> {
     /// rounds over every decoding request, batched into one verify pass. It also owns the
     /// reserved-slot table: holds are settled (granted, timed out, expired) every iteration, and
     /// an idle worker wakes for the next expiry.
-    fn run(&self, mut st: Lanes<B>, queue: &JobQueue) {
+    fn run(&self, mut st: Lanes<B>, queue: &JobQueue, scratch: Option<i32>) {
         if let Err(e) = self.b.bind_thread() {
             eprintln!("engine worker: {e}");
             return;
+        }
+        if let Some(token) = scratch {
+            self.b.take_over_scratch(token);
         }
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active<B>> = Vec::new();
@@ -6467,10 +6494,10 @@ impl<B: Backend> Core<B> {
     }
 }
 
-/// The answers of recent scoring queries, so an exact repeat (the same prompt, images, candidates
-/// and branches) is answered without the GPU or decoding its images: the scores are
-/// deterministic, and ninfer answers repeats from the prompt ends it keeps. Least recently used
-/// out first.
+/// The answers of recent scoring queries, so an exact repeat of a request (the same questions in the
+/// same order: prompts, images, candidates and branches) is answered without the GPU or decoding its
+/// images: the scores are deterministic, and ninfer answers repeats from the prompt ends it keeps.
+/// Least recently used out first.
 #[derive(Default)]
 struct ScoreCache {
     entries: Mutex<VecDeque<Cached>>,
@@ -6530,6 +6557,26 @@ impl ScoreCache {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         k.hash(&mut h);
         (h.finish(), k)
+    }
+
+    /// The key of each question of one request: its own ([`Self::key_at`]), its position and, with
+    /// companions, a hash of them all. They run as windows over what their prompts share, so the same
+    /// question beside others, or alone, is another computation with other scores.
+    fn request_keys(drafts: &[Draft], layers: usize) -> Vec<(u64, Vec<u32>)> {
+        use std::hash::{Hash, Hasher};
+        let mut keys: Vec<_> = drafts.iter().map(|d| Self::key_at(d, layers)).collect();
+        if keys.len() > 1 {
+            let mut all = std::collections::hash_map::DefaultHasher::new();
+            keys.hash(&mut all);
+            let all = all.finish();
+            for (i, (hash, key)) in keys.iter_mut().enumerate() {
+                key.extend([i as u32, all as u32, (all >> 32) as u32]);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut h);
+                *hash = h.finish();
+            }
+        }
+        keys
     }
 
     fn put(&self, key: (u64, Vec<u32>), scores: Vec<f32>, prompt_tokens: u64) {
@@ -7143,6 +7190,16 @@ where
         self.rerank_on(true, groups)
     }
 
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        let g = &self.core.gauges;
+        let (used, total) = (g.device_used.load(Ordering::Relaxed), g.device_total.load(Ordering::Relaxed));
+        (total > 0).then_some((used, total))
+    }
+
+    fn side_idle(&self) -> Option<Duration> {
+        side_park_idle()
+    }
+
     fn load(&self) -> Option<EngineLoad> {
         let g = &self.core.slots;
         Some(EngineLoad {
@@ -7312,10 +7369,7 @@ where
         {
             d.ids = ids;
         }
-        let keys: Vec<_> = drafts
-            .iter()
-            .map(|d| ScoreCache::key_at(d, layers))
-            .collect();
+        let keys = ScoreCache::request_keys(&drafts, layers);
         let mut out: Vec<Option<ScoreOutcome>> = keys
             .iter()
             .map(|k| {
@@ -7764,6 +7818,32 @@ mod tests {
         );
         assert!(c.get(&ScoreCache::key(&a)).is_some());
         assert_eq!(c.get(&ScoreCache::key(&draft(vec![100], "", vec![]))), None);
+    }
+
+    /// Beside other questions a question is another computation: only the whole request repeats.
+    #[test]
+    fn score_cache_tells_companions_apart() {
+        let keys = |ids: &[u32]| {
+            let drafts: Vec<Draft> = ids
+                .iter()
+                .map(|&i| Draft {
+                    ids: vec![1, 2, i],
+                    urls: vec![],
+                    candidates: vec![7, 8],
+                    branches: vec![],
+                })
+                .collect();
+            ScoreCache::request_keys(&drafts, 48)
+        };
+        let c = ScoreCache::default();
+        for (i, k) in keys(&[3, 4]).into_iter().enumerate() {
+            c.put(k, vec![-(i as f32)], 3);
+        }
+        let hits = |ids: &[u32]| keys(ids).iter().filter_map(|k| c.get(k)).count();
+        assert_eq!(hits(&[3, 4]), 2);
+        for other in [&[3][..], &[4], &[4, 3], &[3, 5], &[3, 4, 5]] {
+            assert_eq!(hits(other), 0, "{other:?}");
+        }
     }
 
     #[test]

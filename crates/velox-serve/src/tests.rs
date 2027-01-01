@@ -1965,3 +1965,20 @@ fn a_waiting_client_is_not_cancelled() {
     }
     assert_eq!(metric(port, "velox_requests_cancelled_total"), 0);
 }
+
+#[test]
+fn models_status_lists_loaded_models() {
+    let change = residency::load(None);
+    residency::loaded("status-test", "ocr", 80, 0, change, None);
+    let port = start(Box::new(Scripted));
+    let (status, body) = http(port, "GET", "/v1/models/status", "");
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["chat_model"], "m");
+    assert_eq!(v["lanes"], json!({"total": 3, "busy": 0, "queued": 0}));
+    assert!(v["device_memory"].is_null());
+    let m = v["models"].as_array().unwrap().iter().find(|m| m["id"] == "status-test").unwrap();
+    assert_eq!((m["state"].as_str(), m["device_bytes"].as_u64()), (Some("device"), Some(80)));
+    assert_eq!(m["events"][0]["event"], "loaded");
+    assert_eq!(http(port, "POST", "/v1/models/status", "{}").0, 405);
+}
