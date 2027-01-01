@@ -35,6 +35,22 @@ extern "C" {
         format: i32,
         norm: f32,
     ) -> i32;
+    fn velox_shared_attention_selected(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i32,
+        scale: f32,
+        format: i32,
+        norm: f32,
+    ) -> i32;
     fn velox_shared_hc_premix(
         r: *mut f32,
         norm: *const f32,
@@ -87,6 +103,51 @@ const INT8_ROWS: usize = 17;
 
 /// Longest quantized cache the shared attention decodes (32 MiB of f32 at 2 x 256 a row).
 const ATTENTION_KEYS: usize = 8192;
+
+/// Cache rows [`attention_selected`] serves. It walks every tile of keys some row near selected, so with longer prompts
+/// a kernel that reads each row's own selection wins. A rule of a row's position, never of the pass or the card.
+const SELECTED_KEYS: usize = 6144;
+
+/// How many of the first rows of `s` [`attention_selected`] takes.
+pub(crate) fn selected_rows(s: &AttnShape) -> usize {
+    if !matches!(s.head_dim, 128 | 256) || s.heads % s.kv_heads != 0 {
+        return 0;
+    }
+    SELECTED_KEYS.saturating_sub(s.pos0).min(s.tokens)
+}
+
+/// [`velox_core::Backend::attention_selected`] of rows below [`SELECTED_KEYS`]; extents validated by the caller.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_selected(
+    q: &CudaBuffer,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+    sel: &CudaBuffer,
+    sel_len: usize,
+    out: &mut CudaBuffer,
+    s: AttnShape,
+) -> Result<()> {
+    // SAFETY: extents validated by the caller; selected rows past the shape's are skipped by the kernel.
+    let code = unsafe {
+        velox_shared_attention_selected(
+            q.as_ptr(),
+            k.as_ptr().cast(),
+            v.as_ptr().cast(),
+            sel.as_ptr(),
+            to_i32("sel_len", sel_len)?,
+            out.as_mut_ptr(),
+            to_i32("tokens", s.tokens)?,
+            to_i32("heads", s.heads)?,
+            to_i32("kv_heads", s.kv_heads)?,
+            s.head_dim as i32,
+            to_i32("pos0", s.pos0)?,
+            s.scale(),
+            portable::kv_format_code(s.kv),
+            hadamard_norm(s.head_dim),
+        )
+    };
+    status(code, "shared attention_selected")
+}
 
 fn allows_a8(p: ActPolicy) -> bool {
     p != ActPolicy::A16Only
