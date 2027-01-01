@@ -83,7 +83,9 @@ for chunk in stream:
 Two kinds of answer are not streamed bit by bit, even with `stream` on. They arrive when they are
 complete: answers with thinking on, and tool calls that are [forced](#tools).
 
-If you disconnect, the server still finishes the answer. Set `max_tokens` to limit this.
+If you disconnect, the server stops the answer within about a quarter of a second and the lane is free for
+the next request. Keep the connection open until you have the whole answer: closing only your sending side
+counts as disconnecting.
 
 ## Tools
 

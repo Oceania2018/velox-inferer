@@ -34,6 +34,8 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 Not released yet.
 
 **Fixed**
+- When a client disconnects, its chat request stops and frees the lane. Before, the server wrote the whole answer
+  for nobody, which could hold a lane for many minutes. `velox_requests_cancelled_total` counts these requests.
 - A steady stream of System One requests no longer keeps a chat request waiting. Before, chat could
   wait until the stream stopped. While both are busy, each now gets at least half of the time, so
   System One requests take longer when chat runs beside them.
