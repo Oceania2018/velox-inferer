@@ -51,7 +51,7 @@ build. Unknown flags are ignored, so check the spelling.
 | `--kv-format <format>` | `nvfp4` | Attention memory: `nvfp4`, `fp8`, `bf16` or `f32`, smallest first |
 | `--kv-capacity <n>\|auto` | `auto` | Tokens of attention memory that the lanes share |
 | `--kv-resident <n>` | off | Qwen4: keep only the last `n` tokens' attention memory on the GPU |
-| `--prefill-chunk <n>` | 4096, 2048 or 512 | Prompt tokens per step. By default 4096 for mixture-of-experts models on cards of 32 GB and more, 2048 on smaller cards, and 512 for dense models |
+| `--prefill-chunk <n>` | 4096 or 512 | Prompt tokens per step. By default 4096 for mixture-of-experts models and 512 for dense models |
 | `--vram-headroom-mib <n>` | 1024 | GPU memory to leave free |
 | `--vram-budget-mib <n>` | none | GPU memory in use in total, all programs counted. Replaces the headroom |
 

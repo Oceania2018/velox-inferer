@@ -20,7 +20,9 @@ use velox_serve::{
     ApiError, ChatEngine, Delta, EmbedOutcome, MultimodalInfo, MultimodalInput, Outcome, MIN_IMAGE_TOKENS,
 };
 
-use crate::{back, core, side_park_idle};
+use velox_serve::residency;
+
+use crate::{back, core, moving, side_park_idle};
 
 /// The multimodal embedding model behind `/v1/embeddings`: WeMM-Embedding, its tokenizer and name.
 /// Next to a chat model it runs on the engine worker between forward calls, its activations over
@@ -85,10 +87,11 @@ impl<B: Backend> Multimodal<B> {
     /// the activations map over (empty: they get their own memory).
     /// `room`: its device memory is free for it to come back into, if it is parked.
     pub(crate) fn run(&self, b: &B, c: WemmCall, shared: &[B::Chunk], room: bool) {
+        let _running = residency::running(&self.id);
         let mut m = self.model.lock().expect("wemm lock");
         let audio = c.has_audio();
         if room && (m.is_parked() || (audio && m.is_audio_parked())) {
-            back(&self.id, Instant::now(), m.unpark(b, audio));
+            back(&self.id, moving(), m.unpark(b, audio));
         }
         *self.last_use.lock().expect("wemm lock") = Instant::now();
         if audio {
@@ -127,13 +130,17 @@ impl<B: Backend> Multimodal<B> {
         let due = *self.last_use.lock().expect("wemm lock") + idle;
         let mut m = self.model.lock().expect("wemm lock");
         if !m.is_parked() && Instant::now() >= due {
-                match m.park(b, drop_workspace) {
-                Ok(n) => eprintln!(
-                    "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
-                    self.id,
-                    idle.as_secs(),
-                    n as f64 / 1e9
-                ),
+            let change = residency::change();
+            match m.park(b, drop_workspace) {
+                Ok(n) => {
+                    eprintln!(
+                        "[side] {} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                        self.id,
+                        idle.as_secs(),
+                        n as f64 / 1e9
+                    );
+                    residency::unloaded(&self.id, n, change);
+                }
                 Err(err) => eprintln!("[side] {}: park failed: {err}", self.id),
             }
         } else {
@@ -504,7 +511,7 @@ where
         "WeMMEmbedding"
     }
 
-    fn generate(&self, _request: &Value, _emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(&self, _request: &Value, _emit: &mut dyn FnMut(Delta), _cancelled: &dyn Fn() -> bool) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented("this server only embeds (POST /v1/embeddings)"))
     }
 

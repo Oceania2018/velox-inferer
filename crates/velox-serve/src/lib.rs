@@ -14,6 +14,7 @@
 pub mod build_info;
 pub mod judge;
 pub mod pipeline;
+pub mod residency;
 pub mod systemone;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,6 +60,21 @@ impl ApiError {
             code: "not_implemented",
             message: message.into(),
         }
+    }
+
+    /// The caller went away before the answer was complete ([`ChatEngine::generate`]'s
+    /// `cancelled`). Nobody is left to read it; 499 is nginx's status for this.
+    pub fn cancelled() -> Self {
+        Self {
+            status: 499,
+            kind: "invalid_request_error",
+            code: "client_closed_request",
+            message: "the client disconnected".into(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.code == "client_closed_request"
     }
 
     fn body(&self) -> Value {
@@ -231,12 +247,22 @@ pub struct ScoreQuery<'a> {
     pub attachments: &'a [&'a [u8]],
 }
 
+/// How often a running generation asks whether its client is still there.
+pub const CANCEL_POLL: Duration = Duration::from_millis(250);
+
 pub trait ChatEngine: Send + Sync {
     /// The architecture of the loaded model, e.g. "Qwen3_5ForCausalLM".
     fn architecture(&self) -> &str;
     /// Runs one chat request (already validated to have `messages`), emitting deltas as they
-    /// are produced.
-    fn generate(&self, request: &Value, emit: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError>;
+    /// are produced. An engine that generates for long calls `cancelled` every
+    /// [`CANCEL_POLL`] or so; once it says true it stops, frees the lane and returns
+    /// [`ApiError::cancelled`].
+    fn generate(
+        &self,
+        request: &Value,
+        emit: &mut dyn FnMut(Delta),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError>;
     /// Housekeeping after a response has been delivered, while no request may be waiting (e.g.
     /// preparing memory the next one would otherwise allocate). Returns promptly once one is.
     fn idle(&self) {}
@@ -286,6 +312,14 @@ pub trait ChatEngine: Send + Sync {
     }
     /// Queue and lane figures for `GET /metrics`, when the engine tracks them.
     fn load(&self) -> Option<EngineLoad> {
+        None
+    }
+    /// Device memory in use and in all, as last measured, for `GET /v1/models/status`.
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// How long a side model stays in device memory unused, when it is moved out at all.
+    fn side_idle(&self) -> Option<Duration> {
         None
     }
     /// Whether [`Self::relevance_coarse`] is implemented (an image-text model is loaded). Without
@@ -604,7 +638,12 @@ impl ChatEngine for UnimplementedEngine {
         &self.architecture
     }
 
-    fn generate(&self, _: &Value, _: &mut dyn FnMut(Delta)) -> Result<Outcome, ApiError> {
+    fn generate(
+        &self,
+        _: &Value,
+        _: &mut dyn FnMut(Delta),
+        _: &dyn Fn() -> bool,
+    ) -> Result<Outcome, ApiError> {
         Err(ApiError::not_implemented(format!(
             "velox-inferer has no execution path for {} yet (docs/architecture.md, next steps)",
             self.architecture
@@ -750,6 +789,8 @@ pub struct Server {
     lanes: Lanes,
     requests: AtomicU64,
     errors: AtomicU64,
+    /// Chat requests whose client left before the answer was complete.
+    cancelled: AtomicU64,
     prompt_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     latency: Mutex<Latency>,
@@ -890,6 +931,29 @@ fn stream_body(w: &mut TcpStream, st: ByteStream) -> std::io::Result<()> {
     w.flush()
 }
 
+/// Whether the client closed its connection, without waiting (beyond the shortest read timeout).
+/// The request has been read, so anything else the client sends is dropped. A client that only
+/// closes its sending side counts as gone too, as in most HTTP servers. One that vanishes without
+/// closing (power loss) is not noticed. Changes the socket's read timeout.
+fn client_gone(s: &TcpStream) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    // Not `set_nonblocking`: that would apply to the clone the response is written to as well.
+    if s.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
+        return false;
+    }
+    let mut s = s;
+    let mut rest = [0u8; 1024];
+    // Bounded, so a client that keeps sending cannot hold the thread here.
+    for _ in 0..16 {
+        match s.read(&mut rest) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => return !matches!(e.kind(), WouldBlock | TimedOut | Interrupted),
+        }
+    }
+    false
+}
+
 fn respond_json(w: &mut TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
     respond(w, status, "application/json", v.to_string().as_bytes())
 }
@@ -924,6 +988,7 @@ impl Server {
             lanes,
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             cached_tokens: AtomicU64::new(0),
             latency: Mutex::default(),
@@ -1064,6 +1129,7 @@ impl Server {
                 }
                 respond_json(w, 200, &json!({"object": "list", "data": data}))
             }
+            ("GET", "/v1/models/status") => respond_json(w, 200, &self.models_status()),
             ("GET", "/metrics") => respond(
                 w,
                 200,
@@ -1140,7 +1206,7 @@ impl Server {
                 405,
                 &slot_error("method_not_allowed", "method not allowed"),
             ),
-            (_, "/health" | "/version" | "/changes" | "/v1/models" | "/metrics" | "/v1/chat/completions") => {
+            (_, "/health" | "/version" | "/changes" | "/v1/models" | "/v1/models/status" | "/metrics" | "/v1/chat/completions") => {
                 respond_json(w, 405, &ApiError::invalid("method not allowed").body())
             }
             (_, "/v1/systemone") if self.engine.scores() => {
@@ -1241,6 +1307,24 @@ impl Server {
         self.engine.embedder().is_some() || self.engine.multimodal().is_some()
     }
 
+    /// `GET /v1/models/status`: every loaded model, where its weights are and when they moved.
+    fn models_status(&self) -> Value {
+        let load = self.engine.load().unwrap_or_default();
+        let mut v = residency::json();
+        v["chat_model"] = json!(self.cfg.model_id);
+        v["lanes"] = json!({
+            "total": self.cfg.max_concurrency.max(1),
+            "busy": load.lanes_busy,
+            "queued": load.queue_depth + self.lanes.waiting.load(Ordering::Relaxed),
+        });
+        v["device_memory"] = self
+            .engine
+            .device_memory()
+            .map_or(Value::Null, |(used, total)| json!({"used_bytes": used, "total_bytes": total}));
+        v["unload_after_s"] = json!(self.engine.side_idle().map(|d| d.as_secs()));
+        v
+    }
+
     fn metrics(&self) -> String {
         let labels: Vec<String> = std::iter::once(("model".to_string(), self.cfg.model_id.clone()))
             .chain(std::iter::once((
@@ -1258,6 +1342,9 @@ impl Server {
              velox_requests_total {}\n\
              # TYPE velox_request_errors_total counter\n\
              velox_request_errors_total {}\n\
+             # HELP velox_requests_cancelled_total Chat requests stopped because the client disconnected\n\
+             # TYPE velox_requests_cancelled_total counter\n\
+             velox_requests_cancelled_total {}\n\
              # HELP velox_prompt_tokens_total Prompt tokens of completed generations\n\
              # TYPE velox_prompt_tokens_total counter\n\
              velox_prompt_tokens_total {}\n\
@@ -1269,6 +1356,7 @@ impl Server {
             self.cfg.max_concurrency.max(1),
             self.requests.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
+            self.cancelled.load(Ordering::Relaxed),
             self.prompt_tokens.load(Ordering::Relaxed),
             self.cached_tokens.load(Ordering::Relaxed),
             labels.join(",")
@@ -1318,9 +1406,8 @@ impl Server {
     }
 
     /// `POST /v1/slots/reserve`. Blocks this connection's thread until the hold is granted, times
-    /// out (504) or is refused (409). A client that disconnects meanwhile is not noticed (as with
-    /// generation, which a disconnect does not cancel either): the hold is still taken and lapses
-    /// at its expiry, or on release.
+    /// out (504) or is refused (409). A client that disconnects meanwhile is not noticed: the hold
+    /// is still taken and lapses at its expiry, or on release.
     fn slot_reserve(&self, w: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
         let bad =
             |w: &mut TcpStream, m: &str| respond_json(w, 400, &slot_error("invalid_request", m));
@@ -3259,7 +3346,9 @@ impl Server {
         let mut headers_sent = false;
         let mut io_err = None;
         let mut first_delta = None;
-        let result = self.engine.generate(&req, &mut |d| {
+        let conn = w.try_clone()?;
+        let cancelled = || client_gone(&conn);
+        let mut emit = |d| {
             first_delta.get_or_insert_with(Instant::now);
             if !stream {
                 match d {
@@ -3289,7 +3378,20 @@ impl Server {
             if let Err(e) = res {
                 io_err = Some(e);
             }
-        });
+        };
+        // The client may have left while the request waited for its lane.
+        let result = if cancelled() {
+            Err(ApiError::cancelled())
+        } else {
+            self.engine.generate(&req, &mut emit, &cancelled)
+        };
+        if result.as_ref().is_err_and(ApiError::is_cancelled) {
+            self.cancelled.fetch_add(1, Ordering::Relaxed);
+            let elapsed = t_req.elapsed();
+            self.latency.lock().unwrap().duration.observe(elapsed.as_secs_f64());
+            eprintln!("[cancelled] the client disconnected after {:.1} ms", elapsed.as_secs_f64() * 1e3);
+            return Ok(());
+        }
         // Counted before the stream-error check: a client that hung up still cost the prefill.
         if let Ok(o) = &result {
             self.prompt_tokens
