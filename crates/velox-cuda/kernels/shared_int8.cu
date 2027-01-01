@@ -264,9 +264,16 @@ __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long lon
     }
 }
 
+// 16 bytes, which packed matrices only align to 4.
+__device__ __forceinline__ uint4 load16(const uint8_t* p) {
+    if (reinterpret_cast<uintptr_t>(p) % 16 == 0) return *reinterpret_cast<const uint4*>(p);
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
 // MATS NVFP4 matrices; P = 16, 32 or 64. Tokens are packed from 0. Weights are copied 128 columns at a time: a
 // step's 32 bytes of a row per read would leave most of the memory bandwidth unused. `async` false for weights in
-// system RAM, which cp.async reads slowly.
+// system RAM, which cp.async reads slowly, and for ones it cannot read: not on 16 bytes.
 template <int MATS, int P, class TokenOf>
 __device__ __forceinline__ void product_nvfp4(const Mat (&w)[MATS], int n0, long long rows, long long k0, long long k1,
                                               TokenOf token, float (&acc)[MATS][2][2][4], bool async) {
@@ -299,7 +306,7 @@ __device__ __forceinline__ void product_nvfp4(const Mat (&w)[MATS], int n0, long
                     if (n0 + r >= rows) break;
                     const uint8_t* src = codes + r * w[a].k / 2 + 16 * c;
                     if (async) copy_async<16>(&Wr[at][a][r][c], src);
-                    else Wr[at][a][r][c] = *reinterpret_cast<const uint4*>(src);
+                    else Wr[at][a][r][c] = load16(src);
                 }
 #pragma unroll 1
                 for (int i = t; i < kN * kSteps; i += 4 * P) {
@@ -512,6 +519,9 @@ job_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Expert
     Mat w[MATS];
 #pragma unroll
     for (int a = 0; a < MATS; ++a) w[a] = Mat{rec + d.off[MATS == 2 ? a : 2], rows, cols, 0};
+    bool async = d.local || slot >= 0;
+#pragma unroll
+    for (int a = 0; a < MATS; ++a) async = async && reinterpret_cast<uintptr_t>(w[a].base) % 16 == 0;
     const int* mine = list + offsets[e] + job.y;
     const int count = min(left, P), n0 = blockIdx.x % tiles * kN;
     float acc[MATS][2][2][4] = {};
@@ -519,7 +529,7 @@ job_kernel(const uint32_t* __restrict__ xq, const float* __restrict__ sx, Expert
         if (i >= count) return Token{nullptr, nullptr};
         const long long r = MATS == 2 ? mine[i] / k : mine[i];
         return Token{reinterpret_cast<const uint4*>(xq + r * cols / 4), sx + r * cols / 256};
-    }, acc, d.local || slot >= 0);
+    }, acc, async);
     float post[MATS];
 #pragma unroll
     for (int a = 0; a < MATS; ++a) post[a] = post_scale<kNvfp4>(w[a], 0);
@@ -943,8 +953,8 @@ VELOX_API int velox_shared_moe_experts(const float* x, const float* ids, const f
                                        long long slot_bytes, int experts, long long gate_off, long long up_off,
                                        long long down_off, int width, int hidden, int rows, int k, float* y,
                                        float* scratch) {
-    if (width % 256 != 0 || hidden % 256 != 0 || !aligned(x, 16) || !aligned(records, 16) || !aligned(slots, 16) ||
-        record_bytes % 16 != 0 || slot_bytes % 16 != 0 || (gate_off | up_off | down_off) % 16 != 0)
+    if (width % 256 != 0 || hidden % 256 != 0 || !aligned(x, 16) || !aligned(records, 4) || !aligned(slots, 4) ||
+        record_bytes % 4 != 0 || slot_bytes % 4 != 0 || (gate_off | up_off | down_off) % 4 != 0)
         return VELOX_ERR_UNSUPPORTED;
     const int pairs = rows * k, room = job_room(experts, pairs);
     // 16-byte aligned from here; the slack is in velox_shared_moe_scratch.
