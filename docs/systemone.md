@@ -674,8 +674,9 @@ workspace.
 `ChatEngine::score` takes a request's questions: each a chat request, its candidate texts (one
 token each) and its branches (1-5 tokens). The engine renders and tokenizes them, then:
 
-1. **Exact repeats** (the same rendered prompt, image bytes, candidates and branches) are answered
-   from the last 256 answers without decoding the images or touching the GPU. The questions are
+1. **Exact repeats** of a request (the same questions in the same order: rendered prompts, image bytes,
+   candidates and branches) are answered from the last 256 answers without decoding the images or
+   touching the GPU. Other companions are another computation, so another request. The questions are
    tokenized together (`Frontend::encode_shared`): their shared text once, cut at the start of
    the last whole pre-token inside it (the tokenizer's own normalizer and pre-tokenizer; BPE does
    not merge across pre-tokens and the pattern has no lookbehind), then each rest, checked
