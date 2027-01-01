@@ -14,6 +14,7 @@
 pub mod build_info;
 pub mod judge;
 pub mod pipeline;
+pub mod residency;
 pub mod systemone;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -286,6 +287,14 @@ pub trait ChatEngine: Send + Sync {
     }
     /// Queue and lane figures for `GET /metrics`, when the engine tracks them.
     fn load(&self) -> Option<EngineLoad> {
+        None
+    }
+    /// Device memory in use and in all, as last measured, for `GET /v1/models/status`.
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// How long a side model stays in device memory unused, when it is moved out at all.
+    fn side_idle(&self) -> Option<Duration> {
         None
     }
     /// Whether [`Self::relevance_coarse`] is implemented (an image-text model is loaded). Without
@@ -1064,6 +1073,7 @@ impl Server {
                 }
                 respond_json(w, 200, &json!({"object": "list", "data": data}))
             }
+            ("GET", "/v1/models/status") => respond_json(w, 200, &self.models_status()),
             ("GET", "/metrics") => respond(
                 w,
                 200,
@@ -1140,7 +1150,7 @@ impl Server {
                 405,
                 &slot_error("method_not_allowed", "method not allowed"),
             ),
-            (_, "/health" | "/version" | "/changes" | "/v1/models" | "/metrics" | "/v1/chat/completions") => {
+            (_, "/health" | "/version" | "/changes" | "/v1/models" | "/v1/models/status" | "/metrics" | "/v1/chat/completions") => {
                 respond_json(w, 405, &ApiError::invalid("method not allowed").body())
             }
             (_, "/v1/systemone") if self.engine.scores() => {
@@ -1239,6 +1249,24 @@ impl Server {
     /// Whether `/v1/embeddings` is served: for text, images, or both.
     fn embeds(&self) -> bool {
         self.engine.embedder().is_some() || self.engine.multimodal().is_some()
+    }
+
+    /// `GET /v1/models/status`: every loaded model, where its weights are and when they moved.
+    fn models_status(&self) -> Value {
+        let load = self.engine.load().unwrap_or_default();
+        let mut v = residency::json();
+        v["chat_model"] = json!(self.cfg.model_id);
+        v["lanes"] = json!({
+            "total": self.cfg.max_concurrency.max(1),
+            "busy": load.lanes_busy,
+            "queued": load.queue_depth + self.lanes.waiting.load(Ordering::Relaxed),
+        });
+        v["device_memory"] = self
+            .engine
+            .device_memory()
+            .map_or(Value::Null, |(used, total)| json!({"used_bytes": used, "total_bytes": total}));
+        v["unload_after_s"] = json!(self.engine.side_idle().map(|d| d.as_secs()));
+        v
     }
 
     fn metrics(&self) -> String {

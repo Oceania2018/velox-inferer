@@ -50,6 +50,7 @@ use velox_models::qwen3_5::{
     DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS, RESIZE_PATCHES,
 };
+use velox_serve::residency::{self, Change};
 use velox_serve::{
     MatchOutcome, MultimodalInfo, MultimodalInput, MIN_IMAGE_TOKENS,
     systemone, ApiError, ChatEngine, CoarseOutcome, Delta, EmbedOutcome, EngineLoad, Outcome, RerankGroup,
@@ -636,18 +637,26 @@ pub fn side_park_idle() -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s))
 }
 
-/// Logs a side model's return to device memory; whether it came. One that did not still runs,
+/// Logs and reports a side model's return to device memory; whether it came. One that did not still runs,
 /// reading its weights from system RAM.
-pub(crate) fn back(id: &str, since: Instant, r: Result<u64, CoreError>) -> bool {
+pub(crate) fn back(id: &str, (since, change): (Instant, Change), r: Result<u64, CoreError>) -> bool {
     match &r {
-        Ok(n) => eprintln!(
-            "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
-            *n as f64 / 1e9,
-            since.elapsed().as_secs_f64() * 1e3
-        ),
+        Ok(n) => {
+            eprintln!(
+                "[side] {id} back in device memory ({:.2} GB) in {:.1} ms",
+                *n as f64 / 1e9,
+                since.elapsed().as_secs_f64() * 1e3
+            );
+            residency::reloaded(id, *n, change);
+        }
         Err(e) => eprintln!("[side] {id} stays in system RAM: {e}"),
     }
     r.is_ok()
+}
+
+/// When a side model's move begins (see [`back`]).
+pub(crate) fn moving() -> (Instant, Change) {
+    (Instant::now(), residency::change())
 }
 
 /// Models served next to the chat model ([`QwenEngine::with_side_models`]).
@@ -2426,7 +2435,10 @@ impl<B: Backend> Core<B> {
         let g = &self.gauges;
         let stopped = || queue.stop.load(Ordering::SeqCst);
         while !stopped() {
-            if let Some(used) = self.b.device_in_use() {
+            let began = Instant::now();
+            let used = self.b.device_in_use();
+            residency::sampled(began, residency::Memory::now(used));
+            if let Some(used) = used {
                 g.device_used.store(used as u64, Ordering::Relaxed);
             }
             // Fixed for the device: measured until it is known.
@@ -2435,9 +2447,10 @@ impl<B: Backend> Core<B> {
                     g.device_total.store(total as u64, Ordering::Relaxed);
                 }
             }
-            // Short naps, so a dropped engine joins this thread promptly.
+            // Short naps, so a dropped engine joins this thread promptly and a model's move is
+            // followed by a sample soon.
             let next = Instant::now() + GAUGES_EVERY;
-            while !stopped() && Instant::now() < next {
+            while !stopped() && Instant::now() < next && !residency::awaits_sample() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -2499,11 +2512,12 @@ impl<B: Backend> Core<B> {
         let r = match &self.sam3 {
             None => Err(CoreError::Unsupported("no segmentation model loaded".into())),
             Some(s) => {
+                let _running = residency::running("sam3.1");
                 let mut m = s.model.lock().expect("sam3 lock");
                 // Also when running requests left no room for it: 0.27 GB is little, and a run
                 // from system RAM takes seconds on this thread.
                 if m.is_parked() {
-                    back("sam3.1", Instant::now(), m.unpark(&self.b));
+                    back("sam3.1", moving(), m.unpark(&self.b));
                 }
                 *s.last_use.lock().expect("sam3 lock") = Instant::now();
                 m.segment_point(&self.b, &c.rgb, c.w, c.h, c.point)
@@ -2517,10 +2531,11 @@ impl<B: Backend> Core<B> {
         let r = match &self.clip {
             None => Err(CoreError::Unsupported("no image-text model loaded".into())),
             Some(clip) => {
+                let _running = residency::running("fgclip2");
                 *clip.last_use.lock().expect("clip lock") = Instant::now();
                 let mut model = clip.model.write().expect("clip lock");
                 if model.is_parked() && room {
-                    back("fgclip2", Instant::now(), model.unpark(&self.b));
+                    back("fgclip2", moving(), model.unpark(&self.b));
                 }
                 c.ids
                     .iter()
@@ -2542,12 +2557,15 @@ impl<B: Backend> Core<B> {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut at = |due: Instant| next = Some(next.map_or(due, |n| n.min(due)));
-        let parked = |id: &str, r: Result<u64, CoreError>| match r {
-            Ok(n) => eprintln!(
-                "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
-                idle.as_secs(),
-                n as f64 / 1e9
-            ),
+        let parked = |id: &str, change: Change, r: Result<u64, CoreError>| match r {
+            Ok(n) => {
+                eprintln!(
+                    "[side] {id} unused for {} s: to system RAM ({:.2} GB of device memory free)",
+                    idle.as_secs(),
+                    n as f64 / 1e9
+                );
+                residency::unloaded(id, n, change);
+            }
             Err(e) => eprintln!("[side] {id}: park failed: {e}"),
         };
         for r in [&self.rerank, &self.text_rerank].into_iter().flatten() {
@@ -2555,7 +2573,7 @@ impl<B: Backend> Core<B> {
             let mut m = r.model.lock().expect("reranker lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&r.id, m.park(&self.b)),
+                (false, true) => parked(&r.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2564,7 +2582,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.write().expect("clip lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("fgclip2", m.park(&self.b)),
+                (false, true) => parked("fgclip2", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2573,7 +2591,7 @@ impl<B: Backend> Core<B> {
             let mut m = c.model.lock().expect("matcher lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked(&c.id, m.park(&self.b)),
+                (false, true) => parked(&c.id, residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2582,7 +2600,7 @@ impl<B: Backend> Core<B> {
             let mut m = s.model.lock().expect("sam3 lock");
             match (m.is_parked(), now >= due) {
                 (true, _) => {}
-                (false, true) => parked("sam3.1", m.park(&self.b)),
+                (false, true) => parked("sam3.1", residency::change(), m.park(&self.b)),
                 (false, false) => at(due),
             }
         }
@@ -2686,9 +2704,10 @@ impl<B: Backend> Core<B> {
         let r = match model {
             None => Err(CoreError::Unsupported("no reranker loaded".into())),
             Some(rr) => {
+                let _running = residency::running(&rr.id);
                 let mut m = rr.model.lock().expect("reranker lock");
                 if m.is_parked() && room {
-                    back(&rr.id, Instant::now(), m.unpark(&self.b));
+                    back(&rr.id, moving(), m.unpark(&self.b));
                 }
                 *rr.last_use.lock().expect("reranker lock") = Instant::now();
                 let pairs: Vec<RerankPair<'_>> = c
@@ -7117,6 +7136,16 @@ where
 
     fn text_rerank(&self, groups: &[RerankGroup<'_>]) -> Result<RerankOutcome, ApiError> {
         self.rerank_on(true, groups)
+    }
+
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        let g = &self.core.gauges;
+        let (used, total) = (g.device_used.load(Ordering::Relaxed), g.device_total.load(Ordering::Relaxed));
+        (total > 0).then_some((used, total))
+    }
+
+    fn side_idle(&self) -> Option<Duration> {
+        side_park_idle()
     }
 
     fn load(&self) -> Option<EngineLoad> {
