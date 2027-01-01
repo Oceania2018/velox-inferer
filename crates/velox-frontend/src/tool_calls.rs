@@ -11,7 +11,9 @@
 //! ```
 //!
 //! Parameter values are typed with the request's tool schema: `string` parameters keep the raw
-//! text; others are parsed as JSON and fall back to the raw text.
+//! text; others are parsed as JSON and fall back to the raw text. Two slips of the model are
+//! repaired: a scalar written as a list of one (`[8]` for an integer), and a missing
+//! `</tool_call>` after a finished `</function>`.
 
 use serde_json::{json, Map, Value};
 
@@ -35,11 +37,30 @@ fn param_type<'a>(tools: Option<&'a Value>, function: &str, param: &str) -> Opti
     })
 }
 
+/// Whether `v` is a value of the JSON schema type `ty`.
+fn is_type(v: &Value, ty: &str) -> bool {
+    match ty {
+        "integer" => v.is_i64() || v.is_u64(),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        _ => false,
+    }
+}
+
 fn typed_value(raw: &str, ty: Option<&str>) -> Value {
     if ty == Some("string") {
         return Value::String(raw.to_string());
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+    let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
+    // `[8]` where the schema takes one number or boolean: the model copied the brackets, for
+    // example from a list that numbers its entries that way. Only an exact fit is unwrapped;
+    // anything else stays as written for the client to judge.
+    match (&value, ty) {
+        (Value::Array(items), Some(ty)) if items.len() == 1 && is_type(&items[0], ty) => {
+            items[0].clone()
+        }
+        _ => value,
+    }
 }
 
 /// Strips one leading and one trailing newline, as the template writes `\nVALUE\n`.
@@ -101,8 +122,11 @@ pub fn parse_output(text: &str, tools: Option<&Value>) -> ParsedOutput {
         let body = &rest[body_start..end.unwrap_or(rest.len())];
         let call_end = end.map_or(rest.len(), |e| e + "</tool_call>".len());
         match parse_call(body, tools, tool_calls.len()) {
-            // An unclosed call is incomplete even when its finished parameters parse.
-            Some(call) if end.is_some() => tool_calls.push(call),
+            // Without `</tool_call>` a call counts only if it ends in `</function>`: one cut
+            // before that is incomplete even when its finished parameters parse.
+            Some(call) if end.is_some() || body.trim_end().ends_with("</function>") => {
+                tool_calls.push(call)
+            }
             _ => unparsed.push(rest[s..call_end].trim()),
         }
         match end {
@@ -178,6 +202,43 @@ mod tests {
         let p = parse_output(text, None);
         assert_eq!(p.tool_calls.len(), 1);
         assert_eq!(p.content, "<tool_call>\n<function=b>\n<parameter=x>\n12");
+    }
+
+    #[test]
+    fn a_scalar_written_as_a_list_of_one_is_unwrapped() {
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {
+            "i": {"type": "integer"}, "n": {"type": "number"}, "b": {"type": "boolean"},
+            "s": {"type": "string"}, "l": {"type": "array"}, "any": {}}}}}]);
+        let arg = |param: &str, raw: &str| {
+            let text = format!(
+                "<tool_call>\n<function=f>\n<parameter={param}>\n{raw}\n</parameter>\n</function>\n</tool_call>"
+            );
+            let p = parse_output(&text, Some(&tools));
+            let args = p.tool_calls[0]["function"]["arguments"].as_str().unwrap();
+            serde_json::from_str::<Value>(args).unwrap()[param].clone()
+        };
+        assert_eq!(arg("i", "[8]"), json!(8));
+        assert_eq!(arg("n", "[1.5]"), json!(1.5));
+        assert_eq!(arg("b", "[true]"), json!(true));
+        // Not one value of the type: as written.
+        assert_eq!(arg("i", "[8, 9]"), json!([8, 9]));
+        assert_eq!(arg("i", "[1.5]"), json!([1.5]));
+        assert_eq!(arg("i", "[]"), json!([]));
+        // A list, a string or an untyped parameter keeps its brackets.
+        assert_eq!(arg("l", "[8]"), json!([8]));
+        assert_eq!(arg("s", "[8]"), json!("[8]"));
+        assert_eq!(arg("any", "[8]"), json!([8]));
+    }
+
+    #[test]
+    fn a_finished_function_without_the_closing_tag_is_a_call() {
+        let text = "Done.\n<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>";
+        for end in ["", "\n"] {
+            let p = parse_output(&format!("{text}{end}"), None);
+            assert_eq!(p.content, "Done.");
+            assert_eq!(p.tool_calls.len(), 1);
+            assert_eq!(p.tool_calls[0]["function"]["arguments"], "{\"x\":1}");
+        }
     }
 
     #[test]
