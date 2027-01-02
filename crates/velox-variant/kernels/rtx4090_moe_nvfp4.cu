@@ -33,6 +33,7 @@
 #include <stdlib.h>
 
 #include "velox_common.cuh"
+#include "velox_moe_stage.cuh"
 
 namespace {
 
@@ -43,11 +44,12 @@ struct NvDesc {
     long long record_bytes, slot_bytes;
     long long off[3];  // gate, up, down matrix offsets inside a record
     int width, hidden, experts;
+    bool staged;  // records are device copies of every routed expert without a slot (velox_moe_stage.cuh)
 };
 
 __device__ __forceinline__ const uint8_t* nv_record(const NvDesc& d, int e, bool& device) {
     const int slot = static_cast<int>(__float_as_uint(__ldg(d.map + e)));
-    device = slot >= 0;
+    device = slot >= 0 || d.staged;
     return slot >= 0 ? d.slots + static_cast<long long>(slot) * d.slot_bytes
                      : d.records + static_cast<long long>(e) * d.record_bytes;
 }
@@ -396,7 +398,8 @@ __global__ void __launch_bounds__(kDecThreads)
 // PCIe streams start early and overlap the device slots' blocks.
 __global__ void __launch_bounds__(1024)
     nv_sort_kernel(const float* __restrict__ ids, const float* __restrict__ map, int pairs, int experts,
-                   int* __restrict__ offsets, int* __restrict__ list, int* __restrict__ ctr = nullptr) {
+                   int* __restrict__ offsets, int* __restrict__ list, int* __restrict__ ctr = nullptr,
+                   int* __restrict__ counts = nullptr, bool staged = false) {
     extern __shared__ int cnt[];  // counts, then cursors
     __shared__ int wsum[32];
     __shared__ int nact[2];
@@ -411,6 +414,8 @@ __global__ void __launch_bounds__(1024)
         if (e < static_cast<unsigned>(experts)) atomicAdd(cnt + e, 1);
     }
     __syncthreads();
+    if (counts)
+        for (int e = threadIdx.x; e < experts; e += blockDim.x) counts[e] = cnt[e];
     // Thread t sums a contiguous chunk; a block scan of the chunk sums gives each chunk's start.
     const int per = (experts + blockDim.x - 1) / blockDim.x, e0 = threadIdx.x * per;
     int s = 0;
@@ -440,7 +445,7 @@ __global__ void __launch_bounds__(1024)
         offsets[e0 + i] = acc;
         cur[e0 + i] = acc;
         if (cnt[e0 + i] > 0) {
-            const bool dev = static_cast<int>(__float_as_uint(__ldg(map + e0 + i))) >= 0;
+            const bool dev = staged || static_cast<int>(__float_as_uint(__ldg(map + e0 + i))) >= 0;
             act[2 + (dev ? 0 : experts) + atomicAdd(&nact[dev ? 0 : 1], 1)] = e0 + i;
         }
         acc += cnt[e0 + i];
@@ -867,7 +872,7 @@ int mma_launch(const NvDesc& d, int groups, int n, int K, const int* offsets, co
     if (smem > 96 * 1024 || n % 128 != 0 || K % 64 != 0) return VELOX_ERR_UNSUPPORTED;
     static const cudaError_t attr = cudaFuncSetAttribute(nv_mma_kernel<NM>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
     if (attr != cudaSuccess) return static_cast<int>(attr);
-    const int bx = n / 64, hy = (kPrefillHostBlocks + bx - 1) / bx;
+    const int bx = n / 64, hy = d.staged ? 0 : (kPrefillHostBlocks + bx - 1) / bx;
     const dim3 grid(bx, static_cast<unsigned>(groups + hy));
     nv_mma_kernel<NM><<<grid, 128, smem>>>(d, n, K, offsets, list, k, act, hb, o, wts, hy, ctr);
     return velox_launch_status();
@@ -1260,7 +1265,7 @@ VELOX_API long long velox_4090_moe_nvfp4_scratch(int rows, int k, int width, int
         return nv_round(2LL * kSplit * rows * hidden) + nv_round(2LL * kSplit * pairs * width) + route +
                nv_round(4 * pairs * hidden);
     return nv_round(2LL * rows * hidden) + nv_round(2 * pairs * width) + route +
-           (sum_atomic() ? 0 : nv_round(4 * pairs * hidden)) + 64;
+           (sum_atomic() ? 0 : nv_round(4 * pairs * hidden)) + 64 + nv_round(4LL * experts);
 }
 
 // moe_experts for NVFP4 gate, up and down matrices at the given record offsets. mode 0: a GEMV
@@ -1268,17 +1273,18 @@ VELOX_API long long velox_4090_moe_nvfp4_scratch(int rows, int k, int width, int
 // once per routed expert over its pairs (small verify windows; exact); 3: persistent tensor-core
 // streams over the routed experts (verify windows; bf16 activations); 2: grouped by expert on
 // tensor cores (prefill; bf16 activations). VELOX_ERR_UNSUPPORTED for geometry the kernels do
-// not cover (the caller falls back).
+// not cover (the caller falls back). stage: mode 2 may read experts in system RAM from staged copies
+// (velox_moe_stage.cuh), for banks whose records never change.
 VELOX_API int velox_4090_moe_nvfp4(const float* x, const float* ids, const float* wts, const uint8_t* records,
                                    const uint8_t* slots, const float* map, long long record_bytes, long long slot_bytes,
                                    long long gate_off, long long up_off, long long down_off, int width, int hidden,
-                                   int rows, int k, int experts, int mode, float* y, void* scratch) {
+                                   int rows, int k, int experts, int mode, int stage, float* y, void* scratch) {
     if (rows < 1 || k < 1 || experts < 1 || experts > 6144 || mode < 0 || mode > 3 || width % 128 != 0 ||
         hidden % 128 != 0 || (gate_off | up_off | down_off) % 4 != 0 || (record_bytes | slot_bytes) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(scratch) % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(records) % 16 != 0 || reinterpret_cast<uintptr_t>(slots) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
-    const NvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts};
+    NvDesc d{records, slots, map, record_bytes, slot_bytes, {gate_off, up_off, down_off}, width, hidden, experts, false};
     const long long pairs = static_cast<long long>(rows) * k, xs = static_cast<long long>(rows) * hidden;
     // Blocks along y: one per routed expert at most.
     const unsigned groups = static_cast<unsigned>(pairs < experts ? pairs : experts);
@@ -1296,7 +1302,22 @@ VELOX_API int velox_4090_moe_nvfp4(const float* x, const float* ids, const float
     float* o = reinterpret_cast<float*>(p += nv_round(4 * pairs));
     const bool atomic = sum_atomic();
     int* ctr = reinterpret_cast<int*>(p += atomic ? 0 : nv_round(4 * pairs * hidden));
-    nv_sort_kernel<<<1, 1024, 2 * experts * sizeof(int)>>>(ids, d.map, static_cast<int>(pairs), experts, offsets, list, ctr);
+    int* counts = reinterpret_cast<int*>(p += 64);
+    // Experts in system RAM: read copies staged in device memory, which the copy engine fills while the layer before
+    // computes. Without staging the kernels read system RAM themselves, and the GPU waits on PCIe.
+    auto sort = [&] {
+        nv_sort_kernel<<<1, 1024, 2 * experts * sizeof(int)>>>(ids, d.map, static_cast<int>(pairs), experts, offsets, list,
+                                                               ctr, counts, d.staged);
+    };
+    d.staged = stage != 0 && velox_moe_stage_serves(records) != 0;
+    sort();
+    if (d.staged) {
+        d.records = velox_moe_stage_layer(records, map, counts, experts, record_bytes, rows);
+        if (d.records == nullptr) {  // the buffers are not lent now
+            d.records = records, d.staged = false;
+            sort();
+        }
+    }
     nv_to_bf16_perm<<<velox_grid_1d(xs, threads), threads>>>(x, xs, hidden, xb);
     if (int e = mma_launch<2>(d, static_cast<int>(groups), width, hidden, offsets, list, k, xb, hb, nullptr, nullptr, ctr)) return e;
     if (atomic) cudaMemsetAsync(y, 0, static_cast<size_t>(xs) * sizeof(float));
