@@ -39,7 +39,7 @@ wrong ones are dropped.
 
 DFlash2 is the safe choice. On an RTX 5090 32 GB, DSpine2 was about 20% faster in a computer-use
 session, but 7% slower on general prompts and 12% slower with four of them at once
-([numbers](../reference/performance#draft-models-compared)). It has not been measured widely on other
+([numbers](https://github.com/Oceania2018/velox-inferer/tree/main/bench/2026-12-31-rtx5090-32g-draft-models), with side models loaded). It has not been measured widely on other
 cards.
 
 `--draft-tau` makes the chat model check only the drafts that are likely to be right. It is off by

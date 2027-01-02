@@ -11,7 +11,7 @@ kernels tuned for it. Build the branch that matches your card.
 | GeForce RTX 5060 Ti | 16 GB | `rtx-5060-ti` | `rtx-5060-ti-16g` |
 | GeForce RTX 4090 | 24 GB | `rtx-4090` | `rtx-4090` |
 
-[Performance](../reference/performance#by-card) compares the speed of these cards.
+[Performance](../reference/performance#by-card) compares the cards measured so far.
 
 If you already have a `velox` binary, it can tell you which branch fits:
 
