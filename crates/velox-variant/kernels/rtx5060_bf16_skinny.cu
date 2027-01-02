@@ -119,6 +119,11 @@ VELOX_API int velox_5060_linear_bf16_skinny(const float* x, int m, const uint8_t
     // dozen rows still spread over a dozen SMs.
     if (m <= kTokens) {
         bf16_skinny_kernel<1><<<dim3((rows + 7) / 8, 1), kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
+    } else if (rows <= 64) {
+        // Up to 64 rows (Qwen4's GDN a|b): 8 n-tiles, half the registers of 16, so two blocks fit
+        // an SM. Each output's sums are the same either way: bit-identical.
+        const dim3 grid((rows + 63) / 64, (m + kTokens - 1) / kTokens);
+        bf16_skinny_kernel<8><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
     } else {
         const dim3 grid((rows + 127) / 128, (m + kTokens - 1) / kTokens);
         bf16_skinny_kernel<16><<<grid, kW * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
