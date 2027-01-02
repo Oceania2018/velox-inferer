@@ -3189,75 +3189,89 @@ impl<B: Backend> Core<B> {
                 };
                 let t = Instant::now();
                 let m_max = bw.window();
-                let n = lanes.len().min(bw.max_seqs());
-                let pos: Vec<usize> = lanes.iter().take(n).map(|l| l.session.pos).collect();
-                for (m, keep) in warm_windows(long, m_max) {
-                    let window = vec![0u32; m];
-                    let windows: Vec<&[u32]> = vec![&window[..]; n];
-                    for _ in 0..2 {
-                        let mut sessions: Vec<&mut Session<B>> =
-                            lanes.iter_mut().take(n).map(|l| &mut l.session).collect();
-                        for (s, &p) in sessions.iter_mut().zip(&pos) {
-                            s.pos = p;
-                        }
-                        model.verify_batch(
-                            b,
-                            &mut sessions,
-                            ws,
-                            bw,
-                            &windows,
-                            CANDIDATES,
-                            limit,
-                        )?;
-                        for s in sessions.iter_mut() {
-                            model.commit_batched(b, s, bw, keep)?;
-                        }
-                        // Window features follow each other: sequence i's start at row i * m.
-                        for (i, l) in lanes.iter_mut().take(n).enumerate() {
-                            if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
-                                // Any lane may come first or later in a batch, and rows past the
-                                // first are a recorded step of their own.
-                                for at in [i, (i + 1) % n] {
-                                    d.commit_rows(b, dm, dw, ws, at * m, pos[i], keep)?;
+                let most = lanes.len().min(bw.max_seqs());
+                let pos: Vec<usize> = lanes.iter().take(most).map(|l| l.session.pos).collect();
+                // Every number of requests that decode together: each is recorded apart.
+                for n in 2..=most {
+                    for (m, keep) in warm_windows(long, m_max) {
+                        let window = vec![0u32; m];
+                        let windows: Vec<&[u32]> = vec![&window[..]; n];
+                        for _ in 0..2 {
+                            let mut sessions: Vec<&mut Session<B>> =
+                                lanes.iter_mut().take(n).map(|l| &mut l.session).collect();
+                            for (s, &p) in sessions.iter_mut().zip(&pos) {
+                                s.pos = p;
+                            }
+                            model.verify_batch(
+                                b,
+                                &mut sessions,
+                                ws,
+                                bw,
+                                &windows,
+                                CANDIDATES,
+                                limit,
+                            )?;
+                            for s in sessions.iter_mut() {
+                                model.commit_batched(b, s, bw, keep)?;
+                            }
+                            // Window features follow each other: sequence i's start at row i * m.
+                            for (i, l) in lanes.iter_mut().take(n).enumerate() {
+                                if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
+                                    // Any lane may come first or later in a batch, and rows past the
+                                    // first are a recorded step of their own.
+                                    for at in [i, (i + 1) % n] {
+                                        d.commit_rows(b, dm, dw, ws, at * m, pos[i], keep)?;
+                                    }
                                 }
+                            }
+                            // The projection of all windows at once, which a round makes instead: from
+                            // the first features, and behind a prompt's rows.
+                            for feat0 in [0, 1] {
+                                let mut seqs = Vec::with_capacity(n);
+                                for (i, l) in lanes.iter_mut().take(n).enumerate() {
+                                    if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
+                                        seqs.push((d.context_mut(), i * m, pos[i], keep));
+                                    }
+                                }
+                                dm.materialize_batch(b, dw, ws, feat0, n * m, &mut seqs)?;
                             }
                         }
                     }
-                }
-                if !solo_draft() {
-                    let drafts = lanes
-                        .iter()
-                        .filter_map(|l| match &l.drafter {
-                            Some(Drafter::DFlash(d)) => Some(d.short_block()),
-                            _ => None,
-                        })
-                        .min()
-                        .unwrap_or(1)
-                        .min(m_max.saturating_sub(1).max(1));
-                    // Every width up to the short block: the block shrinks near the end of an
-                    // answer, and each width is a recorded step of its own.
-                    for drafts in (1..=drafts).flat_map(|d| [d, d]) {
-                        for (l, &p) in lanes.iter_mut().take(n).zip(&pos) {
-                            l.session.pos = p;
-                            if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
-                                d.drafts = drafts;
-                                d.align(dm, p);
-                            }
-                        }
-                        let states: Vec<&DFlashState<B>> = lanes
+                    if !solo_draft() {
+                        let drafts = lanes
                             .iter()
-                            .take(n)
                             .filter_map(|l| match &l.drafter {
-                                Some(Drafter::DFlash(d)) => Some(d.context()),
+                                Some(Drafter::DFlash(d)) => Some(d.short_block()),
                                 _ => None,
                             })
-                            .collect();
-                        dm.propose_batch(b, model, &states, dw, &vec![0u32; n], drafts, limit)?;
+                            .min()
+                            .unwrap_or(1)
+                            .min(m_max.saturating_sub(1).max(1));
+                        // Every width up to the short block: the block shrinks near the end of an
+                        // answer, and each width is a recorded step of its own.
+                        for drafts in (1..=drafts).flat_map(|d| [d, d]) {
+                            for (l, &p) in lanes.iter_mut().take(n).zip(&pos) {
+                                l.session.pos = p;
+                                if let Some(Drafter::DFlash(d)) = l.drafter.as_mut() {
+                                    d.drafts = drafts;
+                                    d.align(dm, p);
+                                }
+                            }
+                            let states: Vec<&DFlashState<B>> = lanes
+                                .iter()
+                                .take(n)
+                                .filter_map(|l| match &l.drafter {
+                                    Some(Drafter::DFlash(d)) => Some(d.context()),
+                                    _ => None,
+                                })
+                                .collect();
+                            dm.propose_batch(b, model, &states, dw, &vec![0u32; n], drafts, limit)?;
+                        }
                     }
                 }
                 b.synchronize()?;
                 eprintln!(
-                    "warm-up: batched decode steps of {n} lanes over the pool in {:.1} s",
+                    "warm-up: batched decode steps of 2 to {most} lanes over the pool in {:.1} s",
                     t.elapsed().as_secs_f64()
                 );
             }
