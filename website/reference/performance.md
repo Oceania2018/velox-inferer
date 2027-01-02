@@ -1,8 +1,13 @@
 # Performance
 
-How fast velox answers on real cards, timed on single machines. Every result here had only the chat model and its
-[draft model](../guide/models#draft-models) loaded. Side models (speech, OCR, embedding, reranking) take GPU memory and
-make the chat model slower. [By card](#by-card) compares the cards.
+How fast velox answers on real cards, timed on single machines. [By card](#by-card) compares them.
+
+::: info What was loaded
+Only results with the chat model and its [draft model](../guide/models#draft-models) loaded, and nothing else, are listed
+here. [Side models](../guide/side-models) such as speech, OCR, embedding and reranking take GPU memory and make the chat
+model slower, so expect lower speeds with them. Cards that were only measured with side models loaded are left out until
+they are measured this way.
+:::
 
 ## Qwen4-35B-A3B
 
