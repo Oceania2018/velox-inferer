@@ -3,24 +3,28 @@
 // Kernels read a weight in small pieces, which PCIe serves slowly (and TMA hardly at all). So the experts a chunk
 // selected that have no slot are first copied whole into a device buffer of one record per expert, which the kernels
 // read as their `records`. Two buffers alternate by layer: while layer l computes, a side stream fills layer l + 1's.
-// A copy kernel, not the copy engine: under WSL2 a kernel's 16-byte loads of mapped memory reach 26.7 GB/s with 16
-// blocks, cudaMemcpyAsync 13-17 GB/s.
+// The copies ahead go through the copy engine when the host knows the next layer's map (velox_moe_stage_map), as one
+// batch: a copy kernel takes SMs from the layer it runs beside. RTX 5090 Laptop (PCIe 5.0 x8, WSL2), 40 records of
+// 1.7 MiB: batch 28.6 GB/s and the work beside it 1.00-1.03x as long, kernel of 16 blocks 26.7 GB/s and 1.25-1.54x.
 //
 // tags[e] names the layer whose record buf[e] holds (0: none). In stream, before each layer's kernels, a pass copies
 // what the copy ahead missed. Records never change, so a matching tag means buf[e] is exact: only where bytes are
 // read from changes, never a result.
 //
-// VELOX_MOE_STAGE=0 turns staging off, VELOX_MOE_STAGE_AHEAD=0 the copies ahead.
+// VELOX_MOE_STAGE=0 turns staging off, VELOX_MOE_STAGE_AHEAD=0 the copies ahead, VELOX_MOE_STAGE_ENGINE=0 makes them
+// with the kernel.
 #include <stdlib.h>
 
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "velox_moe_stage.cuh"
 
 namespace {
 
 constexpr int kSeenLayers = 128;  // layers whose selections are remembered
+constexpr int kBatchExperts = 1024;  // the most experts a layer copied as a batch has
 constexpr int kAllRows = 2048;    // a chunk of this many rows selects nearly every expert: copy them all ahead
 
 // Copies the experts without a slot that `counts` selects (null: all of them) and that buf does not hold yet.
@@ -40,6 +44,15 @@ __global__ void stage_kernel(const uint8_t* __restrict__ records, const float* _
         }
         __syncthreads();
     }
+}
+
+// After a batch: the records it copied (bit e of `copied`) are the layer's.
+struct Copied {
+    unsigned bits[kBatchExperts / 32];
+};
+__global__ void stage_tag_kernel(Copied copied, int experts, unsigned* tags, unsigned tag) {
+    const int e = threadIdx.x;
+    if (e < experts && (copied.bits[e / 32] >> (e % 32) & 1)) tags[e] = tag;
 }
 
 struct Layer {
@@ -64,6 +77,7 @@ struct Stage {
     bool pending[2] = {};
     std::unordered_map<const float*, Layer> layers;
     const float* last = nullptr;
+    std::unordered_map<const float*, std::vector<int>> host_maps;  // velox_moe_stage_map
 };
 
 Stage& stage() {
@@ -74,6 +88,37 @@ Stage& stage() {
 bool enabled(const char* name) {
     const char* v = getenv(name);
     return v == nullptr || v[0] != '0';
+}
+
+// Copies every expert of `records` the host map names no slot for to `buf`, on the side stream. Returns whether it
+// did; an error leaves tags as they were, so the pass in stream copies again.
+bool stage_batch(const Stage& s, const uint8_t* records, const std::vector<int>& slots, uint8_t* buf, unsigned* tags,
+                 unsigned tag) {
+    const int experts = static_cast<int>(slots.size());
+    std::vector<void*> dst;
+    std::vector<const void*> src;
+    std::vector<size_t> size;
+    Copied copied{};
+    for (int e = 0; e < experts; ++e) {
+        if (slots[e] >= 0) continue;
+        copied.bits[e / 32] |= 1u << (e % 32);
+        const size_t at = static_cast<size_t>(e) * s.record_bytes;
+        if (e > 0 && slots[e - 1] < 0) {  // beside the one before: one copy
+            size.back() += s.record_bytes;
+            continue;
+        }
+        dst.push_back(buf + at), src.push_back(records + at), size.push_back(s.record_bytes);
+    }
+    if (dst.empty()) return true;
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t first = 0;
+    if (cudaMemcpyBatchAsync(dst.data(), src.data(), size.data(), dst.size(), &attr, &first, 1, s.side) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    stage_tag_kernel<<<1, kBatchExperts, 0, s.side>>>(copied, experts, tags, tag);
+    return true;
 }
 
 }  // namespace
@@ -150,6 +195,12 @@ VELOX_API void velox_moe_stage_whole(int whole) {
     s.whole = whole != 0;
 }
 
+VELOX_API void velox_moe_stage_map(const float* map, const int* slots, int experts) {
+    Stage& s = stage();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.host_maps[map].assign(slots, slots + (experts > 0 ? experts : 0));
+}
+
 VELOX_API int velox_moe_stage_serves(const void* records) {
     if (!velox_host_mapped(records)) return 0;
     Stage& s = stage();
@@ -159,7 +210,7 @@ VELOX_API int velox_moe_stage_serves(const void* records) {
 
 VELOX_API const uint8_t* velox_moe_stage_layer(const uint8_t* records, const float* map, const int* counts, int experts,
                                                long long record_bytes, int rows) {
-    static const bool ahead = enabled("VELOX_MOE_STAGE_AHEAD");
+    static const bool ahead = enabled("VELOX_MOE_STAGE_AHEAD"), engine = enabled("VELOX_MOE_STAGE_ENGINE");
     Stage& s = stage();
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.reserved || !(s.active || s.whole) || experts > s.experts || record_bytes != s.record_bytes) return nullptr;
@@ -193,8 +244,13 @@ VELOX_API const uint8_t* velox_moe_stage_layer(const uint8_t* records, const flo
             // After what is queued so far (the previous layer read buffer nb), beside this layer's kernels.
             cudaEventRecord(s.go, cudaStreamPerThread);
             cudaStreamWaitEvent(s.side, s.go, 0);
-            stage_kernel<<<16, 512, 0, s.side>>>(N.records, L.next, all ? nullptr : seen(N), experts, record_bytes,
-                                                 s.buf[nb], s.tags[nb], N.tag);
+            const auto hm = s.host_maps.find(L.next);
+            const bool batch = engine && all && hm != s.host_maps.end() && hm->second.size() == static_cast<size_t>(experts) &&
+                               experts <= kBatchExperts &&
+                               stage_batch(s, N.records, hm->second, s.buf[nb], s.tags[nb], N.tag);
+            if (!batch)
+                stage_kernel<<<16, 512, 0, s.side>>>(N.records, L.next, all ? nullptr : seen(N), experts, record_bytes,
+                                                     s.buf[nb], s.tags[nb], N.tag);
             cudaEventRecord(s.ready[nb], s.side);
             s.pending[nb] = true;
         }
