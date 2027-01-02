@@ -47,7 +47,7 @@ use velox_models::qwen3_vl_rerank::{Qwen3VlRerank, RerankImage, RerankPair};
 use velox_models::sam3::Sam3;
 use velox_models::qwen3_5::{
     prefill_chunk_len, shift_inserts, BatchWorkspace, Checkpoint, DFlashModel, DFlashState,
-    DFlashWorkspace, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
+    DFlashWorkspace, DraftKind, EmbedInsert, KvPool, KvShare, PatchSource, PrefillChunk, Qwen35Text, Qwen35Vision, Session,
     WindowMedia, Workspace, DRAFT_PAGE_ROWS, DSPINE2_DRAFTS, KV_PAGE_ROWS, RESIZE_PATCHES,
 };
 use velox_serve::residency::{self, Change};
@@ -366,7 +366,7 @@ impl ChatTurn {
     }
 }
 
-/// Drafts a batch round queued for the round after it, before its own commits: the GPU then works
+/// Drafts a round queued for the round after it, before its own commits: the GPU then works
 /// on the commits while the host picks from the drafts, instead of waiting for it. They stand if
 /// that round drafts for the same lanes, positions and pending tokens.
 #[derive(PartialEq)]
@@ -454,6 +454,13 @@ fn batch_cost() -> spec::RowCost {
             _ => spec::RowCost { row: 1.0 / 64.0, live: 1.0 / 64.0, keep: 0.1 },
         }
     })
+}
+
+/// Whether a request decoding alone queues its next drafts ahead (see `dflash_round`);
+/// `VELOX_SINGLE_AHEAD=0`: every step waits for the one before (A/B).
+fn single_ahead() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("VELOX_SINGLE_AHEAD").map_or(true, |v| v != "0"))
 }
 
 /// `VELOX_SOLO_DRAFT=1`: batch rounds draft lane by lane (A/B against batched proposals).
@@ -4642,7 +4649,6 @@ impl<B: Backend> Core<B> {
         if dflash.len() > 1 {
             self.batch_round(st, active, &dflash, None)?;
         } else if let Some(&i) = dflash.first() {
-            st.ahead = None;
             self.dflash_round(st, &mut active[i])?;
         }
         // DSpine2 requests verify together: one forward pass for the windows that fit it.
@@ -4719,7 +4725,8 @@ impl<B: Backend> Core<B> {
     }
 
     /// The draft window of a DFlash request: the pending token and up to the remaining budget of
-    /// drafts, with the proposal distribution of each draft.
+    /// drafts, with the proposal distribution of each draft. `queued`: the drafter's step for this
+    /// window was queued by the round before.
     #[allow(clippy::type_complexity)]
     fn dflash_window(
         &self,
@@ -4728,6 +4735,7 @@ impl<B: Backend> Core<B> {
         ws: &Workspace<B>,
         a: &Active<B>,
         whole: bool,
+        queued: bool,
     ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), ApiError> {
         let dm = self
             .dflash
@@ -4736,21 +4744,15 @@ impl<B: Backend> Core<B> {
         let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() else {
             unreachable!("caller checked");
         };
-        let (drafts, qs) = d
-            .draft(
-                &self.b,
-                dm,
-                dw,
-                &self.model,
-                ws,
-                0,
-                0,
-                lane.session.pos,
-                a.c,
-                self.fe.public_vocab,
-                &a.job.sampler,
-            )
-            .map_err(core)?;
+        let limit = self.fe.public_vocab;
+        let (drafts, qs) = if queued {
+            let bc = dm.propose_wait(&self.b, &self.model, dw, 1, d.drafts, limit).map_err(core)?;
+            d.pick(dm, &bc[0], a.c, &a.job.sampler)
+        } else {
+            let pos = lane.session.pos;
+            d.draft(&self.b, dm, dw, &self.model, ws, 0, 0, pos, a.c, limit, &a.job.sampler)
+                .map_err(core)?
+        };
         // `whole`: keep drafts past the request's budget (acceptance stops at the budget anyway),
         // so every window of a batch has the same length.
         let budget = if whole {
@@ -4815,20 +4817,23 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    /// A single DFlash request's round: the recorded-graph verify path.
+    /// A single DFlash request's round: the recorded-graph verify path. The GPU never waits for the
+    /// host where it can avoid it: the window's context rows are queued behind the verify, before
+    /// the verdict, and the next round's drafts right after the verdict, before the commit.
     fn dflash_round(&self, st: &mut Lanes<B>, a: &mut Active<B>) -> Result<(), ApiError> {
-        let Lanes { ws, lanes, dw, .. } = st;
+        let Lanes { ws, lanes, dw, ahead, .. } = st;
         let dw = dw.as_mut().expect("DFlash lanes have a workspace");
         let lane = &mut lanes[a.lane];
-        // A long enough suffix match verifies the context's own continuation (one-hot proposals:
-        // exact speculative sampling), else DFlash drafts.
+        let limit = self.fe.public_vocab;
         let p = lane.session.pos;
-        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
-            .min(a.job.max_tokens.saturating_sub(a.out.len()))
-            .min(lane.session.capacity.saturating_sub(p + 1));
-        let copied = (room > 0)
-            .then(|| lookup_draft(&lane.keys, a.c, lookup_min(), room, self.fe.public_vocab))
-            .flatten();
+        let drafts = |lane: &Lane<B>| match &lane.drafter {
+            Some(Drafter::DFlash(d)) => d.drafts,
+            _ => unreachable!("caller checked"),
+        };
+        let wanted = QueuedDrafts { seqs: vec![(a.lane, p, a.c)], drafts: drafts(lane) };
+        // Drafts are queued only when there is nothing to copy.
+        let queued = ahead.take().is_some_and(|q| q == wanted);
+        let copied = if queued { None } else { self.copied_drafts(lane, a) };
         let lookup = copied.is_some();
         let (window, qs) = match copied {
             Some(drafts) => {
@@ -4837,24 +4842,56 @@ impl<B: Backend> Core<B> {
                 window.extend(drafts);
                 (window, qs)
             }
-            None => self.dflash_window(lane, dw, ws, a, false)?,
+            None => self.dflash_window(lane, dw, ws, a, false, queued)?,
         };
-        let rows = self
-            .model
-            .verify(
-                &self.b,
-                &mut lane.session,
-                ws,
-                &window,
-                CANDIDATES,
-                self.fe.public_vocab,
-            )
-            .map_err(core)?;
+        let dm = self.dflash.as_ref().expect("a DFlash drafter has its model");
+        let early = single_ahead()
+            && dm.cfg.kind == DraftKind::DFlash2
+            && self
+                .model
+                .verify_queue(&self.b, &mut lane.session, ws, &window, CANDIDATES, limit)
+                .map_err(core)?;
+        let rows = if early {
+            if let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() {
+                // Every row, before its verdict; the rejected ones are taken back below.
+                d.commit_rows(&self.b, dm, dw, ws, 0, p, window.len()).map_err(core)?;
+            }
+            self.model.verify_wait(&self.b, ws, window.len(), CANDIDATES, limit)
+        } else {
+            self.model.verify(&self.b, &mut lane.session, ws, &window, CANDIDATES, limit)
+        }
+        .map_err(core)?;
         let (keep, next) = self.accept(a, &window, &rows, Some(&qs));
-        self.model
-            .commit(&self.b, &mut lane.session, ws, keep)
-            .map_err(core)?;
-        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup, false)
+        if early {
+            if let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() {
+                dm.rewind(d.context_mut(), p + keep);
+            }
+        }
+        self.after_commit(lane, dw, ws, a, &window, p, keep, 0, next, lookup, early)?;
+        let goes_on = a.finish.is_none() && a.out.len() + 1 < a.job.max_tokens && !self.fe.is_eos(a.c);
+        if early && goes_on && self.copied_drafts(lane, a).is_none() {
+            let (pos, drafts) = (p + keep, drafts(lane));
+            if let Some(Drafter::DFlash(d)) = lane.drafter.as_ref() {
+                if pos + drafts < lane.session.capacity {
+                    dm.propose_start(&self.b, &self.model, d.context(), dw, a.c, drafts, limit)
+                        .map_err(core)?;
+                    *ahead = Some(QueuedDrafts { seqs: vec![(a.lane, pos, a.c)], drafts });
+                }
+            }
+        }
+        self.model.commit(&self.b, &mut lane.session, ws, keep).map_err(core)
+    }
+
+    /// The context's own continuation after the pending token, when a long enough suffix matches:
+    /// verified instead of drafts (one-hot proposals: exact speculative sampling). `lane.keys` ends
+    /// before the pending token.
+    fn copied_drafts(&self, lane: &Lane<B>, a: &Active<B>) -> Option<Vec<u32>> {
+        let room = (velox_models::qwen3_5::VERIFY_MAX - 1)
+            .min(a.job.max_tokens.saturating_sub(a.out.len()))
+            .min(lane.session.capacity.saturating_sub(lane.keys.len() + 1));
+        (room > 0)
+            .then(|| lookup_draft(&lane.keys, a.c, lookup_min(), room, self.fe.public_vocab))
+            .flatten()
     }
 
     /// Several DFlash requests' round: every window verified in one forward pass, with the next
@@ -4913,7 +4950,7 @@ impl<B: Backend> Core<B> {
                     if let Some(Drafter::DFlash(d)) = lane.drafter.as_mut() {
                         d.drafts = drafts;
                     }
-                    windows.push(self.dflash_window(lane, dw, ws, a, room)?);
+                    windows.push(self.dflash_window(lane, dw, ws, a, room, false)?);
                 }
             } else {
                 // Every drafter in one block forward (one host sync), then each picks its drafts.
