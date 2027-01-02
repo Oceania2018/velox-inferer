@@ -13,6 +13,7 @@
 //
 // VELOX_MOE_STAGE=0 turns staging off, VELOX_MOE_STAGE_AHEAD=0 the copies ahead, VELOX_MOE_STAGE_ENGINE=0 makes them
 // with the kernel.
+#include <limits.h>
 #include <stdlib.h>
 
 #include <mutex>
@@ -26,6 +27,17 @@ namespace {
 constexpr int kSeenLayers = 128;  // layers whose selections are remembered
 constexpr int kBatchExperts = 1024;  // the most experts a layer copied as a batch has
 constexpr int kAllRows = 2048;    // a chunk of this many rows selects nearly every expert: copy them all ahead
+
+// The same limit for System One. VELOX_MOE_STAGE_SCORE_ROWS=<n> sets another (an RTX 5090 with 45% of the experts on
+// the device was slower at 2.3K tokens); 0: System One never copies all of a layer's ahead.
+int score_all_rows() {
+    static const int rows = [] {
+        const char* e = getenv("VELOX_MOE_STAGE_SCORE_ROWS");
+        const int n = e != nullptr && *e != '\0' ? atoi(e) : kAllRows;
+        return n > 0 ? n : INT_MAX;
+    }();
+    return rows;
+}
 
 // Copies the experts without a slot that `counts` selects (null: all of them) and that buf does not hold yet.
 __global__ void stage_kernel(const uint8_t* __restrict__ records, const float* __restrict__ map,
@@ -238,8 +250,8 @@ VELOX_API const uint8_t* velox_moe_stage_layer(const uint8_t* records, const flo
         const int nb = static_cast<int>(N.tag % 2);
         // A long chunk: all of the next layer's, also from the last layer to the first, since the prompt likely goes
         // on. A shorter one: what that layer selected last time, unless a much longer chunk did that.
-        // System One's prompts are mostly short: for them copying all of a layer's would only cost the bus.
-        const bool all = rows >= kAllRows && !velox_on_shared_kernels(), guess = !all && N.tag > L.tag && N.rows > 0 && N.rows <= 2 * rows;
+        const bool all = rows >= (velox_on_shared_kernels() ? score_all_rows() : kAllRows);
+        const bool guess = !all && N.tag > L.tag && N.rows > 0 && N.rows <= 2 * rows;
         if (nb != b && !s.pending[nb] && (all || guess)) {
             // After what is queued so far (the previous layer read buffer nb), beside this layer's kernels.
             cudaEventRecord(s.go, cudaStreamPerThread);
