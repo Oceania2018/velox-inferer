@@ -2092,7 +2092,7 @@ where
             lane.session.trim_kv(&core.b, 0)?;
         }
         core.budget_memory(&mut state)?;
-        if std::env::var("VELOX_WARM_LONG").is_ok_and(|v| !v.is_empty() && v != "0") {
+        if std::env::var("VELOX_WARM_LONG").map_or(true, |v| !v.is_empty() && v != "0") {
             core.b.reserve_scratch(SCRATCH_AHEAD);
             core.warm_long(&mut state)?;
             core.b.reserve_buffers(BUFFERS_AHEAD);
@@ -3039,7 +3039,7 @@ impl<B: Backend> Core<B> {
         b.synchronize()
     }
 
-    /// `VELOX_WARM_LONG` (set, not empty or "0"), after the attention pool exists: every lane
+    /// Unless `VELOX_WARM_LONG` is "0" or empty, after the attention pool exists: every lane
     /// backs its whole capacity from the pool, prefills two chunks at its end (filling the
     /// drafter's window) and runs every decode step a request runs there: verify and commit (with
     /// the drafter's context rows) for each kept length, both draft blocks, then the same batched
