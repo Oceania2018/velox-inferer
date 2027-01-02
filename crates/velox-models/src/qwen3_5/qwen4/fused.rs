@@ -29,7 +29,7 @@ fn fused_check() -> bool {
 }
 
 /// The `Backend::top_k_queue` slot of a verify's candidates (the drafter's take slot 1).
-const VERIFY_TOP_K: usize = 0;
+pub(super) const VERIFY_TOP_K: usize = 0;
 
 /// The rows of a pass as the windows' own.
 #[allow(clippy::type_complexity)]
@@ -302,17 +302,19 @@ impl<B: Backend> Qwen35Text<B> {
     fn ple_prepare_many(
         &self,
         b: &B,
-        sessions: &[&mut Session<B>],
+        sessions: &mut [&mut Session<B>],
         windows: &[&[u32]],
     ) -> Result<()> {
         let Some(tier) = self.w.ple_table.as_ref().and_then(|tb| tb.tier.as_ref()) else {
             return Ok(());
         };
         let mut seq = Vec::new();
-        for (s, w) in sessions.iter().zip(windows) {
+        for (s, w) in sessions.iter_mut().zip(windows) {
             let n_gdn = s.ssm.len();
             let mut ctx = [0f32; 2];
             b.download(&s.conv[n_gdn + 1], &mut ctx)?;
+            s.q4.ple_context = None;
+            s.q4.ple_before = Some(ctx.map(f32::to_bits));
             seq.extend(ctx.iter().map(|v| v.to_bits()));
             seq.extend_from_slice(w);
         }
