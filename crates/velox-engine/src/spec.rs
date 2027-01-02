@@ -459,27 +459,10 @@ impl<B: Backend> DFlashDrafter<B> {
         if kept > 0 {
             dm.materialize(b, &mut self.state, dw, ws, 0, row0, kept)?;
         }
-        let st = &mut self.state;
-        if st.end > frontier {
-            dm.rewind(st, frontier);
-        } else if st.end < frontier {
-            // Rows without features (should not happen): continue with an empty context.
-            st.lo = frontier;
-            st.end = frontier;
-        }
-        let bc = dm.propose(b, target, st, dw, anchor, self.drafts, limit)?;
-        let (rng, conf) = (&mut self.rng, &mut self.conf);
-        conf.clear();
-        Ok(dm.select(
-            &bc,
-            anchor,
-            &mut |scored, drafts| {
-                let q = sampler.proposal(scored, drafts);
-                conf.push(pick_probability(scored, &q));
-                q
-            },
-            &mut || rng.uniform() * 0.5 + 0.5,
-        ))
+        // Rows without features (should not happen): continues with an empty context.
+        self.align(dm, frontier);
+        let bc = dm.propose(b, target, &self.state, dw, anchor, self.drafts, limit)?;
+        Ok(self.pick(dm, &bc, anchor, sampler))
     }
 
     /// How many leading drafts of the last block to verify: while the product of their pick
