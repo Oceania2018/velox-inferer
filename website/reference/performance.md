@@ -5,7 +5,9 @@ RTX 5090 32 GB; [By card](#by-card) compares it with smaller cards.
 
 ## Qwen4-35B-A3B
 
-RTX 5090 32 GB, version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
+### RTX 5090 32 GB
+
+Version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
 experts on the GPU. One run, timed at the client.
 
 **Time to first token** for a prompt that is not cached (median):
@@ -35,6 +37,24 @@ short tool call:
 
 "Total speed" adds up the output of all requests. Side models take GPU memory and make the chat
 model slower.
+
+### RTX 5090 Laptop 24 GB
+
+The laptop card, not the desktop RTX 5090 above: it has 82 of the desktop card's 170 GPU cores (SMs), 24 GB of memory and a
+power limit of 175 W. Time to first token for a prompt that is not cached (median of 20), timed at the client on
+2 January 2027:
+
+| Prompt | Time | Prompt speed |
+|---:|---:|---:|
+| 6K tokens | 0.52 s | 11,400 tok/s |
+| 24K tokens | 1.71 s | 13,400 tok/s |
+
+- Version 0.3.8 with [#534](https://github.com/Oceania2018/velox-inferer/pull/534), which copies experts from system RAM
+  faster. One request at a time.
+- 71% of the experts were on the GPU, the rest in system RAM. An embedding model and an OCR model were loaded too. The
+  n-gram table was all in RAM (`--ple-cache-mib 0`).
+- The server was warm. Two of the first requests after a start took 3.5 and 7 seconds.
+- A laptop's performance mode sets the power limit. At 150 W, prompts ran about 5 to 8% slower.
 
 ### Draft models compared
 
@@ -67,6 +87,8 @@ the tables above.
 | RTX 5090 Laptop 24 GB | 1 | 0.65 s | 208 tok/s |
 | RTX 4090 24 GB | 2 | 0.84 s | 179 tok/s |
 | RTX 5060 Ti 16 GB | 1 | 1.04 s | 126 tok/s |
+
+The laptop reads prompts faster with a later build: see [RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb).
 
 Writing speed is the average over eight general prompts with up to 384 tokens of output each, on a server that is
 warm and has seen the prompts before. Expect less at other times:
