@@ -11,5 +11,8 @@ velox-frontend.workspace = true
 velox-weights.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 velox-cpu.workspace = true

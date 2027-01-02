@@ -86,16 +86,22 @@ it is in pinned system RAM:
   cache fills as requests run. Keep it on a writable volume.
 - `VELOX_PLE_READERS` (64): reader threads for missing pages. `VELOX_PLE_CACHE_MIB` overrides
   `--ple-cache-mib`.
+- `VELOX_PLE_PAGE_CACHE=1` (off; Linux): missing pages are read through the system's page cache, and a thread reads the
+  whole table into it after the first lookup. RAM nothing else uses then works as a second cache, which the system
+  shrinks when it needs the memory; unlike `--ple-cache-mib` it is not pinned. It needs about 12 GB free to hold the
+  whole table, and a file system that supports `RWF_NOWAIT` (ext4 and xfs do, a container's overlay does not: the table
+  belongs on a volume). Without it, reads bypass the page cache (`O_DIRECT`).
 
 The device reads rows through a page map (a u32 slot per table page). Before each lookup is queued
 its pages are made resident: the n-gram context is read back from the device first, so no earlier
 lookup still reads the cache when a slot is reused. A prompt's pages are read in the background
 while the vision tower runs, and a long prompt's next chunk while the current one runs; that
 prefetch never evicts a page needed since the latest lookup was prepared. Verify windows cannot be
-read ahead: their drafts are known only just before.
+read ahead: their drafts are known only just before. Their missing pages are read while the device runs layer 0, as the
+lookup belongs to layer 1 (`VELOX_PLE_BESIDE=0`: before the step). That hides about 0.1 ms of a round.
 
-The log has one line a minute, `[ple-cache] ... % resident, ... read from disk in ... ms;
-... prefetched`. RTX 5090 Laptop 24 GB, against the whole table (2026-12-18): 9.5 GB less system
+The log has one line a minute, `[ple-cache] ... % resident, ... read from disk in ... ms (waited ... ms, ... by the
+readers); ... prefetched`. Pages not read by the readers came from the page cache. RTX 5090 Laptop 24 GB, against the whole table (2026-12-18): 9.5 GB less system
 RAM; computer-use replay prefill -1.6%, decode -2..-3%; general prompts decode -3..-5%, with
 60-75% of their pages resident. The table's files should be on an NVMe drive (random 4 KiB reads).
 

@@ -1199,6 +1199,7 @@ dependencies = [
 name = "velox-models"
 version = "0.4.0"
 dependencies = [
+ "libc",
  "serde_json",
  "velox-core",
  "velox-cpu",
