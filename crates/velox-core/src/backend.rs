@@ -4019,6 +4019,9 @@ pub trait Backend {
     fn moe_bank_whole(&self, _whole: bool) -> Result<bool> {
         Ok(false)
     }
+    /// The host's copy of a bank's map, after each write queued to it: entry e is expert e's slot, negative without one.
+    /// A hint for copies planned on the host; results never depend on it.
+    fn moe_map_written(&self, _map: &Self::Buffer, _slots: &[i32]) {}
     /// f32 slots of `scratch` [`Self::moe_experts`] needs for `rows` rows of `k` experts (at
     /// least 1).
     fn moe_scratch_len(
