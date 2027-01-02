@@ -363,6 +363,10 @@ __device__ __forceinline__ void weight_x4(const WDesc& d, long long row, long lo
                                    *reinterpret_cast<const float*>(d.base + plane + d.n * d.k / 16));
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = nv_value((w >> (4 * i)) & 15u, s);
+    } else if (F == VELOX_FMT_BF16) {
+        const uint2 w = *reinterpret_cast<const uint2*>(d.base + 2 * (row * d.k + col));
+        out[0] = __uint_as_float(w.x << 16), out[1] = __uint_as_float(w.x & 0xffff0000u);
+        out[2] = __uint_as_float(w.y << 16), out[3] = __uint_as_float(w.y & 0xffff0000u);
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = weight_at(d, row, col + i);
@@ -371,6 +375,7 @@ __device__ __forceinline__ void weight_x4(const WDesc& d, long long row, long lo
 
 // The format weight_x4 has a path for, or -1 (weight_at).
 int weight_x4_format(const WDesc& d) {
+    if (d.format == VELOX_FMT_BF16) return d.k % 16 == 0 && reinterpret_cast<uintptr_t>(d.base) % 8 == 0 ? d.format : -1;
     const bool fits = d.k % 16 == 0 && reinterpret_cast<uintptr_t>(d.base) % 4 == 0;
     return fits && (d.format == VELOX_FMT_FP8_ROW_BF16 || d.format == VELOX_FMT_NVFP4) ? d.format : -1;
 }
@@ -413,11 +418,16 @@ linear_tiled_kernel(const float* __restrict__ x, WDesc w, long long row_begin, i
         float wv[4] = {};
         // Weights of one format are read whole pieces at a time; k_split is a multiple of 16 there.
         if (F >= 0 && n0 + lr < rows && k0 + lk < k_end) weight_x4<F>(w, row_begin + n0 + lr, k0 + lk, wv);
+        // Of these formats k is a multiple of 16 (weight_x4_format), so only x's own alignment remains to check.
+        const bool whole = F >= 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0;
+        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (whole && m0 + lr < m && k0 + lk < k_end) xv = *reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + lr) * w.k + k0 + lk);
+        const float xp[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const long long kk = k0 + lk + i;
             const int xm = m0 + lr, wn = n0 + lr;
-            Xs[lk + i][lr] = (xm < m && kk < k_end) ? x[static_cast<size_t>(xm) * w.k + kk] : 0.0f;
+            Xs[lk + i][lr] = whole ? xp[i] : (xm < m && kk < k_end) ? x[static_cast<size_t>(xm) * w.k + kk] : 0.0f;
             Ws[lk + i][lr] = F >= 0 ? wv[i] : (wn < rows && kk < k_end) ? weight_at(w, row_begin + wn, kk) : 0.0f;
         }
         __syncthreads();
@@ -2078,6 +2088,8 @@ VELOX_API int velox_portable_linear(const float* x, const uint8_t* w, int format
                 linear_tiled_kernel<VELOX_FMT_FP8_ROW_BF16><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
             else if (fast == VELOX_FMT_NVFP4)
                 linear_tiled_kernel<VELOX_FMT_NVFP4><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
+            else if (fast == VELOX_FMT_BF16)
+                linear_tiled_kernel<VELOX_FMT_BF16><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
             else
                 linear_tiled_kernel<-1><<<grid, 256>>>(x, d, row_begin, rows, m, out, k_split);
         };
