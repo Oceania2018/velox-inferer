@@ -38,6 +38,10 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
   loaded, and 461 instead of 419 with the smaller models loaded too. Four requests at once run at the same speed as
   before. Part of the gain is for the RTX 5090 32 GB only.
 
+**Fixed**
+- On Windows (WSL), requests no longer stop for up to a minute now and then, which happened mostly with several chats
+  at once. This needs `VELOX_WARM_LONG=1`. It sets aside about 100 MB more GPU memory at start.
+
 **Before you update**
 - Chat answers can differ from 0.3.8 in places where two words are almost equally likely. Our accuracy tests came out
   the same. System One answers do not change.
