@@ -61,6 +61,27 @@ Writing speed was about 260 tok/s on a warm server.
 - About three quarters of the experts were on the GPU, the rest in system RAM.
 - Each speed is the average of the medians of two runs.
 
+### RTX 4090 24 GB
+
+Time to first token for a prompt that is not cached (median of 20), timed at the client on 2 January 2027:
+
+| n-gram table | Prompt | Time | Prompt speed |
+|---|---:|---:|---:|
+| 4 GiB cache (`--ple-cache-mib 4096`) | 6K tokens | 0.73 s | 7,800 tok/s |
+| 4 GiB cache (`--ple-cache-mib 4096`) | 24K tokens | 2.46 s | 9,500 tok/s |
+| All in RAM (`--ple-cache-mib 0`) | 6K tokens | 0.69 s | 8,500 tok/s |
+| All in RAM (`--ple-cache-mib 0`) | 24K tokens | 2.41 s | 9,800 tok/s |
+
+Writing speed was about 235 tok/s with either setting: four short prompts, up to 256 tokens of output each, on a warm
+server that had seen them before.
+
+- Version 0.4.0 with [#574](https://github.com/Oceania2018/velox-inferer/pull/574), which copies experts from system RAM
+  ahead of their use on this card. One request at a time, in chunks of 4,096 tokens.
+- 73% of the experts were on the GPU, the rest in system RAM: 7,500 slots, set by hand (`--expert-slots 7500`). The
+  automatic number ran out of GPU memory at start on this machine.
+- Another GPU service stayed on the card and held 1.3 GB of its memory.
+- PCIe 4.0 x16, Linux, power limit 450 W.
+
 ### RTX 5060 Ti 16 GB
 
 The smallest card velox is tuned for: 36 GPU cores (SMs) against 170 on the RTX 5090 32 GB. Time to first token for a
@@ -90,11 +111,12 @@ Qwen4-35B-A3B, one request at a time, prompts that are not cached:
 |---|---:|---:|---:|
 | [RTX 5090 32 GB](#rtx-5090-32-gb) | 32,100 tok/s | 38,000 tok/s | All |
 | [RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb) | 13,200 tok/s | 13,800 tok/s | About 75% |
+| [RTX 4090 24 GB](#rtx-4090-24-gb) | 7,800 tok/s | 9,500 tok/s | 73% |
 | [RTX 5060 Ti 16 GB](#rtx-5060-ti-16-gb) | 5,300 tok/s | 7,300 tok/s | 48% |
 
 The builds and settings differ a little, as each section says. Writing speed is not compared here, because the cards were
-tested with different prompts. The RTX 4090 and the RTX PRO 6000 have not been measured with only the chat model and its
-draft model loaded.
+tested with different prompts. The RTX 4090 row is the one with a 4 GiB n-gram cache. The RTX PRO 6000 has not been
+measured with only the chat model and its draft model loaded.
 
 ## System One
 
