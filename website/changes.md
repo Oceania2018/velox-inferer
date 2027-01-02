@@ -37,8 +37,8 @@ Not released yet.
 **Changed**
 - `--prefill-chunk` is now 4096 by default for mixture-of-experts models on every card. Before,
   cards under 32 GB used 2048. If you pass the option yourself, nothing changes.
-- System One reads long texts faster. One question on a 4K-token text takes 534 instead of 888 ms on an RTX 4090, and
-  341 instead of 442 ms on an RTX 5090. Texts of 1K tokens and less take about as long as before.
+- System One reads long texts faster. One question on a 4K-token text takes 441 instead of 888 ms on an RTX 4090, and
+  264 instead of 442 ms on an RTX 5090. Texts of 1K tokens and less take about as long as before.
 
 **Fixed**
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.

@@ -10,6 +10,7 @@
 //  * y = post * sum over 256-value groups of sx * (sum over 16-value groups of sw * (int8 dot product)),
 //    both sums in ascending order. No sum crosses tokens or output rows, so a result does not depend on
 //    which others share its tile.
+//  * Attention rounds its queries, keys, values and softmax weights to integers too: see there.
 //
 // mma.m16n8k16.s8 is one scale group per step. It is inline PTX, which portable code otherwise avoids: a
 // port without it can form the same integers with plain loops and get the same results.
