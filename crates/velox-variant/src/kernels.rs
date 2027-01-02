@@ -1,17 +1,17 @@
-//! RTX 5090 Laptop GPU kernel set, taken from rtx-5090-32g with grids for 82 SMs: the rtx-5060-ti
-//! lineage (IQ3_XXS, int8 prefill, A16 NVFP4, chunked Gated DeltaNet, MoE), plus rtx-5090-32g's own
-//! kernels where they measured faster on the desktop card (thresholds below were measured there):
-//! NVFP4 A4 prefill and its fused SwiGLU, FP8 (A16 and A8), f32-cache flash attention, matmul and
-//! the groupwise bf16 prefill kernel. GGML runs the rtx5060 int8 kernels (Int8G32 / Int8G256, as
-//! the importer's AllowA8 permits): q4_k [17408,5120] m=8 52 vs 76 us, m=512 360 vs 4672 us against
-//! rtx-5090-32g's former bf16 kernel. File and symbol names keep their origin (rtx5060 /
-//! velox_5060, rtx5090 / velox_5090) so commits from either branch apply unchanged. Each override
-//! tries the tuned kernel and falls back to the portable one when the kernel reports the shape as
-//! unsupported.
+//! RTX 5090 Laptop GPU kernel set: rtx-5090-32g's with grids for 82 SMs, which is the rtx-5060-ti
+//! lineage (IQ3_XXS, int8 prefill, A16 NVFP4, chunked Gated DeltaNet, MoE) plus that branch's own
+//! kernels (sizes and times below were mostly measured on the desktop card): NVFP4 A4 prefill and its fused SwiGLU, FP8 (A16 and A8), f32-cache
+//! flash attention, matmul and the groupwise bf16 prefill kernel. GGML runs the rtx5060 int8
+//! kernels (Int8G32 / Int8G256, as the importer's AllowA8 permits): q4_k [17408,5120] m=8 52 vs
+//! 76 us, m=512 360 vs 4672 us against this branch's former bf16 kernel. File and symbol names keep
+//! their origin (rtx5060 / velox_5060, rtx5090 / velox_5090) so commits from either branch apply
+//! unchanged. Each override tries the tuned kernel and falls back to the portable one when the
+//! kernel reports the shape as unsupported.
 
 use velox_core::backend::{
-    linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape, MoeRouteShape, MoeSharedDown,
-    HcCombineIn, HcPreShape, KvStoreShape, LinearDst, NormKind, QsaPoolShape, QsaSelectShape,
+    linear_part_whole, ActPolicy, ActQuant, AttnPrecision, AttnShape, ExpertBank, FullAttnShape,
+    GeluKind, HcCombineIn, HcPreShape, KvStoreShape, LinearDst, LinearPart, MoeRouteShape,
+    MoeSharedDown, NormKind, QsaPoolShape, QsaSelectShape, RowGateShape, VitLayer, VitShape,
     WeightView,
 };
 use velox_core::check::to_i32;
@@ -179,6 +179,37 @@ extern "C" {
         k_dim: i32,
         v_dim: i32,
     ) -> i32;
+    fn velox_5060_gdn_chunk_conv_bf16(
+        x16: *const u16,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        ab: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        out16: *mut u16,
+        tokens: i32,
+        k_heads: i32,
+        v_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+    ) -> i32;
+    fn velox_5060_gdn_chunk_conv(
+        x: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        conv_out: *mut f32,
+        ab: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        k_heads: i32,
+        v_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+    ) -> i32;
     fn velox_5060_ggml_act(
         x: *const f32,
         m: i32,
@@ -210,6 +241,19 @@ extern "C" {
         y: *mut f32,
         ldy: i64,
         mode: i32,
+    ) -> i32;
+    fn velox_5060_gdn_step_sessions(
+        qkv: *const f32,
+        ab: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        windows: *const portable::Sessions,
+        out: *mut f32,
+        k_heads: i32,
+        v_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+        pp: *const i64,
     ) -> i32;
     fn velox_5060_gdn_step(
         qkv: *const f32,
@@ -404,6 +448,17 @@ extern "C" {
         fmt: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_linear_swiglu_stream(
+        x: *const f32,
+        m: i32,
+        w: *const u8,
+        parent_rows: i64,
+        k: i64,
+        gate_begin: i64,
+        up_begin: i64,
+        width: i32,
+        y: *mut f32,
+    ) -> i32;
     fn velox_5090_matmul_small_m(x: *const f32, w: *const f32, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn velox_5090_matmul_tiled(x: *const f32, w: *const f32, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     fn velox_5090_linear_a4(
@@ -429,6 +484,28 @@ extern "C" {
         k: i64,
         rows: i32,
         input_divisor: f32,
+        y: *mut f32,
+    ) -> i32;
+    fn velox_5090_linears_a4(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxA4Part) -> i32;
+    fn velox_5090_linears_a16_fp8(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxStreamPart) -> i32;
+    fn velox_5090_linears_stream(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxStreamPart) -> i32;
+    fn velox_5090_swiglu_down_a4(
+        x: *const f32,
+        m: i32,
+        wg: *const u8,
+        parent_rows_g: i64,
+        row_begin_g: i64,
+        wu: *const u8,
+        parent_rows_u: i64,
+        row_begin_u: i64,
+        k: i64,
+        rows: i32,
+        input_divisor: f32,
+        wd: *const u8,
+        parent_rows_d: i64,
+        row_begin_d: i64,
+        rows_d: i32,
+        input_divisor_d: f32,
         y: *mut f32,
     ) -> i32;
     fn velox_5090_linear_swiglu_a8(
@@ -476,6 +553,206 @@ extern "C" {
         scale: f32,
         fp8_pv: i32,
     ) -> i32;
+    fn velox_5090_hc_lo(
+        r: *mut f32,
+        norm: *const f32,
+        down: *const u8,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+    ) -> i32;
+    fn velox_5090_hc_premix_a8v(
+        r: *mut f32,
+        norm: *const f32,
+        down: *const u8,
+        dn: i64,
+        drow0: i64,
+        drows: i32,
+        up: *const u8,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        inv: *mut f32,
+        inj: *mut f32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+        a8: i32,
+    ) -> i32;
+    fn velox_5090_hc_mix_up(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        un: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        t: i32,
+        streams: i32,
+        dim: i32,
+    ) -> i32;
+    fn velox_5090_attention_sparse_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_attention_sparse_verify_fp8(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_attention_sparse_verify_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_attention_sparse_nvfp4(
+        q: *const f32,
+        k: *const u8,
+        v: *const u8,
+        sel: *const f32,
+        sel_len: i32,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        norm: f32,
+        split: i32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_kv_store_nvfp4(
+        k: *const f32,
+        v: *const f32,
+        k_cache: *mut u8,
+        v_cache: *mut u8,
+        tokens: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i64,
+        norm: f32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_qsa_pool(
+        raw: *const f32,
+        weight: *const f32,
+        positions: *const f32,
+        pooled: *mut f32,
+        block0: i32,
+        blocks: i32,
+        ratio: i32,
+        dim: i32,
+        rotary_dim: i32,
+        theta: f32,
+        eps: f32,
+        raw_offset: i64,
+        raw_stride: i64,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        pos_delta: i64,
+        axes: i32,
+        params: *const i64,
+        capturing: i32,
+    ) -> i32;
+    fn velox_5090_qsa_select_wide(
+        q: *const f32,
+        pooled: *const f32,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        pooled_offset: i64,
+        pooled_stride: i64,
+    ) -> i32;
+    fn velox_5090_qsa_select(
+        q: *const f32,
+        pooled: *const f32,
+        sel: *mut f32,
+        scratch: *mut f32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        pos0: i32,
+        ratio: i32,
+        budget: i32,
+        pooled_offset: i64,
+        pooled_stride: i64,
+        bf16: i32,
+        grid_blocks: i32,
+        params: *const i64,
+    ) -> i32;
+    fn velox_5090_attention_prefill_kvnvfp4(
+        q: *const f32,
+        k_cache: *const u8,
+        v_cache: *const u8,
+        out: *mut f32,
+        tokens: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        pos0: i32,
+        scale: f32,
+        norm: f32,
+    ) -> i32;
     fn velox_5090_attention_windows(
         q: *const f32,
         k: *const f32,
@@ -510,6 +787,29 @@ extern "C" {
         bits: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_linears_a8(x: *const f32, m: i32, k: i64, n: i32, parts: *const VeloxA4Part) -> i32;
+    fn velox_5090_linears_a8_mask(
+        x: *const f32,
+        m: i32,
+        k: i64,
+        n: i32,
+        parts: *const VeloxA4Part,
+        bf16_mask: u32,
+    ) -> i32;
+    fn velox_5090_gated_linear_a8_bf16(
+        x: *const u16,
+        weight: *const f32,
+        gate: *const u16,
+        m: i32,
+        heads: i32,
+        eps: f32,
+        offset: f32,
+        w: *const u8,
+        parent_rows: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+    ) -> i32;
     fn velox_5090_linear_a8(
         x: *const f32,
         m: i32,
@@ -520,6 +820,101 @@ extern "C" {
         rows: i32,
         y: *mut f32,
     ) -> i32;
+    fn velox_5090_linear_a8_gate(
+        x: *const f32,
+        m: i32,
+        w: *const u8,
+        parent_rows: i64,
+        k: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+        gate: *const f32,
+        goff: i64,
+        gstride: i64,
+    ) -> i32;
+    fn velox_5090_hc_lo_a8(
+        r: *mut f32,
+        gain: *const f32,
+        y: *const f32,
+        injp: *const f32,
+        ld: i32,
+        col: i32,
+        down: *const u8,
+        parent_rows: i64,
+        row_begin: i64,
+        drows: i32,
+        injw: *const u8,
+        irow0: i64,
+        irows: i32,
+        xn: *mut f32,
+        lo: *mut f32,
+        inj: *mut f32,
+        m: i32,
+        streams: i32,
+        dim: i32,
+        eps: f32,
+        write_xn: i32,
+        rb: *mut u16,
+        rmode: i32,
+    ) -> i32;
+    fn velox_5090_hc_mix_up_a8(
+        xn: *const f32,
+        lo: *const f32,
+        up: *const u8,
+        parent_rows: i64,
+        urow0: i64,
+        rank: i32,
+        h: *mut f32,
+        m: i32,
+        streams: i32,
+        dim: i32,
+        inv: *const f32,
+        gain: *const f32,
+        silu_lo: i32,
+        xn_bf16: i32,
+    ) -> i32;
+    fn velox_5090_gated_linear_a8(
+        x: *const f32,
+        weight: *const f32,
+        gate: *const f32,
+        m: i32,
+        heads: i32,
+        eps: f32,
+        offset: f32,
+        w: *const u8,
+        parent_rows: i64,
+        row_begin: i64,
+        rows: i32,
+        y: *mut f32,
+    ) -> i32;
+}
+
+/// `VELOX_NO_HC_PREFILL`: the four-kernel hyper-connection pre-mix at prefill widths (A/B).
+fn hc_prefill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
+}
+
+/// Activations of the hyper-connection pre-mix of up to 32 rows, `VELOX_HC_ACT`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HcVerifyAct {
+    /// `exact` (default): two f16 terms each (rtx5090_hc.cu's hc5 kernels).
+    Exact,
+    /// `f16`: one f16 term, finer than the bf16 the other projections of a window round to.
+    F16,
+    /// `fp8`: E4M3, the rounding prefill widths have. No faster in service than f16 (four lanes,
+    /// 1024 tok/s both) with a hundred times its rounding error.
+    Fp8,
+}
+
+fn hc_verify_act() -> HcVerifyAct {
+    static ON: std::sync::OnceLock<HcVerifyAct> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VELOX_HC_ACT").as_deref() {
+        Ok("f16") => HcVerifyAct::F16,
+        Ok("fp8") => HcVerifyAct::Fp8,
+        _ => HcVerifyAct::Exact,
+    })
 }
 
 /// Above this many rows the tiled SGEMM beats re-streaming weights per 8-row tile.
@@ -535,11 +930,15 @@ const GEMV_MAX_M: usize = 1;
 const FLASH_MIN_TOKENS: usize = 16;
 
 /// From this many keys the prefill kernel runs its value product in FP8 too
-/// (AttnPrecision::Fp8QkFp8Pv): 1.6x faster attention at 122K keys on this card, where f16 x f16
-/// -> f32 MMA runs at a quarter of block-scaled E4M3. Below it the f16 value product stays: E4M3
-/// softmax weights move short rows by up to a few percent, and the speed-up there is negligible
-/// (2026-11-18, end to end: 124K prefill 88.3 -> 77.4 s, <= 8K unchanged; needles and greedy
-/// outputs no further from the f16 kernel than its own f16-accumulating variant).
+/// (AttnPrecision::Fp8QkFp8Pv), where f16 x f16 -> f32 MMA runs at a fraction of block-scaled
+/// E4M3. RTX 5090 (2026-11-18, `bench-attn --pos0 122880 --tokens 2048 --kv-format f32`):
+/// 25.3 -> 16.3 ms, 1.56x (the RTX 5090 Laptop: 59.7 -> 36.4 ms, 1.64x). Below it the f16 value
+/// product stays: E4M3 softmax weights move short rows by up to a few percent, and the speed-up
+/// there is negligible (Laptop end to end: 124K prefill 88.3 -> 77.4 s, <= 8K unchanged; needles
+/// and greedy outputs no further from the f16 kernel than its own f16-accumulating variant).
+/// RTX 5090 end to end (v3 hybrid weights, A/B/A/B, fresh server per round, no prefix reuse):
+/// prefill 129K 23.4 -> 18.8 s (-19.5%), 64K 8.33 -> 7.19 s, 32K 3.27 -> 3.02 s, 8K unchanged;
+/// all needles hit, greedy outputs from 32K up reworded but factually the same.
 /// `VELOX_ATTN_FP8PV=0` keeps the f16 value product everywhere.
 const FP8_PV_MIN_KEYS: usize = 8192;
 
@@ -559,6 +958,107 @@ fn verify_nvfp4(s: &AttnShape) -> bool {
         && s.kv_len() <= i32::MAX as usize
 }
 
+/// From this many query tokens QSA sparse attention over an FP8 or NVFP4 cache (head_dim 256, 8
+/// query heads per KV head: Qwen4-35B-A3B) uses the tensor-core kernels (FP8: AttnPrecision::F16;
+/// NVFP4: see [`sparse_kv`]); decode and verify widths take the f32 kernels below.
+const SPARSE_MMA_MIN_TOKENS: usize = 32;
+
+fn sparse_mma(s: &AttnShape) -> bool {
+    sparse_kv(s)
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// Below `SPARSE_MMA_MIN_TOKENS` (decode, speculative verify) the same shapes take the f32 kernel of
+/// rtx5090_qsa.cu (AttnPrecision::Exact): a cluster of 8 CTAs per (KV head, token) splits the
+/// selection, each K/V row read once for the 8 heads of its group.
+fn sparse_verify(s: &AttnShape) -> bool {
+    sparse_kv(s)
+        && s.head_dim == 256
+        && s.heads == 8 * s.kv_heads
+        && (1..SPARSE_MMA_MIN_TOKENS).contains(&s.tokens)
+        && s.kv_len() <= i32::MAX as usize
+}
+
+/// velox_5090_attention_sparse_verify_{fp8,nvfp4}.
+type VerifySparseFn = unsafe extern "C" fn(
+    *const f32,
+    *const u8,
+    *const u8,
+    *const f32,
+    i32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    f32,
+    *const i64,
+) -> i32;
+
+/// The caches the QSA sparse attention kernels read: FP8, and NVFP4 (Qwen4-35B-A3B with
+/// `--kv-format nvfp4`) unless `VELOX_QSA_NVFP4=0` (the portable kernel, for A/B). Over NVFP4 the
+/// verify kernel is f32 throughout (AttnPrecision::Exact) and the prefill kernel rounds Q and the
+/// softmax weights to f16 as the FP8 kernel does (AttnPrecision::F16; the cached values are exact
+/// in f16). `VELOX_QSA_NVFP4_F16=0` carries them as two f16 terms instead (Exact, two MMAs per
+/// product: 35 ms more on a 24K prompt of Qwen4-35B-A3B).
+fn sparse_kv(s: &AttnShape) -> bool {
+    static NVFP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match s.kv {
+        KvFormat::Fp8 => true,
+        KvFormat::Nvfp4 => *NVFP4
+            .get_or_init(|| std::env::var("VELOX_QSA_NVFP4").map_or(true, |v| v != "0")),
+        _ => false,
+    }
+}
+
+/// `VELOX_KV_STORE_NVFP4=0`: kv_store into NVFP4 caches takes the portable kernel (A/B).
+fn kv_store_nvfp4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_KV_STORE_NVFP4").map_or(true, |v| v != "0"))
+}
+
+/// Whether the NVFP4 prefill kernel runs its exact two-term products (see [`sparse_kv`]).
+fn sparse_nvfp4_split() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").is_ok_and(|v| v == "0"))
+}
+
+/// Up to this many queries qsa_select takes rtx5090_qsa.cu's scorer and radix select.
+const QSA_VERIFY_MAX_TOKENS: usize = 16;
+/// From this many queries on qsa_select takes rtx5090_qsa_prefill.cu's tensor-core scorer and its
+/// shared-memory pick (`VELOX_QSA_WIDE=0`: the portable pair).
+const QSA_WIDE_MIN_TOKENS: usize = 1024;
+
+fn qsa_wide(s: &QsaSelectShape) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    s.tokens >= QSA_WIDE_MIN_TOKENS
+        && s.bf16
+        && graph_mode() == GraphMode::None
+        && *ON.get_or_init(|| std::env::var("VELOX_QSA_WIDE").map_or(true, |v| v != "0"))
+}
+
+/// Blocks the radix select keeps in registers (32 per thread of a 1024-thread CTA).
+const QSA_VERIFY_MAX_BLOCKS: usize = 32 * 1024;
+
+/// qsa_select at decode / verify widths for Qwen4-35B-A3B's indexer (4 heads of 128 channels over
+/// a bf16 pooled cache whose rows are 16-byte aligned); `blocks` bounds the blocks of the call (in
+/// a graph step: of every replay of the recording).
+fn qsa_verify(s: &QsaSelectShape, blocks: usize) -> bool {
+    (1..=QSA_VERIFY_MAX_TOKENS).contains(&s.tokens)
+        && s.heads == 4
+        && s.dim == 128
+        && s.bf16
+        && s.pooled_offset % 8 == 0
+        && s.pooled_stride % 8 == 0
+        && s.ratio >= 1
+        && s.budget >= s.ratio
+        && blocks <= QSA_VERIFY_MAX_BLOCKS
+}
+
 /// From this many tokens groupwise-integer weights (vision tower, draft models) use the bf16
 /// tensor-core kernel; below it the exact portable path.
 const ROWSPLIT_MIN_M: usize = 64;
@@ -566,6 +1066,9 @@ const ROWSPLIT_MIN_M: usize = 64;
 /// Up to this many tokens, A16Only NVFP4 and q4/q8 weights (draft model, proposal head) use the
 /// weight-streaming bf16 tensor-core kernel.
 const SKINNY16_MAX_M: usize = 16;
+/// Tokens per call of the NVFP4 sliced-K kernel (velox_5060_linear_nvfp4_sliced): two 16-row
+/// verify windows (a 64-token tile does not fit the shared memory of a block on sm_120).
+const NVFP4_SLICED_MAX_M: usize = 32;
 
 /// q8_g32 on the skinny kernel takes up to this many rows in one pass over the weights (Qwen3-ASR
 /// decodes batches of up to 32 sequences; in 16-row blocks a batch of 17 read the weights twice).
@@ -583,12 +1086,30 @@ fn a16_fp8(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     *ON.get_or_init(|| std::env::var_os("VELOX_NO_A16FP8").is_none())
         && w.format == WeightFormat::Fp8RowBf16
         && (2..=A16_FP8_MAX_M).contains(&m)
-        && w.k % 256 == 0
+        && a16_fp8_blocks(m).all(|mb| w.k % a16_fp8_bk(mb) == 0)
 }
 
-/// Batched speculative verify (up to 6 sequences x 16 rows) keeps the bf16-activation path: one
-/// pass over the weights per 64 rows.
-const A16_FP8_MAX_M: usize = 96;
+/// Row counts of the launches `m` rows split into (blocks of A16_FP8_BLOCK_M, then the rest).
+/// Each block picks its own tile, so the K check must hold for every one of them: at m = 70 the
+/// 6-row tail takes the m <= 16 tile, which refuses Qwen4's k = 256 HC up (a 500 mid-CUA).
+fn a16_fp8_blocks(m: usize) -> impl Iterator<Item = usize> {
+    (0..m)
+        .step_by(A16_FP8_BLOCK_M)
+        .map(move |r0| (m - r0).min(A16_FP8_BLOCK_M))
+}
+
+/// K per stage of the tile rtx5090_a16_fp8.cu launches for `m` rows (KS x kWarpK = 64): the
+/// m <= 16 tiles take 8 warps along K (512), the wider ones 2 (128). The kernel refuses any k
+/// that is not a multiple of it, so a small-k matrix (Qwen4's hyper-connection up, k = 256)
+/// must go elsewhere at m <= 16. The entry guard also wants k % 256.
+fn a16_fp8_bk(m: usize) -> usize {
+    if m <= 16 { 512 } else { 256 }
+}
+
+/// Batched speculative verify (4 sequences x 16 rows) keeps the bf16-activation path: one pass over
+/// the weights. Wider passes are short prompts: under FP8 activations they take the fused prefill
+/// kernels (a 66..91-token Qwen4 prompt beside three decoding lanes: 39..67 -> 27..39 ms).
+const A16_FP8_MAX_M: usize = 64;
 const A16_FP8_BLOCK_M: usize = 64;
 
 /// Decode and verify widths of FP8 row-scaled weights with few rows: rtx5090_stream.cu's one-launch
@@ -597,6 +1118,8 @@ const A16_FP8_BLOCK_M: usize = 64;
 /// they tie (about 1.3 TB/s). NVFP4 stays on the A4 kernel ([34816,5120] 77 vs 91 us here: bf16
 /// MMAs per byte double against FP8). `VELOX_NO_STREAM` turns it off.
 const STREAM_MAX_M: usize = 16;
+/// Rows of a batched verify pass (4 windows of 8), the widest the fused kernels take.
+const BATCH_VERIFY_MAX_M: usize = 32;
 const STREAM_MAX_ROWS: usize = 6144;
 
 fn stream_format(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<i32> {
@@ -607,10 +1130,96 @@ fn stream_format(w: &WeightView<'_, CudaBuffer>, m: usize) -> Option<i32> {
     (w.format == WeightFormat::Fp8RowBf16 && w.k % 64 == 0 && w.rows <= STREAM_MAX_ROWS).then_some(0)
 }
 
+/// A decode / verify SwiGLU whose gate and up are one FP8 parent range the stream kernel serves
+/// as a whole (linear_swiglu_composed's single linear): the stream kernel with SwiGLU in its
+/// epilogue, bit-identical to that linear then the swiglu kernel, one launch instead of two.
+/// Returns (gate_begin, up_begin). `VELOX_NO_STREAM_SWIGLU` keeps the two launches (A/B).
+fn stream_swiglu(
+    gate: &WeightView<'_, CudaBuffer>,
+    up: &WeightView<'_, CudaBuffer>,
+    m: usize,
+) -> Option<(usize, usize)> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_SWIGLU").is_some())
+        || gate.rows % 16 != 0
+        || (m > STREAM_MAX_M && !(m <= BATCH_VERIFY_MAX_M && gate.k % 256 == 0))
+    {
+        return None;
+    }
+    let (both, _, _) = velox_core::backend::swiglu_pair(gate, up)?;
+    // Past 16 rows the plain linear is the staged kernel, whose rounding is the same.
+    stream_format(&both, m.min(STREAM_MAX_M))
+        .filter(|&f| f == 0)
+        .map(|_| (gate.row_begin, up.row_begin))
+}
+
 /// NVFP4 A4 linears up to this many tokens run the rtx5060 kernel, above it this branch's GEMM.
 /// Measured (bench-linear, A4): [12288,5120] m=8 32.1 vs 36.4 us, m=128 41.6 vs 41.3; [17408,5120]
 /// m=2048 427 vs 327 us.
 const A4_5060_MAX_M: usize = 128;
+
+/// One NVFP4 projection of `velox_5090_linears_a4` (C layout `VeloxA4Part`).
+#[repr(C)]
+struct VeloxA4Part {
+    w: *const u8,
+    parent_rows: i64,
+    row_begin: i64,
+    rows: i32,
+    input_divisor: f32,
+    y: *mut f32,
+}
+
+/// One FP8 projection of `velox_5090_linears_stream` (C layout `VeloxStreamPart`).
+#[repr(C)]
+struct VeloxStreamPart {
+    w: *const u8,
+    parent_rows: i64,
+    row_begin: i64,
+    rows: i32,
+    y: *mut f32,
+    ld: i64,
+}
+
+/// Projections one `velox_5090_linears_stream` launch takes (rtx5090_stream_group.cu's table).
+const STREAM_GROUP_MAX_PARTS: usize = 8;
+
+/// Whether a `linears` part joins the grouped FP8 stream launch at `m` tokens: an FP8 row-scaled
+/// view `linear` would run with bf16 activations (the a16-FP8 or stream kernel), at the stream
+/// kernel's widths. Grouping the projections of one input fills the GPU where each alone is too
+/// small to (Qwen4 attention: q, gate, k, v and the indexer's two, 9856 rows of K 2048, m=8: 29.5
+/// us in six launches). Gated to K <= `STREAM_GROUP_MAX_K` (Qwen4's hidden 2048 and its 4096-wide
+/// inputs): Qwen3.8-27B's projections (K 5120) keep their measured kernels. `VELOX_NO_STREAM_GROUP`
+/// keeps one launch per projection (A/B).
+const STREAM_GROUP_MAX_K: usize = 4096;
+
+fn stream_group(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VELOX_NO_STREAM_GROUP").is_none())
+        && act == ActQuant::Bf16
+        && w.format == WeightFormat::Fp8RowBf16
+        && ((2..=STREAM_MAX_M).contains(&m) && w.k % 64 == 0
+            || (STREAM_MAX_M + 1..=BATCH_VERIFY_MAX_M).contains(&m) && w.k % 256 == 0)
+        && w.k <= STREAM_GROUP_MAX_K
+}
+
+/// VELOX_LINEARS_A4=0: every NVFP4 projection of a `linears` call quantizes x itself (A/B; one
+/// shared pass is bit-identical).
+fn linears_a4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_LINEARS_A4").map_or(true, |v| v != "0"))
+}
+
+/// FP8-row projections of one input share one quantization from here (velox_5090_linears_a8;
+/// prefill widths, where the quantization is a pass of its own over x).
+const A8_SHARED_MIN_M: usize = 64;
+
+/// The bf16 GDN prefill path ([`velox_core::Backend::gdn_bf16`]): qkv, z and the recurrence's
+/// output stored as bf16, as ninfer stores them. A precision change, on by default since CUA replay
+/// matched f32 (3 + 3 runs: points hit 173/214 both); `VELOX_GDN_BF16=0` keeps them f32.
+fn gdn_bf16_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VELOX_GDN_BF16").map_or(true, |v| v != "0"))
+}
 
 /// Fused NVFP4 / FP8 SwiGLU from here (rtx5090_gemm.cu's prefill tiles start above 64 rows).
 const SWIGLU_MIN_M: usize = 65;
@@ -663,13 +1272,13 @@ fn iq3_direct(m: usize) -> bool {
 }
 
 /// bf16 weights with few rows (the GDN gate projections) past the skinny widths, and any bf16
-/// weight up to one 16-token block (the DFlash conv kernel projections, [1280, 5120]): the bf16
+/// weight up to a batched verify pass (the DFlash conv kernel projections, [1280, 5120]): the bf16
 /// tensor-core kernel. Qwen3.8 a/b ([96, 5120]) at 1024 tokens: 228 us exact f32 (portable) -> 64
 /// us; [1280, 5120] at 8 tokens: 57 -> 36 us.
 fn bf16_skinny(w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
     w.format == WeightFormat::Bf16
         && m >= 2
-        && (w.rows <= 256 || m <= SKINNY16_MAX_M)
+        && (w.rows <= 256 || m <= BATCH_VERIFY_MAX_M)
         && w.k % 32 == 0
 }
 
@@ -1058,6 +1667,157 @@ impl Rtx5090Kernels {
     }
 }
 
+/// One layer for `velox_5090_vit_layer` (kernels/rtx5090_vit.cu): parent payload pointers and
+/// view offsets of the FP8 matrices, f32 vectors.
+#[repr(C)]
+struct VeloxVitLayer {
+    ln1_w: *const f32,
+    ln1_b: *const f32,
+    qkv_w: *const u8,
+    qkv_parent_rows: i64,
+    qkv_row_begin: i64,
+    q_b: *const f32,
+    k_b: *const f32,
+    v_b: *const f32,
+    out_w: *const u8,
+    out_parent_rows: i64,
+    out_row_begin: i64,
+    out_b: *const f32,
+    ln2_w: *const f32,
+    ln2_b: *const f32,
+    fc1_w: *const u8,
+    fc1_parent_rows: i64,
+    fc1_row_begin: i64,
+    fc1_b: *const f32,
+    fc2_w: *const u8,
+    fc2_parent_rows: i64,
+    fc2_row_begin: i64,
+    fc2_b: *const f32,
+}
+
+extern "C" {
+    fn velox_5090_vit_scratch(tokens: i32, hidden: i32, heads: i32, inter: i32) -> i64;
+    #[allow(clippy::too_many_arguments)]
+    fn velox_5090_vit_layer(
+        x: *mut f32,
+        l: *const VeloxVitLayer,
+        rows: i32,
+        seqs: i32,
+        hidden: i32,
+        heads: i32,
+        inter: i32,
+        eps: f32,
+        scratch: *mut std::ffi::c_void,
+        scratch_bytes: i64,
+        rope_table: *const f32,
+        rotary: i32,
+    ) -> i32;
+}
+
+/// Whether the fused encoder layer serves `vit_layers` (`VELOX_VIT_FUSED=0` turns it off, for
+/// comparisons with the composed path).
+fn vit_fused() -> bool {
+    std::env::var("VELOX_VIT_FUSED").map_or(true, |v| v != "0")
+}
+
+impl Rtx5090Kernels {
+    /// The fused encoder layers: vit_layers, or vit_layers_rope with `rope` (its table and
+    /// rotary dims).
+    fn vit_run(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        rope: Option<(&CudaBuffer, usize)>,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        let [buf] = scratch else {
+            return Err(Error::Shape(format!(
+                "fused vit_layers: {} scratch buffers, expected 1",
+                scratch.len()
+            )));
+        };
+        let (h, inter) = (s.hidden, s.intermediate);
+        for l in layers {
+            let (q, k, v) = (
+                fp8_view(&l.q, h, h, "q")?,
+                fp8_view(&l.k, h, h, "k")?,
+                fp8_view(&l.v, h, h, "v")?,
+            );
+            // q, k and v run as one GEMM over adjacent rows of one parent.
+            if q.0 != k.0 || k.0 != v.0 || k.2 != q.2 + h as i64 || v.2 != k.2 + h as i64 {
+                return Err(Error::Unsupported(
+                    "fused vit_layers: q, k, v are not adjacent rows of one parent".into(),
+                ));
+            }
+            let (out, fc1, fc2) = (
+                fp8_view(&l.out, h, h, "out")?,
+                fp8_view(&l.fc1, inter, h, "fc1")?,
+                fp8_view(&l.fc2, h, inter, "fc2")?,
+            );
+            let c = VeloxVitLayer {
+                ln1_w: l.norm1.0.as_ptr(),
+                ln1_b: l.norm1.1.as_ptr(),
+                qkv_w: q.0,
+                qkv_parent_rows: q.1,
+                qkv_row_begin: q.2,
+                q_b: l.q_bias.as_ptr(),
+                k_b: l.k_bias.as_ptr(),
+                v_b: l.v_bias.as_ptr(),
+                out_w: out.0,
+                out_parent_rows: out.1,
+                out_row_begin: out.2,
+                out_b: l.out_bias.as_ptr(),
+                ln2_w: l.norm2.0.as_ptr(),
+                ln2_b: l.norm2.1.as_ptr(),
+                fc1_w: fc1.0,
+                fc1_parent_rows: fc1.1,
+                fc1_row_begin: fc1.2,
+                fc1_b: l.fc1_bias.as_ptr(),
+                fc2_w: fc2.0,
+                fc2_parent_rows: fc2.1,
+                fc2_row_begin: fc2.2,
+                fc2_b: l.fc2_bias.as_ptr(),
+            };
+            // SAFETY: CudaBackend validated x against the shape; the scratch is the size
+            // vit_scratch asked for (the kernel checks it again); the views were checked above.
+            status(
+                unsafe {
+                    velox_5090_vit_layer(
+                        x.as_mut_ptr(),
+                        &c,
+                        to_i32("tokens", s.tokens)?,
+                        to_i32("seqs", s.seqs)?,
+                        to_i32("hidden", h)?,
+                        to_i32("heads", s.heads)?,
+                        to_i32("intermediate", inter)?,
+                        s.eps,
+                        buf.as_mut_ptr().cast(),
+                        (buf.len() * 4) as i64,
+                        rope.map_or(std::ptr::null(), |(t, _)| t.as_ptr()),
+                        rope.map_or(0, |(_, r)| r as i32),
+                    )
+                },
+                "rtx5090 vit_layer",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// An FP8 row-scaled view's (parent payload, parent rows, first row), checked for `rows` x `k`.
+fn fp8_view(w: &WeightView<'_, CudaBuffer>, rows: usize, k: usize, what: &str) -> Result<(*const u8, i64, i64)> {
+    if w.format != WeightFormat::Fp8RowBf16 || w.rows != rows || w.k != k {
+        return Err(Error::Unsupported(format!(
+            "fused vit_layers: {what} is {} [{}, {}], needs fp8_e4m3fn_row_bf16 [{rows}, {k}]",
+            w.format.name(),
+            w.rows,
+            w.k
+        )));
+    }
+    Ok((w.buf.as_ptr().cast::<u8>(), w.parent_rows as i64, w.row_begin as i64))
+}
+
 impl Rtx5090Kernels {
     /// SwiGLU over separate gate / up parents at prefill widths, GGML and at most one of them
     /// IQ3_XXS (GGUF imports keep GGML blocks but turn IQ3_XXS planar): one GEMM into `out`, the
@@ -1209,18 +1969,7 @@ extern "C" {
 
 /// Most rows the decode MoE kernels take (decode and verify windows); larger chunks run the
 /// kernels grouped by expert.
-const MOE_DECODE_MAX_DEFAULT: usize = 16;
-
-/// MOE_DECODE_MAX, or `VELOX_MOE_DECODE_MAX` (A/B of the grouped kernels at verify widths).
-fn moe_decode_max() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VELOX_MOE_DECODE_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(MOE_DECODE_MAX_DEFAULT)
-    })
-}
+const MOE_DECODE_MAX: usize = 16;
 
 /// From this many rows the grouped MoE kernels take Int8G256 activations and the per-expert pre2
 /// tile (rtx5060_ggml.cu moe_pre2_kernel: weights decoded straight into the A fragments, int32
@@ -1279,7 +2028,7 @@ extern "C" {
 
 /// Most rows rtx5060_moe_nvfp4.cu's GEMV kernels (exact activations) take; larger chunks run
 /// grouped by expert on tensor cores (bf16 activations).
-const MOE_NVFP4_DECODE_MAX: usize = 16;
+const MOE_NVFP4_DECODE_MAX: usize = 32;
 
 /// Most rows rtx5060_moe_nvfp4.cu's exact per-expert GEMVs take; wider verify windows stream on
 /// tensor cores.
@@ -1418,7 +2167,7 @@ const MOE_ROUTE_FUSE_MAX_EXPERTS: usize = 512;
 const MOE_ROUTE_FUSE_MAX_K: usize = 32;
 
 /// rtx5090_moe_verify.cu's activation rounding for `bank` at `rows` rows, or None when it does
-/// not cover them: verify windows (2..16 rows) of NVFP4 banks with hidden a multiple of 1024 up to
+/// not cover them: verify windows (2..32 rows) of NVFP4 banks with hidden a multiple of 1024 up to
 /// 4096 and width 512 or 1024. NVFP4 activations when gate/up and down both allow A4 (x and the SwiGLU
 /// product each with its own divisor), exact f32 activations otherwise.
 fn moe_verify(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<ActQuant> {
@@ -1479,6 +2228,12 @@ extern "C" {
 /// Most route slots per row rtx5090_moe_prefill.cu takes.
 const MOE_PREFILL_MAX_K: usize = 64;
 
+/// Whether velox_5090_linear_a8_gate serves `w` at `m` rows as `linear` runs it (FP8 row-scaled
+/// weights on the FP8 GEMM's prefill tiles: m above its skinny kernels, kSmallMaxM = 64).
+fn row_gate_a8(act: ActQuant, w: &WeightView<'_, CudaBuffer>, m: usize) -> bool {
+    act == ActQuant::Fp8Row && w.format == WeightFormat::Fp8RowBf16 && m > 64 && w.k % 64 == 0
+}
+
 /// (gate/up divisor, down divisor) when rtx5090_moe_prefill.cu's native FP4 x FP4 grouped GEMMs
 /// cover `bank` at `rows` rows: prefill widths (rows > 16) of NVFP4 banks [512, 2048] whose
 /// gate/up and down inputs both allow A4, matrices 16-byte aligned in their records, and the
@@ -1520,7 +2275,6 @@ fn moe_prefill(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> Option<(f32, f
         };
     covered.then_some((divisor, down))
 }
-
 
 /// Whether rtx5060_moe_nvfp4.cu covers `bank`: NVFP4 gate, up and down (any activation policy:
 /// the kernels keep activations exact or round them to bf16), within the launcher's limits so
@@ -1565,337 +2319,98 @@ fn or_fallback(r: Result<()>, fallback: impl FnOnce() -> Result<()>) -> Result<(
     }
 }
 
-
-// Qwen4 QSA kernels from rtx-5090-32g (rtx5090_qsa.cu, rtx5090_sparse_attn.cu).
-extern "C" {
-    fn velox_5090_attention_sparse_fp8(
-        q: *const f32,
-        k: *const u8,
-        v: *const u8,
-        sel: *const f32,
-        sel_len: i32,
-        out: *mut f32,
-        tokens: i32,
-        heads: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        scale: f32,
-        norm: f32,
-        params: *const i64,
-    ) -> i32;
-    fn velox_5090_attention_sparse_verify_fp8(
-        q: *const f32,
-        k: *const u8,
-        v: *const u8,
-        sel: *const f32,
-        sel_len: i32,
-        out: *mut f32,
-        tokens: i32,
-        heads: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        scale: f32,
-        norm: f32,
-        params: *const i64,
-    ) -> i32;
-    fn velox_5090_attention_sparse_verify_nvfp4(
-        q: *const f32,
-        k: *const u8,
-        v: *const u8,
-        sel: *const f32,
-        sel_len: i32,
-        out: *mut f32,
-        tokens: i32,
-        heads: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        scale: f32,
-        norm: f32,
-        params: *const i64,
-    ) -> i32;
-    fn velox_5090_attention_sparse_nvfp4(
-        q: *const f32,
-        k: *const u8,
-        v: *const u8,
-        sel: *const f32,
-        sel_len: i32,
-        out: *mut f32,
-        tokens: i32,
-        heads: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        scale: f32,
-        norm: f32,
-        split: i32,
-        params: *const i64,
-    ) -> i32;
-    fn velox_5090_kv_store_nvfp4(
-        k: *const f32,
-        v: *const f32,
-        k_cache: *mut u8,
-        v_cache: *mut u8,
-        tokens: i32,
-        kv_heads: i32,
-        head_dim: i32,
-        pos0: i64,
-        norm: f32,
-        params: *const i64,
-    ) -> i32;
-    fn velox_5090_qsa_pool(
-        raw: *const f32,
-        weight: *const f32,
-        positions: *const f32,
-        pooled: *mut f32,
-        block0: i32,
-        blocks: i32,
-        ratio: i32,
-        dim: i32,
-        rotary_dim: i32,
-        theta: f32,
-        eps: f32,
-        raw_offset: i64,
-        raw_stride: i64,
-        pooled_offset: i64,
-        pooled_stride: i64,
-        bf16: i32,
-        pos_delta: i64,
-        axes: i32,
-        params: *const i64,
-        capturing: i32,
-    ) -> i32;
-    fn velox_5090_qsa_select_wide(
-        q: *const f32,
-        pooled: *const f32,
-        sel: *mut f32,
-        scratch: *mut f32,
-        tokens: i32,
-        heads: i32,
-        dim: i32,
-        pos0: i32,
-        ratio: i32,
-        budget: i32,
-        pooled_offset: i64,
-        pooled_stride: i64,
-    ) -> i32;
-    fn velox_5090_qsa_select(
-        q: *const f32,
-        pooled: *const f32,
-        sel: *mut f32,
-        scratch: *mut f32,
-        tokens: i32,
-        heads: i32,
-        dim: i32,
-        pos0: i32,
-        ratio: i32,
-        budget: i32,
-        pooled_offset: i64,
-        pooled_stride: i64,
-        bf16: i32,
-        grid_blocks: i32,
-        params: *const i64,
-    ) -> i32;
-}
-
-/// From this many query tokens QSA sparse attention over an FP8 or NVFP4 cache (head_dim 256, 8
-/// query heads per KV head: Qwen4-35B-A3B) uses the tensor-core kernels (FP8: AttnPrecision::F16;
-/// NVFP4: see [`sparse_kv`]); decode and verify widths take the f32 kernels below.
-const SPARSE_MMA_MIN_TOKENS: usize = 32;
-
-fn sparse_mma(s: &AttnShape) -> bool {
-    sparse_kv(s)
-        && s.head_dim == 256
-        && s.heads == 8 * s.kv_heads
-        && (SPARSE_MMA_MIN_TOKENS..=65535).contains(&s.tokens)
-        && s.kv_len() <= i32::MAX as usize
-}
-
-/// Below `SPARSE_MMA_MIN_TOKENS` (decode, speculative verify) the same shapes take the f32 kernel of
-/// rtx5090_qsa.cu (AttnPrecision::Exact): a cluster of 8 CTAs per (KV head, token) splits the
-/// selection, each K/V row read once for the 8 heads of its group.
-fn sparse_verify(s: &AttnShape) -> bool {
-    sparse_kv(s)
-        && s.head_dim == 256
-        && s.heads == 8 * s.kv_heads
-        && (1..SPARSE_MMA_MIN_TOKENS).contains(&s.tokens)
-        && s.kv_len() <= i32::MAX as usize
-}
-
-/// velox_5090_attention_sparse_verify_{fp8,nvfp4}.
-type VerifySparseFn = unsafe extern "C" fn(
-    *const f32,
-    *const u8,
-    *const u8,
-    *const f32,
-    i32,
-    *mut f32,
-    i32,
-    i32,
-    i32,
-    i32,
-    f32,
-    f32,
-    *const i64,
-) -> i32;
-
-/// The caches the QSA sparse attention kernels read: FP8, and NVFP4 (Qwen4-35B-A3B with
-/// `--kv-format nvfp4`) unless `VELOX_QSA_NVFP4=0` (the portable kernel, for A/B). Over NVFP4 the
-/// verify kernel is f32 throughout (AttnPrecision::Exact) and the prefill kernel rounds Q and the
-/// softmax weights to f16 as the FP8 kernel does (AttnPrecision::F16; the cached values are exact
-/// in f16). `VELOX_QSA_NVFP4_F16=0` carries them as two f16 terms instead (Exact, two MMAs per
-/// product).
-fn sparse_kv(s: &AttnShape) -> bool {
-    static NVFP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match s.kv {
-        KvFormat::Fp8 => true,
-        KvFormat::Nvfp4 => *NVFP4
-            .get_or_init(|| std::env::var("VELOX_QSA_NVFP4").map_or(true, |v| v != "0")),
-        _ => false,
-    }
-}
-
-/// `VELOX_KV_STORE_NVFP4=0`: kv_store into NVFP4 caches takes the portable kernel (A/B).
-fn kv_store_nvfp4_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VELOX_KV_STORE_NVFP4").map_or(true, |v| v != "0"))
-}
-
-/// Whether the NVFP4 prefill kernel runs its exact two-term products (see [`sparse_kv`]).
-fn sparse_nvfp4_split() -> bool {
-    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SPLIT.get_or_init(|| std::env::var("VELOX_QSA_NVFP4_F16").is_ok_and(|v| v == "0"))
-}
-
-/// Up to this many queries qsa_select takes rtx5090_qsa.cu's scorer and radix select.
-const QSA_VERIFY_MAX_TOKENS: usize = 16;
-/// From this many queries on qsa_select takes rtx5090_qsa_prefill.cu's tensor-core scorer and its
-/// shared-memory pick (`VELOX_QSA_WIDE=0`: the portable pair).
-const QSA_WIDE_MIN_TOKENS: usize = 1024;
-
-fn qsa_wide(s: &QsaSelectShape) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    s.tokens >= QSA_WIDE_MIN_TOKENS
-        && s.bf16
-        && graph_mode() == GraphMode::None
-        && *ON.get_or_init(|| std::env::var("VELOX_QSA_WIDE").map_or(true, |v| v != "0"))
-}
-
-/// Blocks the radix select keeps in registers (32 per thread of a 1024-thread CTA).
-const QSA_VERIFY_MAX_BLOCKS: usize = 32 * 1024;
-
-/// qsa_select at decode / verify widths for Qwen4-35B-A3B's indexer (4 heads of 128 channels over
-/// a bf16 pooled cache whose rows are 16-byte aligned); `blocks` bounds the blocks of the call (in
-/// a graph step: of every replay of the recording).
-fn qsa_verify(s: &QsaSelectShape, blocks: usize) -> bool {
-    (1..=QSA_VERIFY_MAX_TOKENS).contains(&s.tokens)
-        && s.heads == 4
-        && s.dim == 128
-        && s.bf16
-        && s.pooled_offset % 8 == 0
-        && s.pooled_stride % 8 == 0
-        && s.ratio >= 1
-        && s.budget >= s.ratio
-        && blocks <= QSA_VERIFY_MAX_BLOCKS
-}
-
-extern "C" {
-    fn velox_5090_hc_lo(
-        r: *mut f32,
-        norm: *const f32,
-        down: *const u8,
-        dn: i64,
-        drow0: i64,
-        drows: i32,
-        injw: *const u8,
-        irow0: i64,
-        irows: i32,
-        y: *const f32,
-        injp: *const f32,
-        ld: i32,
-        col: i32,
-        xn: *mut f32,
-        lo: *mut f32,
-        inj: *mut f32,
-        t: i32,
-        streams: i32,
-        dim: i32,
-        eps: f32,
-    ) -> i32;
-    fn velox_5090_hc_mix_up(
-        xn: *const f32,
-        lo: *const f32,
-        up: *const u8,
-        un: i64,
-        urow0: i64,
-        rank: i32,
-        h: *mut f32,
-        t: i32,
-        streams: i32,
-        dim: i32,
-    ) -> i32;
-    fn velox_5090_hc_lo_a8(
-        r: *mut f32,
-        gain: *const f32,
-        y: *const f32,
-        injp: *const f32,
-        ld: i32,
-        col: i32,
-        down: *const u8,
-        parent_rows: i64,
-        row_begin: i64,
-        drows: i32,
-        injw: *const u8,
-        irow0: i64,
-        irows: i32,
-        xn: *mut f32,
-        lo: *mut f32,
-        inj: *mut f32,
-        m: i32,
-        streams: i32,
-        dim: i32,
-        eps: f32,
-        write_xn: i32,
-        rb: *mut u16,
-        rmode: i32,
-    ) -> i32;
-    fn velox_5090_hc_mix_up_a8(
-        xn: *const f32,
-        lo: *const f32,
-        up: *const u8,
-        parent_rows: i64,
-        urow0: i64,
-        rank: i32,
-        h: *mut f32,
-        m: i32,
-        streams: i32,
-        dim: i32,
-        inv: *const f32,
-        gain: *const f32,
-        silu_lo: i32,
-        xn_bf16: i32,
-    ) -> i32;
-    fn velox_5090_gated_linear_a8(
-        x: *const f32,
-        weight: *const f32,
-        gate: *const f32,
-        m: i32,
-        heads: i32,
-        eps: f32,
-        offset: f32,
-        w: *const u8,
-        parent_rows: i64,
-        row_begin: i64,
-        rows: i32,
-        y: *mut f32,
-    ) -> i32;
-}
-
-/// `VELOX_NO_HC_PREFILL`: the four-kernel hyper-connection pre-mix at prefill widths (A/B).
-fn hc_prefill_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VELOX_NO_HC_PREFILL").is_none())
-}
-
 impl Rtx5090Kernels {
+    /// A part `linears` quantizes through the one shared FP8 pass at prefill widths
+    /// (velox_5090_linears_a8): a whole destination of an FP8-row weight under FP8 row activations
+    /// that no other path in `linears` takes.
+    fn a8_shared_part(&self, p: &LinearPart<'_, CudaBuffer>, ld: usize, m: usize) -> bool {
+        let w = &p.w;
+        p.col == 0
+            && w.rows == ld
+            && w.format == WeightFormat::Fp8RowBf16
+            && q8_format(w, m).is_none()
+            && rs_shared(w, m).is_none()
+            && ggml_mmvq(w, m).is_none()
+            && !bf16_skinny(w, m)
+            && matches!(self.linear_act(w, m), ActQuant::Fp8Row)
+    }
+
+    /// moe_route_experts_shared: whole (`phase` 0), up to the SwiGLU product (1) or from it (2).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_shared_phase(
+        &self,
+        x: &CudaBuffer,
+        logits: &CudaBuffer,
+        ids: &mut CudaBuffer,
+        weights: &mut CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        shared: &MoeSharedDown<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        route: MoeRouteShape,
+        counts: Option<&mut CudaBuffer>,
+        phase: i32,
+        live: Option<&CudaBuffer>,
+    ) -> Result<()> {
+        let (rows, k) = (route.rows, route.k);
+        let Some(act) = moe_verify(bank, rows) else {
+            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
+        };
+        if route.experts != bank.experts {
+            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
+        }
+        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
+            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
+            _ => (0, 0.0, 0.0),
+        };
+        let d = &shared.down;
+        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
+        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
+        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
+        // this row count. The kernel writes ids and weights (moe_route's outputs).
+        status(
+            unsafe {
+                velox_5090_moe_verify_shared(
+                    x.as_ptr(),
+                    ids.as_mut_ptr(),
+                    weights.as_mut_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    a4,
+                    divisor,
+                    down_divisor,
+                    d.buf.as_ptr().cast(),
+                    d.parent_rows as i64,
+                    d.row_begin as i64,
+                    to_i32("shared k", d.k)?,
+                    shared.mid.as_ptr(),
+                    shared.gate.as_ptr(),
+                    shared.shape.gate_offset as i64,
+                    shared.shape.gate_stride as i64,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    logits.as_ptr(),
+                    to_i32("row_len", route.row_len)?,
+                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
+                    phase,
+                    live.map_or(std::ptr::null(), |l| l.as_ptr()),
+                )
+            },
+            "rtx5090 moe_route_experts_shared (verify)",
+        )
+    }
+
     /// The prefill hyper-connection pre-mix's first half (velox_5090_hc_lo_a8): write-back, norm,
     /// E4M3 codes and bf16 inject logits in one pass, then down from those codes into `lo` (before
     /// SiLU). `write_xn` false: `xn` receives the per-stream inverse norms `[rows, streams]` in place
@@ -1988,6 +2503,91 @@ impl Rtx5090Kernels {
         }
     }
 
+    /// The whole pre-mix of a verify window with f16 or FP8 activations (velox_5090_hc_premix_a8v), as
+    /// `VELOX_HC_ACT` asks and where the artifact allows them on both projections. `xn` is scratch.
+    /// False: not served, nothing written.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_verify_a8(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        inject: &mut Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: &Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<bool> {
+        let a8 = |w: &WeightView<'_, CudaBuffer>| {
+            w.format == WeightFormat::Fp8RowBf16
+                && matches!(w.act, ActPolicy::AllowA8 | ActPolicy::AllowA4 { .. })
+        };
+        let act = hc_verify_act();
+        if !(act != HcVerifyAct::Exact
+            && (2..=32).contains(&shape.rows)
+            && a8(down)
+            && a8(up)
+            && inject.as_ref().is_none_or(|(w, _)| w.format == WeightFormat::Bf16))
+        {
+            return Ok(false);
+        }
+        let (injw, irow0, irows, inj) = match inject.as_mut() {
+            Some((w, inj)) => (
+                w.buf.as_ptr().cast::<u8>(),
+                w.row_begin as i64,
+                to_i32("inject rows", w.rows)?,
+                inj.as_mut_ptr(),
+            ),
+            None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+        };
+        let (y, injp, ld, col) = match combine {
+            Some(c) => (
+                c.y.as_ptr(),
+                c.inject.as_ptr(),
+                to_i32("inject_ld", c.inject_ld)?,
+                to_i32("inject_col", c.inject_col)?,
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
+        // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up; xn holds
+        // rows * wide >= rows * streams); VELOX_ERR_UNSUPPORTED returns before anything is written.
+        let code = unsafe {
+            velox_5090_hc_premix_a8v(
+                r.as_mut_ptr(),
+                norm.as_ptr(),
+                down.buf.as_ptr().cast(),
+                down.parent_rows as i64,
+                down.row_begin as i64,
+                to_i32("down rows", down.rows)?,
+                up.buf.as_ptr().cast(),
+                up.parent_rows as i64,
+                up.row_begin as i64,
+                to_i32("rank", up.k)?,
+                injw,
+                irow0,
+                irows,
+                y,
+                injp,
+                ld,
+                col,
+                xn.as_mut_ptr(),
+                inj,
+                h.as_mut_ptr(),
+                to_i32("rows", shape.rows)?,
+                to_i32("streams", shape.streams)?,
+                to_i32("dim", shape.dim)?,
+                shape.eps,
+                i32::from(act == HcVerifyAct::Fp8),
+            )
+        };
+        match status(code, "rtx5090 hc_premix a8 (verify)") {
+            Err(Error::Unsupported(_)) => Ok(false),
+            Ok(()) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// velox_5090_hc_mix_up_a8's shape screen: FP8 row-scaled up under FP8 row activations, 4
     /// streams, rank 256 (the kernel's own checks, so a refusal after hc_lo_prefill cannot happen).
     fn hc_mix_prefill_ok(&self, up: &WeightView<'_, CudaBuffer>, shape: HcPreShape) -> bool {
@@ -1998,84 +2598,6 @@ impl Rtx5090Kernels {
             && up.k == 256
             && shape.dim % 32 == 0
             && shape.rows > 64
-    }
-}
-
-impl Rtx5090Kernels {
-    /// moe_route_experts_shared: whole (`phase` 0), up to the SwiGLU product (1) or from it (2).
-    #[allow(clippy::too_many_arguments)]
-    fn moe_route_shared_phase(
-        &self,
-        x: &CudaBuffer,
-        logits: &CudaBuffer,
-        ids: &mut CudaBuffer,
-        weights: &mut CudaBuffer,
-        bank: &ExpertBank<'_, CudaBuffer>,
-        shared: &MoeSharedDown<'_, CudaBuffer>,
-        y: &mut CudaBuffer,
-        scratch: &mut CudaBuffer,
-        route: MoeRouteShape,
-        counts: Option<&mut CudaBuffer>,
-        phase: i32,
-        live: Option<&CudaBuffer>,
-    ) -> Result<()> {
-        let (rows, k) = (route.rows, route.k);
-        let Some(act) = moe_verify(bank, rows) else {
-            return Err(Error::Unsupported("moe_route_experts_shared bank".into()));
-        };
-        if route.experts != bank.experts {
-            return Err(Error::Unsupported("moe_route_experts_shared experts".into()));
-        }
-        let (a4, divisor, down_divisor) = match (act, bank.down_quant(act)) {
-            (ActQuant::Nvfp4 { divisor }, ActQuant::Nvfp4 { divisor: d }) => (1, divisor, d),
-            _ => (0, 0.0, 0.0),
-        };
-        let d = &shared.down;
-        // SAFETY: CudaBackend validated the routes (check::moe_route), the bank, the shared
-        // operands and the extents (check::moe_experts, check::linear, check::row_gate) and
-        // serves_moe_route_experts_shared the shapes; the scratch holds moe_scratch_len slots for
-        // this row count. The kernel writes ids and weights (moe_route's outputs).
-        status(
-            unsafe {
-                velox_5090_moe_verify_shared(
-                    x.as_ptr(),
-                    ids.as_mut_ptr(),
-                    weights.as_mut_ptr(),
-                    bank.records.as_ptr().cast(),
-                    bank.slots.as_ptr().cast(),
-                    bank.map.as_ptr(),
-                    bank.record_bytes as i64,
-                    bank.slot_bytes as i64,
-                    bank.gate.offset as i64,
-                    bank.up.offset as i64,
-                    bank.down.offset as i64,
-                    to_i32("width", bank.width())?,
-                    to_i32("hidden", bank.hidden())?,
-                    to_i32("rows", rows)?,
-                    to_i32("k", k)?,
-                    to_i32("experts", bank.experts)?,
-                    a4,
-                    divisor,
-                    down_divisor,
-                    d.buf.as_ptr().cast(),
-                    d.parent_rows as i64,
-                    d.row_begin as i64,
-                    to_i32("shared k", d.k)?,
-                    shared.mid.as_ptr(),
-                    shared.gate.as_ptr(),
-                    shared.shape.gate_offset as i64,
-                    shared.shape.gate_stride as i64,
-                    y.as_mut_ptr(),
-                    scratch.as_mut_ptr(),
-                    logits.as_ptr(),
-                    to_i32("row_len", route.row_len)?,
-                    counts.map_or(std::ptr::null_mut(), |c| c.as_mut_ptr()),
-                    phase,
-                    live.map_or(std::ptr::null(), |l| l.as_ptr()),
-                )
-            },
-            "rtx5090 moe_route_experts_shared (verify)",
-        )
     }
 }
 
@@ -2095,6 +2617,8 @@ impl CudaKernels for Rtx5090Kernels {
             Op::AttentionFull,
             Op::LinearSwiglu,
             Op::MoeExperts,
+            Op::VitLayers,
+            Op::VitLayersRope,
         ]
     }
 
@@ -2193,7 +2717,7 @@ impl CudaKernels for Rtx5090Kernels {
         );
         // SAFETY: pure size computations.
         let bytes = unsafe {
-            if rows <= moe_decode_max() {
+            if rows <= MOE_DECODE_MAX {
                 velox_5060_moe_scratch(r, kk, w, h)
             } else {
                 velox_5060_moe_grouped_scratch(
@@ -2293,6 +2817,109 @@ impl CudaKernels for Rtx5090Kernels {
         route: MoeRouteShape,
     ) -> bool {
         moe_route_fused(route) && self.serves_moe_experts_shared(bank, shared, route.rows, route.k)
+    }
+
+    fn serves_moe_add(
+        &self,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        rows: usize,
+        k: usize,
+    ) -> bool {
+        // The routed experts on the NVFP4 prefill kernel, the shared expert's gate | up on the FP8
+        // SwiGLU GEMM (swiglu_down does not fuse FP8, so the model's composition is what it runs)
+        // and its down on the FP8 GEMM, whose epilogue takes the gate.
+        moe_verify(bank, rows).is_none()
+            && moe_prefill(bank, rows).is_some()
+            && k <= MOE_PREFILL_MAX_K
+            && self.linear_swiglu_act(gate, up, rows) == Some(ActQuant::Fp8Row)
+            && row_gate_a8(self.linear_act(down, rows), down, rows)
+    }
+
+    fn linear_row_gate(
+        &self,
+        x: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+        gate: &CudaBuffer,
+        shape: RowGateShape,
+    ) -> Result<()> {
+        if !row_gate_a8(self.linear_act(w, m), w, m) {
+            return Err(Error::Unsupported("linear_row_gate".into()));
+        }
+        // SAFETY: CudaBackend validated x, w, y (check::linear) and the gate (check::row_gate);
+        // velox_5090_linear_a8_gate refuses (VELOX_ERR_UNSUPPORTED) before writing y.
+        status(
+            unsafe {
+                velox_5090_linear_a8_gate(
+                    x.as_ptr(),
+                    to_i32("m", m)?,
+                    w.buf.as_ptr().cast(),
+                    w.parent_rows as i64,
+                    w.k as i64,
+                    w.row_begin as i64,
+                    to_i32("rows", w.rows)?,
+                    y.as_mut_ptr(),
+                    gate.as_ptr(),
+                    shape.gate_offset as i64,
+                    shape.gate_stride as i64,
+                )
+            },
+            "rtx5090 linear a8 row gate",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_add(
+        &self,
+        x: &CudaBuffer,
+        ids: &CudaBuffer,
+        weights: &CudaBuffer,
+        bank: &ExpertBank<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let Some((divisor, down_divisor)) = moe_prefill(bank, rows)
+            .filter(|_| moe_verify(bank, rows).is_none() && k <= MOE_PREFILL_MAX_K)
+        else {
+            return Err(Error::Unsupported("moe_experts_add".into()));
+        };
+        // SAFETY: as moe_experts' prefill call. A refusal (VELOX_ERR_UNSUPPORTED) comes before
+        // anything is added into y, so CudaBackend's composition may follow it.
+        status(
+            unsafe {
+                velox_5090_moe_prefill(
+                    x.as_ptr(),
+                    ids.as_ptr(),
+                    weights.as_ptr(),
+                    bank.records.as_ptr().cast(),
+                    bank.slots.as_ptr().cast(),
+                    bank.map.as_ptr(),
+                    bank.record_bytes as i64,
+                    bank.slot_bytes as i64,
+                    to_i32("slot_count", bank.slot_count)?,
+                    bank.gate.offset as i64,
+                    bank.up.offset as i64,
+                    bank.down.offset as i64,
+                    to_i32("width", bank.width())?,
+                    to_i32("hidden", bank.hidden())?,
+                    to_i32("rows", rows)?,
+                    to_i32("k", k)?,
+                    to_i32("experts", bank.experts)?,
+                    divisor,
+                    down_divisor,
+                    y.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    1,
+                )
+            },
+            "rtx5090 moe_experts_add (prefill)",
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2508,7 +3135,7 @@ impl CudaKernels for Rtx5090Kernels {
         };
         // SAFETY: CudaBackend validated the bank and extents (check::moe_experts); the scratch
         // holds moe_scratch_len slots; expert ids come from moe_route.
-        if rows > moe_decode_max() {
+        if rows > MOE_DECODE_MAX {
             // SAFETY: as below; the scratch holds moe_scratch_len slots for this row count.
             let r = status(
                 unsafe {
@@ -2571,6 +3198,583 @@ impl CudaKernels for Rtx5090Kernels {
         or_fallback(r, || {
             portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
         })
+    }
+
+    /// Only the f32-cache flash prefill kernel takes its position by value; the NVFP4 verify
+    /// kernel and the portable paths stage theirs.
+    fn attention_replays(&self, s: AttnShape) -> bool {
+        verify_nvfp4(&s) || self.attention_precision(s) == AttnPrecision::Exact
+    }
+
+    fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
+        if verify_nvfp4(&s) {
+            return AttnPrecision::F16;
+        }
+        // The flash kernel reads f32 caches; other packed caches take the portable KV path.
+        if s.kv == KvFormat::F32
+            && s.tokens >= FLASH_MIN_TOKENS
+            && s.head_dim == 256
+            && s.heads % s.kv_heads == 0
+            && s.kv_len() <= i32::MAX as usize
+        {
+            if fp8_pv(&s) {
+                AttnPrecision::Fp8QkFp8Pv
+            } else {
+                AttnPrecision::Fp8QkF16Pv
+            }
+        } else {
+            AttnPrecision::Exact
+        }
+    }
+
+    /// [`velox_core::Backend::hc_lo`]: the tensor-core kernels (write-back folded in) for FP8-row
+    /// down and bf16 inject rows at decode / verify widths; otherwise the portable path.
+    fn hc_lo(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let inject_ok = inject
+            .as_ref()
+            .is_none_or(|(w, _)| w.format == WeightFormat::Bf16);
+        if down.format == WeightFormat::Fp8RowBf16 && inject_ok {
+            let (injw, irow0, irows, inj) = match inject.as_mut() {
+                Some((w, inj)) => (
+                    w.buf.as_ptr().cast::<u8>(),
+                    w.row_begin as i64,
+                    to_i32("inject rows", w.rows)?,
+                    inj.as_mut_ptr(),
+                ),
+                None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            };
+            let (y, injp, ld, col) = match combine {
+                Some(c) => (
+                    c.y.as_ptr(),
+                    c.inject.as_ptr(),
+                    to_i32("inject_ld", c.inject_ld)?,
+                    to_i32("inject_col", c.inject_col)?,
+                ),
+                None => (std::ptr::null(), std::ptr::null(), 0, 0),
+            };
+            // SAFETY: extents validated by CudaBackend (check::hc_lo); the kernel reads the
+            // weight views' rows only.
+            let code = unsafe {
+                velox_5090_hc_lo(
+                    r.as_mut_ptr(),
+                    norm.as_ptr(),
+                    down.buf.as_ptr().cast(),
+                    down.parent_rows as i64,
+                    down.row_begin as i64,
+                    to_i32("down rows", down.rows)?,
+                    injw,
+                    irow0,
+                    irows,
+                    y,
+                    injp,
+                    ld,
+                    col,
+                    xn.as_mut_ptr(),
+                    lo.as_mut_ptr(),
+                    inj,
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    shape.eps,
+                )
+            };
+            match status(code, "rtx5090 hc_lo") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        // Prefill widths: one pass for the write-back, norm, FP8 codes and inject logits
+        // (velox_5090_hc_lo_a8), with the rounding the four-kernel path below has.
+        if self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, true, None)? {
+            return portable::silu(lo, shape.rows * down.rows);
+        }
+        if let Some(c) = combine {
+            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
+        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
+            return Ok(());
+        }
+        let t = shape.rows;
+        portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
+        // Prefill widths: this branch's GEMMs under the weight's activation policy (the portable
+        // tiled kernel took 35% of a 2048-token Qwen4 chunk).
+        self.linear(xn, down, lo, t)?;
+        portable::silu(lo, t * down.rows)?;
+        if let Some((w, inj)) = inject {
+            self.linear(xn, w, inj, t)?;
+        }
+        Ok(())
+    }
+
+    /// [`velox_core::Backend::rms_norm_sigmoid_gated_linear`]: at prefill widths, with the projection
+    /// under FP8 row activations and 128-wide heads, the gated rows go straight to its E4M3 input
+    /// (velox_5090_gated_linear_a8, bit-identical); otherwise the two ops.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_bf16(&self, tokens: usize) -> bool {
+        gdn_bf16_on() && hc_prefill_on() && tokens > A8_SHARED_MIN_M
+    }
+
+    /// The bf16 GDN prefill path's projections: every destination one whole FP8-row part of one
+    /// K, through velox_5090_linears_a8_mask (one quantization of x). Anything else: Unsupported.
+    fn linears_bf16(
+        &self,
+        x: &CudaBuffer,
+        dsts: &mut [LinearDst<'_, '_, '_, CudaBuffer>],
+        bf16: u32,
+        m: usize,
+    ) -> Result<()> {
+        if m <= A8_SHARED_MIN_M || dsts.is_empty() || dsts.len() > 8 {
+            return Err(Error::Unsupported("linears_bf16 shape".into()));
+        }
+        let mut parts: Vec<VeloxA4Part> = Vec::with_capacity(dsts.len());
+        let mut k = None;
+        for d in dsts.iter_mut() {
+            let ld = d.ld;
+            let [p] = d.parts else {
+                return Err(Error::Unsupported(
+                    "linears_bf16: one part per destination".into(),
+                ));
+            };
+            let w = &p.w;
+            if p.col != 0
+                || w.rows != ld
+                || w.format != WeightFormat::Fp8RowBf16
+                || !matches!(self.linear_act(w, m), ActQuant::Fp8Row)
+                || *k.get_or_insert(w.k) != w.k
+            {
+                return Err(Error::Unsupported(
+                    "linears_bf16: FP8-row whole parts of one K".into(),
+                ));
+            }
+            parts.push(VeloxA4Part {
+                w: w.buf.as_ptr().cast::<u8>(),
+                parent_rows: w.parent_rows as i64,
+                row_begin: w.row_begin as i64,
+                rows: to_i32("rows", w.rows)?,
+                input_divisor: 0.0,
+                y: d.y.as_mut_ptr(),
+            });
+        }
+        let k = k.expect("one part at least");
+        // SAFETY: CudaBackend::linears_bf16 checked every part's view and destination (bf16
+        // destinations at two values per slot); x holds m rows of K.
+        status(
+            unsafe {
+                velox_5090_linears_a8_mask(
+                    x.as_ptr(),
+                    to_i32("m", m)?,
+                    k as i64,
+                    parts.len() as i32,
+                    parts.as_ptr(),
+                    bf16,
+                )
+            },
+            "rtx5090 linears a8 bf16",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net_bf16(
+        &self,
+        x16: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out16: &mut CudaBuffer,
+        conv: velox_core::backend::ConvShape,
+        s: velox_core::backend::GdnShape,
+    ) -> Result<()> {
+        if s.tokens == 0
+            || s.k_dim != 128
+            || conv.width != 4
+            || conv.channels != s.qkv_width()
+            || conv.tokens != s.tokens
+            || conv.row0 != s.row0
+            || s.row0 * s.qkv_width() % 2 != 0
+        {
+            return Err(Error::Unsupported("gdn bf16 shape".into()));
+        }
+        // SAFETY: CudaBackend validated the extents (check::conv1d, check::gdn over the doubled
+        // bf16 extents); the bf16 rows start at row0 of the packed layouts.
+        let code = unsafe {
+            velox_5060_gdn_chunk_conv_bf16(
+                x16.as_ptr().cast::<u16>().add(s.row0 * s.qkv_width()),
+                conv_weight.as_ptr(),
+                conv_state.as_mut_ptr(),
+                ab.as_ptr().add(s.row0 * 2 * s.v_heads),
+                a_log.as_ptr(),
+                dt_bias.as_ptr(),
+                state.as_mut_ptr(),
+                out16
+                    .as_mut_ptr()
+                    .cast::<u16>()
+                    .add(s.row0 * s.v_heads * s.v_dim),
+                to_i32("tokens", s.tokens)?,
+                to_i32("k_heads", s.k_heads)?,
+                to_i32("v_heads", s.v_heads)?,
+                to_i32("k_dim", s.k_dim)?,
+                to_i32("v_dim", s.v_dim)?,
+            )
+        };
+        status(code, "rtx5060 gdn chunk conv bf16")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_sigmoid_gated_linear_bf16(
+        &self,
+        x16: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate16: &CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        if dim != 128
+            || tokens == 0
+            || rows % tokens != 0
+            || (rows / tokens) * dim != w.k
+            || w.format != WeightFormat::Fp8RowBf16
+            || !matches!(self.linear_act(w, tokens), ActQuant::Fp8Row)
+        {
+            return Err(Error::Unsupported("gated linear bf16 shape".into()));
+        }
+        let offset = if matches!(kind, NormKind::Plain) {
+            0.0
+        } else {
+            1.0
+        };
+        // SAFETY: extents validated by CudaBackend (check::rms_norm over the doubled bf16 extents,
+        // check::linear).
+        let code = unsafe {
+            velox_5090_gated_linear_a8_bf16(
+                x16.as_ptr().cast::<u16>(),
+                weight.as_ptr(),
+                gate16.as_ptr().cast::<u16>(),
+                to_i32("tokens", tokens)?,
+                to_i32("heads", rows / tokens)?,
+                eps,
+                offset,
+                w.buf.as_ptr().cast(),
+                w.parent_rows as i64,
+                w.row_begin as i64,
+                to_i32("rows", w.rows)?,
+                y.as_mut_ptr(),
+            )
+        };
+        status(code, "rtx5090 gated linear a8 bf16")
+    }
+
+    fn rms_norm_sigmoid_gated_linear(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        gate: &mut CudaBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        kind: NormKind,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        if hc_prefill_on()
+            && dim == 128
+            && tokens > 0
+            && rows % tokens == 0
+            && (rows / tokens) * dim == w.k
+            && w.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(w, tokens), ActQuant::Fp8Row)
+        {
+            let offset = if matches!(kind, NormKind::Plain) { 0.0 } else { 1.0 };
+            // SAFETY: extents validated by CudaBackend (check::rms_norm, check::linear).
+            let code = unsafe {
+                velox_5090_gated_linear_a8(
+                    x.as_ptr(),
+                    weight.as_ptr(),
+                    gate.as_ptr(),
+                    to_i32("tokens", tokens)?,
+                    to_i32("heads", rows / tokens)?,
+                    eps,
+                    offset,
+                    w.buf.as_ptr().cast(),
+                    w.parent_rows as i64,
+                    w.row_begin as i64,
+                    to_i32("rows", w.rows)?,
+                    y.as_mut_ptr(),
+                )
+            };
+            match status(code, "rtx5090 gated linear a8") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        self.linear(gate, w, y, tokens)
+    }
+
+    /// [`velox_core::Backend::sigmoid_mul_linear`]: at prefill widths the gate goes into the
+    /// projection's quantization, so the gated rows never reach memory.
+    fn sigmoid_mul_linear(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        w: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        tokens: usize,
+    ) -> Result<()> {
+        if w.k == 32 * 128
+            && w.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(w, tokens), ActQuant::Fp8Row)
+        {
+            // SAFETY: extents validated by CudaBackend (check::linear); a null weight means no norm.
+            let code = unsafe {
+                velox_5090_gated_linear_a8(
+                    x.as_ptr(),
+                    std::ptr::null(),
+                    gate.as_ptr(),
+                    to_i32("tokens", tokens)?,
+                    32,
+                    0.0,
+                    0.0,
+                    w.buf.as_ptr().cast(),
+                    w.parent_rows as i64,
+                    w.row_begin as i64,
+                    to_i32("rows", w.rows)?,
+                    y.as_mut_ptr(),
+                )
+            };
+            match status(code, "rtx5090 gated linear a8") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        self.sigmoid_mul(x, gate, tokens * w.k)?;
+        self.linear(x, w, y, tokens)
+    }
+
+    /// [`velox_core::Backend::hc_premix`]: at prefill widths the normalised rows never reach memory
+    /// (velox_5090_hc_lo_a8 leaves the inverse norms in `xn`, velox_5090_hc_mix_up_a8 forms the rows
+    /// from `r` again, bit for bit, and applies lo's SiLU in its quantization); otherwise hc_lo then
+    /// hc_mix_up.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix(
+        &self,
+        r: &mut CudaBuffer,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if self.hc_premix_verify_a8(r, norm, down, up, &mut inject, &combine, xn, h, shape)? {
+            return Ok(());
+        }
+        if self.hc_mix_prefill_ok(up, shape)
+            && self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, false, None)?
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    r.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    xn.as_ptr(),
+                    norm.as_ptr(),
+                    1,
+                    0,
+                )
+            };
+            // A refusal here would leave r written back: an error, not a fallback.
+            return match status(code, "rtx5090 hc_mix_up a8 (from r)") {
+                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
+                other => other,
+            };
+        }
+        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
+        self.hc_mix_up(xn, lo, up, gate, h, shape)
+    }
+
+    /// [`velox_core::Backend::serves_hc_bf16r`]: Qwen4's prefill widths (velox_5090_hc_lo_a8 and
+    /// velox_5090_hc_mix_up_a8 on the bf16 store).
+    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
+        hc_prefill_on()
+            && shape.rows > 64
+            && shape.streams == 4
+            && shape.dim == 2048
+            && i32::try_from(shape.rows).is_ok()
+    }
+
+    /// [`velox_core::Backend::hc_premix_bf16r`]: [`Self::hc_premix`]'s two kernels reading and
+    /// writing the bf16 store (half the bytes of the f32 residual); otherwise the conversions
+    /// around the f32 ops.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_premix_bf16r(
+        &self,
+        rb: &mut CudaBuffer,
+        r: &mut CudaBuffer,
+        r_live: bool,
+        norm: &CudaBuffer,
+        down: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
+        combine: Option<HcCombineIn<'_, CudaBuffer>>,
+        xn: &mut CudaBuffer,
+        lo: &mut CudaBuffer,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        let rmode = if r_live { 2 } else { 1 };
+        if self.serves_hc_bf16r(&shape)
+            && self.hc_mix_prefill_ok(up, shape)
+            && self.hc_lo_prefill(
+                r,
+                norm,
+                down,
+                &mut inject,
+                combine,
+                xn,
+                lo,
+                shape,
+                false,
+                Some((&mut *rb, rmode)),
+            )?
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up, rb's
+            // bf16 extent).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    rb.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    xn.as_ptr(),
+                    norm.as_ptr(),
+                    1,
+                    1,
+                )
+            };
+            // A refusal here would leave rb written: an error, not a fallback.
+            return match status(code, "rtx5090 hc_mix_up a8 (from rb)") {
+                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
+                other => other,
+            };
+        }
+        let n = shape.rows * shape.streams * shape.dim;
+        if !r_live {
+            self.bf16_to_f32(rb, r, n)?;
+        }
+        if let Some(c) = combine {
+            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
+        }
+        self.f32_to_bf16(r, rb, n)?;
+        self.bf16_to_f32(rb, r, n)?;
+        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
+    }
+
+    /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
+    /// verify widths (`gate` untouched); otherwise the portable path.
+    fn hc_mix_up(
+        &self,
+        xn: &CudaBuffer,
+        lo: &CudaBuffer,
+        up: &WeightView<'_, CudaBuffer>,
+        gate: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+        shape: HcPreShape,
+    ) -> Result<()> {
+        if up.format == WeightFormat::Fp8RowBf16 {
+            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
+            let code = unsafe {
+                velox_5090_hc_mix_up(
+                    xn.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                )
+            };
+            match status(code, "rtx5090 hc_mix_up") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        // Prefill widths: the up projection and the mix in one kernel, gate kept in registers
+        // (velox_5090_hc_mix_up_a8; the rounding of linear under FP8 row activations + hc_mix).
+        if hc_prefill_on()
+            && up.format == WeightFormat::Fp8RowBf16
+            && matches!(self.linear_act(up, shape.rows), ActQuant::Fp8Row)
+        {
+            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
+            let code = unsafe {
+                velox_5090_hc_mix_up_a8(
+                    xn.as_ptr(),
+                    lo.as_ptr(),
+                    up.buf.as_ptr().cast(),
+                    up.parent_rows as i64,
+                    up.row_begin as i64,
+                    to_i32("rank", up.k)?,
+                    h.as_mut_ptr(),
+                    to_i32("rows", shape.rows)?,
+                    to_i32("streams", shape.streams)?,
+                    to_i32("dim", shape.dim)?,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+            match status(code, "rtx5090 hc_mix_up a8") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
+            return Ok(());
+        }
+        self.linear(lo, up, gate, shape.rows)?;
+        portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
     }
 
     /// NVFP4 caches of Qwen4-35B-A3B's shape (2 KV heads of 256): rtx5090_qsa.cu's encoder, one
@@ -2865,379 +4069,6 @@ impl CudaKernels for Rtx5090Kernels {
         )
     }
 
-    /// [`velox_core::Backend::hc_lo`]: the tensor-core kernels (write-back folded in) for FP8-row
-    /// down and bf16 inject rows at decode / verify widths; otherwise the portable path.
-    fn hc_lo(
-        &self,
-        r: &mut CudaBuffer,
-        norm: &CudaBuffer,
-        down: &WeightView<'_, CudaBuffer>,
-        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
-        combine: Option<HcCombineIn<'_, CudaBuffer>>,
-        xn: &mut CudaBuffer,
-        lo: &mut CudaBuffer,
-        shape: HcPreShape,
-    ) -> Result<()> {
-        let inject_ok = inject
-            .as_ref()
-            .is_none_or(|(w, _)| w.format == WeightFormat::Bf16);
-        if down.format == WeightFormat::Fp8RowBf16 && inject_ok {
-            let (injw, irow0, irows, inj) = match inject.as_mut() {
-                Some((w, inj)) => (
-                    w.buf.as_ptr().cast::<u8>(),
-                    w.row_begin as i64,
-                    to_i32("inject rows", w.rows)?,
-                    inj.as_mut_ptr(),
-                ),
-                None => (std::ptr::null(), 0, 0, std::ptr::null_mut()),
-            };
-            let (y, injp, ld, col) = match combine {
-                Some(c) => (
-                    c.y.as_ptr(),
-                    c.inject.as_ptr(),
-                    to_i32("inject_ld", c.inject_ld)?,
-                    to_i32("inject_col", c.inject_col)?,
-                ),
-                None => (std::ptr::null(), std::ptr::null(), 0, 0),
-            };
-            // SAFETY: extents validated by CudaBackend (check::hc_lo); the kernel reads the
-            // weight views' rows only.
-            let code = unsafe {
-                velox_5090_hc_lo(
-                    r.as_mut_ptr(),
-                    norm.as_ptr(),
-                    down.buf.as_ptr().cast(),
-                    down.parent_rows as i64,
-                    down.row_begin as i64,
-                    to_i32("down rows", down.rows)?,
-                    injw,
-                    irow0,
-                    irows,
-                    y,
-                    injp,
-                    ld,
-                    col,
-                    xn.as_mut_ptr(),
-                    lo.as_mut_ptr(),
-                    inj,
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                    shape.eps,
-                )
-            };
-            match status(code, "rtx5090 hc_lo") {
-                Err(Error::Unsupported(_)) => {}
-                other => return other,
-            }
-        }
-        // Prefill widths: one pass for the write-back, norm, FP8 codes and inject logits
-        // (velox_5090_hc_lo_a8), with the rounding the four-kernel path below has.
-        if self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, true, None)? {
-            return portable::silu(lo, shape.rows * down.rows);
-        }
-        if let Some(c) = combine {
-            portable::hc_combine(r, c.y, c.inject, c.shape(&shape))?;
-        }
-        let fused_inject = inject.as_mut().map(|(w, inj)| (*w, &mut **inj));
-        if portable::hc_lo(r, norm, down, fused_inject, xn, lo, shape)? {
-            return Ok(());
-        }
-        let t = shape.rows;
-        portable::rms_norm_groups(r, norm, xn, t, shape.streams, shape.dim, shape.eps)?;
-        // Prefill widths: this branch's GEMMs under the weight's activation policy (the portable
-        // tiled kernel took 35% of a 2048-token Qwen4 chunk).
-        self.linear(xn, down, lo, t)?;
-        portable::silu(lo, t * down.rows)?;
-        if let Some((w, inj)) = inject {
-            self.linear(xn, w, inj, t)?;
-        }
-        Ok(())
-    }
-
-    /// [`velox_core::Backend::rms_norm_sigmoid_gated_linear`]: at prefill widths, with the projection
-    /// under FP8 row activations and 128-wide heads, the gated rows go straight to its E4M3 input
-    /// (velox_5090_gated_linear_a8, bit-identical); otherwise the two ops.
-    #[allow(clippy::too_many_arguments)]
-    fn rms_norm_sigmoid_gated_linear(
-        &self,
-        x: &CudaBuffer,
-        weight: &CudaBuffer,
-        gate: &mut CudaBuffer,
-        rows: usize,
-        dim: usize,
-        eps: f32,
-        kind: NormKind,
-        w: &WeightView<'_, CudaBuffer>,
-        y: &mut CudaBuffer,
-        tokens: usize,
-    ) -> Result<()> {
-        if hc_prefill_on()
-            && dim == 128
-            && tokens > 0
-            && rows % tokens == 0
-            && (rows / tokens) * dim == w.k
-            && w.format == WeightFormat::Fp8RowBf16
-            && matches!(self.linear_act(w, tokens), ActQuant::Fp8Row)
-        {
-            let offset = if matches!(kind, NormKind::Plain) { 0.0 } else { 1.0 };
-            // SAFETY: extents validated by CudaBackend (check::rms_norm, check::linear).
-            let code = unsafe {
-                velox_5090_gated_linear_a8(
-                    x.as_ptr(),
-                    weight.as_ptr(),
-                    gate.as_ptr(),
-                    to_i32("tokens", tokens)?,
-                    to_i32("heads", rows / tokens)?,
-                    eps,
-                    offset,
-                    w.buf.as_ptr().cast(),
-                    w.parent_rows as i64,
-                    w.row_begin as i64,
-                    to_i32("rows", w.rows)?,
-                    y.as_mut_ptr(),
-                )
-            };
-            match status(code, "rtx5090 gated linear a8") {
-                Err(Error::Unsupported(_)) => {}
-                other => return other,
-            }
-        }
-        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
-        self.linear(gate, w, y, tokens)
-    }
-
-    /// [`velox_core::Backend::hc_premix`]: at prefill widths the normalised rows never reach memory
-    /// (velox_5090_hc_lo_a8 leaves the inverse norms in `xn`, velox_5090_hc_mix_up_a8 forms the rows
-    /// from `r` again, bit for bit, and applies lo's SiLU in its quantization); otherwise hc_lo then
-    /// hc_mix_up.
-    #[allow(clippy::too_many_arguments)]
-    fn hc_premix(
-        &self,
-        r: &mut CudaBuffer,
-        norm: &CudaBuffer,
-        down: &WeightView<'_, CudaBuffer>,
-        up: &WeightView<'_, CudaBuffer>,
-        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
-        combine: Option<HcCombineIn<'_, CudaBuffer>>,
-        xn: &mut CudaBuffer,
-        lo: &mut CudaBuffer,
-        gate: &mut CudaBuffer,
-        h: &mut CudaBuffer,
-        shape: HcPreShape,
-    ) -> Result<()> {
-        if self.hc_mix_prefill_ok(up, shape)
-            && self.hc_lo_prefill(r, norm, down, &mut inject, combine, xn, lo, shape, false, None)?
-        {
-            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up).
-            let code = unsafe {
-                velox_5090_hc_mix_up_a8(
-                    r.as_ptr(),
-                    lo.as_ptr(),
-                    up.buf.as_ptr().cast(),
-                    up.parent_rows as i64,
-                    up.row_begin as i64,
-                    to_i32("rank", up.k)?,
-                    h.as_mut_ptr(),
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                    xn.as_ptr(),
-                    norm.as_ptr(),
-                    1,
-                    0,
-                )
-            };
-            // A refusal here would leave r written back: an error, not a fallback.
-            return match status(code, "rtx5090 hc_mix_up a8 (from r)") {
-                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
-                other => other,
-            };
-        }
-        self.hc_lo(r, norm, down, inject, combine, xn, lo, shape)?;
-        self.hc_mix_up(xn, lo, up, gate, h, shape)
-    }
-
-    /// [`velox_core::Backend::serves_hc_bf16r`]: Qwen4's prefill widths (velox_5090_hc_lo_a8 and
-    /// velox_5090_hc_mix_up_a8 on the bf16 store).
-    fn serves_hc_bf16r(&self, shape: &HcPreShape) -> bool {
-        hc_prefill_on()
-            && shape.rows > 64
-            && shape.streams == 4
-            && shape.dim == 2048
-            && i32::try_from(shape.rows).is_ok()
-    }
-
-    /// [`velox_core::Backend::hc_premix_bf16r`]: [`Self::hc_premix`]'s two kernels reading and
-    /// writing the bf16 store (half the bytes of the f32 residual); otherwise the conversions
-    /// around the f32 ops.
-    #[allow(clippy::too_many_arguments)]
-    fn hc_premix_bf16r(
-        &self,
-        rb: &mut CudaBuffer,
-        r: &mut CudaBuffer,
-        r_live: bool,
-        norm: &CudaBuffer,
-        down: &WeightView<'_, CudaBuffer>,
-        up: &WeightView<'_, CudaBuffer>,
-        mut inject: Option<(&WeightView<'_, CudaBuffer>, &mut CudaBuffer)>,
-        combine: Option<HcCombineIn<'_, CudaBuffer>>,
-        xn: &mut CudaBuffer,
-        lo: &mut CudaBuffer,
-        gate: &mut CudaBuffer,
-        h: &mut CudaBuffer,
-        shape: HcPreShape,
-    ) -> Result<()> {
-        let rmode = if r_live { 2 } else { 1 };
-        if self.serves_hc_bf16r(&shape)
-            && self.hc_mix_prefill_ok(up, shape)
-            && self.hc_lo_prefill(
-                r,
-                norm,
-                down,
-                &mut inject,
-                combine,
-                xn,
-                lo,
-                shape,
-                false,
-                Some((&mut *rb, rmode)),
-            )?
-        {
-            // SAFETY: extents validated by CudaBackend (check::hc_lo, check::hc_mix_up, rb's
-            // bf16 extent).
-            let code = unsafe {
-                velox_5090_hc_mix_up_a8(
-                    rb.as_ptr(),
-                    lo.as_ptr(),
-                    up.buf.as_ptr().cast(),
-                    up.parent_rows as i64,
-                    up.row_begin as i64,
-                    to_i32("rank", up.k)?,
-                    h.as_mut_ptr(),
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                    xn.as_ptr(),
-                    norm.as_ptr(),
-                    1,
-                    1,
-                )
-            };
-            // A refusal here would leave rb written: an error, not a fallback.
-            return match status(code, "rtx5090 hc_mix_up a8 (from rb)") {
-                Err(Error::Unsupported(m)) => Err(Error::Backend(m)),
-                other => other,
-            };
-        }
-        let n = shape.rows * shape.streams * shape.dim;
-        if !r_live {
-            self.bf16_to_f32(rb, r, n)?;
-        }
-        if let Some(c) = combine {
-            self.hc_combine(r, c.y, c.inject, c.shape(&shape))?;
-        }
-        self.f32_to_bf16(r, rb, n)?;
-        self.bf16_to_f32(rb, r, n)?;
-        self.hc_premix(r, norm, down, up, inject, None, xn, lo, gate, h, shape)
-    }
-
-    /// [`velox_core::Backend::hc_mix_up`]: the tensor-core kernel for an FP8-row `up` at decode /
-    /// verify widths (`gate` untouched); otherwise the portable path.
-    fn hc_mix_up(
-        &self,
-        xn: &CudaBuffer,
-        lo: &CudaBuffer,
-        up: &WeightView<'_, CudaBuffer>,
-        gate: &mut CudaBuffer,
-        h: &mut CudaBuffer,
-        shape: HcPreShape,
-    ) -> Result<()> {
-        if up.format == WeightFormat::Fp8RowBf16 {
-            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
-            let code = unsafe {
-                velox_5090_hc_mix_up(
-                    xn.as_ptr(),
-                    lo.as_ptr(),
-                    up.buf.as_ptr().cast(),
-                    up.parent_rows as i64,
-                    up.row_begin as i64,
-                    to_i32("rank", up.k)?,
-                    h.as_mut_ptr(),
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                )
-            };
-            match status(code, "rtx5090 hc_mix_up") {
-                Err(Error::Unsupported(_)) => {}
-                other => return other,
-            }
-        }
-        // Prefill widths: the up projection and the mix in one kernel, gate kept in registers
-        // (velox_5090_hc_mix_up_a8; the rounding of linear under FP8 row activations + hc_mix).
-        if hc_prefill_on()
-            && up.format == WeightFormat::Fp8RowBf16
-            && matches!(self.linear_act(up, shape.rows), ActQuant::Fp8Row)
-        {
-            // SAFETY: extents validated by CudaBackend (check::hc_mix_up).
-            let code = unsafe {
-                velox_5090_hc_mix_up_a8(
-                    xn.as_ptr(),
-                    lo.as_ptr(),
-                    up.buf.as_ptr().cast(),
-                    up.parent_rows as i64,
-                    up.row_begin as i64,
-                    to_i32("rank", up.k)?,
-                    h.as_mut_ptr(),
-                    to_i32("rows", shape.rows)?,
-                    to_i32("streams", shape.streams)?,
-                    to_i32("dim", shape.dim)?,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    0,
-                )
-            };
-            match status(code, "rtx5090 hc_mix_up a8") {
-                Err(Error::Unsupported(_)) => {}
-                other => return other,
-            }
-        }
-        if portable::hc_mix_up(xn, lo, up, gate, h, shape)? {
-            return Ok(());
-        }
-        self.linear(lo, up, gate, shape.rows)?;
-        portable::hc_mix(xn, gate, h, shape.rows, shape.streams, shape.dim)
-    }
-
-    /// Only the f32-cache flash prefill kernel takes its position by value; the NVFP4 verify
-    /// kernel and the portable paths stage theirs.
-    fn attention_replays(&self, s: AttnShape) -> bool {
-        verify_nvfp4(&s) || self.attention_precision(s) == AttnPrecision::Exact
-    }
-
-    fn attention_precision(&self, s: AttnShape) -> AttnPrecision {
-        if verify_nvfp4(&s) {
-            return AttnPrecision::F16;
-        }
-        // The flash kernel reads f32 caches; other packed caches take the portable KV path.
-        if s.kv == KvFormat::F32
-            && s.tokens >= FLASH_MIN_TOKENS
-            && s.head_dim == 256
-            && s.heads % s.kv_heads == 0
-            && s.kv_len() <= i32::MAX as usize
-        {
-            if fp8_pv(&s) {
-                AttnPrecision::Fp8QkFp8Pv
-            } else {
-                AttnPrecision::Fp8QkF16Pv
-            }
-        } else {
-            AttnPrecision::Exact
-        }
-    }
-
     fn attention(
         &self,
         q: &CudaBuffer,
@@ -3297,6 +4128,56 @@ impl CudaKernels for Rtx5090Kernels {
                 )
             },
             "rtx5060 attention prefill",
+        )
+    }
+
+    /// Only where kv_load + attention would take the FP8 value product over f32 rows (and the
+    /// launcher's own limits hold): the direct kernels make exactly those operands from the
+    /// NVFP4 rows.
+    fn fused_verify_rows(&self) -> usize {
+        BATCH_VERIFY_MAX_M
+    }
+    fn attention_cached_direct(&self, s: AttnShape) -> bool {
+        let f32_shape = AttnShape {
+            kv: KvFormat::F32,
+            ..s
+        };
+        s.kv == KvFormat::Nvfp4
+            && s.head_dim == 256
+            && (1..=8).contains(&s.kv_heads)
+            && s.heads % s.kv_heads == 0
+            && self.attention_precision(f32_shape) == AttnPrecision::Fp8QkFp8Pv
+    }
+
+    fn attention_cached(
+        &self,
+        q: &CudaBuffer,
+        k_cache: &CudaBuffer,
+        v_cache: &CudaBuffer,
+        out: &mut CudaBuffer,
+        s: AttnShape,
+    ) -> Result<()> {
+        if !self.attention_cached_direct(s) {
+            return Err(Error::Unsupported("direct cached attention shape".into()));
+        }
+        // SAFETY: CudaBackend checked the buffers against the shape (check::attention).
+        status(
+            unsafe {
+                velox_5090_attention_prefill_kvnvfp4(
+                    q.as_ptr(),
+                    k_cache.as_ptr().cast(),
+                    v_cache.as_ptr().cast(),
+                    out.as_mut_ptr(),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("heads", s.heads)?,
+                    to_i32("kv_heads", s.kv_heads)?,
+                    to_i32("head_dim", s.head_dim)?,
+                    to_i32("pos0", s.pos0)?,
+                    s.scale(),
+                    velox_core::kv::hadamard_norm(s.head_dim),
+                )
+            },
+            "rtx5090 attention prefill (nvfp4 cache)",
         )
     }
 
@@ -3385,9 +4266,51 @@ impl CudaKernels for Rtx5090Kernels {
         )
     }
 
-    // From rtx-5090-32g: several images (or one, seqs 1) through the vision tower in one launch.
-    // Without it the default ran the portable f32 kernel per image: a 1920x1080 screenshot through
-    // Qwen4's 27-layer tower took ~2.4 s, of which the linears were ~0.1 s (ncu).
+    fn vit_scratch(&self, s: VitShape) -> Option<Vec<usize>> {
+        if !vit_fused() || s.gelu != GeluKind::Tanh {
+            return None;
+        }
+        let (t, h, heads, inter) = (
+            i32::try_from(s.tokens).ok()?,
+            i32::try_from(s.hidden).ok()?,
+            i32::try_from(s.heads).ok()?,
+            i32::try_from(s.intermediate).ok()?,
+        );
+        // SAFETY: pure size computation.
+        let bytes = unsafe { velox_5090_vit_scratch(t, h, heads, inter) };
+        (bytes > 0).then(|| vec![(bytes as usize).div_ceil(4)])
+    }
+
+    fn vit_layers(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        self.vit_run(x, layers, s, None, scratch)
+    }
+
+    fn vit_layers_rope(
+        &self,
+        x: &mut CudaBuffer,
+        layers: &[VitLayer<'_, CudaBuffer>],
+        s: VitShape,
+        table: &CudaBuffer,
+        rope: velox_core::backend::RopePosShape,
+        scratch: &mut [CudaBuffer],
+    ) -> Result<()> {
+        // One rotary block over each whole head (the rope_table's rotate-half layout).
+        if rope.rotary_dim != s.head_dim() {
+            return Err(Error::Unsupported(format!(
+                "fused vit_layers_rope: rotary_dim {} of head_dim {}",
+                rope.rotary_dim,
+                s.head_dim()
+            )));
+        }
+        self.vit_run(x, layers, s, Some((table, rope.rotary_dim)), scratch)
+    }
+
     fn attention_full_seqs(
         &self,
         q: &CudaBuffer,
@@ -3494,10 +4417,38 @@ impl CudaKernels for Rtx5090Kernels {
             || parts()
                 .filter(|(p, _)| ggml_mmvq(&p.w, m).is_some())
                 .count()
-                > 1;
+                > 1
+            // Whole NVFP4 projections at prefill widths: one quantization pass for all of them
+            // (velox_5090_linears_a4).
+            || (linears_a4()
+                && m > A4_5060_MAX_M
+                && parts()
+                    .filter(|(p, ld)| {
+                        linear_part_whole(p, *ld)
+                            && matches!(self.linear_act(&p.w, m), ActQuant::Nvfp4 { .. })
+                    })
+                    .count()
+                    > 1)
+            // FP8 projections at decode / verify widths: one grouped stream launch.
+            || parts()
+                .filter(|(p, _)| stream_group(self.linear_act(&p.w, m), &p.w, m))
+                .count()
+                > 1
+            // Whole FP8-row projections of one K at prefill widths: one quantization of x for all
+            // of them (velox_5090_linears_a8). Without this a call made only of such parts (a
+            // Qwen4 attention layer's q, gate, k, v and index projections; a GDN layer's qkv and
+            // z) went through linears_composed, which quantized x once per part.
+            || (m > A8_SHARED_MIN_M && {
+                let mut a8 = parts().filter(|(p, ld)| self.a8_shared_part(p, *ld, m));
+                a8.next().is_some_and(|(first, _)| a8.any(|(p, _)| p.w.k == first.w.k))
+            });
         let ranges = parts().any(|(p, ld)| !linear_part_whole(p, ld));
         (shared || ranges)
-            && parts().all(|(p, ld)| linears_in_place(&p.w, m) || linear_part_whole(p, ld))
+            && parts().all(|(p, ld)| {
+                linears_in_place(&p.w, m)
+                    || linear_part_whole(p, ld)
+                    || stream_group(self.linear_act(&p.w, m), &p.w, m)
+            })
     }
 
     fn linears(
@@ -3631,13 +4582,144 @@ impl CudaKernels for Rtx5090Kernels {
                     .run(&p.w, ty, m, y, ld, 0)?;
             }
         }
-        for d in dsts.iter_mut() {
+        // Whole-destination NVFP4 parts at prefill widths (the projections of one input, each with
+        // its own activation divisor): one pass over x quantizes it for all of them.
+        let mut a4: Vec<VeloxA4Part> = Vec::new();
+        let mut a4_done: Vec<(usize, usize)> = Vec::new();
+        let mut a4_k: Option<usize> = None;
+        if linears_a4() && m > A4_5060_MAX_M {
+            for (di, d) in dsts.iter_mut().enumerate() {
+                let ld = d.ld;
+                for (pi, p) in d.parts.iter().enumerate() {
+                    let w = &p.w;
+                    if q8_format(w, m).is_some()
+                        || rs_shared(w, m).is_some()
+                        || ggml_mmvq(w, m).is_some()
+                        || bf16_skinny(w, m)
+                        || p.col != 0
+                        || w.rows != ld
+                    {
+                        continue;
+                    }
+                    if let ActQuant::Nvfp4 { divisor } = self.linear_act(w, m) {
+                        if *a4_k.get_or_insert(w.k) == w.k {
+                            a4.push(VeloxA4Part {
+                                w: w.buf.as_ptr().cast::<u8>(),
+                                parent_rows: w.parent_rows as i64,
+                                row_begin: w.row_begin as i64,
+                                rows: to_i32("rows", w.rows)?,
+                                input_divisor: divisor,
+                                y: d.y.as_mut_ptr(),
+                            });
+                            a4_done.push((di, pi));
+                        }
+                    }
+                }
+            }
+        }
+        if (2..=8).contains(&a4.len()) {
+            let k = a4_k.expect("set with the first part");
+            // SAFETY: every part's view and destination were checked by CudaBackend::linears
+            // (x holds m rows of the parts' common K).
+            status(
+                unsafe { velox_5090_linears_a4(x.as_ptr(), mi, k as i64, a4.len() as i32, a4.as_ptr()) },
+                "rtx5090 linears a4",
+            )?;
+        } else {
+            a4_done.clear();
+        }
+        // Whole-destination FP8-row parts at prefill widths (a GDN layer's qkv and z): one
+        // quantization of x for all of them (velox_5090_linears_a8, bit-identical to each part's
+        // own linear_a8).
+        if m > A8_SHARED_MIN_M {
+            let mut a8: Vec<VeloxA4Part> = Vec::new();
+            let mut a8_idx: Vec<(usize, usize)> = Vec::new();
+            let mut a8_k: Option<usize> = None;
+            for (di, d) in dsts.iter_mut().enumerate() {
+                let ld = d.ld;
+                for (pi, p) in d.parts.iter().enumerate() {
+                    let w = &p.w;
+                    if a4_done.contains(&(di, pi))
+                        || !self.a8_shared_part(p, ld, m)
+                        || *a8_k.get_or_insert(w.k) != w.k
+                        || a8.len() == 8
+                    {
+                        continue;
+                    }
+                    a8.push(VeloxA4Part {
+                        w: w.buf.as_ptr().cast::<u8>(),
+                        parent_rows: w.parent_rows as i64,
+                        row_begin: w.row_begin as i64,
+                        rows: to_i32("rows", w.rows)?,
+                        input_divisor: 0.0,
+                        y: d.y.as_mut_ptr(),
+                    });
+                    a8_idx.push((di, pi));
+                }
+            }
+            if a8.len() >= 2 {
+                let k = a8_k.expect("set with the first part");
+                // SAFETY: every part's view and destination were checked by CudaBackend::linears
+                // (x holds m rows of the parts' common K).
+                status(
+                    unsafe { velox_5090_linears_a8(x.as_ptr(), mi, k as i64, a8.len() as i32, a8.as_ptr()) },
+                    "rtx5090 linears a8",
+                )?;
+                a4_done.extend(a8_idx);
+            }
+        }
+        // FP8 parts at decode / verify widths: one grouped stream launch per K (up to 8 parts each),
+        // each part into its columns.
+        let mut groups: Vec<(usize, Vec<VeloxStreamPart>)> = Vec::new();
+        for (di, d) in dsts.iter_mut().enumerate() {
             let ld = d.ld;
-            for p in d.parts {
+            for (pi, p) in d.parts.iter().enumerate() {
+                let w = &p.w;
+                if a4_done.contains(&(di, pi)) || !stream_group(self.linear_act(w, m), w, m) {
+                    continue;
+                }
+                // SAFETY: the destination holds m * ld values and col + rows <= ld (checked).
+                let part = VeloxStreamPart {
+                    w: w.buf.as_ptr().cast::<u8>(),
+                    parent_rows: w.parent_rows as i64,
+                    row_begin: w.row_begin as i64,
+                    rows: to_i32("rows", w.rows)?,
+                    y: unsafe { d.y.as_mut_ptr().add(p.col) },
+                    ld: ld as i64,
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(k, g)| *k == w.k && g.len() < STREAM_GROUP_MAX_PARTS)
+                {
+                    Some((_, g)) => g.push(part),
+                    None => groups.push((w.k, vec![part])),
+                }
+                a4_done.push((di, pi));
+            }
+        }
+        for (k, g) in &groups {
+            // SAFETY: every part's view and destination were checked by CudaBackend::linears (x
+            // holds m rows of the parts' common K).
+            // Past 16 rows the kernel that stages the activations once per 128 weight rows (GDN's
+            // 12288 rows of K 2048 at m=32: 37 us, against 122 us in the streaming one).
+            let run = if m <= STREAM_MAX_M {
+                velox_5090_linears_stream
+            } else {
+                velox_5090_linears_a16_fp8
+            };
+            status(
+                unsafe { run(x.as_ptr(), mi, *k as i64, g.len() as i32, g.as_ptr()) },
+                "rtx5090 linears fp8 group",
+            )?;
+        }
+        for (di, d) in dsts.iter_mut().enumerate() {
+            let ld = d.ld;
+            for (pi, p) in d.parts.iter().enumerate() {
                 let w = &p.w;
                 if q8_format(w, m).is_some()
                     || rs_shared(w, m).is_some()
                     || ggml_mmvq(w, m).is_some()
+                    || a4_done.contains(&(di, pi))
                 {
                     continue;
                 }
@@ -3964,6 +5046,122 @@ impl CudaKernels for Rtx5090Kernels {
         )
     }
 
+    /// [`velox_core::Backend::conv1d_silu_gated_delta_net`]: at prefill widths with 128-wide keys
+    /// and a width-4 conv, the prepare pass convolves q and k as it reads them and only the value
+    /// channels go through memory (velox_5060_gdn_chunk_conv, bit-identical). Otherwise the two
+    /// ops.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu_gated_delta_net(
+        &self,
+        x: &CudaBuffer,
+        conv_weight: &CudaBuffer,
+        conv_state: &mut CudaBuffer,
+        conv_out: &mut CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        conv: velox_core::backend::ConvShape,
+        s: velox_core::backend::GdnShape,
+    ) -> Result<()> {
+        let fused = s.tokens >= 16
+            && s.k_dim == 128
+            && s.v_dim % 4 == 0
+            && s.v_heads % s.k_heads == 0
+            && conv.width == 4
+            && conv.channels == s.qkv_width()
+            && conv.tokens == s.tokens
+            && conv.row0 == s.row0
+            && graph_mode() == GraphMode::None;
+        if fused {
+            // SAFETY: CudaBackend validated the buffers against `conv` (check::conv1d) and `s`
+            // (check::gdn, conv_out standing for the qkv rows: x has the same extent) first.
+            let code = unsafe {
+                velox_5060_gdn_chunk_conv(
+                    x.as_ptr().add(s.row0 * s.qkv_width()),
+                    conv_weight.as_ptr(),
+                    conv_state.as_mut_ptr(),
+                    conv_out.as_mut_ptr().add(s.row0 * s.qkv_width()),
+                    ab.as_ptr().add(s.row0 * 2 * s.v_heads),
+                    a_log.as_ptr(),
+                    dt_bias.as_ptr(),
+                    state.as_mut_ptr(),
+                    out.as_mut_ptr().add(s.row0 * s.v_heads * s.v_dim),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("k_heads", s.k_heads)?,
+                    to_i32("v_heads", s.v_heads)?,
+                    to_i32("k_dim", s.k_dim)?,
+                    to_i32("v_dim", s.v_dim)?,
+                )
+            };
+            match status(code, "rtx5060 gdn chunk conv") {
+                Err(Error::Unsupported(_)) => {}
+                other => return other,
+            }
+        }
+        self.conv1d_silu(x, conv_weight, None, conv_state, conv_out, conv)?;
+        self.gated_delta_net(conv_out, ab, a_log, dt_bias, None, state, out, s)
+    }
+
+    fn gated_delta_net_sessions(
+        &self,
+        qkv: &CudaBuffer,
+        ab: &CudaBuffer,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        windows: &[velox_core::SessionWindow<'_, CudaBuffer>],
+        out: &mut CudaBuffer,
+        s: velox_core::backend::GdnShape,
+    ) -> Result<()> {
+        let one = |w: &velox_core::SessionWindow<'_, CudaBuffer>| velox_core::backend::GdnShape {
+            row0: w.row0,
+            tokens: w.tokens,
+            ..s
+        };
+        let fits = !windows.is_empty() && windows.len() <= portable::SESSION_WINDOWS;
+        if !fits || !windows.iter().all(|w| gdn_step(qkv, &one(w))) {
+            for w in windows {
+                self.gated_delta_net_out(qkv, ab, a_log, dt_bias, w.state, out, one(w))?;
+            }
+            return Ok(());
+        }
+        for w in windows {
+            velox_core::check::gdn(
+                qkv.len(),
+                ab.len(),
+                a_log.len(),
+                dt_bias.len(),
+                w.state.len(),
+                out.len(),
+                &one(w),
+            )?;
+        }
+        let Some(pp) = portable::session_states(windows)? else {
+            return Ok(());
+        };
+        let table = portable::Sessions::new(windows)?;
+        // SAFETY: every window's extents validated above; the shim copies the table.
+        status(
+            unsafe {
+                velox_5060_gdn_step_sessions(
+                    qkv.as_ptr(),
+                    ab.as_ptr(),
+                    a_log.as_ptr(),
+                    dt_bias.as_ptr(),
+                    &table,
+                    out.as_mut_ptr(),
+                    to_i32("k_heads", s.k_heads)?,
+                    to_i32("v_heads", s.v_heads)?,
+                    to_i32("k_dim", s.k_dim)?,
+                    to_i32("v_dim", s.v_dim)?,
+                    pp,
+                )
+            },
+            "rtx5060 gdn step sessions",
+        )
+    }
+
     fn gated_delta_net_out(
         &self,
         qkv: &CudaBuffer,
@@ -4003,6 +5201,51 @@ impl CudaKernels for Rtx5090Kernels {
         )
     }
 
+    fn swiglu_down(
+        &self,
+        x: &CudaBuffer,
+        gate: &WeightView<'_, CudaBuffer>,
+        up: &WeightView<'_, CudaBuffer>,
+        down: &WeightView<'_, CudaBuffer>,
+        y: &mut CudaBuffer,
+        m: usize,
+    ) -> Result<()> {
+        // All NVFP4 at widths the 5090 A4 GEMMs serve (linear_swiglu's and linear's own choices):
+        // the SwiGLU epilogue writes the down projection's NVFP4 input directly.
+        let (Some(ActQuant::Nvfp4 { divisor }), ActQuant::Nvfp4 { divisor: dd }) =
+            (self.linear_swiglu_act(gate, up, m), self.linear_act(down, m))
+        else {
+            return Err(Error::Unsupported("swiglu_down formats".into()));
+        };
+        if m <= A4_5060_MAX_M || gate.format != WeightFormat::Nvfp4 || down.k != gate.rows {
+            return Err(Error::Unsupported("swiglu_down shape".into()));
+        }
+        // SAFETY: CudaBackend checked x, the views and y (check::linear for both GEMMs).
+        let r = unsafe {
+            velox_5090_swiglu_down_a4(
+                x.as_ptr(),
+                to_i32("m", m)?,
+                gate.buf.as_ptr().cast(),
+                gate.parent_rows as i64,
+                gate.row_begin as i64,
+                up.buf.as_ptr().cast(),
+                up.parent_rows as i64,
+                up.row_begin as i64,
+                gate.k as i64,
+                to_i32("rows", gate.rows)?,
+                divisor,
+                down.buf.as_ptr().cast(),
+                down.parent_rows as i64,
+                down.row_begin as i64,
+                to_i32("rows", down.rows)?,
+                dd,
+                y.as_mut_ptr(),
+            )
+        };
+        // VELOX_ERR_UNSUPPORTED becomes Error::Unsupported: the backend runs the two calls.
+        status(r, "rtx5090 swiglu_down a4")
+    }
+
     fn linear_swiglu_act(
         &self,
         gate: &WeightView<'_, CudaBuffer>,
@@ -4020,6 +5263,9 @@ impl CudaKernels for Rtx5090Kernels {
             && gate.k == up.k
         {
             return Some(act);
+        }
+        if stream_swiglu(gate, up, m).is_some() {
+            return Some(ActQuant::Bf16);
         }
         // GGML gate / up at prefill widths (one of them may be IQ3_XXS): the int8 prefill kernels,
         // one quantization, the GGML GEMM's epilogue forming silu(gate) * up in place.
@@ -4059,6 +5305,26 @@ impl CudaKernels for Rtx5090Kernels {
         out: &mut CudaBuffer,
         m: usize,
     ) -> Result<()> {
+        if let Some((gb, ub)) = stream_swiglu(gate, up, m) {
+            // SAFETY: both views and the output were validated by CudaBackend (check::linear);
+            // stream_swiglu checked they are one parent's adjacent halves.
+            return status(
+                unsafe {
+                    velox_5090_linear_swiglu_stream(
+                        x.as_ptr(),
+                        to_i32("m", m)?,
+                        gate.buf.as_ptr().cast(),
+                        gate.parent_rows as i64,
+                        gate.k as i64,
+                        gb as i64,
+                        ub as i64,
+                        to_i32("rows", gate.rows)?,
+                        out.as_mut_ptr(),
+                    )
+                },
+                "rtx5090 linear_swiglu stream",
+            );
+        }
         let launch = match self.linear_swiglu_act(gate, up, m) {
             None => return Err(Error::Unsupported("linear_swiglu shape".into())),
             Some(ActQuant::Int8G32) => {
@@ -4379,9 +5645,16 @@ impl CudaKernels for Rtx5090Kernels {
                     return Ok(());
                 }
                 if let Some(f) = skinny16_format(w, m) {
-                    // The kernels take up to 16 rows (q8: 64); larger m runs in blocks (activations
-                    // [m, k], outputs [m, rows]).
-                    let block = if f == 8 { SKINNY_RS_Q8_MAX_M } else { SKINNY16_MAX_M };
+                    // The kernels take up to 16 rows (q8: 64; the NVFP4 sliced-K kernel: 32, so two
+                    // lanes of a batched verify share each weight block's dequantization);
+                    // larger m runs in blocks (activations [m, k], outputs [m, rows]).
+                    let block = if f == 8 {
+                        SKINNY_RS_Q8_MAX_M
+                    } else if f == 0 && w.k % 512 == 0 {
+                        NVFP4_SLICED_MAX_M
+                    } else {
+                        SKINNY16_MAX_M
+                    };
                     for r0 in (0..m).step_by(block) {
                         let mb = to_i32("m", (m - r0).min(block))?;
                         // SAFETY: rows r0.. of x and y lie inside the buffers check::linear validated.

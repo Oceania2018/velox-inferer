@@ -612,7 +612,7 @@ int attention_sparse_verify_dispatch(const float* q, const unsigned char* k, con
         int dev = 0, n = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        return n > 0 ? n : 170;
+        return n > 0 ? n : 82;
     }();
     const int pairs = tokens * kv_heads;
     if (pairs * 8 <= sms)

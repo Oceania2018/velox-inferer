@@ -1,5 +1,5 @@
-// Tuned kernels from rtx-5090-32g (names kept), on the RTX 5090 Laptop GPU (GB203, 82 SMs, 896 GB/s GDDR7).
-// Shapes outside each kernel's domain return VELOX_ERR_UNSUPPORTED and the Rust side falls back to the portable kernel.
+// Tuned kernels for the RTX 5090 (GB202, 170 SMs, 1.79 TB/s GDDR7). Shapes outside each kernel's
+// domain return VELOX_ERR_UNSUPPORTED and the Rust side falls back to the portable kernel.
 #include <math.h>
 #include <stdint.h>
 
