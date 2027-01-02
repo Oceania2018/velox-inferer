@@ -40,7 +40,9 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 
 **Fixed**
 - On Windows (WSL), requests no longer stop for up to a minute now and then, which happened mostly with several chats
-  at once. This needs `VELOX_WARM_LONG=1`. It sets aside about 100 MB more GPU memory at start.
+  at once. It sets aside about 100 MB more GPU memory at start.
+- `VELOX_WARM_LONG` and `VELOX_GRAPH_REUSE` are now on unless you set them to `0`. If you did not set them before, the
+  server takes 20 to 35 seconds longer to start with four lanes.
 
 **Before you update**
 - Chat answers can differ from 0.3.8 in places where two words are almost equally likely. Our accuracy tests came out

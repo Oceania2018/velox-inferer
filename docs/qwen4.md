@@ -21,8 +21,8 @@ velox serve --artifact /models/qwen4_35b_a3b.ninfer --model-id qwen4-35b-a3b \
   --host-context-mib 8192 --draft-tau 0.3
 ```
 
-Set `VELOX_WARM_LONG=1 VELOX_GRAPH_REUSE=1` in the environment. They record the decode graphs at
-startup, which costs about 9 s of startup. Without them the first CUA step records them on the
+`VELOX_WARM_LONG` and `VELOX_GRAPH_REUSE` are on by default (`0` turns one off). They record the decode graphs at
+startup, which costs 20 to 35 s with four lanes. Without them the first CUA step records them on the
 request: cold step 1 takes 4.3 s, against 2.0 s with them. `VELOX_WARM_LONG` also makes the driver allocate
 96 MiB for the graphs requests still record (`velox_cuda_graph_ahead`): under WSL, a graph that needs new device
 memory stalled requests for 1-77 s, one that does not takes up to 3 ms. `VELOX_GRAPH_DEBUG=1` logs each graph's time
