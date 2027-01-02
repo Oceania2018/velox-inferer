@@ -318,7 +318,8 @@ impl<B: Backend> Qwen35Text<B> {
             seq.extend(ctx.iter().map(|v| v.to_bits()));
             seq.extend_from_slice(w);
         }
-        tier.ensure(&seq)
+        // Read while the device runs what comes before the lookups (`fused_ple_block` waits).
+        tier.begin(&seq)
     }
 
     /// The forward pass proper (inside a recorded step when graphed): final-mixed rows in
@@ -719,6 +720,9 @@ impl<B: Backend> Qwen35Text<B> {
         let t = rows.last().map_or(0, |&(r0, m)| r0 + m);
         let embed = pc.embed_dim();
         let table = w.ple_table.as_ref().expect("Qwen4 PLE table");
+        if let Some(tier) = &table.tier {
+            tier.finish()?;
+        }
         let shape = |m: usize| PleEmbedShape {
             tokens: m,
             heads_per_ngram: pc.heads_per_ngram,

@@ -124,6 +124,9 @@ pub struct PleWeights {
 /// The PLE table (`nf4_g16_e4m3fn` / `row_paged_g16_4k_v1` shards) in system RAM the device reads
 /// directly, with each shard's decode table and the hash controls (see `Backend::ple_embed`).
 pub struct PleTable<B: Backend> {
+    /// Set when `table` is a page cache over the table in the artifact's files rather than the
+    /// whole table (see `ple_tier`). Dropped before `table`, which its readers write.
+    pub tier: Option<super::ple_tier::PleTier>,
     pub table: B::Buffer,
     /// `[shards, 127, 16]` exact bf16 values as f32.
     pub lut: B::Buffer,
@@ -133,9 +136,6 @@ pub struct PleTable<B: Backend> {
     pub shard_stride: usize,
     pub rows_per_page: usize,
     pub row_bytes: usize,
-    /// Set when `table` is a page cache over the table in the artifact's files rather than the
-    /// whole table (see `ple_tier`).
-    pub tier: Option<super::ple_tier::PleTier>,
 }
 
 impl<B: Backend> PleTable<B> {

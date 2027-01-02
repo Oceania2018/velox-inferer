@@ -37,6 +37,8 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 - One request at a time writes faster with `--draft`: 647 instead of 576 tokens per second with only the chat model
   loaded, and 461 instead of 419 with the smaller models loaded too. Four requests at once run at the same speed as
   before. Part of the gain is for the RTX 5090 32 GB only.
+- New: with `VELOX_PLE_PAGE_CACHE=1`, Qwen4 uses free system RAM for its n-gram table. On an RTX 5090 32 GB, four requests
+  at once wrote 914 instead of 844 tokens per second. It is off by default.
 
 **Fixed**
 - On Windows (WSL), requests no longer stop for up to a minute now and then, which happened mostly with several chats

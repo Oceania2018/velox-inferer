@@ -13,36 +13,46 @@ they are measured this way.
 
 ### RTX 5090 32 GB
 
-Version 0.4.0 with [#553](https://github.com/Oceania2018/velox-inferer/pull/553), 2 January 2027. An otherwise idle
-machine (WSL 2), DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all experts on the GPU, `VELOX_WARM_LONG=1` and
-`VELOX_GRAPH_REUSE=1`. One server start per n-gram setting, timed at the client.
+Version 0.4.0 with [#580](https://github.com/Oceania2018/velox-inferer/pull/580), 2 January 2027. An otherwise idle
+machine (WSL 2), DFlash2 with `--draft-tau 0.3`, 4 lanes, all experts on the GPU. One server start per n-gram setting, timed
+at the client. The n-gram table was in one of three places:
 
-**Time to first token** for a prompt that is not cached (median of 6, 2 GiB n-gram cache):
+- **2 GiB cache**: the default. The rest is read from disk.
+- **Free RAM**: the same cache, with `VELOX_PLE_PAGE_CACHE=1`. System RAM that nothing else uses holds the rest.
+- **All in RAM**: `--ple-cache-mib 0`, which sets 11.7 GB aside. Measured earlier the same day, with
+  [#553](https://github.com/Oceania2018/velox-inferer/pull/553).
 
-| Prompt | Time | Prompt speed |
-|---:|---:|---:|
-| 6K tokens | 188 ms | 32,100 tok/s |
-| 24K tokens | 633 ms | 38,000 tok/s |
+**Time to first token** for a prompt that is not cached (median of 6):
+
+| n-gram table | Prompt | Time | Prompt speed |
+|---|---:|---:|---:|
+| 2 GiB cache | 6K tokens | 189 ms | 31,900 tok/s |
+| 2 GiB cache | 24K tokens | 641 ms | 37,500 tok/s |
+| Free RAM | 6K tokens | 178 ms | 33,900 tok/s |
+| Free RAM | 24K tokens | 628 ms | 38,300 tok/s |
 
 **General prompts**, up to 512 tokens of output:
 
 | n-gram table | Requests at once | Time per request | Total speed |
 |---|---:|---:|---:|
-| 2 GiB cache (default) | 1 | 0.81 s | 514 tok/s |
-| 2 GiB cache (default) | 4 | 1.67 s | 821 tok/s |
-| All in RAM (`--ple-cache-mib 0`) | 1 | 0.82 s | 513 tok/s |
-| All in RAM (`--ple-cache-mib 0`) | 4 | 1.38 s | 1,000 tok/s |
+| 2 GiB cache | 1 | 0.84 s | 508 tok/s |
+| 2 GiB cache | 4 | 1.64 s | 844 tok/s |
+| Free RAM | 1 | 0.81 s | 514 tok/s |
+| Free RAM | 4 | 1.51 s | 914 tok/s |
+| All in RAM | 1 | 0.82 s | 513 tok/s |
+| All in RAM | 4 | 1.38 s | 1,000 tok/s |
 
 **Agent steps** with a screenshot, about 17K prompt tokens of which 92% are reused, answered with a
-short tool call (median of three rounds, 2 GiB n-gram cache):
+short tool call (median of three rounds, 2 GiB cache; about the same with free RAM):
 
 | Requests at once | Time per step | 24 steps |
 |---:|---:|---:|
-| 1 | 181 ms | 6.0 s |
-| 2 | 310 ms | 4.9 s |
-| 4 | 542 ms | 4.8 s |
+| 1 | 198 ms | 6.6 s |
+| 2 | 330 ms | 5.2 s |
+| 4 | 526 ms | 4.9 s |
 
-"Total speed" adds up the output of all requests.
+"Total speed" adds up the output of all requests. The agent steps are sampled, so the answers, and with them the times,
+vary between runs: an earlier run wrote about 13% fewer tokens and took 181 ms per step.
 
 ### RTX 5090 Laptop 24 GB
 
@@ -111,7 +121,7 @@ Qwen4-35B-A3B, one request at a time, prompts that are not cached:
 
 | Card | 6K-token prompt | 24K-token prompt | Experts on the GPU |
 |---|---:|---:|---:|
-| [RTX 5090 32 GB](#rtx-5090-32-gb) | 32,100 tok/s | 38,000 tok/s | All |
+| [RTX 5090 32 GB](#rtx-5090-32-gb) | 31,900 tok/s | 37,500 tok/s | All |
 | [RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb) | 13,000 tok/s | 14,700 tok/s | 80% |
 | [RTX 4090 24 GB](#rtx-4090-24-gb) | 7,800 tok/s | 9,500 tok/s | 73% |
 | [RTX 5060 Ti 16 GB](#rtx-5060-ti-16-gb) | 5,300 tok/s | 7,300 tok/s | 48% |

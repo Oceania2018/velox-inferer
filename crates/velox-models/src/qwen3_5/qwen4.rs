@@ -939,7 +939,9 @@ impl<B: Backend> Qwen35Text<B> {
                 seq.extend(v.iter().map(|x| x.to_bits()));
             }
         }
-        tier.ensure(&seq)?;
+        // The pages are read while the device runs what comes before the lookup, which waits for
+        // them (`ple_lookup`).
+        tier.begin(&seq)?;
         s.q4.ple_ready = Some((s.pos, ids.len()));
         Ok(())
     }
@@ -959,6 +961,9 @@ impl<B: Backend> Qwen35Text<B> {
         ahead: bool,
     ) -> Result<()> {
         let table = self.w.ple_table.as_ref().expect("Qwen4 PLE table");
+        if let Some(tier) = &table.tier {
+            tier.finish()?;
+        }
         let Workspace { q4, next_id, .. } = &mut *ws;
         let q4 = q4.as_mut().expect("Qwen4 workspace");
         let ids_buf: &B::Buffer = match ids {

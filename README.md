@@ -93,7 +93,7 @@ POST /segment_measure
 Measured on an RTX 5090 32 GB with the `rtx-5090-32g` branch. Other cards have their own kernels
 and have not been measured with 0.4.0 here.
 
-### Qwen4-35B-A3B (0.4.0 with #553, 2027-01-02)
+### Qwen4-35B-A3B (0.4.0 with #580, 2027-01-02)
 
 NVFP4 weights with DFlash2 (7 drafts, `--draft-tau 0.3`), 4 lanes, NVFP4 KV, 4096-token prefill
 chunks (the default for this model).
@@ -104,24 +104,26 @@ and request latency are medians.
 
 | Cold prompt | TTFT | Prefill (tok/s) |
 |---:|---:|---:|
-| 6K tokens | 188 ms | 32,100 |
-| 24K tokens | 633 ms | 38,000 |
+| 6K tokens | 189 ms | 31,900 |
+| 24K tokens | 641 ms | 37,500 |
 
 | Workload | Requests at once | Latency | Throughput (tok/s) |
 |---|---:|---:|---:|
-| General prompts, up to 512 output tokens | 1 | 0.81 s | 514 |
-| General prompts, up to 512 output tokens | 4 | 1.67 s | 821 |
-| The same, whole n-gram table in RAM | 1 | 0.82 s | 513 |
-| The same, whole n-gram table in RAM | 4 | 1.38 s | 1,000 |
+| General prompts, up to 512 output tokens | 1 | 0.84 s | 508 |
+| General prompts, up to 512 output tokens | 4 | 1.64 s | 844 |
+| The same, the rest of the n-gram table in free RAM | 1 | 0.81 s | 514 |
+| The same, the rest of the n-gram table in free RAM | 4 | 1.51 s | 914 |
+| The same, whole n-gram table in RAM (with #553) | 1 | 0.82 s | 513 |
+| The same, whole n-gram table in RAM (with #553) | 4 | 1.38 s | 1,000 |
 
 The n-gram table is on disk behind a 2 GiB cache in system RAM by default. `--ple-cache-mib 0` keeps all
-of it (11.7 GB) in RAM; sizes in between help too ([docs/qwen4.md](docs/qwen4.md)).
+of it (11.7 GB) in RAM, and `VELOX_PLE_PAGE_CACHE=1` uses what RAM is free for the rest ([docs/qwen4.md](docs/qwen4.md)).
 
 | Computer-use steps, requests at once | Latency | 24 steps take |
 |---:|---:|---:|
-| 1 | 181 ms | 6.0 s |
-| 2 | 310 ms | 4.9 s |
-| 4 | 542 ms | 4.8 s |
+| 1 | 198 ms | 6.6 s |
+| 2 | 330 ms | 5.2 s |
+| 4 | 526 ms | 4.9 s |
 
 Throughput is all requests' output tokens per second of wall time. The computer-use steps are
 recorded ones of about 17K prompt tokens with a screenshot, 92% of them reused from the prefix

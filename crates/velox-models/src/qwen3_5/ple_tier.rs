@@ -5,7 +5,9 @@
 //! Every lookup's pages are made resident before it is queued ([`Inner::ensure`]). Its callers
 //! have just read the session's n-gram context back from the device, which waits for the work
 //! queued before: no earlier lookup still reads the cache, so any slot the current lookup does not
-//! need may be reused.
+//! need may be reused. A verify window's missing pages are read while the device runs the layer
+//! before the PLE block: [`Inner::begin`] starts the reads, [`Inner::finish`] waits for them and
+//! maps the pages, just before the lookup is queued.
 //!
 //! A prompt is known ahead. When a request is admitted its pages are read by a prefetch thread
 //! while the vision tower runs ([`Inner::prefetch`]), and a long prompt's next chunk once the
@@ -204,6 +206,9 @@ struct Files {
     pages_per_shard: usize,
     /// Set once a direct read failed: every later read goes through the page cache.
     no_direct: AtomicBool,
+    /// Reads go through the system's page cache on purpose (`VELOX_PLE_PAGE_CACHE=1`): the RAM
+    /// nothing else uses then holds more of the table, and the system takes it back when needed.
+    page_cache: bool,
 }
 
 impl Files {
@@ -224,7 +229,78 @@ impl Files {
             shard_offsets: src.shard_offsets,
             pages_per_shard: src.shard_rows.div_ceil(src.rows_per_page),
             no_direct: AtomicBool::new(false),
+            page_cache: false,
         })
+    }
+
+    /// Turns to reads through the system's page cache, without its read-ahead (the pages of a
+    /// lookup are random).
+    #[cfg(target_os = "linux")]
+    fn through_page_cache(&mut self) {
+        use std::os::fd::AsRawFd;
+        self.page_cache = true;
+        self.no_direct.store(true, Ordering::Relaxed);
+        for f in &self.files {
+            // SAFETY: a hint about an open file.
+            unsafe { libc::posix_fadvise(f.buffered.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        }
+    }
+
+    /// Table page `page` into `dst` if the system has it in its page cache.
+    #[cfg(target_os = "linux")]
+    fn read_cached(&self, page: usize, dst: &mut [u8]) -> bool {
+        use std::os::fd::AsRawFd;
+        let (s, p) = (page / self.pages_per_shard, page % self.pages_per_shard);
+        let off = self.shard_offsets[s] + (p * PAGE) as u64;
+        let Some(f) = self.files.iter().find(|f| {
+            off >= f.entry.logical_start
+                && off + PAGE as u64 <= f.entry.logical_start + f.entry.payload_bytes
+        }) else {
+            return false;
+        };
+        let pos = f.entry.payload_start + (off - f.entry.logical_start);
+        let iov = libc::iovec {
+            iov_base: dst.as_mut_ptr().cast(),
+            iov_len: PAGE,
+        };
+        // SAFETY: `iov` covers `dst[..PAGE]`.
+        let n = unsafe {
+            libc::preadv2(f.buffered.as_raw_fd(), &iov, 1, pos as libc::off_t, libc::RWF_NOWAIT)
+        };
+        n == PAGE as isize
+    }
+
+    /// Reads the table once in order, so that the page cache holds it.
+    fn warm(&self) {
+        let t0 = Instant::now();
+        let mut buf = vec![0u8; 4 << 20];
+        let mut total = 0u64;
+        for &shard in &self.shard_offsets {
+            let end = shard + (self.pages_per_shard * PAGE) as u64;
+            for f in &self.files {
+                let first = f.entry.logical_start;
+                let (mut at, to) = (shard.max(first), end.min(first + f.entry.payload_bytes));
+                // A handle of its own: the lookups' one is set to random reads.
+                let Ok(file) = File::open(&f.entry.path) else {
+                    return;
+                };
+                while at < to {
+                    let n = buf.len().min((to - at) as usize);
+                    match read_at(&file, &mut buf[..n], f.entry.payload_start + (at - first)) {
+                        Ok(n) if n > 0 => {
+                            at += n as u64;
+                            total += n as u64;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "ple cache: {:.1} GB of the table read into the page cache in {:.1} s",
+            total as f64 / 1e9,
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     /// Table page `page` (shard-major) into `dst` (4096 bytes).
@@ -300,9 +376,9 @@ impl Files {
     }
 }
 
-/// Persistent reader threads. A job's pages are claimed one at a time from a shared counter, so a
-/// step's few misses are all in flight at once and a large batch keeps every thread busy; the
-/// calling thread reads too.
+/// Persistent reader threads. A job's pages are claimed from a shared counter, so a step's few
+/// misses are all in flight at once and a large batch keeps every thread busy. The caller goes on
+/// after [`Readers::start`] and reads what is left in [`Readers::finish`].
 struct Readers {
     shared: Arc<Shared>,
     handles: Vec<std::thread::JoinHandle<()>>,
@@ -334,8 +410,8 @@ struct Task {
     cache: SlotPtr,
     files: *const Files,
 }
-// SAFETY: `Readers::run` keeps what the pointers address alive until every reader has left the
-// job, and each slot is written by the one reader that claimed its pair.
+// SAFETY: what the pointers address stays alive until every reader has left the job (see
+// `Readers::start`), and each slot is written by the one reader that claimed its pair.
 unsafe impl Send for Task {}
 
 impl Task {
@@ -410,15 +486,12 @@ impl Readers {
         }
     }
 
-    /// Reads each `(page, slot)` of `assign` into `cache`; returns once all are read (or the
-    /// first error, once no reader still writes a slot).
-    fn run(
-        &self,
-        files: &Files,
-        cache: SlotPtr,
-        assign: &[(usize, usize)],
-        bounce: &mut Bounce,
-    ) -> Result<()> {
+    /// Starts reading each `(page, slot)` of `assign` into `cache`.
+    ///
+    /// # Safety
+    /// Until [`Self::finish`] returns: `assign`'s elements, `files` and the cache stay where they
+    /// are, no one else touches the slots, and no other job starts.
+    unsafe fn start(&self, files: &Files, cache: SlotPtr, assign: &[(usize, usize)]) {
         let task = Task {
             assign: assign.as_ptr(),
             len: assign.len(),
@@ -426,18 +499,23 @@ impl Readers {
             files,
         };
         let sh = &*self.shared;
-        let helpers = assign.len().saturating_sub(1).min(self.handles.len());
-        if helpers > 0 {
-            let mut j = sh.job.lock().unwrap_or_else(|e| e.into_inner());
-            sh.next.store(0, Ordering::Relaxed);
-            j.task = Some(task);
-            j.generation += 1;
-            for _ in 0..helpers {
-                sh.wake.notify_one();
-            }
-        } else {
-            sh.next.store(0, Ordering::Relaxed);
+        let mut j = sh.job.lock().unwrap_or_else(|e| e.into_inner());
+        sh.next.store(0, Ordering::Relaxed);
+        j.task = Some(task);
+        j.generation += 1;
+        drop(j);
+        for _ in 0..assign.len().min(self.handles.len()) {
+            sh.wake.notify_one();
         }
+    }
+
+    /// Reads what no thread has claimed of the job started last, and returns once all its pages
+    /// are read (or the first error, once no reader still writes a slot).
+    fn finish(&self, bounce: &mut Bounce) -> Result<()> {
+        let sh = &*self.shared;
+        let Some(task) = sh.job.lock().unwrap_or_else(|e| e.into_inner()).task else {
+            return Ok(());
+        };
         task.work(sh, bounce);
         let mut j = sh.job.lock().unwrap_or_else(|e| e.into_inner());
         // Every pair is claimed; a reader that joins now finds no task.
@@ -471,9 +549,21 @@ struct Stats {
     pages: u64,
     misses: u64,
     steps: u64,
+    /// From the start of the lookups' reads until their pages were mapped, and the part of it the
+    /// caller waited.
     read: Duration,
+    waited: Duration,
+    /// Pages the readers read (the others were in the system's page cache).
+    disk: u64,
     prefetched: u64,
     prefetch_read: Duration,
+}
+
+struct Pending {
+    /// Every `(page, slot)` to map, and those the readers read.
+    assign: Vec<(usize, usize)>,
+    reading: Vec<(usize, usize)>,
+    began: Instant,
 }
 
 struct State {
@@ -486,6 +576,11 @@ struct State {
     epoch: u64,
     /// The first `ensure` whose lookup the device may still run: its pages and later ones' stay.
     running: u64,
+    /// The pages being read and when that began ([`Inner::begin`]): their slots are taken, the map
+    /// does not show them yet. Whoever needs the cache next maps them first ([`Inner::settle`]).
+    pending: Option<Pending>,
+    /// What went wrong when another caller than [`Inner::finish`] settled them.
+    failed: Option<Error>,
     stats: Stats,
     logged: Instant,
     saved: Instant,
@@ -538,6 +633,9 @@ impl Drop for PleTier {
         if let Some(h) = self.prefetcher.take() {
             let _ = h.join();
         }
+        // No reader may write the cache once its owner drops it.
+        let mut st = self.inner.st.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.inner.settle(&mut st);
     }
 }
 
@@ -567,6 +665,8 @@ pub struct Inner {
     readers: Readers,
     /// The calling thread's scratch for direct reads (used under `st`'s lock).
     bounce: Mutex<Bounce>,
+    /// Reads run beside the device's work ([`Self::begin`]).
+    beside: bool,
     /// The next prompt chunk (n-gram context first), handed to the prefetch thread by the next
     /// `ensure`.
     hint: Mutex<Option<Vec<u32>>>,
@@ -612,6 +712,19 @@ impl PleTier {
         id: [u8; 16],
     ) -> Result<Self> {
         let inner = Arc::new(Inner::new(bytes, shape, hash, src, profile, id)?);
+        if inner.files.page_cache {
+            // After the first lookup: loading the rest of the model would push the pages out.
+            let warmer = Arc::downgrade(&inner);
+            let _ = std::thread::Builder::new().name("ple-warm".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(tier) = warmer.upgrade() else {
+                    return;
+                };
+                if tier.ensured.load(Ordering::SeqCst) > 0 {
+                    return tier.files.warm();
+                }
+            });
+        }
         let worker = inner.clone();
         let prefetcher = std::thread::Builder::new()
             .name("ple-prefetch".into())
@@ -647,6 +760,12 @@ impl Inner {
         }
         bytes[..map_bytes].fill(0xff);
         let (shard_rows, rows_per_page) = (src.shard_rows as u64, src.rows_per_page);
+        #[allow(unused_mut)]
+        let mut files = Files::open(src)?;
+        #[cfg(target_os = "linux")]
+        if std::env::var("VELOX_PLE_PAGE_CACHE").is_ok_and(|v| v.trim() == "1") {
+            files.through_page_cache();
+        }
         let tier = Inner {
             map: bytes.as_mut_ptr().cast(),
             cache: bytes.as_mut_ptr().add(map_bytes),
@@ -656,7 +775,7 @@ impl Inner {
             shard_rows,
             rows_per_page,
             hash,
-            files: Files::open(src)?,
+            files,
             profile,
             id,
             readers: Readers::new(
@@ -666,6 +785,7 @@ impl Inner {
                     .unwrap_or(READERS),
             ),
             bounce: Mutex::new(Bounce::new()),
+            beside: std::env::var("VELOX_PLE_BESIDE").map_or(true, |v| v.trim() != "0"),
             hint: Mutex::new(None),
             prefetch: Mutex::new(Prefetch::default()),
             prefetch_cv: Condvar::new(),
@@ -677,6 +797,8 @@ impl Inner {
                 hand: 0,
                 epoch: 0,
                 running: 0,
+                pending: None,
+                failed: None,
                 stats: Stats::default(),
                 logged: Instant::now(),
                 saved: Instant::now(),
@@ -720,6 +842,13 @@ impl Inner {
     /// lookup's ids) resident. No lookup queued before may still be running on the device. Then
     /// hands a pending [`Self::hint`] to the prefetch thread.
     pub fn ensure(&self, seq: &[u32]) -> Result<()> {
+        self.begin(seq)?;
+        self.finish()
+    }
+
+    /// The first half of [`Self::ensure`]: starts reading the missing pages. The lookup may be
+    /// queued once [`Self::finish`] returns; work that reads no table page may run meanwhile.
+    pub fn begin(&self, seq: &[u32]) -> Result<()> {
         let pages = self.pages_of(seq);
         if pages.len() > self.cache_pages {
             return Err(Error::Config(format!(
@@ -729,8 +858,38 @@ impl Inner {
             )));
         }
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        // Pages of a lookup that was never queued (its step failed in between).
+        self.settle_earlier(&mut st);
+        st.failed = None;
         st.running = st.epoch + 1;
-        self.ensure_pages(&mut st, &pages)
+        self.ensure_pages(&mut st, &pages)?;
+        if !self.beside {
+            self.settle_earlier(&mut st);
+        }
+        Ok(())
+    }
+
+    /// Waits for the reads of the latest [`Self::begin`] and maps their pages.
+    pub fn finish(&self) -> Result<()> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle_earlier(&mut st);
+        match st.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::settle`], an error kept for [`Self::finish`].
+    fn settle_earlier(&self, st: &mut State) {
+        let t0 = Instant::now();
+        let Some(began) = st.pending.as_ref().map(|p| p.began) else {
+            return;
+        };
+        if let Err(e) = self.settle(st) {
+            st.failed.get_or_insert(e);
+        }
+        st.stats.read += began.elapsed();
+        st.stats.waited += t0.elapsed();
     }
 
     /// [`Self::ensure`] while lookups queued before may still run: true when every page was
@@ -739,6 +898,7 @@ impl Inner {
     pub fn ensure_running(&self, seq: &[u32]) -> Result<bool> {
         let pages = self.pages_of(seq);
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle_earlier(&mut st);
         if pages.iter().any(|&p| self.map_get(p) == PleEmbedShape::ABSENT) {
             return Ok(false);
         }
@@ -749,14 +909,12 @@ impl Inner {
     fn ensure_pages(&self, st: &mut State, pages: &[usize]) -> Result<()> {
         st.epoch += 1;
         let (epoch, running) = (st.epoch, st.running);
-        let t0 = Instant::now();
-        let n = self.fill(st, pages, epoch, running, true)?;
+        let n = self.start(st, pages, epoch, running, true)?;
         self.ensured.store(running, Ordering::SeqCst);
         st.stats.pages += pages.len() as u64;
         st.stats.steps += 1;
         if n > 0 {
             st.stats.misses += n as u64;
-            st.stats.read += t0.elapsed();
         }
         if let Some(next) = self.hint.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).job = Some((next, running));
@@ -817,6 +975,7 @@ impl Inner {
                     break;
                 }
                 let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                self.settle_earlier(&mut st);
                 st.epoch += 1;
                 let epoch = st.epoch;
                 let t0 = Instant::now();
@@ -845,6 +1004,22 @@ impl Inner {
         protect_from: u64,
         strict: bool,
     ) -> Result<usize> {
+        let n = self.start(st, pages, epoch, protect_from, strict)?;
+        self.settle(st)?;
+        Ok(n)
+    }
+
+    /// The first half of [`Self::fill`]: gives the missing pages their slots and starts reading
+    /// them; [`Self::settle`] maps them. No other pages may be pending.
+    fn start(
+        &self,
+        st: &mut State,
+        pages: &[usize],
+        epoch: u64,
+        protect_from: u64,
+        strict: bool,
+    ) -> Result<usize> {
+        debug_assert!(st.pending.is_none());
         let mut missing = Vec::new();
         for &p in pages {
             let slot = self.map_get(p);
@@ -880,7 +1055,34 @@ impl Inner {
             st.referenced[slot] = true;
             assign.push((p, slot));
         }
-        if let Err(e) = self.load(&assign) {
+        let n = assign.len();
+        // SAFETY: distinct slots below `cache_pages` that no queued lookup reads (see `ensure`);
+        // `st` keeps `assign` until `settle` has waited for the readers, and the tier's drop
+        // settles before the cache goes.
+        let began = Instant::now();
+        let mut reading = assign.clone();
+        #[cfg(target_os = "linux")]
+        if self.files.page_cache {
+            // SAFETY: as below.
+            reading.retain(|&(p, slot)| !self.files.read_cached(p, unsafe { SlotPtr(self.cache).slot(slot) }));
+        }
+        if !reading.is_empty() {
+            unsafe { self.readers.start(&self.files, SlotPtr(self.cache), &reading) };
+        }
+        st.stats.disk += reading.len() as u64;
+        st.pending = Some(Pending { assign, reading, began });
+        Ok(n)
+    }
+
+    /// Waits for the pending pages' reads and maps them; after an error their slots are free.
+    fn settle(&self, st: &mut State) -> Result<()> {
+        if st.pending.is_none() {
+            return Ok(());
+        }
+        let r = self.readers.finish(&mut self.bounce.lock().unwrap_or_else(|e| e.into_inner()));
+        let Pending { assign, reading, .. } = st.pending.take().expect("checked above");
+        drop(reading);
+        if let Err(e) = r {
             // The slots hold nothing valid: free them.
             for &(_, slot) in &assign {
                 st.page_of_slot[slot] = PleEmbedShape::ABSENT;
@@ -893,15 +1095,7 @@ impl Inner {
             self.map_set(p, slot as u32);
         }
         fence(Ordering::SeqCst);
-        Ok(assign.len())
-    }
-
-    /// Reads each `(page, slot)` into its slot: distinct slots below `cache_pages` that no queued
-    /// lookup reads (see `ensure`).
-    fn load(&self, assign: &[(usize, usize)]) -> Result<()> {
-        let mut bounce = self.bounce.lock().unwrap_or_else(|e| e.into_inner());
-        self.readers
-            .run(&self.files, SlotPtr(self.cache), assign, &mut bounce)
+        Ok(())
     }
 
     /// Logs the cache's statistics and writes the profile when they are due.
@@ -914,12 +1108,14 @@ impl Inner {
                 .filter(|&&p| p != PleEmbedShape::ABSENT)
                 .count();
             eprintln!(
-                "[ple-cache] {} lookups, {} pages: {:.2}% resident, {} read from disk in {:.1} ms; {} prefetched in {:.1} ms; {resident} of {} slots used",
+                "[ple-cache] {} lookups, {} pages: {:.2}% resident, {} read from disk in {:.1} ms (waited {:.1} ms, {} by the readers); {} prefetched in {:.1} ms; {resident} of {} slots used",
                 s.steps,
                 s.pages,
                 100.0 * (s.pages - s.misses) as f64 / s.pages.max(1) as f64,
                 s.misses,
                 s.read.as_secs_f64() * 1e3,
+                s.waited.as_secs_f64() * 1e3,
+                s.disk,
                 s.prefetched,
                 s.prefetch_read.as_secs_f64() * 1e3,
                 self.cache_pages
@@ -1012,8 +1208,10 @@ impl Inner {
             .enumerate()
             .map(|(slot, &p)| (p, slot))
             .collect();
-        // Distinct slots below cache_pages; no lookup runs yet.
-        self.load(&assign)?;
+        // SAFETY: distinct slots below cache_pages; no lookup runs yet, and `assign` outlives the
+        // reads.
+        unsafe { self.readers.start(&self.files, SlotPtr(self.cache), &assign) };
+        self.readers.finish(&mut self.bounce.lock().unwrap_or_else(|e| e.into_inner()))?;
         fence(Ordering::SeqCst);
         // Most recently used first: the first slots get the CLOCK's next looks last.
         for &(p, slot) in &assign {
@@ -1376,6 +1574,111 @@ mod tests {
             "a finished lookup's pages may go"
         );
         drop(t);
+        let _ = std::fs::remove_dir_all(&f._dir);
+    }
+
+    /// Pages being read beside the device show in the map only once read, whoever waits for them.
+    #[test]
+    fn begun_pages_are_mapped_when_read() {
+        let mut rng = Rng(23);
+        let f = fixture(&mut rng, "p");
+        let cache = 256;
+        let mut buf = vec![0f32; (f.shape.page_map_bytes_for() + cache * PAGE) / 4];
+        let (t, _) = tier(&f, &mut buf, cache, None);
+        let resident = |q: &[u32]| t.pages_of(q).iter().all(|&p| t.map_get(p) != PleEmbedShape::ABSENT);
+        for round in 0..60 {
+            let (a, b) = (seq(&mut rng, 8, 100_000), seq(&mut rng, 8, 100_000));
+            t.begin(&a).unwrap();
+            if t.beside {
+                assert!(!resident(&a), "round {round}: mapped before finish");
+            }
+            match round % 4 {
+                // The plain order.
+                0 => t.finish().unwrap(),
+                // A step that failed before its lookup: the next one settles its pages.
+                1 => t.ensure(&b).unwrap(),
+                // Another caller needs the cache in between.
+                2 => {
+                    assert!(t.ensure_running(&a).unwrap());
+                    t.finish().unwrap();
+                }
+                _ => {
+                    t.prefetch(&b);
+                    let t0 = Instant::now();
+                    while !resident(&b) {
+                        assert!(t0.elapsed() < Duration::from_secs(10), "no prefetch");
+                        std::thread::yield_now();
+                    }
+                    t.finish().unwrap();
+                }
+            }
+            assert!(resident(&a), "round {round}");
+            for p in t.pages_of(&a) {
+                let slot = t.map_get(p) as usize;
+                let mut want = [0u8; PAGE];
+                t.files.read_page(p, &mut want, &mut Bounce::new()).unwrap();
+                // SAFETY: nothing reads or evicts meanwhile.
+                assert_eq!(unsafe { SlotPtr(t.cache).slot(slot) }, &want);
+            }
+        }
+        // Dropped with reads in flight.
+        t.begin(&seq(&mut rng, 8, 100_000)).unwrap();
+        drop(t);
+        let _ = std::fs::remove_dir_all(&f._dir);
+    }
+
+    /// A page no file holds fails the lookup, and the cache works on.
+    #[test]
+    fn a_failed_read_is_reported_by_finish() {
+        let mut rng = Rng(29);
+        let f = fixture(&mut rng, "e");
+        let cache = 256;
+        let mut buf = vec![0f32; (f.shape.page_map_bytes_for() + cache * PAGE) / 4];
+        let (t, _) = tier(&f, &mut buf, cache, None);
+        let a = seq(&mut rng, 8, 100_000);
+        for e in &f.files {
+            std::fs::OpenOptions::new().write(true).open(&e.path).unwrap().set_len(0).unwrap();
+        }
+        t.begin(&a).unwrap();
+        assert!(t.finish().is_err(), "the files are empty");
+        assert!(t.st.lock().unwrap().page_of_slot.iter().all(|&p| p == PleEmbedShape::ABSENT));
+        assert!(t.ensure(&a).is_err(), "still empty");
+        drop(t);
+        let _ = std::fs::remove_dir_all(&f._dir);
+    }
+
+    /// Reads through the page cache get the same bytes as direct ones.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_cache_reads_match() {
+        let mut rng = Rng(31);
+        let f = fixture(&mut rng, "k");
+        let open = || {
+            Files::open(PleSource {
+                files: f.files.clone(),
+                shard_offsets: f.spans.clone(),
+                shard_rows: f.shape.shard_rows,
+                rows_per_page: f.shape.rows_per_page,
+            })
+            .unwrap()
+        };
+        let (direct, mut cached) = (open(), open());
+        cached.through_page_cache();
+        cached.warm();
+        let (mut a, mut b, mut hits) = ([0u8; PAGE], [0u8; PAGE], 0);
+        for page in 0..f.shape.table_pages() {
+            direct.read_page(page, &mut a, &mut Bounce::new()).unwrap();
+            if cached.read_cached(page, &mut b) {
+                hits += 1;
+                assert!(a == b, "page {page}");
+            }
+            cached.read_page(page, &mut b, &mut Bounce::new()).unwrap();
+            assert!(a == b, "page {page}");
+        }
+        // Some file systems (a container's own, for one) cannot tell what is cached: every page is
+        // then the readers' to read.
+        assert!(hits == 0 || hits > f.shape.table_pages() / 2, "{hits} pages in the page cache");
+        eprintln!("{hits} of {} pages came from the page cache", f.shape.table_pages());
         let _ = std::fs::remove_dir_all(&f._dir);
     }
 
