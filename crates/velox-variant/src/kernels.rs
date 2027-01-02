@@ -255,6 +255,26 @@ extern "C" {
         v_dim: i32,
         pp: *const i64,
     ) -> i32;
+    fn velox_5090_conv1d_early(
+        x: *const f32,
+        w: *const f32,
+        state_in: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        channels: i32,
+        width: i32,
+        pp: *const i64,
+    ) -> i32;
+    fn velox_5090_norm_gate_early(
+        x: *const f32,
+        weight: *const f32,
+        gate: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+        offset: i32,
+    ) -> i32;
     fn velox_5060_gdn_step(
         qkv: *const f32,
         ab: *const f32,
@@ -3517,8 +3537,69 @@ impl CudaKernels for Rtx5090Kernels {
                 other => return other,
             }
         }
-        self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+        // While a graph is recorded: the same kernel, launched so that the projection after it reads
+        // its weights meanwhile (kernels/velox_early.cuh).
+        let offset = i32::from(!matches!(kind, NormKind::Plain));
+        // SAFETY: extents validated by CudaBackend (check::rms_norm, check::linear).
+        let code = unsafe {
+            velox_5090_norm_gate_early(
+                x.as_ptr(),
+                weight.as_ptr(),
+                gate.as_mut_ptr(),
+                to_i32("rows", rows)?,
+                to_i32("dim", dim)?,
+                eps,
+                offset,
+            )
+        };
+        match status(code, "rtx5090 norm gate") {
+            Err(Error::Unsupported(_)) => {
+                self.rms_norm_sigmoid_gated(x, weight, gate, rows, dim, eps, kind)?;
+            }
+            other => other?,
+        }
         self.linear(gate, w, y, tokens)
+    }
+
+    /// Verify widths in a graph step: the portable kernel's arithmetic, launched so that the kernels
+    /// after it may start early (kernels/velox_early.cuh).
+    fn conv1d_silu(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        state_in: Option<&CudaBuffer>,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+        s: velox_core::backend::ConvShape,
+    ) -> Result<()> {
+        if s.width != 4
+            || !(1..=16).contains(&s.tokens)
+            || velox_cuda::graph_mode() == velox_cuda::GraphMode::None
+        {
+            return portable::conv1d_silu(x, weight, state_in, state, out, s);
+        }
+        let si = state_in.map_or(state.as_ptr(), CudaBuffer::as_ptr);
+        // Graph steps stage the states: a recording serves any session.
+        let Some(pp) = portable::graph_params(&[si as i64, state.as_mut_ptr() as i64])? else {
+            return Ok(());
+        };
+        // SAFETY: CudaBackend validated the buffers against `s` (check::conv1d).
+        status(
+            unsafe {
+                velox_5090_conv1d_early(
+                    x.as_ptr().add(s.row0 * s.channels),
+                    weight.as_ptr(),
+                    si,
+                    state.as_mut_ptr(),
+                    out.as_mut_ptr().add(s.row0 * s.channels),
+                    to_i32("tokens", s.tokens)?,
+                    to_i32("channels", s.channels)?,
+                    to_i32("width", s.width)?,
+                    pp,
+                )
+            },
+            "rtx5090 conv1d_silu",
+        )
     }
 
     /// [`velox_core::Backend::sigmoid_mul_linear`]: at prefill widths the gate goes into the

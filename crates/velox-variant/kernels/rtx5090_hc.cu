@@ -32,7 +32,7 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
-#include "velox_common.cuh"
+#include "velox_early.cuh"
 
 namespace {
 
@@ -127,10 +127,11 @@ __device__ __forceinline__ void h5_mma_slice(float (&acc)[4], float (&acc2)[4], 
 // through shared memory.
 template <int NT>
 __global__ void __launch_bounds__(kH5Threads)
-hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
+hc5_down_kernel(const float* r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
                 long long drow0, int drows, const uint8_t* __restrict__ injw, long long irow0, int irows,
-                const float* __restrict__ y, const float* __restrict__ injp, int ld, int col,
-                float* __restrict__ part, float* __restrict__ ss, int t, int streams, int dim, int prow, int dpad) {
+                const float* y, const float* injp, int ld, int col,
+                float* part, float* ss, int t, int streams, int dim, int prow, int dpad) {
+    early_go();
     constexpr int TOK = NT <= 2 ? 16 : 32;  // tokens a partial row holds
     constexpr int WARPS = kH5Threads / VELOX_WARP, TPW = NT * 8 / WARPS;  // tokens per warp
     __shared__ uint4 frag[NT][16][32];
@@ -155,23 +156,9 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
                          : make_uint4(0u, 0u, 0u, 0u);
         }
     }
-    // This warp's tokens: residual, block output, gate logit, gains, all requested at once.
     const int cl = 8 * lane;
-    float4 x[TPW][2], yv[TPW][2];
-    float wl[TPW];
     const float4 g0 = __ldg(reinterpret_cast<const float4*>(norm + c0 + cl));
     const float4 g1 = __ldg(reinterpret_cast<const float4*>(norm + c0 + cl + 4));
-#pragma unroll
-    for (int i = 0; i < TPW; ++i) {
-        const int tok = warp + WARPS * i;
-        const bool ok = tok < t, comb = ok && y != nullptr;
-        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const float4* rp = reinterpret_cast<const float4*>(r + static_cast<size_t>(tok) * k + c0 + cl);
-        const float4* yp = reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + cs + cl);
-        x[i][0] = ok ? __ldg(rp) : z, x[i][1] = ok ? __ldg(rp + 1) : z;
-        yv[i][0] = comb ? __ldg(yp) : z, yv[i][1] = comb ? __ldg(yp + 1) : z;
-        wl[i] = comb ? __ldg(injp + static_cast<size_t>(tok) * ld + col + s) : 0.0f;
-    }
     // Inject rows' weights (inject tile): rows ir < irows, the lane's 8 columns.
     uint4 iw[kH5MaxInj];
     if (is_inj) {
@@ -179,6 +166,21 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
         for (int ir = 0; ir < kH5MaxInj; ++ir)
             iw[ir] = ir < irows ? __ldg(reinterpret_cast<const uint4*>(injw + 2 * ((irow0 + ir) * k + c0 + cl)))
                                 : make_uint4(0u, 0u, 0u, 0u);
+    }
+    early_wait();
+    // This warp's tokens: residual, block output, gate logit, all requested at once.
+    float4 x[TPW][2], yv[TPW][2];
+    float wl[TPW];
+#pragma unroll
+    for (int i = 0; i < TPW; ++i) {
+        const int tok = warp + WARPS * i;
+        const bool ok = tok < t, comb = ok && y != nullptr;
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4* rp = reinterpret_cast<const float4*>(r + static_cast<size_t>(tok) * k + c0 + cl);
+        const float4* yp = reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + cs + cl);
+        x[i][0] = ok ? early_ld(rp) : z, x[i][1] = ok ? early_ld(rp + 1) : z;
+        yv[i][0] = comb ? early_ld(yp) : z, yv[i][1] = comb ? early_ld(yp + 1) : z;
+        wl[i] = comb ? early_ld(injp + static_cast<size_t>(tok) * ld + col + s) : 0.0f;
     }
 #pragma unroll
     for (int i = 0; i < TPW; ++i) {
@@ -255,27 +257,31 @@ hc5_down_kernel(const float* __restrict__ r, const float* __restrict__ norm, con
 
 template <int TOK>
 __global__ void __launch_bounds__(256)
-hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
-                  long long dn, long long drow0, int drows, int irows, const float* __restrict__ y,
-                  const float* __restrict__ injp, int ld, int col, const float* __restrict__ part,
-                  const float* __restrict__ ss, float* __restrict__ xn, float* __restrict__ lo, float* __restrict__ inj,
+hc5_finish_kernel(float* r, const float* __restrict__ norm, const uint8_t* __restrict__ down,
+                  long long dn, long long drow0, int drows, int irows, const float* y,
+                  const float* injp, int ld, int col, const float* part,
+                  const float* ss, float* __restrict__ xn, float* __restrict__ lo, float* __restrict__ inj,
                   int t, int streams, int dim, float eps, int prow, int dpad) {
     __shared__ float inv[TOK * 16];
+    early_go();
     const int k = streams * dim, per = dim / kH5Slice, slices = streams * per;
     const int nthreads = gridDim.x * blockDim.x, gtid = blockIdx.x * blockDim.x + threadIdx.x;
-    // This thread's first residual float4 (usually its only one), requested before anything waits.
+    // This thread's first gains before it waits, then its first residual float4 (usually
+    // its only one).
     const int n4 = t * k / 4;
     float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), y0 = r0, g0 = r0;
     float w0 = 0.0f;
     if (gtid < n4) {
         const int tok = gtid / (k / 4), c = 4 * (gtid % (k / 4)), s = c / dim;
-        r0 = reinterpret_cast<const float4*>(r)[gtid];
         g0 = __ldg(reinterpret_cast<const float4*>(norm + c));
+        early_wait();
+        r0 = early_ld(reinterpret_cast<const float4*>(r) + gtid);
         if (y != nullptr) {
-            y0 = *reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + c - s * dim);
-            w0 = injp[static_cast<size_t>(tok) * ld + col + s];
+            y0 = early_ld(reinterpret_cast<const float4*>(y + static_cast<size_t>(tok) * dim + c - s * dim));
+            w0 = early_ld(injp + static_cast<size_t>(tok) * ld + col + s);
         }
     }
+    early_wait();
     // A warp per row (CTA-major, so the rows spread over the CTAs): lane p holds slice p's
     // partials for all TOK tokens (contiguous).
     const int warps = blockDim.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
@@ -293,13 +299,21 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
         if (rr < drows) rsc = h5_row_scale(down, dn, k, drow0 + rr);
     }
     (void)warps;
+    // The sums of squares of this thread's first token and stream, with the loads above: one trip.
+    float sv[kH5MaxSlices];
+    {
+        const int x = threadIdx.x, tok = x / streams, s = x % streams;
+#pragma unroll
+        for (int p = 0; p < kH5MaxSlices; ++p)
+            sv[p] = x < t * streams && p < per ? __ldcg(ss + (s * per + p) * TOK + tok) : 0.0f;
+    }
     for (int x = threadIdx.x; x < TOK * 16; x += blockDim.x) inv[x] = 0.0f;
     __syncthreads();
     for (int x = threadIdx.x; x < t * streams; x += blockDim.x) {
         const int tok = x / streams, s = x % streams;
-        float sv[kH5MaxSlices];
+        if (x != threadIdx.x)
 #pragma unroll
-        for (int p = 0; p < kH5MaxSlices; ++p) sv[p] = p < per ? __ldcg(ss + (s * per + p) * TOK + tok) : 0.0f;
+            for (int p = 0; p < kH5MaxSlices; ++p) sv[p] = p < per ? __ldcg(ss + (s * per + p) * TOK + tok) : 0.0f;
         float v = 0.0f;
 #pragma unroll
         for (int p = 0; p < kH5MaxSlices; ++p) v += sv[p];
@@ -360,8 +374,9 @@ hc5_finish_kernel(float* __restrict__ r, const float* __restrict__ norm, const u
 // takes tokens kH5MixTok * y ..: more do not fit a block's static shared memory.
 template <int NT>
 __global__ void __launch_bounds__(512)
-hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, const uint8_t* __restrict__ up,
+hc5_mix_up_kernel(const float* xn, const float* lo, const uint8_t* __restrict__ up,
                   long long un, long long urow0, int rank, float* __restrict__ h, int t, int streams, int dim) {
+    early_go();
     __shared__ uint4 frag[NT][16][32];
     __shared__ float term[8][kH5MixTok * 16];
     const int d0 = blockIdx.x * 16, k = streams * dim;
@@ -382,6 +397,7 @@ hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, co
                     : make_uint4(0u, 0u, 0u, 0u);
     }
     const float rs0 = h5_row_scale(up, un, rank, row0), rs1 = h5_row_scale(up, un, rank, row0 + 8);
+    early_wait();
     // The xn values this lane's gates multiply, requested now.
     float xv[NT][4];
 #pragma unroll
@@ -389,7 +405,7 @@ hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, co
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int tok = nt * 8 + 2 * q + (e & 1), c = g + 8 * (e >> 1);
-            xv[nt][e] = tok < t && half == 0 ? __ldg(xn + static_cast<size_t>(tok) * k + static_cast<size_t>(s) * dim + d0 + c) : 0.0f;
+            xv[nt][e] = tok < t && half == 0 ? early_ld(xn + static_cast<size_t>(tok) * k + static_cast<size_t>(s) * dim + d0 + c) : 0.0f;
         }
     // lo per warp and token (lane l holds values 8 l .. 8 l + 7): the token's scale by a warp
     // max, then its fragments; one CTA barrier before the MMA.
@@ -403,8 +419,8 @@ hc5_mix_up_kernel(const float* __restrict__ xn, const float* __restrict__ lo, co
             const int tok = warp + nwarps * i;
             const bool ok = tok < t && lane_ok;
             const float4* lp = reinterpret_cast<const float4*>(lo + static_cast<size_t>(tok) * rank + 8 * lane);
-            a[i][0] = ok ? __ldg(lp) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            a[i][1] = ok ? __ldg(lp + 1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            a[i][0] = ok ? early_ld(lp) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            a[i][1] = ok ? early_ld(lp + 1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 #pragma unroll
         for (int i = 0; i < MAXT; ++i) {
@@ -484,18 +500,13 @@ extern "C" int velox_5090_hc_lo(float* r, const float* norm, const uint8_t* down
     float* ss = static_cast<float*>(sc.ss.get(static_cast<size_t>(slices) * kH5Tok * sizeof(float)));
     if (part == nullptr || ss == nullptr) return static_cast<int>(cudaErrorMemoryAllocation);
     const dim3 grid(slices, dtiles + (irows > 0 ? 1 : 0));
-    if (t <= 8)
-        hc5_down_kernel<1><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
-                                                 part, ss, t, streams, dim, prow, dpad);
-    else if (t <= 16)
-        hc5_down_kernel<2><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
-                                                 part, ss, t, streams, dim, prow, dpad);
-    else
-        hc5_down_kernel<4><<<grid, kH5Threads>>>(r, norm, down, drow0, drows, injw, irow0, irows, y, injp, ld, col,
-                                                 part, ss, t, streams, dim, prow, dpad);
-    (t <= 16 ? hc5_finish_kernel<16> : hc5_finish_kernel<32>)<<<t <= 16 ? kH5FinishCtas : 2 * kH5FinishCtas, 256>>>(r, norm, down, dn, drow0, drows, irows, y, injp, ld, col, part, ss, xn, lo, inj,
-                                   t, streams, dim, eps, prow, dpad);
-    return velox_launch_status();
+    const auto down_kernel = t <= 8 ? hc5_down_kernel<1> : t <= 16 ? hc5_down_kernel<2> : hc5_down_kernel<4>;
+    if (const int e = launch_early(t, down_kernel, grid, kH5Threads, 1, r, norm, down, drow0, drows, injw, irow0, irows, y,
+                                   injp, ld, col, part, ss, t, streams, dim, prow, dpad))
+        return e;
+    return launch_early(t, t <= 16 ? hc5_finish_kernel<16> : hc5_finish_kernel<32>,
+                        dim3(t <= 16 ? kH5FinishCtas : 2 * kH5FinishCtas), 256, 1, r, norm, down, dn, drow0, drows, irows, y,
+                        injp, ld, col, part, ss, xn, lo, inj, t, streams, dim, eps, prow, dpad);
 }
 
 // hc_mix_up: up FP8-row rows urow0 .. urow0 + streams * dim of [un, rank]. t <= 32, rank % 64 == 0
@@ -505,9 +516,8 @@ extern "C" int velox_5090_hc_mix_up(const float* xn, const float* lo, const uint
     if (t < 1 || t > kH5Tok || streams < 4 || streams > 8 || dim % 16 != 0 || rank % 64 != 0 || rank > 256)
         return VELOX_ERR_UNSUPPORTED;
     const dim3 grid(dim / 16, (t + kH5MixTok - 1) / kH5MixTok);
-    (t <= 8 ? hc5_mix_up_kernel<1> : hc5_mix_up_kernel<2>)<<<grid, 2 * streams * VELOX_WARP>>>(
-        xn, lo, up, un, urow0, rank, h, t, streams, dim);
-    return velox_launch_status();
+    return launch_early(t, t <= 8 ? hc5_mix_up_kernel<1> : hc5_mix_up_kernel<2>, grid, 2 * streams * VELOX_WARP, 1, xn, lo, up,
+                        un, urow0, rank, h, t, streams, dim);
 }
 
 // ---------------------------------------------------------------------------------------------

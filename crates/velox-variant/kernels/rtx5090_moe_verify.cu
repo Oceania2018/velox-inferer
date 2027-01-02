@@ -332,8 +332,8 @@ __device__ __forceinline__ void mv_topk_row(const float* __restrict__ row, int e
 // scales [rows, H / 16], one thread per 16-group. map non-null: count[2] = the routed experts without a slot.
 template <bool A4, bool ROUTE, int TH>
 __global__ void __launch_bounds__(TH)
-    mv_route_kernel(const float* __restrict__ ids, int pairs, int k, int experts, MvGroup* __restrict__ groups,
-                    int* __restrict__ count, const float* __restrict__ x, int rows, int H, float divisor,
+    mv_route_kernel(const float* ids, int pairs, int k, int experts, MvGroup* __restrict__ groups,
+                    int* __restrict__ count, const float* x, int rows, int H, float divisor,
                     uint8_t* __restrict__ xc, uint8_t* __restrict__ xs, MvRouteIn rt, const float* __restrict__ map) {
     pdl_trigger();
     pdl_wait();
@@ -821,11 +821,10 @@ __device__ __forceinline__ void mt_cp8(void* dst, const void* src) {
 // 16-byte columns of a 128-byte shared row, swizzled so eight rows hit different banks.
 __device__ __forceinline__ int mt_swz(int row, int col) { return col ^ ((row & 7) << 4); }
 
-// K stage kt of a tile: rows of `a` (row0 .. + 128), or with GATE 64 rows of `a` then 64 of `b`;
-// activation rows src[0 .. n).
+// K stage kt of a tile, its weights: rows of `a` (row0 .. + 128), or with GATE 64 rows of `a` then 64 of `b`.
 template <int TN, bool GATE>
-__device__ __forceinline__ void mt_stage(MtTile<TN>& tile, int st, int kt, int row0, const MvMat& a, const MvMat& b, int K,
-                                         const uint8_t* xc, const uint8_t* xs, const int* src, int n, uint64_t policy) {
+__device__ __forceinline__ void mt_stage_weights(MtTile<TN>& tile, int st, int kt, int row0, const MvMat& a, const MvMat& b,
+                                                 int K, uint64_t policy) {
     const int tid = threadIdx.x;
 #pragma unroll
     for (int u = 0; u < 128 * 8 / kMtThreads; ++u) {
@@ -846,6 +845,13 @@ __device__ __forceinline__ void mt_stage(MtTile<TN>& tile, int st, int kt, int r
         const int sub = tid % 32, g = tid / 32;
         mt_cp16(&tile.ws[st][g * 128 + sub * 4], a.scales + mv_sb(row0 + sub, kt * 16 + g * 4, K));
     }
+}
+
+// Its activations, rows src[0 .. n), ending the stage's group of copies.
+template <int TN>
+__device__ __forceinline__ void mt_stage_rows(MtTile<TN>& tile, int st, int kt, int K, const uint8_t* xc,
+                                              const uint8_t* xs, const int* src, int n) {
+    const int tid = threadIdx.x;
     for (int task = tid; task < n * 8; task += kMtThreads) {
         const int col = task / 8, seg = task % 8;
         mt_cp16(&tile.x[st][col][mt_swz(col, seg * 16)],
@@ -858,6 +864,14 @@ __device__ __forceinline__ void mt_stage(MtTile<TN>& tile, int st, int kt, int r
     asm volatile("cp.async.commit_group;\n" ::);
 }
 
+template <int TN, bool GATE>
+__device__ __forceinline__ void mt_stage(MtTile<TN>& tile, int st, int kt, int row0, const MvMat& a, const MvMat& b, int K,
+                                         const uint8_t* xc, const uint8_t* xs, const int* src, int n, uint64_t policy) {
+    mt_stage_weights<TN, GATE>(tile, st, kt, row0, a, b, K, policy);
+    mt_stage_rows(tile, st, kt, K, xc, xs, src, n);
+}
+
+// Waits for the kernel before this one between the first two stages' weights and their activations.
 // acc[m][n]: rows warp * 16 (+ 64 for m = 1) with GATE, warp * 32 + m * 16 otherwise; columns 8 n ...
 template <int TN, bool GATE>
 __device__ __forceinline__ void mt_contract(MtTile<TN>& tile, int row0, const MvMat& a, const MvMat& b, int K,
@@ -865,8 +879,13 @@ __device__ __forceinline__ void mt_contract(MtTile<TN>& tile, int row0, const Mv
                                             float (&acc)[2][TN / 8][4]) {
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP, steps = K / kMtK;
     const uint64_t policy = mt_stream_policy();
-    mt_stage<TN, GATE>(tile, 0, 0, row0, a, b, K, xc, xs, src, n, policy);
-    if (steps > 1) mt_stage<TN, GATE>(tile, 1, 1, row0, a, b, K, xc, xs, src, n, policy);
+    mt_stage_weights<TN, GATE>(tile, 0, 0, row0, a, b, K, policy);
+    if (steps > 1) mt_stage_weights<TN, GATE>(tile, 1, 1, row0, a, b, K, policy);
+    asm volatile("cp.async.commit_group;\n" ::);
+    pdl_wait();
+    pdl_trigger();
+    mt_stage_rows(tile, 0, 0, K, xc, xs, src, n);
+    if (steps > 1) mt_stage_rows(tile, 1, 1, K, xc, xs, src, n);
     else asm volatile("cp.async.commit_group;\n" ::);
 #pragma unroll 1
     for (int kt = 0; kt < steps; ++kt) {
@@ -966,8 +985,8 @@ __global__ void __launch_bounds__(kMtThreads, 2)
                    const uint8_t* hs, float* part) {
     __shared__ __align__(16) MtTile<TN> tile;
     __shared__ int src[TN];
-    pdl_wait();
-    pdl_trigger();
+    // The kernel before this one (mt_gate_kernel) let it start after its own wait: the groups, the routing
+    // weights and the staged experts are complete, only hc and hs are not. mt_contract waits for those.
     const int W = d.width, H = d.hidden, tpe = H / 128, tiles = *count * tpe;
     const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     for (int t = blockIdx.x; t < tiles; t += gridDim.x) {
@@ -997,6 +1016,7 @@ __global__ void __launch_bounds__(kMtThreads, 2)
             }
         __syncthreads();
     }
+    pdl_wait();  // blocks without a tile too
 }
 
 // y[t][r] = sum over j of part[t k + j][r] in route order (mv_down_kernel's sums), plus the gated
@@ -1005,6 +1025,7 @@ template <bool SH>
 __global__ void __launch_bounds__(kMvSharedWarps* VELOX_WARP)
     mv_sum_kernel(const float* __restrict__ ids, int experts, int rows, int k, int H, const float* __restrict__ part,
                   float* __restrict__ y, MvShared sh) {
+    pdl_trigger();
     constexpr int R = kMvDownRows;
     __shared__ float psh[SH ? 8 : 1][kMvMaxRows][8];
     __shared__ float rscale[R];
@@ -1104,17 +1125,21 @@ int mv_run(const MvDesc& d, const float* x, const float* ids, const float* wts, 
     const int qblocks = A4 ? (rows * (H / 16) + route_threads - 1) / route_threads : 0;
     const int max_tiles = (pairs < E ? pairs : E) * (W / 16);
     const size_t route_smem = 2 * sizeof(int) * E;
-    // The route kernel launches without PDL (conservative: the op's predecessor in a captured graph
-    // may be a copy node); the edges inside the op are kernel to kernel.
+    // Passes of up to 8 rows start the route and the down tiles early too (velox_early.cuh): behind a
+    // copy, or kernels that do not let them, those launches wait as plain ones do.
+    static const bool no_early = [] {
+        const char* v = getenv("VELOX_EARLY_START");
+        return v && v[0] == '0';
+    }();
+    const bool early = rows <= 8 && !no_early;
     const MvRouteIn no_route{};
     const int phase = rt ? rt->phase : 0;
     const bool wide = rows > 16;
     // A4 on grouped tiles (mt_*), whose 16-byte copies need the matrices aligned.
     const bool tiles = A4 && ((d.off[0] | d.off[1] | d.off[2]) % 16) == 0;
-    // After a call of phase 1 the predecessors are two branches' kernels: no PDL into the first launch.
-    const bool down_pdl = phase != 2;
+    const bool down_pdl = phase != 2 || (early && tiles);
     if (phase != 2) {
-    if (cudaError_t e = mv_launch_n(kr, 1 + qblocks, route_threads, route_smem, false, ids, pairs, k, E, groups, count, x,
+    if (cudaError_t e = mv_launch_n(kr, 1 + qblocks, route_threads, route_smem, early, ids, pairs, k, E, groups, count, x,
                                     rows, H, gu, xc, xs, rt ? *rt : no_route,
                                     d.stage != nullptr ? d.map : static_cast<const float*>(nullptr)))
         return static_cast<int>(e);
