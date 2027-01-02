@@ -42,7 +42,7 @@ features:
 
 ## Speed at a glance
 
-Qwen4-35B-A3B on one RTX 5090 32 GB:
+Qwen4-35B-A3B on one RTX 5090 32 GB, with only the chat model and its draft model loaded:
 
 | Test | Result |
 |---|---:|
