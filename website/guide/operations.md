@@ -103,9 +103,6 @@ services:
     restart: unless-stopped
     init: true
     ports: ["127.0.0.1:8010:8010"]
-    environment:
-      VELOX_WARM_LONG: "1"
-      VELOX_GRAPH_REUSE: "1"
     volumes:
       - ./models:/models:ro
       - velox-state:/state
