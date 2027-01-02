@@ -4186,6 +4186,10 @@ impl Backend for CudaBackend {
         stage::lend(lend)
     }
 
+    fn moe_map_written(&self, map: &CudaBuffer, slots: &[i32]) {
+        stage::map_written(map, slots);
+    }
+
     fn moe_uses_lent_slots(&self) -> bool {
         SHARED_KERNELS.get() || self.kernels.moe_stages()
     }
