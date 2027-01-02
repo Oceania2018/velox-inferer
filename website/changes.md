@@ -11,7 +11,7 @@ version 0.3.6, built from commit `69fd5f1`.
 
 | Version | Date | On GitHub |
 |---|---|---|
-| [0.3.8](#_0-3-8) | In progress | No tag |
+| [0.3.8](#_0-3-8) | 2027-01-01 | [Release](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.8) |
 | [0.3.7](#_0-3-7) | 2027-01-01 | No tag |
 | [0.3.6](#_0-3-6) | 2026-12-31 | [Release](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.6) |
 | [0.3.5](#_0-3-5) | 2026-12-30 | No tag |
@@ -32,13 +32,11 @@ Speeds are from an RTX 5090 32 GB unless another card is named.
 
 ## 0.3.8
 
-Not released yet.
-
 **Changed**
 - `--prefill-chunk` is now 4096 by default for mixture-of-experts models on every card. Before,
   cards under 32 GB used 2048. If you pass the option yourself, nothing changes.
-- System One reads long texts faster. One question on a 4K-token text takes 534 instead of 888 ms on an RTX 4090, and
-  341 instead of 442 ms on an RTX 5090. Texts of 1K tokens and less take about as long as before.
+- System One reads long texts faster. One question on a 4K-token text takes 441 instead of 888 ms on an RTX 4090, and
+  264 instead of 442 ms on an RTX 5090. Texts of 1K tokens and less take about as long as before.
 
 **Fixed**
 - On Windows (WSL), the first requests of each kind after a start no longer pause for up to a few seconds.
@@ -52,12 +50,13 @@ Not released yet.
 - System One probabilities change once, so check any thresholds you use. In our test of 1,037 yes/no answers, 5% turned;
   the share of right ones stayed the same within the margin of error.
 - Update all your servers together: with this change they agree with each other, but not with servers without it.
-  Builds made from a branch before the change also call themselves 0.3.8. Compare the commit in `/version`, and build
-  again if it is older.
+  Builds made from a branch before the release also call themselves 0.3.8. Compare the commit in `/version` with the
+  tag, and build again if it is older.
 - Keep `--prefill-chunk` at 4096 or more. With less, System One answers to longer texts can differ from your other servers;
   the server says so when it starts.
 
-[All changes since 0.3.7](https://github.com/Oceania2018/velox-inferer/compare/a1d4994...main)
+[Release notes on GitHub](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.8) ·
+[All changes from 0.3.7 to 0.3.8](https://github.com/Oceania2018/velox-inferer/compare/a1d4994...v0.3.8)
 
 ## 0.3.7
 
