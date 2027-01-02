@@ -1515,6 +1515,9 @@ impl<B: Backend> Backend for Profiled<B> {
     fn moe_uses_lent_slots(&self) -> bool {
         self.inner.moe_uses_lent_slots()
     }
+    fn moe_map_written(&self, map: &B::Buffer, slots: &[i32]) {
+        self.inner.moe_map_written(map, slots);
+    }
     fn moe_lend_slots(&self, lend: bool) -> Result<()> {
         self.inner.moe_lend_slots(lend)
     }

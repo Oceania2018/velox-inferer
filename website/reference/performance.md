@@ -57,52 +57,47 @@ Agent steps are different: on 28 December 2026, with an earlier version, DSpine2
 
 ## By card
 
-Qwen4-35B-A3B, version 0.3.6, 31 December 2026. One request at a time, on servers that also had
+Qwen4-35B-A3B, version 0.3.8, 1 January 2027. One request at a time, on servers that also had
 side models loaded, so these are not the best a card can do. Compare them with each other, not with
 the tables above.
 
-| Card | First token, 6K-token prompt | Writing speed |
-|---|---:|---:|
-| RTX 5090 32 GB | 0.17 s | 510 tok/s |
-| RTX 5090 Laptop 24 GB | 0.68 s | 190 tok/s |
-| RTX 4090 24 GB | 0.89 s | 169 tok/s |
-| RTX 5060 Ti 16 GB | 0.92 s | 107 tok/s |
+| Card | Machines | First token, 6K-token prompt | Writing speed |
+|---|---:|---:|---:|
+| RTX 5090 32 GB | 3 | 0.17 s | 499 tok/s |
+| RTX 5090 Laptop 24 GB | 1 | 0.65 s | 208 tok/s |
+| RTX 4090 24 GB | 2 | 0.84 s | 179 tok/s |
+| RTX 5060 Ti 16 GB | 1 | 1.04 s | 126 tok/s |
 
-Writing speed is the average over eight general prompts with up to 384 tokens of output each. The
-24 GB and 16 GB cards keep part of the model in system RAM. The RTX 4090 numbers are the average of
-two machines that also run other GPU services, so it had less memory for the model than it could.
-The RTX PRO 6000 has not been measured with this version.
+Writing speed is the average over eight general prompts with up to 384 tokens of output each, on a server that is
+warm and has seen the prompts before. Expect less at other times:
+
+- Prompts it had not seen were 4 to 14% slower.
+- In the first minutes after a start, the RTX 5090 32 GB wrote 380 to 410 tok/s.
+- Under steady load the laptop fell to about 125 tok/s for a few minutes, and one RTX 5090 32 GB to about 350.
+
+The 24 GB and 16 GB cards keep part of the model in system RAM. The two RTX 4090 machines also run other GPU
+services, so the model had less memory than it could. The RTX PRO 6000 has not been measured with this version.
 
 ## System One
 
-Time to answer one true/false question judged by the chat model, for text that is not cached. Median of 11
-requests, without network time.
+Time to answer one true/false question judged by the chat model, for text that is not cached. Version 0.3.8,
+1 January 2027, on the same servers as [By card](#by-card) ([what changed](../changes#_0-3-8)):
 
-**Version 0.3.8**, 1 January 2027, with long texts read in larger steps ([what changed](../changes#_0-3-8)):
+| Text length | RTX 5090 32 GB | RTX 5090 Laptop 24 GB | RTX 4090 24 GB | RTX 5060 Ti 16 GB |
+|---:|---:|---:|---:|---:|
+| 500 tokens | 63 ms | 134 ms | 235 ms | 254 ms |
+| 1K tokens | 88 ms | 202 ms | 240 ms | 382 ms |
+| 2K tokens | 153 ms | 363 ms | 320 ms | 672 ms |
+| 4K tokens | 276 ms | 686 ms | 485 ms | 1,178 ms |
+| 4K tokens, six questions | 324 ms | 792 ms | 746 ms | 1,471 ms |
 
-| Text length | RTX 5090 32 GB | RTX 4090 24 GB |
-|---:|---:|---:|
-| 500 tokens | 68 ms | 214 ms |
-| 1K tokens | 94 ms | 238 ms |
-| 2K tokens | 151 ms | 291 ms |
-| 4K tokens | 264 ms | 441 ms |
+Each number is the average of two runs on every machine, and a run is the median of 11 requests. They were timed over
+the network, less the time of an empty request. Timed on the machine itself, a 4K-token text took 264 ms on an
+RTX 5090 32 GB and 441 ms on an RTX 4090.
 
-The RTX 5090 ran the chat model alone, with all of it on the GPU; its numbers are the average of two runs. The
-RTX 4090 ran its usual settings, with side models and with part of the chat model in system RAM. Six questions
-on the same 4K-token text took 320 ms on the RTX 5090 and 730 ms on the RTX 4090.
-
-**Version 0.3.6**, 31 December 2026, for cards not measured since. Same servers as [By card](#by-card):
-
-| Text length | RTX 5090 Laptop 24 GB | RTX 5060 Ti 16 GB |
-|---:|---:|---:|
-| 500 tokens | 203 ms | 350 ms |
-| 1K tokens | 295 ms | 498 ms |
-| 2K tokens | 525 ms | 1,049 ms |
-| 4K tokens | 1,161 ms | 2,297 ms |
-
-**Same answers on every card tested.** With 0.3.8, 128 answers came out identical on an RTX 5090 and an
-RTX 4090, with no difference in any probability. With 0.3.6, a set of 98 did on all four of these cards. System One
-uses kernels that all builds share to get this, which is slower than chat on the same prompt.
+**Same answers on every card tested.** With 0.3.8, 128 answers came out identical on all seven machines, with no
+difference in any probability. System One uses kernels that all builds share to get this, which is slower than chat on
+the same prompt.
 
 The same answer is not always the right one: how a question is worded matters. See
 [System One](../api/systemone).
