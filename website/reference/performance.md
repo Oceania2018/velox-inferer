@@ -57,6 +57,27 @@ power limit of 175 W. Time to first token for a prompt that is not cached (media
 - The server was warm. Two of the first requests after a start took 3.5 and 7 seconds.
 - A laptop's performance mode sets the power limit. At 150 W, prompts ran about 5 to 8% slower.
 
+### RTX 4090 24 GB
+
+Time to first token for a prompt that is not cached (median of 20), timed at the client on 2 January 2027:
+
+| Prompt | Time | Prompt speed |
+|---:|---:|---:|
+| 6K tokens | 1.20 s | 5,000 tok/s |
+| 24K tokens | 3.49 s | 6,500 tok/s |
+
+Writing speed was about 160 tok/s: four short prompts, up to 256 tokens of output each, on a warm server that had seen
+them before.
+
+- Version 0.4.0 with [#574](https://github.com/Oceania2018/velox-inferer/pull/574), which copies experts from system RAM
+  ahead of their use on this card. Without it, prompts ran at about 4,100 tok/s (6K tokens) and 4,900 to 5,000 tok/s
+  (24K); writing was as fast.
+- One request at a time, in chunks of 4,096 tokens, the default. 4,500 expert slots: 44% of the experts were on the GPU,
+  the rest in system RAM. 2 GiB n-gram cache.
+- Speech, OCR, embedding and reranking models were loaded too, and another GPU service ran on the card.
+- PCIe 4.0 x16, Linux, power limit 450 W. Copying experts over PCIe sets the limit here, not the GPU cores.
+- The older test under [By card](#by-card) gave 0.84 s for 6K tokens. The two tests differ, so do not compare them.
+
 ### RTX 5060 Ti 16 GB
 
 The smallest card velox is tuned for: 36 GPU cores (SMs) against 170 on the RTX 5090 32 GB. Time to first token for a
@@ -110,8 +131,9 @@ the tables above.
 | RTX 4090 24 GB | 2 | 0.84 s | 179 tok/s |
 | RTX 5060 Ti 16 GB | 1 | 1.04 s | 126 tok/s |
 
-Two of these cards were measured again with later builds and other settings: see
-[RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb) and [RTX 5060 Ti 16 GB](#rtx-5060-ti-16-gb).
+Three of these cards were measured again with later builds and other settings: see
+[RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb), [RTX 4090 24 GB](#rtx-4090-24-gb) and
+[RTX 5060 Ti 16 GB](#rtx-5060-ti-16-gb).
 
 Writing speed is the average over eight general prompts with up to 384 tokens of output each, on a server that is
 warm and has seen the prompts before. Expect less at other times:
