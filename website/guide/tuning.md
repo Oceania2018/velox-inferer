@@ -69,7 +69,7 @@ the RAM unless you raise `memory` in
 
 Qwen4's n-gram table is read from disk as needed, behind a cache in RAM. If you have RAM to spare,
 this is the easiest speed-up: `--ple-cache-mib 0` keeps the whole table in RAM. On an RTX 5090 with
-4 requests at once, it raised throughput from 824 to 1,005 tokens per second. `auto` uses the RAM
+4 requests at once, it raised throughput from 821 to 1,000 tokens per second. `auto` uses the RAM
 that is left over.
 
 `--ple-profile <file>` fills the cache at start with the pages used most.
