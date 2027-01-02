@@ -1713,6 +1713,7 @@ extern "C" {
         k: i32,
         experts: i32,
         mode: i32,
+        stage: i32,
         y: *mut f32,
         scratch: *mut f32,
     ) -> i32;
@@ -1751,6 +1752,23 @@ fn moe_nvfp4(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
         && bank.record_bytes % 16 == 0
         && bank.slot_bytes % 16 == 0
         && bank.experts <= 6144
+}
+
+/// Whether prefill may read `bank`'s experts in system RAM from staged copies: Qwen4's banks (the same ones the
+/// Blackwell branches stage). The copies are kept per map, so a bank's records must never change.
+/// `bank` passed [`moe_nvfp4`].
+fn moe_nvfp4_staged(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+    let a4 = |p: ActPolicy| matches!(p, ActPolicy::AllowA4 { .. });
+    moe_nvfp4_prefill_only(bank, rows)
+        && a4(bank.act)
+        && a4(bank.down_act)
+        && [&bank.gate, &bank.up, &bank.down].iter().all(|m| m.offset % 16 == 0)
+}
+
+/// Whether the grouped prefill kernel serves `bank` whatever the chunk holds (Qwen4-35B-A3B's geometry), so that no
+/// scratch is kept for the portable kernel. `bank` passed [`moe_nvfp4`].
+fn moe_nvfp4_prefill_only(bank: &ExpertBank<'_, CudaBuffer>, rows: usize) -> bool {
+    moe_nvfp4_mode(rows) == 2 && bank.width() == 512 && bank.hidden() == 2048
 }
 
 /// (gate/up type, down type) of rtx4090_ggml.cu's MoE kernels for `bank` at `rows` rows: GGML
@@ -1826,9 +1844,18 @@ impl CudaKernels for Rtx4090Kernels {
         or_fallback(r, || portable::matmul(x, w, y, m, n, k))
     }
 
+    /// Prefill reads experts in system RAM from copies staged on the device (velox_moe_stage.cuh).
+    fn moe_stages(&self) -> bool {
+        true
+    }
+
     fn moe_scratch_len(&self, bank: &ExpertBank<'_, CudaBuffer>, rows: usize, k: usize) -> usize {
         let portable = portable::moe_scratch_len(bank, rows, k);
         if moe_nvfp4(bank, rows) {
+            if moe_nvfp4_staged(bank, rows) {
+                // Once per process, while workspaces are sized, so that the budget counts buffers of its own.
+                velox_cuda::reserve_moe_stage(bank);
+            }
             // SAFETY: a pure size computation.
             let bytes = unsafe {
                 velox_4090_moe_nvfp4_scratch(
@@ -1840,7 +1867,10 @@ impl CudaKernels for Rtx4090Kernels {
                     moe_nvfp4_mode(rows),
                 )
             };
-            return portable.max((bytes as usize).div_ceil(4));
+            let native = (bytes as usize).div_ceil(4);
+            // Native only at prefill widths the kernel serves: moe_experts then refuses rather than run the portable
+            // kernel (pairs x (width + hidden) f32, 335 MiB at 4096 rows).
+            return if moe_nvfp4_prefill_only(bank, rows) { native } else { portable.max(native) };
         }
         if moe_types(bank, rows).is_none() {
             return portable;
@@ -1916,12 +1946,16 @@ impl CudaKernels for Rtx4090Kernels {
                         to_i32("k", k)?,
                         to_i32("experts", bank.experts)?,
                         moe_nvfp4_mode(rows),
+                        i32::from(moe_nvfp4_staged(bank, rows)),
                         y.as_mut_ptr(),
                         scratch.as_mut_ptr(),
                     )
                 },
                 "rtx4090 moe_experts (nvfp4)",
             );
+            if moe_nvfp4_prefill_only(bank, rows) {
+                return r; // the scratch is sized for the native kernel (moe_scratch_len)
+            }
             return or_fallback(r, || {
                 portable::moe_experts(x, ids, weights, bank, y, scratch, rows, k)
             });
