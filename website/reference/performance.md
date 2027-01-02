@@ -52,7 +52,7 @@ power limit of 175 W. Time to first token for a prompt that is not cached (media
 - 71% of the experts were on the GPU, the rest in system RAM. An embedding model and an OCR model were loaded too. The
   n-gram table was all in RAM (`--ple-cache-mib 0`).
 - The server was warm. Two of the first requests after a start took 3.5 and 7 seconds.
-- A laptop's performance mode sets the power limit. At 150 W, prompts ran about 6 to 9% slower.
+- A laptop's performance mode sets the power limit. At 150 W, prompts ran about 5 to 8% slower.
 
 ### Draft models compared
 
