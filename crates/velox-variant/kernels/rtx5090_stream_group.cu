@@ -12,6 +12,7 @@
 // mma.m16n8k16 accumulates in f32, row scales apply in the epilogue. Only the K split (and so the
 // order of the f32 partial sums) can differ from a standalone launch, which already differs between
 // eager and captured launches (cluster splits only inside captures). Deterministic: fixed order.
+// Recorded launches start early, as rtx5090_stream.cu's do.
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -19,7 +20,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#include "velox_common.cuh"
+#include "velox_early.cuh"
 
 namespace {
 
@@ -27,6 +28,10 @@ constexpr int kWarps = 8;
 constexpr int kUnroll = 4;
 constexpr int kClusterWarps = 2048;
 constexpr int kMaxSegs = 8;
+// Up to this many rows the kernels after this one may start with it; past it only once its sums are
+// formed: they compute longer there, and blocks waiting beside them slow them down (a GDN layer at 8
+// rows: 45.0 -> 41.9 us, at 2 rows 34.3 against 36.3, RTX 5090).
+constexpr int kGoFirstRows = 4;
 constexpr int kStepK = 64;  // FP8: a quad's 64 bytes of a row per step
 
 // One projection: rows row_begin.. of an FP8 parent [parent_rows, k], into y[t * ld + r].
@@ -98,6 +103,7 @@ __device__ __forceinline__ float row_scale(const GroupArgs& p, const GroupSeg& s
 // further: rtx5090_stream.cu's stream_kernel<kFp8, NT, KS, CS> over the segments' tiles.
 template <int NT, int KS, int CS>
 __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const __grid_constant__ GroupArgs p) {
+    if (p.m <= kGoFirstRows) early_go();
     constexpr int kLaneK = kStepK / 4;
     constexpr int kMmas = kLaneK / 4;
     constexpr int kTiles = kWarps / KS;
@@ -125,6 +131,22 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
     const float* xb = p.x + static_cast<size_t>(g + 8) * k + c * kLaneK;
     const bool ta = g < p.m, tb = NT > 8 && g + 8 < p.m;
 
+    // The row scale of the one output this thread forms after the sums, where it forms one (KS > 1 and
+    // at most 256 outputs a block), before the wait.
+    constexpr bool kScaleFirst = KS > 1 && CS == 1 && kTiles * 16 * NT <= kWarps * VELOX_WARP;
+    float own_scale = 0.0f;
+    if constexpr (kScaleFirst) {
+        const int e = threadIdx.x, t = group * kTiles + e / (16 * NT);
+        if (e < kTiles * 16 * NT && t < p.tiles) {
+            const GroupSeg& s = p.seg[seg_of(p, t)];
+            const int row = (t - s.tile_begin) * 16 + (e / NT) % 16;
+            if (row < s.rows)
+                own_scale = __uint_as_float(static_cast<uint32_t>(__ldg(
+                                reinterpret_cast<const unsigned short*>(s.w + align256(s.parent_rows * p.k)) +
+                                s.row_begin + row)) << 16);
+        }
+    }
+
     float acc[NT / 8][4];
 #pragma unroll
     for (int t = 0; t < NT / 8; ++t)
@@ -140,6 +162,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
                 vb[u] = ld_stream(wb + static_cast<long long>(s0 + u) * 64);
             }
         }
+        if (s0 == s_begin) early_wait();
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             if (s0 + u >= s_end) break;
@@ -150,12 +173,12 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
                 const uint32_t a0 = fp8x2_bf16(ta4), a2 = fp8x2_bf16(ta4 >> 16);
                 const uint32_t a1 = fp8x2_bf16(tb4), a3 = fp8x2_bf16(tb4 >> 16);
                 {
-                    const float4 v = ta ? __ldg(reinterpret_cast<const float4*>(xa + kb + 4 * j))
+                    const float4 v = ta ? early_ld(reinterpret_cast<const float4*>(xa + kb + 4 * j))
                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     mma_bf16(acc[0], a0, a1, a2, a3, pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
                 }
                 if (NT > 8) {
-                    const float4 v = tb ? __ldg(reinterpret_cast<const float4*>(xb + kb + 4 * j))
+                    const float4 v = tb ? early_ld(reinterpret_cast<const float4*>(xb + kb + 4 * j))
                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     mma_bf16(acc[NT / 8 - 1], a0, a1, a2, a3, pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
                 }
@@ -163,13 +186,16 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
         }
     }
 
+    early_wait();  // warps without a step too
+
     // Row `r` (of 16) of block tile `bt`, token `tok`: its sum times the row scale into its segment.
     auto emit = [&](int bt, int r, int tok, float v) {
         const int t = group * kTiles + bt;
         if (t >= p.tiles || tok >= p.m) return;
         const GroupSeg& s = p.seg[seg_of(p, t)];
         const int row = (t - s.tile_begin) * 16 + r;
-        if (row < s.rows) s.y[static_cast<size_t>(tok) * s.ld + row] = v * row_scale(p, s, s.row_begin + row);
+        if (row < s.rows) 
+            s.y[static_cast<size_t>(tok) * s.ld + row] = v * (kScaleFirst ? own_scale : row_scale(p, s, s.row_begin + row));
     };
     // C fragment: acc[t][0..1] = rows g, tokens 8t + 2c, +1; acc[t][2..3] = row g + 8.
     if (KS == 1 && CS == 1) {
@@ -190,6 +216,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
                 part[warp][r][tok] = acc[t][i];
         }
     __syncthreads();
+    early_go();
     if (KS > 1) {
         for (int e = threadIdx.x; e < kTiles * 16 * NT; e += kWarps * VELOX_WARP) {
             const int bt = e / (16 * NT), r = (e / NT) % 16, tok = e % NT;
@@ -220,23 +247,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_group_kernel(const
 
 template <int NT, int KS, int CS>
 int launch_cs(const GroupArgs& p, int groups) {
-    const int threads = kWarps * VELOX_WARP;
-    if (CS == 1) {
-        stream_group_kernel<NT, KS, 1><<<groups, threads, 0, cudaStreamPerThread>>>(p);
-        return static_cast<int>(cudaGetLastError());
-    }
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(groups * CS);
-    cfg.blockDim = dim3(threads);
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = CS;
-    attr[0].val.clusterDim.y = 1;
-    attr[0].val.clusterDim.z = 1;
-    cfg.stream = cudaStreamPerThread;
-    cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    return static_cast<int>(cudaLaunchKernelEx(&cfg, stream_group_kernel<NT, KS, CS>, p));
+    return launch_early(p.m, stream_group_kernel<NT, KS, CS>, dim3(groups * CS), kWarps * VELOX_WARP, CS, p);
 }
 
 template <int NT, int KS>

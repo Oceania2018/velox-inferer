@@ -23,6 +23,9 @@
 // with the K split the plain launch over all 2 x width rows would choose, so both dot products are
 // summed exactly as that launch sums them; the epilogue then forms g / (1 + exp(-g)) * u as the
 // portable swiglu kernel does. Bit-identical to linear + swiglu, one launch instead of two.
+//
+// Recorded launches start early (velox_early.cuh): a warp requests its first kUnroll steps of weights,
+// all of them where K is split that far, before it waits for the activations.
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -30,7 +33,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#include "velox_common.cuh"
+#include "velox_early.cuh"
 
 namespace {
 
@@ -110,6 +113,7 @@ __device__ __forceinline__ uint32_t word(const uint4& v, int i) {
 // SW: SwiGLU over p.rows gate rows (see the header); NS = 2 row sets per warp (gate, up).
 template <int FMT, int NT, int KS, int CS, bool SW = false>
 __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs p) {
+    early_go();
     constexpr int kStepK = FMT == kFp8 ? 64 : 128;  // K per step (a quad's 64 bytes of a row)
     constexpr int kLaneK = kStepK / 4;              // K per lane per step
     constexpr int kMmas = kLaneK / 4;               // MMAs per step
@@ -178,6 +182,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
                 }
             }
         }
+        if (s0 == s_begin) early_wait();
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             if (s0 + u >= s_end) break;
@@ -205,7 +210,7 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
                 }
 #pragma unroll
                 for (int t = 0; t < NT / 8; ++t) {
-                    const float4 v = g + 8 * t < p.m ? __ldg(reinterpret_cast<const float4*>(xa + 8 * t * k + kb + 4 * j))
+                    const float4 v = g + 8 * t < p.m ? early_ld(reinterpret_cast<const float4*>(xa + 8 * t * k + kb + 4 * j))
                                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     const uint32_t b0 = pack_bf16(v.x, v.y), b1 = pack_bf16(v.z, v.w);
                     mma_bf16(acc[0][t], a0, a1, a2, a3, b0, b1);
@@ -214,6 +219,8 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
             }
         }
     }
+
+    early_wait();  // warps without a step too: nothing is written before the kernel before this one ended
 
     // Output scale of a parent row: FP8's bf16 row scale, NVFP4's 1 / global divisor.
     auto post = [&](long long prow) {
@@ -302,25 +309,102 @@ __global__ void __launch_bounds__(kWarps * VELOX_WARP) stream_kernel(StreamArgs 
     cluster.sync();
 }
 
+// stream_kernel<kFp8, NT, KS, CS, SW> where KS * CS is 16 and a warp has at most kUnroll steps (a 4096 ->
+// 2048 projection, a shared expert's gate and up): one CTA of 16 warps per row tile. Everything that is
+// not an activation is read before the wait, and the partials meet in the CTA's own shared memory: after
+// the wait there is one trip to memory instead of four (activations, two cluster barriers, row scales).
+// The partials and the order they are summed in are stream_kernel's: bit-identical.
+constexpr int kWideWarps = 16;
+template <int NT, int KS, bool SW>
+__global__ void __launch_bounds__(kWideWarps * VELOX_WARP) stream_wide_kernel(StreamArgs p) {
+    constexpr int NS = SW ? 2 : 1, CS = kWideWarps / KS;
+    early_go();
+    __shared__ float red[NS][kWideWarps][16][NT];
+    const int warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP, g = lane / 4, c = lane % 4;
+    const int r0 = blockIdx.x * 16, steps = static_cast<int>(p.k / 64);
+    const int s0 = steps * warp / kWideWarps, n = steps * (warp + 1) / kWideWarps - s0;
+    const long long first[2] = {p.row_begin, p.up_begin};
+    uint4 va[NS][kUnroll], vb[NS][kUnroll];
+    // The output this thread forms: row er of the tile, token et.
+    const int e = threadIdx.x, er = e / NT % 16, et = e % NT;
+    const bool out = e < 16 * NT && r0 + er < p.rows && et < p.m;
+    float scale[NS];
+    const unsigned short* scales = reinterpret_cast<const unsigned short*>(p.w + align256(p.parent_rows * p.k));
+#pragma unroll
+    for (int i = 0; i < NS; ++i) {
+        const uint8_t* wa = p.w + (first[i] + min(r0 + g, p.rows - 1)) * p.k + c * 16;
+        const uint8_t* wb = p.w + (first[i] + min(r0 + g + 8, p.rows - 1)) * p.k + c * 16;
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u)
+            if (u < n) {
+                va[i][u] = ld_stream(wa + static_cast<long long>(s0 + u) * 64);
+                vb[i][u] = ld_stream(wb + static_cast<long long>(s0 + u) * 64);
+            }
+        scale[i] = out ? __uint_as_float(static_cast<uint32_t>(__ldg(scales + first[i] + r0 + er)) << 16) : 0.0f;
+    }
+    early_wait();
+    const float* xa = p.x + static_cast<size_t>(g) * p.k + c * 16;
+    float acc[NS][NT / 8][4];
+#pragma unroll
+    for (int i = 0; i < NS; ++i)
+#pragma unroll
+        for (int t = 0; t < NT / 8; ++t)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][t][j] = 0.0f;
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+        if (u >= n) break;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int t = 0; t < NT / 8; ++t) {
+                const float4 v = g + 8 * t < p.m ? early_ld(reinterpret_cast<const float4*>(
+                                                       xa + 8 * t * p.k + static_cast<long long>(s0 + u) * 64 + 4 * j))
+                                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const uint32_t b0 = pack_bf16(v.x, v.y), b1 = pack_bf16(v.z, v.w);
+#pragma unroll
+                for (int i = 0; i < NS; ++i) {
+                    const uint32_t ta = word(va[i][u], j), tb = word(vb[i][u], j);
+                    mma_bf16(acc[i][t], fp8x2_bf16(ta), fp8x2_bf16(tb), fp8x2_bf16(ta >> 16), fp8x2_bf16(tb >> 16), b0,
+                             b1);
+                }
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < NS; ++i)
+#pragma unroll
+        for (int t = 0; t < NT / 8; ++t)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                red[i][warp][g + (j >= 2 ? 8 : 0)][8 * t + 2 * c + (j & 1)] = acc[i][t][j];
+    __syncthreads();
+    if (!out) return;
+    float y[NS];
+#pragma unroll
+    for (int i = 0; i < NS; ++i) {
+        float total = 0.0f;
+#pragma unroll
+        for (int r = 0; r < CS; ++r) {
+            float part = 0.0f;
+#pragma unroll
+            for (int j = 0; j < KS; ++j) part += red[i][r * KS + j][er][et];
+            total += part;
+        }
+        y[i] = total * scale[i];
+    }
+    float& d = p.y[static_cast<size_t>(et) * p.rows + r0 + er];
+    if constexpr (SW) d = y[0] / (1.0f + expf(-y[0])) * y[1];
+    else d = y[0];
+}
+
 template <int FMT, int NT, int KS, int CS, bool SW>
 int launch_cs(const StreamArgs& p, int groups) {
-    const int threads = kWarps * VELOX_WARP;
-    if (CS == 1) {
-        stream_kernel<FMT, NT, KS, 1, SW><<<groups, threads>>>(p);
-        return static_cast<int>(cudaGetLastError());
+    if constexpr (FMT == kFp8 && NT <= 16 && KS * CS == kWideWarps && CS > 1) {
+        static const bool off = getenv("VELOX_STREAM_NO_WIDE") != nullptr;
+        if (!off && p.k / 64 <= kWideWarps * kUnroll)
+            return launch_early(p.m, stream_wide_kernel<NT, KS, SW>, dim3((p.rows + 15) / 16), kWideWarps * VELOX_WARP, 1, p);
     }
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(groups * CS);
-    cfg.blockDim = dim3(threads);
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = CS;
-    attr[0].val.clusterDim.y = 1;
-    attr[0].val.clusterDim.z = 1;
-    cfg.stream = cudaStreamPerThread;
-    cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    return static_cast<int>(cudaLaunchKernelEx(&cfg, stream_kernel<FMT, NT, KS, CS, SW>, p));
+    return launch_early(p.m, stream_kernel<FMT, NT, KS, CS, SW>, dim3(groups * CS), kWarps * VELOX_WARP, CS, p);
 }
 
 template <int FMT, int NT, int KS, bool SW>

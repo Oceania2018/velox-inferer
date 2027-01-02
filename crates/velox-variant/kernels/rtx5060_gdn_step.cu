@@ -12,7 +12,7 @@
 // carries [state_in, state_out] staged by a graph step, as in the portable kernel.
 #include <stdint.h>
 
-#include "velox_common.cuh"
+#include "velox_early.cuh"
 
 namespace {
 
@@ -54,20 +54,33 @@ __device__ __forceinline__ void store_lane(const float (&r)[PER], float* p) {
     *reinterpret_cast<typename LaneVec<PER>::T*>(p) = v;
 }
 
-// Block (head blockIdx.x, row block blockIdx.y) of one window; block: kWarps warps.
+// Block (head blockIdx.x, row block blockIdx.y) of one window; block: kWarps warps. The state is read
+// before the wait where this pass does not advance it in place (it was written before the graph started).
 template <int PER>
 __device__ __forceinline__ void
-    gdn_step_block(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
+    gdn_step_block(const float* qkv, const float* ab, const float* __restrict__ a_log,
                     const float* __restrict__ dt_bias, const float* state_in, float* state, float* __restrict__ out,
                     int tokens, int k_heads, int v_heads, int v_dim) {
     constexpr int DK = PER * VELOX_WARP;
     __shared__ __align__(16) float sq[kMaxT][DK];
     __shared__ __align__(16) float sk[kMaxT][DK];
     __shared__ float salpha[kMaxT], sbeta[kMaxT];
+    __shared__ float4 sv[kWarps][kMaxT];  // a warp's four values of each token
     const int h = blockIdx.x, warp = threadIdx.x / VELOX_WARP, lane = threadIdx.x % VELOX_WARP;
     const int kh = h / (v_heads / k_heads);
     const int width = 2 * k_heads * DK + v_heads * v_dim;
+    const int i0 = blockIdx.y * kRowsPerBlock + warp * kRowsPerWarp;  // v_dim % kRowsPerBlock == 0
+    const size_t row0 = (static_cast<size_t>(h) * v_dim + i0) * DK + lane * PER;
+    float s[kRowsPerWarp][PER];
+    if (state_in == state) early_wait();
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) load_lane<PER>(s[r], state_in + row0 + r * DK);
+    early_wait();
     {
+        // Requested together: read in the loop below, every token would wait out a trip to memory.
+        if (lane < tokens)
+            sv[warp][lane] = *reinterpret_cast<const float4*>(qkv + static_cast<size_t>(lane) * width + 2 * k_heads * DK +
+                                                              h * v_dim + i0);
         const float neg_a = -expf(a_log[h]), bias = dt_bias[h];
         for (int t = warp; t < tokens; t += kWarps) {
             const float* row = qkv + static_cast<size_t>(t) * width;
@@ -95,36 +108,48 @@ __device__ __forceinline__ void
         }
     }
     __syncthreads();
-    const int i0 = blockIdx.y * kRowsPerBlock + warp * kRowsPerWarp;  // v_dim % kRowsPerBlock == 0
-    const size_t row0 = (static_cast<size_t>(h) * v_dim + i0) * DK + lane * PER;
-    float s[kRowsPerWarp][PER];
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) load_lane<PER>(s[r], state_in + row0 + r * DK);
     const float inv_sqrt_dk = rsqrtf(static_cast<float>(DK));
     for (int t = 0; t < tokens; ++t) {
         const float alpha = salpha[t], beta = sbeta[t];
         float q[PER], k[PER];  // the lane's consecutive elements: one conflict-free vector read
         load_lane<PER>(q, &sq[t][lane * PER]);
         load_lane<PER>(k, &sk[t][lane * PER]);
-        const float* vrow = qkv + static_cast<size_t>(t) * width + 2 * k_heads * DK + h * v_dim + i0;
+        const float4 v4 = sv[warp][t];
+        const float v[kRowsPerWarp] = {v4.x, v4.y, v4.z, v4.w};
+        float a[kRowsPerWarp];
+        // The rows' warp sums step by step together (velox_warp_sum's order): each step then waits for
+        // one shuffle, not four.
+        const auto sums = [&] {
+#pragma unroll
+            for (int o = VELOX_WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) a[r] += __shfl_xor_sync(0xffffffffu, a[r], o);
+        };
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            float sk_ = 0.0f;
+            a[r] = 0.0f;
 #pragma unroll
             for (int c = 0; c < PER; ++c) {
                 s[r][c] *= alpha;
-                sk_ += s[r][c] * k[c];
+                a[r] += s[r][c] * k[c];
             }
-            const float delta = beta * (vrow[r] - velox_warp_sum(sk_));
-            float o = 0.0f;
+        }
+        sums();
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const float delta = beta * (v[r] - a[r]);
+            a[r] = 0.0f;
 #pragma unroll
             for (int c = 0; c < PER; ++c) {
                 s[r][c] += delta * k[c];
-                o += s[r][c] * q[c];
+                a[r] += s[r][c] * q[c];
             }
-            o = velox_warp_sum(o);
-            if (lane == r) out[(static_cast<size_t>(t) * v_heads + h) * v_dim + i0 + r] = o * inv_sqrt_dk;
         }
+        sums();
+        float o = a[0];
+#pragma unroll
+        for (int r = 1; r < kRowsPerWarp; ++r) o = lane == r ? a[r] : o;
+        if (lane < kRowsPerWarp) out[(static_cast<size_t>(t) * v_heads + h) * v_dim + i0 + lane] = o * inv_sqrt_dk;
     }
     if (state == nullptr) return;
 #pragma unroll
@@ -134,9 +159,10 @@ __device__ __forceinline__ void
 // Grid: heads x row blocks of kRowsPerBlock.
 template <int PER>
 __global__ void __launch_bounds__(kThreads, 2)
-    gdn_step_kernel(const float* __restrict__ qkv, const float* __restrict__ ab, const float* __restrict__ a_log,
+    gdn_step_kernel(const float* qkv, const float* ab, const float* __restrict__ a_log,
                     const float* __restrict__ dt_bias, const float* state_in, float* state, float* __restrict__ out,
-                    int tokens, int k_heads, int v_heads, int v_dim, const long long* __restrict__ pp) {
+                    int tokens, int k_heads, int v_heads, int v_dim, const long long* pp) {
+    early_go();
     if (pp != nullptr) {  // staged by a graph step: [state_in, state_out]
         state_in = reinterpret_cast<const float*>(pp[0]);
         state = reinterpret_cast<float*>(pp[1]);
@@ -161,10 +187,8 @@ __global__ void __launch_bounds__(kThreads, 2)
 template <int PER>
 int run(const float* qkv, const float* ab, const float* a_log, const float* dt_bias, const float* state_in,
         float* state, float* out, int tokens, int k_heads, int v_heads, int v_dim, const long long* pp) {
-    const dim3 grid(v_heads, v_dim / kRowsPerBlock), block(kThreads);
-    gdn_step_kernel<PER><<<grid, block>>>(qkv, ab, a_log, dt_bias, state_in, state, out, tokens, k_heads, v_heads,
-                                          v_dim, pp);
-    return velox_launch_status();
+    return launch_early(tokens, gdn_step_kernel<PER>, dim3(v_heads, v_dim / kRowsPerBlock), kThreads, 1, qkv, ab, a_log, dt_bias,
+                        state_in, state, out, tokens, k_heads, v_heads, v_dim, pp);
 }
 
 }  // namespace

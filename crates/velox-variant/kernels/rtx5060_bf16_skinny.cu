@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#include "velox_common.cuh"
+#include "velox_early.cuh"
 
 namespace {
 
@@ -45,10 +45,11 @@ __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
 // NT: n-tiles of 8 rows this block computes (rows of the last block may be fewer; they are
 // skipped warp-uniformly).
 template <int NT, int W>
-__global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+__global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* x, const __nv_bfloat16* __restrict__ w,
                                                               int m, int k, int rows, float* __restrict__ y,
                                                               long long ldy) {
     constexpr int kRows = 8 * NT;  // weight rows per block
+    early_go();
     __shared__ float sum[kTokens][kRows];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -72,16 +73,17 @@ __global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __rest
 #pragma unroll 2
     for (int s = warp; s < steps; s += W) {
         const int k0 = s * 32;
-        float4 a[2][2];
-        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        a[0][0] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0)) : z;
-        a[0][1] = ok0 ? __ldg(reinterpret_cast<const float4*>(x0 + k0) + 1) : z;
-        a[1][0] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0)) : z;
-        a[1][1] = ok1 ? __ldg(reinterpret_cast<const float4*>(x1 + k0) + 1) : z;
-        uint4 b[NT];
+        uint4 b[NT];  // first: they do not wait for the activations
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
             if (nt < tiles) b[nt] = __ldg(reinterpret_cast<const uint4*>(wr[nt] + k0));
+        if (s == warp) early_wait();
+        float4 a[2][2];
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        a[0][0] = ok0 ? early_ld(reinterpret_cast<const float4*>(x0 + k0)) : z;
+        a[0][1] = ok0 ? early_ld(reinterpret_cast<const float4*>(x0 + k0) + 1) : z;
+        a[1][0] = ok1 ? early_ld(reinterpret_cast<const float4*>(x1 + k0)) : z;
+        a[1][1] = ok1 ? early_ld(reinterpret_cast<const float4*>(x1 + k0) + 1) : z;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const float4 r0 = a[0][h], r1 = a[1][h];
@@ -94,6 +96,7 @@ __global__ void __launch_bounds__(W * 32) bf16_skinny_kernel(const float* __rest
         }
     }
 
+    early_wait();  // warps without a step too
     const int n_here = min(kRows, rows - n0);
     if constexpr (NT == 1) {
         // One tile: every warp parks its partial, then one thread per output sums them in warp order.
@@ -151,7 +154,8 @@ VELOX_API int velox_5060_linear_bf16_skinny(const float* x, int m, const uint8_t
     // [96, 5120] two blocks at m = 32 (38.6 us vs 9.3 at m = 16, ncu, RTX 5090).
     if (m <= (small_one_tile_only() ? 1 : kSmallTiles) * kTokens) {
         const dim3 grid((rows + 7) / 8, (m + kTokens - 1) / kTokens);
-        bf16_skinny_kernel<1, kWSmall><<<grid, kWSmall * 32>>>(x, wb, m, static_cast<int>(k), rows, y, ldy);
+        return launch_early(m, bf16_skinny_kernel<1, kWSmall>, grid, kWSmall * 32, 1, x, wb, m, static_cast<int>(k), rows, y,
+                            ldy);
     } else if (rows <= 64) {
         // Up to 64 rows (Qwen4's GDN a|b): 8 n-tiles, half the registers of 16, so two blocks fit
         // an SM and a 4096-token chunk's 256 blocks run in one wave instead of 1.5. Each output's
