@@ -7,33 +7,34 @@ RTX 5090 32 GB; [By card](#by-card) compares it with smaller cards.
 
 ### RTX 5090 32 GB
 
-Version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
-experts on the GPU. One run, timed at the client.
+Version 0.4.0 with [#553](https://github.com/Oceania2018/velox-inferer/pull/553), 2 January 2027. An otherwise idle
+machine (WSL 2), DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all experts on the GPU, `VELOX_WARM_LONG=1` and
+`VELOX_GRAPH_REUSE=1`. One server start per n-gram setting, timed at the client.
 
-**Time to first token** for a prompt that is not cached (median):
+**Time to first token** for a prompt that is not cached (median of 6, 2 GiB n-gram cache):
 
 | Prompt | Time | Prompt speed |
 |---:|---:|---:|
-| 6K tokens | 194 ms | 31,000 tok/s |
-| 24K tokens | 639 ms | 37,600 tok/s |
+| 6K tokens | 188 ms | 32,100 tok/s |
+| 24K tokens | 633 ms | 38,000 tok/s |
 
 **General prompts**, up to 512 tokens of output:
 
 | n-gram table | Requests at once | Time per request | Total speed |
 |---|---:|---:|---:|
-| 2 GiB cache (default) | 1 | 0.83 s | 442 tok/s |
-| 2 GiB cache (default) | 4 | 1.64 s | 824 tok/s |
-| All in RAM (`--ple-cache-mib 0`) | 1 | 0.76 s | 460 tok/s |
-| All in RAM (`--ple-cache-mib 0`) | 4 | 1.35 s | 1,005 tok/s |
+| 2 GiB cache (default) | 1 | 0.81 s | 514 tok/s |
+| 2 GiB cache (default) | 4 | 1.67 s | 821 tok/s |
+| All in RAM (`--ple-cache-mib 0`) | 1 | 0.82 s | 513 tok/s |
+| All in RAM (`--ple-cache-mib 0`) | 4 | 1.38 s | 1,000 tok/s |
 
 **Agent steps** with a screenshot, about 17K prompt tokens of which 92% are reused, answered with a
-short tool call:
+short tool call (median of three rounds, 2 GiB n-gram cache):
 
 | Requests at once | Time per step | 24 steps |
 |---:|---:|---:|
-| 1 | 206 ms | 6.4 s |
-| 2 | 326 ms | 5.0 s |
-| 4 | 580 ms | 5.8 s |
+| 1 | 181 ms | 6.0 s |
+| 2 | 310 ms | 4.9 s |
+| 4 | 542 ms | 4.8 s |
 
 "Total speed" adds up the output of all requests. Side models take GPU memory and make the chat
 model slower.
