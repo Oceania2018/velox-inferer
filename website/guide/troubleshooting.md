@@ -48,7 +48,7 @@ the [flag reference](../reference/serve).
 
 ## It is slow
 
-**The first request is slow.** Set `VELOX_WARM_LONG=1` and `VELOX_GRAPH_REUSE=1`.
+**The first request is slow.** Check that `VELOX_WARM_LONG` and `VELOX_GRAPH_REUSE` are not set to `0`.
 
 **Every request is slow on a 16 or 24 GB card.** Many experts are probably read from system RAM.
 Look for `expert slots (auto)` in the log: it shows the share that is on the GPU.

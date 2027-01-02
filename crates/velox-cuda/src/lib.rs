@@ -2415,10 +2415,10 @@ const GRAPH_SESSION_BITS: u64 = 0xffff << 40;
 /// A step of another session is adopted only when it has not run in this many graph runs.
 const ADOPT_IDLE_RUNS: u64 = 256;
 
-/// `VELOX_GRAPH_REUSE` (set, not empty or "0"): see [`GraphKeys::adopt`].
+/// On unless `VELOX_GRAPH_REUSE` is "0" or empty: see [`GraphKeys::adopt`].
 fn graph_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VELOX_GRAPH_REUSE").is_ok_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| std::env::var("VELOX_GRAPH_REUSE").map_or(true, |v| !v.is_empty() && v != "0"))
 }
 
 impl GraphKeys {
