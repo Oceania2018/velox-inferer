@@ -4109,6 +4109,48 @@ impl<B: Backend> Suite<'_, B> {
         // Taken back: read in place again.
         self.b.moe_lend_slots(false)?;
         let after = run(self.b, true)?;
+        // Chunks long enough to copy whole layers ahead: planned by the device, from the host's maps, and from host maps
+        // that are wrong both ways (the slot they miss, a slot nothing holds).
+        let wide = 2048;
+        let mut long = Vec::new();
+        for round in 0..3 {
+            for l in 0..layers {
+                let ids: Vec<f32> = (0..wide * k)
+                    .map(|p| f32::from_bits(((p / k * 7 + p % k * 5 + round * 3 + l) % experts) as u32))
+                    .collect();
+                let (w, x) = (self.rng.vec(wide * k, 0.5), self.rng.vec(wide * hidden, 0.1));
+                long.push((l, self.b.upload(&ids)?, self.b.upload(&w)?, self.b.upload(&x)?));
+            }
+        }
+        let mut scratch = self.b.alloc(self.b.moe_scratch_len(&banks[0], wide, k))?;
+        let mut run_long = |b: &B| -> Result<Vec<f32>> {
+            let mut out = Vec::new();
+            for (l, ids, w, x) in &long {
+                let mut y = b.alloc(wide * hidden)?;
+                b.moe_experts(x, ids, w, &banks[*l], &mut y, &mut scratch, wide, k)?;
+                out.extend(fetch(b, &y, wide * hidden)?);
+            }
+            Ok(out)
+        };
+        self.b.moe_lend_slots(true)?;
+        let by_kernel = run_long(self.b)?;
+        let mut host: Vec<Vec<i32>> = vec![vec![-1; experts]; layers];
+        for (l, m) in host.iter_mut().enumerate().take(2) {
+            m[5] = (2 * experts + l) as i32;
+        }
+        for (l, m) in host.iter().enumerate() {
+            self.b.moe_map_written(&maps[l], m);
+        }
+        let by_engine = run_long(self.b)?;
+        for (l, m) in host.iter_mut().enumerate() {
+            m[5] = -1;
+            m[7 + l] = 3;
+            self.b.moe_map_written(&maps[l], m);
+        }
+        let misled = run_long(self.b)?;
+        self.b.moe_lend_slots(false)?;
+        self.record("moe_experts ahead by the copy engine == by the kernel".into(), Some(Op::MoeExperts), &by_engine, &by_kernel, 0.0);
+        self.record("moe_experts ahead from a wrong host map == by the kernel".into(), Some(Op::MoeExperts), &misled, &by_kernel, 0.0);
         let name = format!("moe_experts staged in lent slots == read in place ({copied} of {} slots hold a record)", 2 * experts);
         self.record(name, Some(Op::MoeExperts), &got, &want, 0.0);
         self.record("moe_experts staged, all steps in one scope == read in place".into(), Some(Op::MoeExperts), &again, &want, 0.0);
