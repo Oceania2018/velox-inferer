@@ -47,19 +47,21 @@ short tool call (median of three rounds, 2 GiB n-gram cache):
 ### RTX 5090 Laptop 24 GB
 
 The laptop card, not the desktop RTX 5090 above: it has 82 of the desktop card's 170 GPU cores (SMs) and 24 GB of memory.
-Speed for prompts that are not cached, measured on 2 January 2027:
+Time to first token for a prompt that is not cached, timed at the client on 2 January 2027:
 
-| Prompt | Prompt speed |
-|---:|---:|
-| 6K tokens | 13,200 tok/s |
-| 24K tokens | 13,800 tok/s |
+| Prompt | Time | Prompt speed |
+|---:|---:|---:|
+| 6K tokens | 0.44 s | 13,000 tok/s |
+| 24K tokens | 1.70 s | 14,700 tok/s |
 
-Writing speed was about 260 tok/s on a warm server.
+Writing speed was about 245 tok/s: four short prompts, up to 256 tokens of output each, on a warm server that had seen
+them before.
 
-- A build of 2 January with [#534](https://github.com/Oceania2018/velox-inferer/pull/534), which copies experts from system
-  RAM faster. One request at a time, in chunks of 4,096 tokens.
-- About three quarters of the experts were on the GPU, the rest in system RAM.
-- Each speed is the average of the medians of two runs.
+- Version 0.4.0. One request at a time, in chunks of 4,096 tokens, 2 lanes, DFlash2 with `--draft-tau 0.3`.
+- 80% of the experts were on the GPU, the rest in system RAM. The n-gram table was all in RAM (`--ple-cache-mib 0`).
+- PCIe 5.0 x8, WSL 2, power limit 175 W, the laptop's performance mode. Expect less at a lower limit.
+- Each time is the average of two server starts, and each start gave the median of 12 prompts, three minutes after the
+  server was ready. The slowest prompts took 0.63 s (6K tokens) and 1.84 s (24K).
 
 ### RTX 4090 24 GB
 
@@ -110,7 +112,7 @@ Qwen4-35B-A3B, one request at a time, prompts that are not cached:
 | Card | 6K-token prompt | 24K-token prompt | Experts on the GPU |
 |---|---:|---:|---:|
 | [RTX 5090 32 GB](#rtx-5090-32-gb) | 32,100 tok/s | 38,000 tok/s | All |
-| [RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb) | 13,200 tok/s | 13,800 tok/s | About 75% |
+| [RTX 5090 Laptop 24 GB](#rtx-5090-laptop-24-gb) | 13,000 tok/s | 14,700 tok/s | 80% |
 | [RTX 4090 24 GB](#rtx-4090-24-gb) | 7,800 tok/s | 9,500 tok/s | 73% |
 | [RTX 5060 Ti 16 GB](#rtx-5060-ti-16-gb) | 5,300 tok/s | 7,300 tok/s | 48% |
 
