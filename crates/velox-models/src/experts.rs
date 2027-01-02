@@ -1002,6 +1002,7 @@ impl<B: Backend> ExpertCache<B> {
         for (l, m) in maps.iter().enumerate() {
             if let Some(m) = m {
                 b.write_at(&mut self.maps[l], 0, m)?;
+                b.moe_map_written(&self.maps[l], &self.host_map[l]);
                 b.write_at(&mut self.counts[l], 0, &sides[l])?;
             }
         }
@@ -1120,7 +1121,11 @@ impl<B: Backend> ExpertCache<B> {
             })
             .collect();
         let mut dsts: Vec<&mut B::Buffer> = self.maps.iter_mut().collect();
-        b.copy_batch(&mut dsts, &ops)
+        b.copy_batch(&mut dsts, &ops)?;
+        for (l, _) in which.iter().enumerate().filter(|(_, &w)| w) {
+            b.moe_map_written(&self.maps[l], &self.host_map[l]);
+        }
+        Ok(())
     }
 
     /// Folds layer `l`'s selection counts into hits / misses, scores and totals.
@@ -1207,7 +1212,9 @@ impl<B: Backend> ExpertCache<B> {
             .iter()
             .map(|&s| f32::from_bits(s as u32))
             .collect();
-        b.write_at(&mut self.maps[l], 0, &v)
+        b.write_at(&mut self.maps[l], 0, &v)?;
+        b.moe_map_written(&self.maps[l], &self.host_map[l]);
+        Ok(())
     }
 }
 
