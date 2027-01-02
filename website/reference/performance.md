@@ -5,7 +5,9 @@ RTX 5090 32 GB; [By card](#by-card) compares it with smaller cards.
 
 ## Qwen4-35B-A3B
 
-RTX 5090 32 GB, version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
+### RTX 5090 32 GB
+
+Version 0.3.5, 30 December 2026. An otherwise idle machine, DFlash2 with `--draft-tau 0.3`, 4 lanes, no side models, all
 experts on the GPU. One run, timed at the client.
 
 **Time to first token** for a prompt that is not cached (median):
