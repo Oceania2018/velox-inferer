@@ -82,14 +82,14 @@ requests, without network time.
 
 | Text length | RTX 5090 32 GB | RTX 4090 24 GB |
 |---:|---:|---:|
-| 500 tokens | 68 ms | 213 ms |
-| 1K tokens | 100 ms | 240 ms |
-| 2K tokens | 180 ms | 307 ms |
-| 4K tokens | 341 ms | 534 ms |
+| 500 tokens | 68 ms | 214 ms |
+| 1K tokens | 94 ms | 238 ms |
+| 2K tokens | 151 ms | 291 ms |
+| 4K tokens | 264 ms | 441 ms |
 
 The RTX 5090 ran the chat model alone, with all of it on the GPU; its numbers are the average of two runs. The
 RTX 4090 ran its usual settings, with side models and with part of the chat model in system RAM. Six questions
-on the same 4K-token text took 384 ms on the RTX 5090 and 823 ms on the RTX 4090.
+on the same 4K-token text took 320 ms on the RTX 5090 and 730 ms on the RTX 4090.
 
 **Version 0.3.6**, 31 December 2026, for cards not measured since. Same servers as [By card](#by-card):
 
