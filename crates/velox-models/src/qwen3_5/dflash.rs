@@ -1142,9 +1142,30 @@ impl<B: Backend> DFlashModel<B> {
         drafts: usize,
         limit: usize,
     ) -> Result<BlockCandidates> {
-        if self.cfg.kind == DraftKind::DSpine {
-            let mut out = self.dspine_propose(b, target, &[st], dw, &[anchor], drafts, limit)?;
-            return Ok(out.remove(0));
+        let mut out = if self.cfg.kind == DraftKind::DFlash2 {
+            self.propose_start(b, target, st, dw, anchor, drafts, limit)?;
+            self.propose_wait(b, target, dw, 1, drafts, limit)?
+        } else {
+            self.dspine_propose(b, target, &[st], dw, &[anchor], drafts, limit)?
+        };
+        Ok(out.remove(0))
+    }
+
+    /// The first half of [`Self::propose`] (DFlash2 only), queued and not waited for:
+    /// [`Self::propose_wait`] of one block reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_start(
+        &self,
+        b: &B,
+        target: &Qwen35Text<B>,
+        st: &DFlashState<B>,
+        dw: &mut DFlashWorkspace<B>,
+        anchor: u32,
+        drafts: usize,
+        limit: usize,
+    ) -> Result<()> {
+        if self.cfg.kind != DraftKind::DFlash2 {
+            return Err(Error::Unsupported("only a DFlash2 proposal is queued".into()));
         }
         let c = &self.cfg;
         let (h, w) = (self.hidden, drafts + 1);
@@ -1154,7 +1175,7 @@ impl<B: Backend> DFlashModel<B> {
         let tw = &target.w;
         let mut ids = vec![c.mask_token; w];
         ids[0] = anchor;
-        let (head, map) = self.proposal_head(target);
+        let (head, _) = self.proposal_head(target);
         let head = tw.view(head);
         let k = drafts;
         // The block forward through the selector projection is one recorded step per width.
@@ -1236,27 +1257,9 @@ impl<B: Backend> DFlashModel<B> {
             )?;
             b.copy(&dw.g, 0, &mut dw.g_host, 0, k * c.rank)
         })?;
-        let n = head.rows;
-        let fetch = c.top_k + if map.is_some() { 8 } else { 0 };
-        let rows = b.top_k(
-            &dw.logits,
-            k,
-            n,
-            if map.is_some() { n } else { limit.min(n) },
-            fetch,
-        )?;
-        let cands = rows
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|(i, v)| (map.map_or(i, |m| m[i as usize]), v))
-                    .filter(|&(id, _)| (id as usize) < limit)
-                    .take(c.top_k)
-                    .collect()
-            })
-            .collect();
-        let g = host_rows(b, &dw.g_host, k * c.rank)?;
-        Ok(BlockCandidates { cands, g })
+        let (rows, len, pick, fetch) = self.proposal_shape(target, k, limit);
+        dw.queued = b.top_k_queue(&dw.logits, rows, len, pick, fetch, PROPOSAL_TOP_K)?;
+        Ok(())
     }
 
     /// [`Self::propose`] for several sequences at once: sequence `i` drafts `drafts` tokens after

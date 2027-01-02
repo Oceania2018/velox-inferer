@@ -11,6 +11,7 @@ version 0.3.6, built from commit `69fd5f1`.
 
 | Version | Date | On GitHub |
 |---|---|---|
+| [0.4.0](#_0-4-0) | 2027-01-02 | No tag |
 | [0.3.8](#_0-3-8) | 2027-01-01 | [Release](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.8) |
 | [0.3.7](#_0-3-7) | 2027-01-01 | No tag |
 | [0.3.6](#_0-3-6) | 2026-12-31 | [Release](https://github.com/Oceania2018/velox-inferer/releases/tag/v0.3.6) |
@@ -29,6 +30,19 @@ and 0.2.1 have one for the RTX 5090 only. Use such a tag in place of the branch 
 [build that version](./guide/operations#update).
 
 Speeds are from an RTX 5090 32 GB unless another card is named.
+
+## 0.4.0
+
+**Changed**
+- One request at a time writes faster with `--draft`: 647 instead of 576 tokens per second with only the chat model
+  loaded, and 461 instead of 419 with the smaller models loaded too. Four requests at once run at the same speed as
+  before. Part of the gain is for the RTX 5090 32 GB only.
+
+**Before you update**
+- Chat answers can differ from 0.3.8 in places where two words are almost equally likely. Our accuracy tests came out
+  the same. System One answers do not change.
+
+[All changes since 0.3.8](https://github.com/Oceania2018/velox-inferer/compare/v0.3.8...main)
 
 ## 0.3.8
 
