@@ -867,6 +867,7 @@ impl<B: Backend> Session<B> {
         }
         self.pos = cp.pos;
         self.rope_delta = cp.rope_delta;
+        self.q4.ple_context = None;
         Ok(())
     }
 }
