@@ -46,10 +46,10 @@ Qwen4-35B-A3B on one RTX 5090 32 GB:
 
 | Test | Result |
 |---|---:|
-| First token for a new 6K-token prompt | 194 ms |
-| Output speed, one request | 442 tok/s |
-| Output speed, four requests together | 824 tok/s |
-| Agent step with a screenshot, 92% of the prompt reused | 206 ms |
+| First token for a new 6K-token prompt | 188 ms |
+| Output speed, one request | 514 tok/s |
+| Output speed, four requests together | 821 tok/s |
+| Agent step with a screenshot, 92% of the prompt reused | 181 ms |
 
 How these were measured, and other cards: [Performance](/reference/performance).
 

@@ -111,6 +111,7 @@ mod ffi {
         pub fn velox_cuda_set_scratch_bank(bank: i32);
         pub fn velox_cuda_graph_release(slot: i32) -> i32;
         pub fn velox_cuda_graph_bytes() -> usize;
+        pub fn velox_cuda_graph_ahead(bytes: usize) -> i32;
         pub fn velox_cuda_scratch_reserve(bytes: usize) -> i32;
         pub fn velox_cuda_scratch_hand_over(token: *mut i32) -> i32;
         pub fn velox_cuda_scratch_take_over(token: i32);
@@ -2565,6 +2566,10 @@ impl GraphKeys {
     }
 }
 
+/// Device memory the driver gets for the graphs requests record (`velox_cuda_graph_ahead`). Runs of
+/// 300 chats four at once took 16 to 22 MiB more than warm-up had left.
+const GRAPHS_AHEAD: usize = 96 << 20;
+
 /// Graph slots the shim keeps (`kGraphSlots`).
 const GRAPH_SLOTS: i32 = 4096;
 
@@ -4834,6 +4839,13 @@ impl Backend for CudaBackend {
         let ring = unsafe { ffi::velox_cuda_ring_ahead() };
         if pool != 0 || ring != 0 {
             eprintln!("cuda: {} MiB for request buffers not reserved (codes {pool}, {ring})", bytes >> 20);
+        }
+        if self.graphs.is_some() {
+            // SAFETY: plain value argument; makes and destroys graphs of its own.
+            let graphs = unsafe { ffi::velox_cuda_graph_ahead(GRAPHS_AHEAD) };
+            if graphs != 0 {
+                eprintln!("cuda: {} MiB for recorded graphs not reserved (code {graphs})", GRAPHS_AHEAD >> 20);
+            }
         }
     }
 

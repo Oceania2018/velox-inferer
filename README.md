@@ -91,41 +91,41 @@ POST /segment_measure
 ## Performance
 
 Measured on an RTX 5090 32 GB with the `rtx-5090-32g` branch. Other cards have their own kernels
-and have not been measured with 0.3.5.
+and have not been measured with 0.4.0 here.
 
-### Qwen4-35B-A3B (0.3.5, 2026-12-30)
+### Qwen4-35B-A3B (0.4.0 with #553, 2027-01-02)
 
 NVFP4 weights with DFlash2 (7 drafts, `--draft-tau 0.3`), 4 lanes, NVFP4 KV, 4096-token prefill
 chunks (the default for this model).
 
-One run on an otherwise idle machine, timed at the client, with the chat model alone and every
+One server start per n-gram setting on an otherwise idle machine, timed at the client, with the chat model alone and every
 expert on the device. Side models take some of that room, so expect less with them loaded. TTFT
 and request latency are medians.
 
 | Cold prompt | TTFT | Prefill (tok/s) |
 |---:|---:|---:|
-| 6K tokens | 194 ms | 31,000 |
-| 24K tokens | 639 ms | 37,600 |
+| 6K tokens | 188 ms | 32,100 |
+| 24K tokens | 633 ms | 38,000 |
 
 | Workload | Requests at once | Latency | Throughput (tok/s) |
 |---|---:|---:|---:|
-| General prompts, up to 512 output tokens | 1 | 0.83 s | 442 |
-| General prompts, up to 512 output tokens | 4 | 1.64 s | 824 |
-| The same, whole n-gram table in RAM | 1 | 0.76 s | 460 |
-| The same, whole n-gram table in RAM | 4 | 1.35 s | 1,005 |
+| General prompts, up to 512 output tokens | 1 | 0.81 s | 514 |
+| General prompts, up to 512 output tokens | 4 | 1.67 s | 821 |
+| The same, whole n-gram table in RAM | 1 | 0.82 s | 513 |
+| The same, whole n-gram table in RAM | 4 | 1.38 s | 1,000 |
 
 The n-gram table is on disk behind a 2 GiB cache in system RAM by default. `--ple-cache-mib 0` keeps all
 of it (11.7 GB) in RAM; sizes in between help too ([docs/qwen4.md](docs/qwen4.md)).
 
 | Computer-use steps, requests at once | Latency | 24 steps take |
 |---:|---:|---:|
-| 1 | 206 ms | 6.4 s |
-| 2 | 326 ms | 5.0 s |
-| 4 | 580 ms | 5.8 s |
+| 1 | 181 ms | 6.0 s |
+| 2 | 310 ms | 4.9 s |
+| 4 | 542 ms | 4.8 s |
 
 Throughput is all requests' output tokens per second of wall time. The computer-use steps are
 recorded ones of about 17K prompt tokens with a screenshot, 92% of them reused from the prefix
-cache, and a short tool call as the answer. Four at once do not finish the 24 steps sooner than two.
+cache, and a short tool call as the answer. Four at once finish the 24 steps hardly sooner than two.
 
 ### Qwen3.8-27B (2026-10-21)
 
