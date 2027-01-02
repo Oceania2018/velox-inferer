@@ -105,6 +105,6 @@ velox takes the GPU memory it can use at start. To leave room for other programs
 
 ## Startup or first-request speed
 
-`VELOX_WARM_LONG=1` and `VELOX_GRAPH_REUSE=1` prepare the decoding steps at start. Startup takes
+The server prepares its decoding steps at start (`VELOX_WARM_LONG` and `VELOX_GRAPH_REUSE`, on by default). Startup takes
 longer, 20 to 35 seconds with four lanes, and the first long request is faster: 2.0 instead of 4.3 seconds under WSL.
-Under WSL they also prevent pauses of up to a minute that requests otherwise hit now and then.
+Under WSL this also prevents pauses of up to a minute that requests otherwise hit now and then.

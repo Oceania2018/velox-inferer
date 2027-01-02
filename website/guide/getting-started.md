@@ -59,7 +59,6 @@ hf download haiping/Qwen4-velox --local-dir ./models \
 ```bash
 docker run -d --name velox --gpus all -p 127.0.0.1:8010:8010 \
   -v "$PWD/models:/models:ro" -v velox-state:/state \
-  -e VELOX_WARM_LONG=1 -e VELOX_GRAPH_REUSE=1 \
   velox:rtx-5090-32g serve \
   --artifact /models/qwen4_35b_a3b_text_nvfp4_v1.vi \
   --ple-artifact /models/qwen4_35b_a3b_ngram_nf4_v1.vi \
