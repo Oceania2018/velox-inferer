@@ -188,6 +188,9 @@ pub(super) struct Q4Session {
     /// The two tokens before the next chunk, when the caller knows them
     /// ([`Session::set_ple_context`]); that chunk takes them.
     pub(super) ple_context: Option<[u32; 2]>,
+    /// The two tokens before the window of the last verify: with the ids a commit keeps, they give
+    /// the next step's `ple_context`.
+    pub(super) ple_before: Option<[u32; 2]>,
 }
 
 impl<B: Backend> Session<B> {
@@ -918,6 +921,7 @@ impl<B: Backend> Qwen35Text<B> {
                     )));
                 }
             }
+            s.q4.ple_before = Some(before);
             let seq: Vec<u32> = before.iter().chain(ids.iter()).copied().collect();
             if tier.ensure_running(&seq)? {
                 s.q4.ple_ready = Some((s.pos, ids.len()));
@@ -925,6 +929,7 @@ impl<B: Backend> Qwen35Text<B> {
             }
         }
         b.download(&s.conv[n_gdn + 1], &mut ctx)?;
+        s.q4.ple_before = Some(ctx.map(f32::to_bits));
         let mut seq: Vec<u32> = ctx.iter().map(|v| v.to_bits()).collect();
         match ids {
             Ids::Host(ids) => seq.extend_from_slice(ids),
@@ -1568,6 +1573,49 @@ impl<B: Backend> Qwen35Text<B> {
         let c = &self.cfg;
         self.verify_logits_qwen4(b, s, ws, ids)?;
         b.top_k(&ws.logits_rows, ids.len(), c.vocab, limit.min(c.vocab), k)
+    }
+
+    /// The first half of [`Self::verify`]: the pass and the selection of its candidates are
+    /// queued, not waited for, so the caller can queue work on its features before
+    /// [`Self::verify_wait`]. `false` (nothing done) for a model without such a path.
+    pub fn verify_queue(
+        &self,
+        b: &B,
+        s: &mut Session<B>,
+        ws: &mut Workspace<B>,
+        ids: &[u32],
+        k: usize,
+        limit: usize,
+    ) -> Result<bool> {
+        if self.cfg.qwen4.is_none() {
+            return Ok(false);
+        }
+        self.expert_tick(b, ws, ids.len())?;
+        self.verify_logits_qwen4(b, s, ws, ids)?;
+        let vocab = self.cfg.vocab;
+        ws.queued = b.top_k_queue(&ws.logits_rows, ids.len(), vocab, limit.min(vocab), k, fused::VERIFY_TOP_K)?;
+        Ok(true)
+    }
+
+    /// What [`Self::verify`] returns, for the last [`Self::verify_queue`] (of `rows` tokens, same
+    /// `k` and `limit`).
+    pub fn verify_wait(
+        &self,
+        b: &B,
+        ws: &mut Workspace<B>,
+        rows: usize,
+        k: usize,
+        limit: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let (vocab, limit) = (self.cfg.vocab, limit.min(self.cfg.vocab));
+        let queued = match std::mem::take(&mut ws.queued) {
+            true => b.top_k_wait(rows, limit, k, fused::VERIFY_TOP_K)?,
+            false => None,
+        };
+        match queued {
+            Some(all) => Ok(all),
+            None => b.top_k(&ws.logits_rows, rows, vocab, limit, k),
+        }
     }
 
     /// The forward pass of a verify window and the head over its rows, into `ws.logits_rows`
@@ -2453,7 +2501,7 @@ impl<B: Backend> Qwen35Text<B> {
     pub(super) fn commit_qwen4(&self, b: &B, s: &mut Session<B>, keep: usize) -> Result<()> {
         let c = &self.cfg;
         let n_gdn = s.ssm.len();
-        let Session { spec, conv, ssm, pos, q4_spec, .. } = &mut *s;
+        let Session { spec, conv, ssm, pos, q4_spec, q4, .. } = &mut *s;
         let sp = spec
             .as_mut()
             .ok_or_else(|| Error::Config("commit without verify".into()))?;
@@ -2512,6 +2560,10 @@ impl<B: Backend> Qwen35Text<B> {
                 b.copy(&rec.ple_state, 0, state, 0, h * wide)?;
                 // n-gram context: the last two ids of [context; kept ids].
                 let ids = &rec.ids;
+                q4.ple_context = match (keep, q4.ple_before.take()) {
+                    (1, before) => before.map(|b| [b[1], ids[0]]),
+                    _ => Some([ids[keep - 2], ids[keep - 1]]),
+                };
                 if keep >= 2 {
                     b.write_at(hist, 0, &[f32::from_bits(ids[keep - 2]), f32::from_bits(ids[keep - 1])])?;
                 } else {
