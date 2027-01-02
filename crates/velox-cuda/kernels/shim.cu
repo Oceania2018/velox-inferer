@@ -581,6 +581,7 @@ thread_local ThreadRing t_ring;
 
 constexpr size_t kRegionBytes = 64u << 10;
 constexpr int kGraphSlots = 4096;
+constexpr size_t kRegionBlock = 128;  // regions allocated at once (8 MiB)
 struct GraphSlot {
     cudaGraphExec_t exec = nullptr;
     unsigned char* host = nullptr;  // pinned staging region
@@ -597,15 +598,32 @@ size_t g_graph_bytes = 0;  // sum of the slots' bytes
 thread_local int g_region = -1;  // slot whose region stage() fills, -1 outside graphs
 thread_local size_t g_region_off = 0;
 
+// Staging regions no slot has yet, allocated many at once: an allocation takes up to 20 s under
+// WSL once the device is nearly full.
+std::vector<std::pair<unsigned char*, unsigned char*>> g_regions;
+int add_regions() {
+    unsigned char *host = nullptr, *dev = nullptr;
+    if (cudaError_t e = cudaMallocHost(&host, kRegionBlock * kRegionBytes)) return static_cast<int>(e);
+    std::memset(host, 0, kRegionBlock * kRegionBytes);
+    if (cudaError_t e = cudaMalloc(&dev, kRegionBlock * kRegionBytes)) {
+        cudaFreeHost(host);
+        return static_cast<int>(e);
+    }
+    for (size_t i = kRegionBlock; i-- > 0;) g_regions.emplace_back(host + i * kRegionBytes, dev + i * kRegionBytes);
+    return 0;
+}
+
 // Allocates the slot's region and event on first use and waits until its previous launch has
 // consumed the region, so the host may rewrite it.
 int prepare_slot(int slot) {
     GraphSlot& s = g_slots[slot];
     if (!s.host) {
         VeloxSlow slow("graph region", 2 * kRegionBytes);
-        if (cudaError_t e = cudaMallocHost(&s.host, kRegionBytes)) return static_cast<int>(e);
-        std::memset(s.host, 0, kRegionBytes);
-        if (cudaError_t e = cudaMalloc(&s.dev, kRegionBytes)) return static_cast<int>(e);
+        if (g_regions.empty())
+            if (const int e = add_regions()) return e;
+        s.host = g_regions.back().first;
+        s.dev = g_regions.back().second;
+        g_regions.pop_back();
         if (cudaError_t e = cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming)) return static_cast<int>(e);
     }
     if (s.launched) {
@@ -700,8 +718,13 @@ VELOX_API void velox_cuda_set_scratch_bank(int bank) { g_scratch_bank = bank & 1
 VELOX_API int velox_cuda_scratch_bank() { return g_scratch_bank; }
 
 // One staging ring ready for the next thread that stages (the engine worker starts after warm-up,
-// with a ring of its own).
+// with a ring of its own), and regions for the graph slots requests will add.
 VELOX_API int velox_cuda_ring_ahead() {
+    {
+        std::lock_guard<std::mutex> lock(g_stage.mu);
+        if (g_regions.size() < kRegionBlock)
+            if (const int e = add_regions()) return e;
+    }
     std::lock_guard<std::mutex> lock(g_spare_mu);
     if (!g_spare_rings.empty()) return 0;
     unsigned char* h = nullptr;
@@ -1063,6 +1086,58 @@ VELOX_API int velox_cuda_graph_release(int slot) {
     g_graph_bytes -= s.bytes;
     s.bytes = 0;
     return 0;
+}
+
+namespace {
+struct FillArgs {
+    void* p[24];
+};
+// Does nothing; four of them, as a graph's kernels are not all one.
+template <int I>
+__global__ void graph_fill_kernel(FillArgs a) {
+    if (a.p[0] != nullptr) *static_cast<int*>(a.p[0]) = I;
+}
+}  // namespace
+
+// Leaves the driver at least `bytes` of free memory for executable graphs. It keeps what a
+// destroyed graph held and builds later ones in it, in 0.3-3 ms each; only when it has none left
+// does it allocate device memory, which took up to 77 s mid-request under WSL. So graphs of a
+// decode step's sizes are made here, while nothing waits, and destroyed.
+VELOX_API int velox_cuda_graph_ahead(size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_stage.mu);
+    std::vector<cudaGraphExec_t> made;
+    size_t before = 0, now = 0, total = 0;
+    cudaMemGetInfo(&before, &total);
+    now = before;
+    cudaError_t err = cudaSuccess;
+    for (const int nodes : {720, 360, 80}) {
+        cudaStream_t st = cudaStreamPerThread;
+        if ((err = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed)) != cudaSuccess) break;
+        const FillArgs a{};
+        for (int i = 0; i < nodes; i += 4) {
+            graph_fill_kernel<0><<<1, 64, 0, st>>>(a);
+            graph_fill_kernel<1><<<1, 64, 0, st>>>(a);
+            graph_fill_kernel<2><<<1, 64, 0, st>>>(a);
+            graph_fill_kernel<3><<<1, 64, 0, st>>>(a);
+        }
+        cudaGraph_t g = nullptr;
+        if ((err = cudaStreamEndCapture(st, &g)) != cudaSuccess) break;
+        // A third of the bytes for each size. What the driver has free already is used up first.
+        const size_t start = now;
+        for (int i = 0; i < 1024 && start - std::min(start, now) < bytes / 3; ++i) {
+            cudaGraphExec_t e = nullptr;
+            if ((err = cudaGraphInstantiate(&e, g, 0)) != cudaSuccess) break;
+            made.push_back(e);
+            cudaMemGetInfo(&now, &total);
+        }
+        cudaGraphDestroy(g);
+        if (err != cudaSuccess) break;
+    }
+    for (cudaGraphExec_t e : made) cudaGraphExecDestroy(e);
+    if (getenv("VELOX_GRAPH_DEBUG"))
+        fprintf(stderr, "[graph] %zu graphs made ahead, %zu MiB\n", made.size(), (before - std::min(before, now)) >> 20);
+    (void)cudaGetLastError();
+    return static_cast<int>(err);
 }
 
 // Device bytes the slots' executable graphs hold.
