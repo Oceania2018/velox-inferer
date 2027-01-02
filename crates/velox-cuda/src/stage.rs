@@ -9,6 +9,7 @@ extern "C" {
     fn velox_moe_stage_reserve(records: *const u8, record_bytes: i64, experts: i32, slots: *mut u8) -> i32;
     fn velox_moe_stage_lend(lend: i32) -> i32;
     fn velox_moe_stage_whole(whole: i32);
+    fn velox_moe_stage_map(map: *const f32, slots: *const i32, experts: i32);
 }
 
 /// Places the two buffers in the first slots of `bank`'s pool; how many slots that takes, 0 when they cannot lie
@@ -50,6 +51,12 @@ unsafe fn reserve(bank: &ExpertBank<'_, CudaBuffer>, slots: *mut u8) -> i32 {
 pub(crate) fn lend(lend: bool) -> Result<()> {
     // SAFETY: no pointers; stream-ordered.
     status(unsafe { velox_moe_stage_lend(i32::from(lend)) }, "expert staging lend")
+}
+
+/// The host's copy of `map`, from which the copies ahead are planned.
+pub(crate) fn map_written(map: &CudaBuffer, slots: &[i32]) {
+    // SAFETY: `slots` is read before the call returns; `map` is only a key.
+    unsafe { velox_moe_stage_map(map.as_ptr(), slots.as_ptr(), i32::try_from(slots.len()).unwrap_or(0)) }
 }
 
 /// Whether every expert has a slot: nothing is copied then.
