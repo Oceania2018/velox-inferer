@@ -69,7 +69,7 @@ the RAM unless you raise `memory` in
 
 Qwen4's n-gram table is read from disk as needed, behind a cache in RAM. If you have RAM to spare,
 this is the easiest speed-up: `--ple-cache-mib 0` keeps the whole table in RAM. On an RTX 5090 with
-4 requests at once, it raised throughput from 824 to 1,005 tokens per second. `auto` uses the RAM
+4 requests at once, it raised throughput from 821 to 1,000 tokens per second. `auto` uses the RAM
 that is left over.
 
 `--ple-profile <file>` fills the cache at start with the pages used most.
@@ -106,4 +106,5 @@ velox takes the GPU memory it can use at start. To leave room for other programs
 ## Startup or first-request speed
 
 `VELOX_WARM_LONG=1` and `VELOX_GRAPH_REUSE=1` prepare the decoding steps at start. Startup takes
-about 9 seconds longer, and the first long request is faster: 2.0 instead of 4.3 seconds under WSL.
+longer, 20 to 35 seconds with four lanes, and the first long request is faster: 2.0 instead of 4.3 seconds under WSL.
+Under WSL they also prevent pauses of up to a minute that requests otherwise hit now and then.
