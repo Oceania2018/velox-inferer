@@ -4,14 +4,15 @@
 // f32 operations around it are IEEE in an order the code fixes. Every card gives the same bits.
 //
 //  * Activations (ActQuant::Int8G256): rounded to bf16, then int8 per token and 256 values.
-//  * Weights: an NVFP4 code is an integer in halves (0 .. 12), exact, times the scale of its block of 16. An FP8
-//    value becomes an integer in units of 2^-3 of the power of two under the largest of its group of 64: exact down
-//    to 1/16 of that, rounded to nearest even below.
-//  * y = post * sum over 256-value groups of sx * (sum over the weights' groups of sw * (int8 dot product)),
+//  * Weights: 16 values share a scale. An NVFP4 code is an integer in halves (0 .. 12), exact, times the
+//    block's own scale. An FP8 value becomes an integer in units of 2^-3 of the power of two under its
+//    group's largest: exact down to 1/16 of that, rounded to nearest even below.
+//  * y = post * sum over 256-value groups of sx * (sum over 16-value groups of sw * (int8 dot product)),
 //    both sums in ascending order. No sum crosses tokens or output rows, so a result does not depend on
 //    which others share its tile.
 //
-// mma.m16n8k16.s8 is inline PTX, which portable code otherwise avoids: a port without it can form the same integers with plain loops and get the same results.
+// mma.m16n8k16.s8 is one scale group per step. It is inline PTX, which portable code otherwise avoids: a
+// port without it can form the same integers with plain loops and get the same results.
 #include <stdint.h>
 
 #include "velox_common.cuh"
@@ -81,18 +82,7 @@ __device__ __forceinline__ void copy_async(void* dst, const void* src) {
     else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
 }
 
-// Over the four lanes of a quad.
-__device__ __forceinline__ float quad_max(float x) {
-    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
-    return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
-}
-__device__ __forceinline__ float quad_sum(float x) {
-    x = __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 1));
-    return __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 2));
-}
-
-// 16 FP8 values as bytes q[j] (values 4 j .. 4 j + 3) and the
-// scale of the 64 that a quad's lanes convert.
+// 16 FP8 values as bytes q[j] (values 4 j .. 4 j + 3) and their scale.
 __device__ __forceinline__ float fp8_to_int8(const uint4& v, uint32_t (&q)[4]) {
     const uint32_t u[4] = {v.x, v.y, v.z, v.w};
     float x[4][4], top = 0.0f;  // the values times 2^-120: their bits moved into a float's place
@@ -105,8 +95,7 @@ __device__ __forceinline__ float fp8_to_int8(const uint4& v, uint32_t (&q)[4]) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) top = fmaxf(top, fabsf(x[j][i]));
     }
-    top = quad_max(top);
-    // The largest of the 64 lies in [2^p, 2^(p + 1)), p = e - 7 for its exponent field e (subnormals as
+    // The group's largest value lies in [2^p, 2^(p + 1)), p = e - 7 for its exponent field e (subnormals as
     // e = 1); the unit is 2^(p - 6), so it becomes 64 .. 120.
     const int p = max(static_cast<int>(__float_as_uint(top) >> 23), 1) - 7;
     // To the nearest integer, ties to even, in the low bits of a float whose last place is 2^-10: one exact step, and
@@ -195,17 +184,6 @@ __device__ __forceinline__ void add_group(float (&part)[4], uint32_t lo, uint32_
     for (int i = 0; i < 4; ++i) part[i] = fmaf(__int_as_float(c[i]) - kBiasF, i < 2 ? slo : shi, part[i]);
 }
 
-// The same over a step's 64 columns, which share a scale.
-__device__ __forceinline__ void add_step(float (&part)[4], const uint4& lo, const uint4& hi, const uint4& x, float slo, float shi) {
-    int c[4] = {kBias, kBias, kBias, kBias};
-    mma_s8(c, lo.x, hi.x, x.x);
-    mma_s8(c, lo.y, hi.y, x.y);
-    mma_s8(c, lo.z, hi.z, x.z);
-    mma_s8(c, lo.w, hi.w, x.w);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) part[i] = fmaf(__int_as_float(c[i]) - kBiasF, i < 2 ? slo : shi, part[i]);
-}
-
 __device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;\n" ::); }
 // Waits for all of this thread's copies but the last N groups.
 template <int N>
@@ -224,7 +202,7 @@ __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long lon
     __shared__ uint4 Wr[kAhead][kN][4];  // [row][group]: a step's raw codes
     __shared__ uint4 Xs[kAhead][64][4];
     __shared__ uint4 Ws[kN][4];          // [row][quad position]: the step's four groups as int8
-    __shared__ float Ss[kN];             // [row]: their scale
+    __shared__ float4 Ss[kN];            // [row]: their scales
     const int t = threadIdx.x, lane = t % VELOX_WARP, warp = t / VELOX_WARP, quad = lane / 4, pos = lane % 4;
     const int r0 = warp % 2 * 32, t0 = warp / 2 * 16;
     const int row = t / 4, g = t % 4;  // the group this thread copies and converts; likewise its token's
@@ -253,17 +231,29 @@ __device__ __forceinline__ void product_fp8(const Mat& w, RowOf row_at, long lon
         const long long k = k0 + static_cast<long long>(step) * kK;
         wait_copies<kAhead - 1>();
         uint32_t q[4] = {};
-        const float s = fp8_to_int8(from >= 0 ? Wr[at][row][g] : make_uint4(0u, 0u, 0u, 0u), q);
+        float s = 0.0f;
+        if (from >= 0) s = fp8_to_int8(Wr[at][row][g], q);
 #pragma unroll
         for (int j = 0; j < 4; ++j) reinterpret_cast<uint32_t*>(&Ws[row][j])[g] = q[j];
-        if (g == 0) Ss[row] = s;
+        reinterpret_cast<float*>(&Ss[row])[g] = s;
         __syncthreads();
+        uint32_t b[2][4];
+#pragma unroll
+        for (int T = 0; T < 2; ++T) {
+            const uint4 v = Xs[at][t0 + 8 * T + quad][pos];
+            b[T][0] = v.x, b[T][1] = v.y, b[T][2] = v.z, b[T][3] = v.w;
+        }
 #pragma unroll
         for (int R = 0; R < 2; ++R) {
             const int r = r0 + 16 * R + quad;
             const uint4 lo = Ws[r][pos], hi = Ws[r + 8][pos];
+            const float4 sl = Ss[r], sh = Ss[r + 8];
+            const uint32_t a0[4] = {lo.x, lo.y, lo.z, lo.w}, a1[4] = {hi.x, hi.y, hi.z, hi.w};
+            const float s0[4] = {sl.x, sl.y, sl.z, sl.w}, s1[4] = {sh.x, sh.y, sh.z, sh.w};
 #pragma unroll
-            for (int T = 0; T < 2; ++T) add_step(part[R][T], lo, hi, Xs[at][t0 + 8 * T + quad][pos], Ss[r], Ss[r + 8]);
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int T = 0; T < 2; ++T) add_group(part[R][T], a0[i], a1[i], b[T][i], s0[i], s1[i]);
         }
         if ((k + kK) % 256 == 0) {
             if constexpr (!kAccumulates<Each>) each(k, part);
@@ -700,6 +690,15 @@ __global__ void attn_cache_kernel(const float* __restrict__ k, const float* __re
 #pragma unroll
         for (int d = 0; d < PER; ++d) o[d] = vw[d];
     }
+}
+
+__device__ __forceinline__ float quad_max(float x) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+    return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+}
+__device__ __forceinline__ float quad_sum(float x) {
+    x = __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 1));
+    return __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 2));
 }
 
 // SEL: a token attends only to the keys its bits in `seen` [tokens][words] name. The tiles stay the cache's own, and

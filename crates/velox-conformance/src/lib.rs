@@ -5197,10 +5197,10 @@ fn moe_reference(
     Ok(y)
 }
 
-/// Rounds E4M3 codes as the shared int8 kernels do (kernels/shared_int8.cu): per 64 values, to multiples of
+/// Rounds E4M3 codes as the shared int8 kernels do (kernels/shared_int8.cu): per 16 values, to multiples of
 /// 2^-6 of the power of two at or under the largest magnitude, nearest even. The results are E4M3 values.
 fn round_fp8_groups(codes: &mut [u8]) {
-    for g in codes.chunks_mut(64) {
+    for g in codes.chunks_mut(16) {
         let top = g.iter().map(|c| c & 0x7f).max().unwrap_or(0);
         let unit = f32::powi(2.0, i32::from(top >> 3).max(1) - 7 - 6);
         for c in g {
@@ -5214,7 +5214,7 @@ fn round_fp8_groups(codes: &mut [u8]) {
 const SHARED_ATTENTION_TOL: f64 = 2e-2;
 
 /// FNV-1a over the results of [`run_shared_ops`], case by case: what every card must compute.
-pub const SHARED_OPS_BITS: u64 = 0xe5a41a24e82ac24c;
+pub const SHARED_OPS_BITS: u64 = 0xa90d5ecc729266e8;
 
 /// The kernels System One scoring runs on ([`Backend::on_shared_kernels`]), against the oracle, and the bits of
 /// their results against [`SHARED_OPS_BITS`], which every card must reproduce (`velox selftest --suite
