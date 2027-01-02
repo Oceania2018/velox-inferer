@@ -186,6 +186,12 @@ struct Cfg {
 // 114 / 468, Wide 201 / 485; FP8 [16384,5120] Big 247 / 733, Wide 221 / 725.
 using Wide = Cfg<4, 2, 4, 3, 2, 8>;
 using Big = Cfg<2, 4, 4, 3, 2>;
+// Narrow outputs at prefill widths (HC down: 256 rows): 64 x 64 tiles fill the SMs.
+using Mid64 = Cfg<2, 2, 2, 3, 2, 4>;
+// HC down at prefill widths: 64 x 128 tiles over 8 warps, so each activation tile feeds twice the
+// weight rows (k-steps of every output in order, as Mid64: bit-identical). bench-hc t = 6576,
+// hc_premix_bf16r 480 -> 462 us; 64 x 128 on 4 warps and 64 x 64 on 8 warps gained less.
+using Mid128 = Cfg<2, 4, 2, 3, 2, 4>;
 // Skinny m (decode, verify, drafts) is weight-streaming: 64 rows per block, 128 contiguous bytes
 // per row per stage and four stages measured best on the RTX 5090 (m = 8: lm_head 1.05 -> 1.53
 // TB/s, MLP gate|up 0.96 -> 1.29 TB/s).
@@ -300,7 +306,18 @@ struct GemmArgs {
     float q_div;
     int q_m_pad;
     int q_kmajor;
+    // Plain epilogue (velox_5090_linear_a8_gate): y = v * sigmoid(rgate[rg_off + t * rg_stride]),
+    // the product rounded as velox_portable_sigmoid_scale_rows rounds it after the plain store.
+    // Split-K grids apply it after the partials are summed (sum_splits_gate).
+    const float* rgate;
+    long long rg_off;
+    long long rg_stride;
+    // Plain epilogue: y holds bf16 (RNE of the f32 value, [m, rows] packed); never split.
+    int bf16_out;
 };
+
+// sigmoid as portable_qwen4.cu's sigmoidf_ computes it (bit-identical gates).
+__device__ __forceinline__ float rg_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ const uint8_t* fp4_scale_plane(const uint8_t* w, long long parent_rows, int kb) {
     return w + (parent_rows * kb + 255) / 256 * 256;
@@ -501,26 +518,62 @@ __device__ __forceinline__ void store_tile(const float (&acc)[C::MT][C::NT][4], 
         }
         return;
     }
-    const uint8_t* wscale = p.w + (p.parent_rows * p.kb + 255) / 256 * 256;  // FP8 BF16 row scales
+    // Every scale is loaded before the first store: the stores go through a plain float pointer the
+    // compiler cannot tell apart from the scale arrays, so a load after a store would wait out its
+    // L2 latency once per column group (the epilogue was ~30% of a large FP8 GEMM). Same products.
+    const uint16_t* wscale =
+        reinterpret_cast<const uint16_t*>(p.w + (p.parent_rows * p.kb + 255) / 256 * 256);  // FP8 BF16 row scales
+    float f[C::NT][2], xs[C::MT][2], sg[C::MT][2];
+    const bool gated = p.rgate != nullptr && gridDim.z == 1;
 #pragma unroll
     for (int nt = 0; nt < C::NT; ++nt) {
         const int n = n0 + wn * (C::NT * 8) + nt * 8 + 2 * q;
-        float f0 = p.alpha, f1 = p.alpha;
+        f[nt][0] = f[nt][1] = p.alpha;
         if (KIND == kFp8) {
             const long long r0 = p.row_begin + n;
-            const uint16_t* sp = reinterpret_cast<const uint16_t*>(wscale);
-            f0 = n < p.rows ? __uint_as_float(static_cast<uint32_t>(sp[r0]) << 16) : 0.0f;
-            f1 = n + 1 < p.rows ? __uint_as_float(static_cast<uint32_t>(sp[r0 + 1]) << 16) : 0.0f;
+            f[nt][0] = n < p.rows ? __uint_as_float(static_cast<uint32_t>(wscale[r0]) << 16) : 0.0f;
+            f[nt][1] = n + 1 < p.rows ? __uint_as_float(static_cast<uint32_t>(wscale[r0 + 1]) << 16) : 0.0f;
         }
+    }
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
+            xs[mt][h] = KIND == kFp8 && t < p.m ? p.a_row[t] : 1.0f;
+            sg[mt][h] = gated && t < p.m ? p.rgate[p.rg_off + static_cast<long long>(t) * p.rg_stride] : 0.0f;
+        }
+    if (gated) {
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) sg[mt][h] = rg_sigmoid(sg[mt][h]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < C::NT; ++nt) {
+        const int n = n0 + wn * (C::NT * 8) + nt * 8 + 2 * q;
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int t = m0 + wm * WROWS + mt * 16 + g + h * 8;
                 if (t >= p.m) continue;
-                const float xs = KIND == kFp8 ? p.a_row[t] : 1.0f;
                 float* out = y + static_cast<long long>(t) * p.rows + n;
-                const float v0 = acc[mt][nt][2 * h] * f0 * xs, v1 = acc[mt][nt][2 * h + 1] * f1 * xs;
+                float v0 = acc[mt][nt][2 * h] * f[nt][0] * xs[mt][h], v1 = acc[mt][nt][2 * h + 1] * f[nt][1] * xs[mt][h];
+                if (gated) {
+                    v0 = __fmul_rn(v0, sg[mt][h]);
+                    v1 = __fmul_rn(v1, sg[mt][h]);
+                }
+                if (p.bf16_out) {
+                    __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(y) + static_cast<long long>(t) * p.rows + n;
+                    if (n + 1 < p.rows && (p.rows & 1) == 0) {
+                        *reinterpret_cast<__nv_bfloat162*>(ob) = __floats2bfloat162_rn(v0, v1);
+                    } else {
+                        if (n < p.rows) ob[0] = __float2bfloat16_rn(v0);
+                        if (n + 1 < p.rows) ob[1] = __float2bfloat16_rn(v1);
+                    }
+                    continue;
+                }
                 if (n + 1 < p.rows && (p.rows & 1) == 0) {
                     *reinterpret_cast<float2*>(out) = make_float2(v0, v1);
                 } else {
@@ -822,6 +875,17 @@ __global__ void sum_splits(const float* __restrict__ part, int splits, long long
     }
 }
 
+// sum_splits then the row gate of GemmArgs::rgate (rows = output columns per row).
+__global__ void sum_splits_gate(const float* __restrict__ part, int splits, long long n, float* __restrict__ y,
+                                int rows, const float* __restrict__ rgate, long long rg_off, long long rg_stride) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        float s = 0.0f;
+        for (int z = 0; z < splits; ++z) s += part[z * n + i];
+        y[i] = __fmul_rn(s, rg_sigmoid(rgate[rg_off + (i / rows) * rg_stride]));
+    }
+}
+
 // Grow-only and never freed (VeloxScratch): recorded CUDA graphs may still reference old buffers.
 struct Scratch {
     VeloxScratch s;
@@ -859,6 +923,11 @@ int m_tile(int m, int rows) {
     return use_wide(m, rows) ? Wide::BM : Big::BM;
 }
 
+// Plain FP8 GEMMs with K <= 1024 at prefill widths (the Qwen4 shared expert's down, K = 512) take
+// Big tiles: Wide's 256-token tiles leave too few k-steps to fill its pipeline. Each output's
+// k-steps run in order either way (bit-identical); cold 32K Qwen4 prefill about -3 ms.
+bool short_k(long long k) { return k <= 1024; }
+
 template <class C, int KIND, bool SW = false>
 int launch_cfg(GemmArgs p) {
     static bool configured = false;
@@ -875,7 +944,9 @@ int launch_cfg(GemmArgs p) {
     // The small tile always may split; the large one only when its grid is badly under-filled,
     // since the partial pass costs more than it saves on prefill-sized grids. SwiGLU never splits
     // (its epilogue needs the whole sums).
-    while (!SW && (C::WM == 1 || blocks < 64) && blocks * splits < 2 * kSms && kt_total * C::BK / (splits * 2) >= 512) splits *= 2;
+    while (!SW && !p.bf16_out && (C::WM == 1 || blocks < 64) && blocks * splits < 2 * kSms &&
+           kt_total * C::BK / (splits * 2) >= 512)
+        splits *= 2;
     p.kt_per_split = (kt_total + splits - 1) / splits;
     float* y = p.y;
     if (splits > 1) {
@@ -887,7 +958,11 @@ int launch_cfg(GemmArgs p) {
     gemm_kernel<C, KIND, SW><<<grid, C::THREADS, sizeof(Smem<C, SW>)>>>(p);
     if (splits > 1) {
         const long long n = static_cast<long long>(p.m) * p.rows;
-        sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
+        if (p.rgate)
+            sum_splits_gate<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y, p.rows, p.rgate, p.rg_off,
+                                                            p.rg_stride);
+        else
+            sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
     }
     return velox_launch_status();
 }
@@ -952,7 +1027,7 @@ bool tma_enabled() {
     return on;
 }
 
-// A [rows, row_bytes] byte matrix read in box_bytes x box_rows boxes with the 64-byte swizzle; rows
+// A [rows, row_bytes] byte matrix read in box_bytes x box_rows boxes, swizzled over box_bytes (64 or 128); rows
 // past the end read as zeros.
 bool encode_map(CUtensorMap* map, const void* base, long long rows, long long row_bytes, int box_bytes,
                 int box_rows) {
@@ -961,42 +1036,239 @@ bool encode_map(CUtensorMap* map, const void* base, long long rows, long long ro
     const cuuint32_t box[2] = {static_cast<cuuint32_t>(box_bytes), static_cast<cuuint32_t>(box_rows)};
     const cuuint32_t elem[2] = {1, 1};
     return encoder()(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dims, strides, box, elem,
-                     CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                     CU_TENSOR_MAP_INTERLEAVE_NONE,
+                     box_bytes == 128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B,
+                     CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-// Weights are immutable: one map per (parent, box height), encoded once.
-bool weight_map(CUtensorMap* out, const uint8_t* w, long long parent_rows, int kb, int box_rows) {
+// Weights are immutable: one map per (parent, box), encoded once.
+bool weight_map(CUtensorMap* out, const uint8_t* w, long long parent_rows, int kb, int box_rows,
+                int box_bytes = 64) {
     struct Key {
         const uint8_t* w;
         long long rows;
-        int kb, box;
-        bool operator==(const Key& o) const { return w == o.w && rows == o.rows && kb == o.kb && box == o.box; }
+        int kb, box, bytes;
+        bool operator==(const Key& o) const {
+            return w == o.w && rows == o.rows && kb == o.kb && box == o.box && bytes == o.bytes;
+        }
     };
     struct Hash {
         size_t operator()(const Key& k) const {
             return std::hash<const void*>()(k.w) ^ (static_cast<size_t>(k.rows) << 1) ^
-                   (static_cast<size_t>(k.box) << 40);
+                   (static_cast<size_t>(k.box) << 40) ^ (static_cast<size_t>(k.bytes) << 52);
         }
     };
     static std::mutex mu;
     static std::unordered_map<Key, CUtensorMap, Hash> cache;
     std::lock_guard<std::mutex> lock(mu);
-    const Key key{w, parent_rows, kb, box_rows};
+    const Key key{w, parent_rows, kb, box_rows, box_bytes};
     auto it = cache.find(key);
     if (it == cache.end()) {
         CUtensorMap map;
-        if (!encode_map(&map, w, parent_rows, kb, 64, box_rows)) return false;
+        if (!encode_map(&map, w, parent_rows, kb, box_bytes, box_rows)) return false;
         it = cache.emplace(key, map).first;
     }
     *out = it->second;
     return true;
 }
 
+// Wide FP8 prefill GEMM: 112 tokens x 256 weight rows per block, operands in 128-byte K tiles.
+// Reading fewer operand bytes per product than Wide's 256 x 128, and 112-token tiles leave less of
+// the last wave empty at 4096 tokens. One warp only streams (TMA), eight multiply (7 x 4 MMAs a
+// k-step each), and the output leaves through shared memory in 16-byte stores. Outputs up to
+// 128 x 256 were tried: they spill at this thread count (168 registers) and lose. Every output's
+// k-steps run in order with the same scaling, so results equal gemm_tma_kernel's bit for bit.
+// RTX 5090, m = 4096 (us, Wide -> this): [8192,2048] bf16 218 -> 213, [4096,2048] bf16 138 -> 119,
+// [2048,4096] f32 117 -> 106.
+struct A8Wide {
+    static constexpr int BT = 112, BR = 256, S = 2, BK = 128, WARPS = 8, THREADS = 32 + WARPS * 32;
+    static constexpr int MT = BT / 16, NT = BR / WARPS / 8;
+    static constexpr int BYTES = S * (BT + BR) * BK;  // the staged output (either type) fits in it
+};
+
+template <int N, int STEP, int I = 0>
+__device__ __forceinline__ void ldm_x4_rows(uint32_t (*r)[4], uint32_t p) {
+    if constexpr (I < N) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4+%5];\n"
+                     : "=r"(r[I][0]), "=r"(r[I][1]), "=r"(r[I][2]), "=r"(r[I][3])
+                     : "r"(p), "n"(I * STEP));
+        ldm_x4_rows<N, STEP, I + 1>(r, p);
+    }
+}
+template <int N, int STEP, int I = 0>
+__device__ __forceinline__ void ldm_x2_rows(uint32_t (*r)[2], uint32_t p) {
+    if constexpr (I < N) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2+%3];\n"
+                     : "=r"(r[I][0]), "=r"(r[I][1])
+                     : "r"(p), "n"(I * STEP));
+        ldm_x2_rows<N, STEP, I + 1>(r, p);
+    }
+}
+
+// The consumer warps' barrier: the streaming warp has returned.
+__device__ __forceinline__ void a8_wide_sync() {
+    asm volatile("bar.sync 1, %0;" ::"r"(A8Wide::WARPS * 32) : "memory");
+}
+
+// GATE: p.rgate as store_tile applies it (its own instance: the extra registers would spill).
+template <bool BF, bool GATE>
+__global__ void __launch_bounds__(A8Wide::THREADS, 1)
+    gemm_a8_wide_kernel(const __grid_constant__ CUtensorMap tm_a, const __grid_constant__ CUtensorMap tm_b,
+                        GemmArgs p, int ntile) {
+    using C = A8Wide;
+    // The kernel's only shared memory, so it starts at offset 0 and TMA's swizzle phase is the row's.
+    extern __shared__ __align__(128) uint8_t s[];
+    uint64_t *full = reinterpret_cast<uint64_t*>(s + C::BYTES), *empty = full + C::S;
+    const int n0 = (blockIdx.x % ntile) * C::BR, m0 = (blockIdx.x / ntile) * C::BT;
+    const int kt = p.kb / C::BK;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < C::S; ++i) {
+            mbar_init(&full[i], 1);
+            mbar_init(&empty[i], C::WARPS);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        if (threadIdx.x == 0)
+            for (int k = 0; k < kt; ++k) {
+                const int st = k % C::S;
+                if (k >= C::S) mbar_wait(&empty[st], (k / C::S - 1) & 1);
+                mbar_expect_tx(&full[st], (C::BT + C::BR) * C::BK);
+                tma_2d(s + st * C::BT * C::BK, &tm_a, k * C::BK, m0, &full[st]);
+                tma_2d(s + (C::S * C::BT + st * C::BR) * C::BK, &tm_b, k * C::BK,
+                       static_cast<int>(p.row_begin) + n0, &full[st]);
+            }
+        return;
+    }
+    const int tid = threadIdx.x - 32, warp = tid >> 5, lane = tid & 31;
+    const int a_row = lane & 15, a_byte = (lane >> 4) << 4, b_byte = ((lane >> 3) & 1) << 4;
+    const int sw = (lane & 7) << 4, r0 = warp * C::NT * 8;
+    // 32-bit bases plus immediate row offsets keep the address registers off the accumulators' budget.
+    const uint32_t s0 = smem_u32(s);
+    const uint32_t a0 = s0 + a_row * C::BK, b0 = s0 + (C::S * C::BT + r0 + (lane & 7)) * C::BK;
+    float acc[C::MT][C::NT][4] = {};
+    for (int k = 0; k < kt; ++k) {
+        const int st = k % C::S;
+        const uint32_t a = a0 + st * C::BT * C::BK, b = b0 + st * C::BR * C::BK;
+        mbar_wait(&full[st], (k / C::S) & 1);
+        uint32_t af[C::MT][4], bf[C::NT][2];
+#pragma unroll
+        for (int ks = 0; ks < C::BK / 32; ++ks) {
+            ldm_x4_rows<C::MT, 16 * C::BK>(af, a + ((ks * 32 + a_byte) ^ sw));
+            ldm_x2_rows<C::NT, 8 * C::BK>(bf, b + ((ks * 32 + b_byte) ^ sw));
+#pragma unroll
+            for (int i = 0; i < C::MT; ++i)
+#pragma unroll
+                for (int j = 0; j < C::NT; ++j) mma_fp8(acc[i][j], af[i], bf[j][0], bf[j][1]);
+        }
+        __threadfence_block();  // see gemm_tma_kernel: every read of the stage before its release
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&empty[st]);
+    }
+    a8_wide_sync();  // the output reuses the operand tiles
+
+    // Scales first, every load before the first store (see store_tile).
+    const int g = lane >> 2, q = 2 * (lane & 3);
+    const uint32_t* ws =
+        reinterpret_cast<const uint32_t*>(p.w + (p.parent_rows * p.kb + 255) / 256 * 256) + p.row_begin / 2;
+#pragma unroll
+    for (int i = 0; i < C::MT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = m0 + i * 16 + g + h * 8;
+            const float xs = t < p.m ? __ldg(p.a_row + t) : 0.0f;
+            float sg = 1.0f;
+            if (GATE && t < p.m) sg = rg_sigmoid(__ldg(p.rgate + p.rg_off + static_cast<long long>(t) * p.rg_stride));
+#pragma unroll
+            for (int j = 0; j < C::NT; ++j) {
+                const int n = n0 + r0 + j * 8 + q;
+                const uint32_t w2 = n < p.rows ? __ldg(ws + n / 2) : 0u;
+                acc[i][j][2 * h] = acc[i][j][2 * h] * __uint_as_float(w2 << 16) * xs;
+                acc[i][j][2 * h + 1] = acc[i][j][2 * h + 1] * __uint_as_float(w2 & 0xffff0000u) * xs;
+                if (GATE) {
+                    acc[i][j][2 * h] = __fmul_rn(acc[i][j][2 * h], sg);
+                    acc[i][j][2 * h + 1] = __fmul_rn(acc[i][j][2 * h + 1], sg);
+                }
+            }
+        }
+    // f32 tiles do not fit whole: two passes of 128 columns.
+    constexpr int PASS = BF ? C::BR : 128, VAL = BF ? 8 : 4, LD = PASS + VAL;  // the pad spreads banks
+    static_assert(C::BT * LD * (BF ? 2 : 4) <= C::BYTES, "staged output");
+    for (int c0 = 0; c0 < C::BR; c0 += PASS) {
+        if (c0 > 0) a8_wide_sync();
+        if (r0 >= c0 && r0 < c0 + PASS) {
+#pragma unroll
+            for (int j = 0; j < C::NT; ++j)
+#pragma unroll
+                for (int i = 0; i < C::MT; ++i)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int e = (i * 16 + g + h * 8) * LD + r0 + j * 8 + q - c0;
+                        const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+                        if (BF) reinterpret_cast<__nv_bfloat162*>(s)[e / 2] = __floats2bfloat162_rn(v0, v1);
+                        else reinterpret_cast<float2*>(s)[e / 2] = make_float2(v0, v1);
+                    }
+        }
+        a8_wide_sync();
+        constexpr int V = PASS / VAL;
+        for (int x = tid; x < C::BT * V; x += C::WARPS * 32) {
+            const int t = x / V, v = x % V, n = n0 + c0 + v * VAL;
+            if (m0 + t >= p.m || n >= p.rows) continue;
+            const long long o = (static_cast<long long>(m0 + t) * p.rows + n) / VAL;
+            reinterpret_cast<uint4*>(p.y)[o] = reinterpret_cast<const uint4*>(s)[(t * LD) / VAL + v];
+        }
+    }
+}
+
+// The blocks of a grid run in waves of one per SM, so a GEMM takes about its wave count times the
+// block size: A8Wide where that is less than Wide's. The rule named the faster kernel at every
+// ungated shape measured (2048 to 8192 rows, 777 to 4096 tokens), such as [8192,2048] at 3072
+// tokens (Wide 5% faster) and at 2048 (A8Wide 16% faster).
+// VELOX_A8_WIDE=0 keeps gemm_tma_kernel (A/B; same bits).
+bool a8_wide_takes(const GemmArgs& p) {
+    static const bool on = [] {
+        const char* v = getenv("VELOX_A8_WIDE");
+        return v == nullptr || v[0] != '0';
+    }();
+    const int val = p.bf16_out ? 8 : 4;
+    const auto cost = [&](int bt, int br) {
+        const long long blocks = static_cast<long long>((p.m + bt - 1) / bt) * ((p.rows + br - 1) / br);
+        return (blocks + kSms - 1) / kSms * bt * br;
+    };
+    return on && cost(A8Wide::BT, A8Wide::BR) < cost(Wide::BM, Wide::BN) && !(p.bf16_out && p.rgate) &&
+           p.kb % A8Wide::BK == 0 && p.rows % val == 0 && p.row_begin % 2 == 0 &&
+           reinterpret_cast<uintptr_t>(p.y) % 16 == 0;
+}
+
+int launch_a8_wide(const GemmArgs& p) {
+    using C = A8Wide;
+    CUtensorMap ta, tb;
+    if (!encode_map(&ta, p.a, p.m_pad, p.kb, C::BK, C::BT) || !weight_map(&tb, p.w, p.parent_rows, p.kb, C::BR, C::BK))
+        return VELOX_ERR_UNSUPPORTED;
+    constexpr size_t smem = C::BYTES + 2 * C::S * sizeof(uint64_t);
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(gemm_a8_wide_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        cudaFuncSetAttribute(gemm_a8_wide_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        cudaFuncSetAttribute(gemm_a8_wide_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        configured = true;
+    }
+    const int ntile = (p.rows + C::BR - 1) / C::BR, blocks = ntile * ((p.m + C::BT - 1) / C::BT);
+    if (p.bf16_out) gemm_a8_wide_kernel<true, false><<<blocks, C::THREADS, smem>>>(ta, tb, p, ntile);
+    else if (p.rgate) gemm_a8_wide_kernel<false, true><<<blocks, C::THREADS, smem>>>(ta, tb, p, ntile);
+    else gemm_a8_wide_kernel<false, false><<<blocks, C::THREADS, smem>>>(ta, tb, p, ntile);
+    return velox_launch_status();
+}
+
 // A prefill tile (Wide or Big) through the TMA kernel. p.a: [m_pad, kb] codes (FP4: k64-major scales
 // at p.a_scales); returns VELOX_ERR_UNSUPPORTED when a map cannot be encoded (the caller falls back).
 template <class C, int KIND, bool SW>
 int launch_tma(GemmArgs p) {
+    if constexpr (KIND == kFp8 && !SW && C::BM == Wide::BM) {
+        if (a8_wide_takes(p)) return launch_a8_wide(p);
+    }
     CUtensorMap ta, tb, tb2;
     const int box_b = SW ? C::NT * 4 : C::BN;
     if (!encode_map(&ta, p.a, p.m_pad, p.kb, C::BK, C::BM) || !weight_map(&tb, p.w, p.parent_rows, p.kb, box_b))
@@ -1017,7 +1289,8 @@ int launch_tma(GemmArgs p) {
     const long long blocks = static_cast<long long>((p.rows + bn - 1) / bn) * ((p.m + C::BM - 1) / C::BM);
     // Split K as launch_cfg does for an under-filled grid (never for SwiGLU).
     int splits = 1;
-    while (!SW && blocks < 64 && blocks * splits < 2 * kSms && kt_total * C::BK / (splits * 2) >= 512) splits *= 2;
+    while (!SW && !p.bf16_out && blocks < 64 && blocks * splits < 2 * kSms && kt_total * C::BK / (splits * 2) >= 512)
+        splits *= 2;
     p.kt_per_split = (kt_total + splits - 1) / splits;
     float* y = p.y;
     if (splits > 1) {
@@ -1029,7 +1302,11 @@ int launch_tma(GemmArgs p) {
     gemm_tma_kernel<C, KIND, SW><<<grid, C::THREADS, smem>>>(ta, tb, tb2, p);
     if (splits > 1) {
         const long long n = static_cast<long long>(p.m) * p.rows;
-        sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
+        if (p.rgate)
+            sum_splits_gate<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y, p.rows, p.rgate, p.rg_off,
+                                                            p.rg_stride);
+        else
+            sum_splits<<<velox_grid_1d(n, 256), 256>>>(p.y, splits, n, y);
     }
     return velox_launch_status();
 }
@@ -1299,7 +1576,35 @@ VELOX_API int velox_5090_linear_a8(const float* x, int m, const uint8_t* w, long
                static_cast<int>(k), 1.0f, 0, y};
     p.m_pad = m_pad;
     if (tma_enabled() && m > kSmallMaxM) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        if (e != VELOX_ERR_UNSUPPORTED) return e;
+    }
+    return launch_gemm<kFp8>(p);
+}
+
+// velox_5090_linear_a8 then velox_portable_sigmoid_scale_rows of y, bit for bit: the gate applied in
+// the GEMM's epilogue (after the split-K sum when it splits), so y is written once.
+VELOX_API int velox_5090_linear_a8_gate(const float* x, int m, const uint8_t* w, long long parent_rows, long long k,
+                                        long long row_begin, int rows, float* y, const float* gate, long long goff,
+                                        long long gstride) {
+    if (k % 64 != 0 || m <= kSmallMaxM || gate == nullptr || reinterpret_cast<uintptr_t>(x) % 16 != 0)
+        return VELOX_ERR_UNSUPPORTED;
+    const int mt = m_tile(m, rows);
+    const int m_pad = (m + mt - 1) / mt * mt;
+    const size_t code_bytes = static_cast<size_t>(m_pad) * k;
+    uint8_t* buf = g_scratch.get(code_bytes + static_cast<size_t>(m_pad) * 4);
+    if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
+    float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
+    quant_fp8_kernel<<<m_pad, 256>>>(x, m, static_cast<int>(k), buf, row_scale);
+    if (const int e = velox_launch_status()) return e;
+    GemmArgs p{buf, nullptr, row_scale, w, parent_rows, row_begin, rows, m, static_cast<int>(k),
+               static_cast<int>(k), 1.0f, 0, y};
+    p.m_pad = m_pad;
+    p.rgate = gate;
+    p.rg_off = goff;
+    p.rg_stride = gstride;
+    if (tma_enabled()) {
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     return launch_gemm<kFp8>(p);
@@ -1309,7 +1614,16 @@ VELOX_API int velox_5090_linear_a8(const float* x, int m, const uint8_t* w, long
 // input, such as a GDN layer's qkv and z): x is quantized once, rows padded for the largest tile any
 // part uses (the extra rows are zero codes no GEMM reads), then each GEMM as velox_5090_linear_a8
 // runs it. Every output equals velox_5090_linear_a8's bit for bit. input_divisor is unused; n <= 8.
+VELOX_API int velox_5090_linears_a8_mask(const float* x, int m, long long k, int n, const VeloxA4Part* parts,
+                                         unsigned bf16_mask);
 VELOX_API int velox_5090_linears_a8(const float* x, int m, long long k, int n, const VeloxA4Part* parts) {
+    return velox_5090_linears_a8_mask(x, m, k, n, parts, 0);
+}
+
+// velox_5090_linears_a8 with part i written as bf16 when bit i of bf16_mask is set (the bf16 GDN
+// prefill path's qkv and z).
+VELOX_API int velox_5090_linears_a8_mask(const float* x, int m, long long k, int n, const VeloxA4Part* parts,
+                                         unsigned bf16_mask) {
     if (k % 64 != 0 || m <= 0 || n < 1 || n > 8 || reinterpret_cast<uintptr_t>(x) % 16 != 0)
         return VELOX_ERR_UNSUPPORTED;
     int pad = 0;
@@ -1329,6 +1643,7 @@ VELOX_API int velox_5090_linears_a8(const float* x, int m, long long k, int n, c
         GemmArgs p{buf, nullptr, row_scale, q.w, q.parent_rows, q.row_begin, q.rows, m, static_cast<int>(k),
                    static_cast<int>(k), 1.0f, 0, q.y};
         p.m_pad = (m + mt - 1) / mt * mt;
+        p.bf16_out = (bf16_mask >> i) & 1;
         int e = VELOX_ERR_UNSUPPORTED;
         if (tma_enabled() && m > kSmallMaxM) e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e == VELOX_ERR_UNSUPPORTED) e = launch_gemm<kFp8>(p);
@@ -1535,8 +1850,16 @@ VELOX_API int velox_5090_hc_lo_a8(float* r, const float* gain, const float* y, c
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, down, parent_rows, row_begin, drows, m, k, k, 1.0f, 0, lo};
     p.m_pad = m_pad;
+    // Down has 256 rows: 64-token tiles fill the SMs (m = 4096: 128 blocks of Mid128; Big's
+    // 128 x 128 gave 64), same accumulation order (bit-identical). VELOX_HC_DOWN_BIG=1: Big.
+    static const bool big = [] {
+        const char* e = getenv("VELOX_HC_DOWN_BIG");
+        return e != nullptr && e[0] == '1';
+    }();
     if (tma_enabled()) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = !big && drows <= 512 ? launch_tma<Mid128, kFp8, false>(p)
+                      : mt == Wide::BM     ? launch_tma<Wide, kFp8, false>(p)
+                                           : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     // The residual is already written back: a refusal here must not send the caller to its fallback.
@@ -1726,9 +2049,15 @@ namespace {
 // registers: bit-identical to the two kernels without their [rows, heads * 128] round trip.
 constexpr int kGlThreads = 256, kGlWarps = kGlThreads / VELOX_WARP, kGlDim = 128, kGlPer = kGlDim / VELOX_WARP;
 
-template <int HPW>
+__device__ __forceinline__ float gl_ld(const float* p) { return *p; }
+__device__ __forceinline__ float gl_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+
+// T: the type of x and gate (bf16: the bf16 GDN prefill path, the same expressions on the widened
+// values).
+// NORM false: x itself is gated (weight, eps and offset unused), as sigmoid_mul rounds it.
+template <int HPW, class T = float, bool NORM = true>
 __global__ void __launch_bounds__(kGlThreads)
-gated_quant_kernel(const float* __restrict__ x, const float* __restrict__ weight, const float* __restrict__ gate,
+gated_quant_kernel(const T* __restrict__ x, const float* __restrict__ weight, const T* __restrict__ gate,
                    int m, float eps, float offset, uint8_t* __restrict__ codes, float* __restrict__ row_scale) {
     constexpr int K = HPW * kGlWarps * kGlDim;
     __shared__ float red[kGlWarps];
@@ -1751,18 +2080,21 @@ gated_quant_kernel(const float* __restrict__ x, const float* __restrict__ weight
 #pragma unroll
         for (int j = 0; j < kGlPer; ++j) {
             const int i = lane + j * VELOX_WARP;
-            xv[j] = x[base + i];
-            gv[j] = gate[base + i];
-            wv[j] = weight[i];
+            xv[j] = gl_ld(x + base + i);
+            gv[j] = gl_ld(gate + base + i);
+            wv[j] = NORM ? weight[i] : 0.0f;
         }
-        float ss = 0.0f;
+        float inv = 1.0f;
+        if (NORM) {
+            float ss = 0.0f;
 #pragma unroll
-        for (int j = 0; j < kGlPer; ++j) ss += xv[j] * xv[j];
-        ss = velox_warp_sum(ss);
-        const float inv = rsqrtf(ss / kGlDim + eps);
+            for (int j = 0; j < kGlPer; ++j) ss += xv[j] * xv[j];
+            ss = velox_warp_sum(ss);
+            inv = rsqrtf(ss / kGlDim + eps);
+        }
 #pragma unroll
         for (int j = 0; j < kGlPer; ++j) {
-            const float y = xv[j] * inv * (offset + wv[j]);
+            const float y = NORM ? xv[j] * inv * (offset + wv[j]) : xv[j];
             v[hh][j] = y / (1.0f + expf(-gv[j]));
             amax = fmaxf(amax, fabsf(v[hh][j]));
         }
@@ -1786,11 +2118,14 @@ gated_quant_kernel(const float* __restrict__ x, const float* __restrict__ weight
 // y[m, rows] = e4m3(gated) . W^T for the GDN gated norm (x, weight, gate: [m * heads, 128], offset
 // 0 or 1) at prefill widths (m > 64), W FP8 row-scaled with K = heads * 128: bit-identical to
 // velox_portable_rms_norm_sigmoid_gated + velox_5090_linear_a8, gate left as it was. heads one of
-// 8, 16, 32, 64; VELOX_ERR_UNSUPPORTED otherwise, nothing written.
-VELOX_API int velox_5090_gated_linear_a8(const float* x, const float* weight, const float* gate, int m, int heads,
+// 8, 16, 32, 64; VELOX_ERR_UNSUPPORTED otherwise, nothing written. weight null: x is gated without
+// a norm (velox_portable_sigmoid_mul + velox_5090_linear_a8), heads = K / 128 = 32 only.
+template <class T>
+int gated_linear_a8(const T* x, const float* weight, const T* gate, int m, int heads,
                                          float eps, float offset, const uint8_t* w, long long parent_rows,
                                          long long row_begin, int rows, float* y) {
     if (m <= kSmallMaxM || (heads != 8 && heads != 16 && heads != 32 && heads != 64)) return VELOX_ERR_UNSUPPORTED;
+    if (weight == nullptr && heads != 32) return VELOX_ERR_UNSUPPORTED;
     const int k = heads * kGlDim;
     const int mt = m_tile(m, rows);
     const int m_pad = (m + mt - 1) / mt * mt;
@@ -1799,20 +2134,38 @@ VELOX_API int velox_5090_gated_linear_a8(const float* x, const float* weight, co
     if (!buf) return static_cast<int>(cudaErrorMemoryAllocation);
     float* row_scale = reinterpret_cast<float*>(buf + code_bytes);
     switch (heads) {
-        case 8: gated_quant_kernel<1><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
-        case 16: gated_quant_kernel<2><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
-        case 32: gated_quant_kernel<4><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
-        default: gated_quant_kernel<8><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
+        case 8: gated_quant_kernel<1, T><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
+        case 16: gated_quant_kernel<2, T><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
+        case 32:
+            if (weight == nullptr)
+                gated_quant_kernel<4, T, false><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale);
+            else
+                gated_quant_kernel<4, T><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale);
+            break;
+        default: gated_quant_kernel<8, T><<<m_pad, kGlThreads>>>(x, weight, gate, m, eps, offset, buf, row_scale); break;
     }
     if (const int e = velox_launch_status()) return e;
     GemmArgs p{buf, nullptr, row_scale, w, parent_rows, row_begin, rows, m, k, k, 1.0f, 0, y};
     p.m_pad = m_pad;
     if (tma_enabled()) {
-        const int e = mt == Wide::BM ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
+        const int e = mt == Wide::BM && !short_k(k) ? launch_tma<Wide, kFp8, false>(p) : launch_tma<Big, kFp8, false>(p);
         if (e != VELOX_ERR_UNSUPPORTED) return e;
     }
     const int e = launch_gemm<kFp8>(p);
     return e == VELOX_ERR_UNSUPPORTED ? static_cast<int>(cudaErrorNotSupported) : e;
+}
+
+VELOX_API int velox_5090_gated_linear_a8(const float* x, const float* weight, const float* gate, int m, int heads,
+                                         float eps, float offset, const uint8_t* w, long long parent_rows,
+                                         long long row_begin, int rows, float* y) {
+    return gated_linear_a8(x, weight, gate, m, heads, eps, offset, w, parent_rows, row_begin, rows, y);
+}
+
+// velox_5090_gated_linear_a8 over bf16 x and gate (the bf16 GDN prefill path).
+VELOX_API int velox_5090_gated_linear_a8_bf16(const __nv_bfloat16* x, const float* weight, const __nv_bfloat16* gate,
+                                              int m, int heads, float eps, float offset, const uint8_t* w,
+                                              long long parent_rows, long long row_begin, int rows, float* y) {
+    return gated_linear_a8(x, weight, gate, m, heads, eps, offset, w, parent_rows, row_begin, rows, y);
 }
 
 // y[m, rows] = silu(e4m3(x) . G^T) * (e4m3(x) . U^T) for FP8 row-scaled gate / up views of `rows`
