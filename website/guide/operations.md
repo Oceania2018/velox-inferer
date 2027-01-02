@@ -89,7 +89,7 @@ the full change log of the build. Include the version when you report a problem.
 4. Replace the container: `docker rm -f velox`, then run the start command again.
 
 A branch moves as work is merged. To build the same version every time, put a commit of that
-branch or a tag such as `v0.3.6-rtx-5090-32g` after the `#` instead of the branch name.
+branch or a tag such as `v0.3.8-rtx-5090-32g` after the `#` instead of the branch name.
 
 Before switching a machine that people depend on, compare the new build with the old one on your
 own requests.
